@@ -10696,6 +10696,24 @@ structure Snapshot where
   tail : Tail := default
   deriving Inhabited
 
+/-- A finished program with the functions and fields an edit adds, before the functions the edit
+changes are (`Tail.add`, `Tail.grow`). -/
+structure Extended where
+  tail : Tail := default
+  /-- The new functions, finished, a callee before its caller, each with the function it is after. -/
+  added : List (Func × Option String) := []
+  grown : Tail.Growth := []
+  /-- The records of `grown` and every type that holds one. -/
+  holders : Std.HashSet String := {}
+  deriving Inhabited
+
+/-- What the names of the source mean, for an edit that adds to them (`Snapshot.changed?`). -/
+structure Uses where
+  /-- The declarations that name this one, by their names after resolution. -/
+  users : String → List String
+  /-- Is no word of the source as it was this name? -/
+  fresh : String → Bool
+
 /-- What `elabProgramFrom` answers. -/
 structure Elabbed where
   prog : Program
@@ -10705,6 +10723,8 @@ structure Elabbed where
   /-- Some: every step started from the snapshot it was given, and `prog` is that one's
   finished program (`Snapshot.tail`) with these functions for the ones of their names. -/
   changed : Option (List Changed) := none
+  /-- With `changed`: what the snapshot's finished program was made into first. -/
+  extended : Extended := {}
 
 private def Snapshot.strip (st : St) : St :=
   { st with decls := [], declIx := {}, extSfx := {}, opSfx := {}, hiddenErrs := {},
@@ -10739,25 +10759,179 @@ private def elabApart (f : Syntax.FunDecl) : ElabM Bool := do
     (f.ret.isSome || !(f.body matches .expr _)) && onlyOwn a b &&
     b.funcs.size == a.funcs.size + 1 && (b.funcs.back?.map (·.name)) == some f.name
 
-/-- The functions of `decls` to elaborate again in `snap.st`: `none` where `decls` differs
-from the snapshot's in more than the bodies of functions that stand apart. -/
+/-- What is to be elaborated in `snap.st` to make it the state of the edited program. -/
+private structure Edit where
+  /-- The functions to elaborate again: those edited, and those that depend on a grown record. -/
+  funcs : List Syntax.FunDecl := []
+  /-- The new functions, each with the one it is after. -/
+  added : List (Syntax.FunDecl × Option String) := []
+  /-- The records with more fields, and how many they had. -/
+  grown : List (Syntax.DataDecl × Nat) := []
+  holders : Std.HashSet String := {}
+
+/-- Does `t` name one of the types `ns`? -/
+private partial def tyNames (ns : Std.HashSet String) : Ty → Bool
+  | .record n => ns.contains n
+  | .adt n as => ns.contains n || as.any (tyNames ns)
+  | .array e _ | .slice e | .buf e => tyNames ns e
+  | .tuple ts => ts.any (tyNames ns)
+  | _ => false
+
+/-- Is `b` the record `a` was, but for fields at its end that any code which does not touch the
+record is right not to know of: public scalars and `Bytes`? A secret, a capability or a type of the program is
+not such a field, nor is any field of a type with rules of its own. -/
+private def grownFrom? (a b : Syntax.DataDecl) : Bool :=
+  let plain (f : Syntax.FieldDecl) : Bool := !f.mutable && !f.priv && f.gpuAttr == .plain &&
+    match f.ty with
+    | .named _ n => n == "Bytes" || n == "String" || (Ty.builtin? n).any (· != .unit)
+    | _ => false
+  let n := b.fields.length
+  a.name == b.name && n > 0 && a.fields.length > n && { a with fields := b.fields } == b &&
+    a.fields.take n == b.fields && (a.fields.drop n).all plain &&
+    a.capModel.isNone && !a.capWorld && a.capMembers.isEmpty && !a.isActor && !a.isLocked &&
+    a.actorMembers.isEmpty && a.tparams.isEmpty && a.derives.isEmpty && a.delegates.isEmpty &&
+    !a.isValue && a.requires.isEmpty && a.align == 0 && !a.gpu && !a.name.contains '$'
+
+/-- `e` with what depends on its grown records: `none` where that is more than functions that stand
+apart. A function depends on a record when its code has a value of the type, or of one that
+holds it (a place it reads is a path from such a value; `Mono.funcTys` has the types of all the values,
+variables and parameters), or when its source names it. -/
+private def Snapshot.dependents (snap : Snapshot) (decls : List Syntax.Decl) (uses : Uses)
+    (e : Edit) : Except String Edit := do
+  if e.grown.isEmpty then return e
+  let names := e.grown.map (·.1.name)
+  let datas := snap.tail.prog.datas ++ snap.tail.datas ++ snap.st.datas
+  let holders := Id.run do
+    let mut hs : Std.HashSet String := names.foldl (·.insert ·) {}
+    let mut more := true
+    while more do
+      more := false
+      for d in datas do
+        unless hs.contains d.name do
+          if (d.fields ++ d.variants.flatMap (·.fields)).any fun f => tyNames hs f.ty then
+            hs := hs.insert d.name
+            more := true
+    return hs
+  let has := tyNames holders
+  let inE (x : Expr) : Bool := foldExpr (fun b y => b || has y.ty) false x
+  let p := snap.tail.prog
+  -- what is made of types beside the functions
+  if p.consts.any (fun c => has c.ty || inE c.init) || snap.st.consts.any (has ·.ty) ||
+      snap.st.ctFuncs.any (fun (_, f) => (Mono.funcTys f).any has) then throw "a constant has the record"
+  if p.laws.any fun l => l.params.any (has ·.ty) || inE l.claim then throw "a law is about the record"
+  if p.impls.any (has ·.2) || p.genericImpls.any (fun (_, t, _) => has t) then throw "the record has an impl"
+  if snap.st.instances.any (·.2.2.any has) then throw "a generic is instantiated at the record"
+  if snap.st.fnTypes.any (fun (_, ps, t) => ps.any (has ·.2) || has t) || snap.st.fnArms.any (·.2.2.any has) then
+    throw "a stored function holds the record"
+  if snap.st.taskTys.any (has ·.2) || snap.st.chanTys.any (has ·.2) ||
+      snap.st.actorRefs.any (fun (r, a) => holders.contains r || holders.contains a) then
+    throw "a task has the record"
+  let mut on : Std.HashSet String := {}
+  for f in snap.st.funcs.toList ++ p.funcs do
+    if !on.contains f.name && (Mono.funcTys f).any has then on := on.insert f.name
+  let given : Std.HashSet String := (e.funcs.map (·.name) ++ e.added.map (·.1.name)).foldl (·.insert ·) {}
+  let used : Std.HashSet String := (names.flatMap uses.users).foldl (·.insert ·) {}
+  let mut more : List Syntax.FunDecl := []
+  let mut found := 0
+  for d in decls do
+    unless on.contains d.name || used.contains d.name do continue
+    found := found + (if on.contains d.name then 1 else 0)
+    if given.contains d.name then continue
+    match d with
+    | .func f =>
+      if snap.apart.contains f.name then more := f :: more
+      else throw s!"`{f.name}` uses the record and does not stand apart"
+    | .data d => unless holders.contains d.name do throw s!"`{d.name}` names the record"
+    | d => throw s!"`{d.name}` names the record"
+  -- (a function no declaration is: an instance, a lambda)
+  unless found == on.size do throw "a function made by the compiler uses the record"
+  unless more.length ≤ 256 do throw "too many functions use the record"
+  pure { e with funcs := e.funcs ++ more.reverse, holders }
+
+/-- What a resolution says beside the declarations (`rest`), but for the places in the functions
+`fs`, which are elaborated again: it is asked for by place. `decls` give the ends of those. -/
+private def said (decls : List Syntax.Decl) (fs : List Syntax.FunDecl)
+    (xs : List (Pos × String × String)) : List (Pos × String × String) :=
+  if xs.isEmpty || fs.isEmpty then xs else
+  let spans := fs.map fun f => (f.pos, decls.foldl (fun (m : Option Pos) d =>
+    if Pos.lt f.pos d.pos && m.all (Pos.lt d.pos) then some d.pos else m) none)
+  xs.filter fun (p, _, _) => !spans.any fun (a, b) => !Pos.lt p a && b.all (Pos.lt p)
+
+/-- What to elaborate again in `snap.st`: `none` where `decls` differs
+from the snapshot's in more than the bodies of functions that stand apart and, where `uses` says
+who would know, new functions and fields. -/
 private def Snapshot.changed? (snap : Snapshot) (decls : List Syntax.Decl)
     (rest : List Syntax.Decl × List (Pos × String × String) × List (Pos × String × String))
-    (platform : Platform) : Option (List Syntax.FunDecl) :=
-  if platform != snap.platform || rest != snap.rest then none else
-  let rec go : List Syntax.Decl → List Syntax.Decl → List Syntax.FunDecl →
-      Option (List Syntax.FunDecl)
-    | [], [], out => some out.reverse
-    | a :: as, b :: bs, out =>
-      if a == b then go as bs out else
-      match a, b with
-      | .func f, .func g =>
-        if snap.apart.contains f.name && { f with body := g.body } == g &&
-            !(snap.st.ctFuncs.any (·.1 == f.name)) then go as bs (f :: out)
-        else none
-      | _, _ => none
-    | _, _, _ => none
-  go decls snap.decls []
+    (platform : Platform) (uses : Option Uses) : Except String Edit :=
+  if platform != snap.platform then throw "another platform" else
+  if rest.1 != snap.rest.1 then throw "a trait or an impl changed" else
+  let had : Std.HashSet String := if uses.isNone then {} else
+    snap.decls.foldl (fun h d => h.insert d.name) {}
+  let rec go : List Syntax.Decl → List Syntax.Decl → Option String → Edit → Except String Edit
+    | [], [], _, out => pure { out with funcs := out.funcs.reverse, added := out.added.reverse
+                                        grown := out.grown.reverse }
+    | a :: as, bs, last, out =>
+      let here := match a with
+        | .func f => if f.tparams.isEmpty && snap.tail.index.contains f.name then some f.name else last
+        | _ => last
+      let new (_ : Unit) : Except String Edit :=
+        match a, uses with
+        | .func f, some u =>
+          if had.contains f.name || f.name.contains '$' || f.name.contains '.' then throw s!"`{f.name}` is new or moved" else
+          -- a name of the entry's package is the word itself, which could have meant
+          -- something else to a function that says it
+          if (f.name.splitOn "::").length > 1 || u.fresh f.name then
+            go as bs (some f.name) { out with added := (f, last) :: out.added }
+          else throw s!"the name of the new `{f.name}` was in use"
+        | _, _ => throw s!"`{a.name}` is new or moved"
+      match bs with
+      | [] => new ()
+      | b :: bs =>
+        if a == b then go as bs here out else
+        match a, b with
+        | .func f, .func g =>
+          if f.name != g.name then new () else
+          if snap.apart.contains f.name && { f with body := g.body } == g &&
+              !(snap.st.ctFuncs.any (·.1 == f.name)) then
+            go as bs here { out with funcs := f :: out.funcs }
+          else throw s!"more than the body of `{f.name}` changed, or it does not stand apart"
+        | .data d, .data e =>
+          if uses.isSome && grownFrom? d e then
+            go as bs here { out with grown := (d, e.fields.length) :: out.grown }
+          else throw s!"`{d.name}` changed in more than plain fields at its end"
+        | _, _ => new ()
+    | [], b :: _, _, _ => throw s!"`{b.name}` is gone or moved"
+  do
+    let e ← go decls snap.decls none {}
+    let e ← match uses with
+      | some u => snap.dependents decls u e
+      | none => pure e
+    let fs := e.funcs ++ e.added.map (·.1)
+    let was := snap.decls
+    unless said decls fs rest.2.1 == said was e.funcs snap.rest.2.1 &&
+      said decls fs rest.2.2 == said was e.funcs snap.rest.2.2 do throw "names resolve to other things"
+    pure e
+
+/-- The state `st` with the record `d` resolved again, which had `n` fields; also the new ones. -/
+private def growAgain (d : Syntax.DataDecl) (n : Nat) : ElabM (String × List FieldDef) := do
+  let s ← get
+  let some k := s.datas.findIdx? (·.name == d.name) | throw "stale"
+  let some old := s.datas[k]? | throw "stale"
+  -- (what is kept by type is of the types as they were)
+  set { s with datas := s.datas.eraseIdx k, tyMemo := {}, heapRecMemo := {}, capMemo := {} }
+  let new ← getData d.pos d.name
+  let s ← get
+  unless s.datas.length == k + 1 + (s.datas.length - k - 1) && (s.datas.getLast?.any (·.name == d.name)) &&
+    { new with fields := new.fields.take n } == old && new.fields.length == d.fields.length do throw "stale"
+  set { s with datas := s.datas.dropLast.insertIdx k new }
+  return (d.name, new.fields.drop n)
+
+/-- Elaborate `f`, a function the state does not have. Fails where it does not stand apart, or
+may not have its name. -/
+private def elabNew (f : Syntax.FunDecl) : ElabM Unit := do
+  if reservedNames.contains f.name || (Intrinsic.ofName? f.name).isSome || Prim.names.contains f.name ||
+    f.name == "copy" || (convTarget? f.name).isSome || (← get).funcNames.contains f.name then throw "stale"
+  unless (← elabApart f) do throw "stale"
 
 /-- Elaborate `f`, which stands apart, again in the state that holds its old self, in the old
 one's places. Fails where the new one does not stand apart. -/
@@ -10790,28 +10964,54 @@ private def badZeros? (req : Std.HashSet String) (datas : RecordEnv) (e : Expr) 
 /-- `Tail.again` for the functions `fs`, elaborated again in this state (`elabAgain`; `old` is
 the snapshot's), with the checks of single functions that `elabProgramFrom` makes after the
 bodies. The laws are the snapshot's: they were elaborated from the same declarations. -/
-private def tailAgain (old : Snapshot) (decls : List Syntax.Decl) (fs : List Syntax.FunDecl) :
-    ElabM (Option (Program × List Changed)) := do
+private def tailAgain (old : Snapshot) (decls : List Syntax.Decl) (fs : List Syntax.FunDecl)
+    (added : List (Syntax.FunDecl × Option String)) (grown : Tail.Growth) (holders : Std.HashSet String) :
+    ElabM (Option (Program × List Changed × Extended)) := do
   let st ← get
+  let req := valueReqClasses decls
+  let clean (f : Func) : Bool := req.isEmpty ||
+    !(f.body.toList ++ f.requires.map (·.clause)).any fun e => (valueReqWrite? req f.pos e).isSome
+  -- the program with what is new in it, a callee before its caller
+  let mut ext : Extended := { tail := old.tail.grow grown, grown, holders }
+  let mut todo := added
+  let mut there : List String := []
+  while !todo.isEmpty do
+    let waiting := todo.map (·.1.name)
+    let mut left := []
+    for (f, first) in todo do
+      -- it goes after the last before it that is there; one between that is put in later goes
+      -- after the same one, and so before it
+      let after := added.foldl (fun after _ =>
+        if there.any (after == some ·) then after
+        else ((added.find? fun (g, _) => after == some g.name).map (·.2)).getD after) first
+      let some g := st.funcs.find? (·.name == f.name) | return none
+      if (Mono.funcCalls g).any waiting.contains then
+        left := left ++ [(f, first)]
+      else
+        unless clean g do return none
+        let some (tail, done, mono) := ext.tail.add g after | return none
+        if mono.body.any fun e => (badZeros? req tail.datas e).isSome then return none
+        ext := { ext with tail, added := ext.added ++ [(done, after)] }
+        there := f.name :: there
+    if left.length == todo.length then return none
+    todo := left
   let names : Std.HashSet String := fs.foldl (·.insert ·.name) {}
   let pick (xs : Array Func) := xs.filter (names.contains ·.name)
   let (was, now) := (pick old.st.funcs, pick st.funcs)
   unless was.size == names.size && now.size == names.size do return none
-  let req := valueReqClasses decls
-  unless req.isEmpty do
-    for f in now do
-      for e in f.body.toList ++ f.requires.map (·.clause) do
-        if (valueReqWrite? req f.pos e).isSome then return none
-  let some (p, cs) := old.tail.again (was.zip now).toList | return none
+  unless now.all clean do return none
+  let some (p, cs) := ext.tail.again (was.zip now).toList | return none
   for c in cs do
-    if c.mono.body.any fun e => (badZeros? req old.tail.datas e).isSome then return none
-  return some (p, cs)
+    if c.mono.body.any fun e => (badZeros? req ext.tail.datas e).isSome then return none
+  return some (p, cs, ext)
 
 /-- `elabProgramWith`, starting from `snap` where it serves (`Snapshot`), and the snapshot to
-keep: `none` where `snap` served and is near enough to keep using. `keep`: make one. -/
+keep: `none` where `snap` served and is near enough to keep using. `keep`: make one. `onlyAgain`: an error where `snap` does not
+serve every step (`Elabbed.changed`). `uses`: also try an edit that adds functions or fields. -/
 def elabProgramFrom (prog : Syntax.Program) (index : Bool)
     (script : Option Script.Info := none) (platform : Platform := Platform.host)
-    (snap : Option Snapshot := none) (keep : Bool := false) :
+    (snap : Option Snapshot := none) (keep : Bool := false) (onlyAgain : Bool := false)
+    (uses : Option Uses := none) :
     Except String Elabbed := do
   let (hiddenErrList, aliasList) := (prog.hiddenErrs, prog.aliasSrc)
   let hiddenErrs : Std.HashMap (Pos × String) String :=
@@ -10826,20 +11026,36 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
   let rest := (prog.decls.filter (fun d => d matches .trait _ | .impl _), hiddenErrList, aliasList)
   let (prog, traitInfos, implInfos) ← Traits.desugar prog
   let prog := valueNews prog
-  let act (again : Option (List Syntax.FunDecl)) : ElabM Elabbed := do
+  let act (again : Option Edit) : ElabM Elabbed := do
     let mut errs : List String := []
     let mut kept : Option Snapshot := none
-    if let some fs := again then
+    if let some edit := again then
+      let fs := edit.funcs
+      let grown ← edit.grown.mapM fun (d, n) => growAgain d n
+      -- (one that calls another new one after it)
+      let mut new := edit.added.map (·.1)
+      while !new.isEmpty do
+        let mut left := []
+        for f in new do
+          let st ← get
+          try elabNew f
+          catch _ =>
+            set st
+            left := left ++ [f]
+        if left.length == new.length then throw "stale"
+        new := left
       for f in fs do elabAgain f
       -- (a snapshot this far from the source is made anew)
       if let some old := snap then
-        if fs.length ≤ 16 then
-          if let some (p, cs) ← tailAgain old prog.decls fs then
+        if fs.length + edit.added.length ≤ 16 || !grown.isEmpty then
+          if let some (p, cs, extended) ← tailAgain old prog.decls fs edit.added grown edit.holders then
             let st ← get
             let next := if !keep then none else some fun _ =>
               { decls := prog.decls, rest, platform, st := Snapshot.strip st, apart := old.apart
-                tail := old.tail.update p cs }
-            return { prog := p, changed := some cs, snap := next }
+                tail := extended.tail.update p cs }
+            return { prog := p, changed := some cs, snap := next, extended }
+        if onlyAgain then
+          throw "an error, or a function that does not stand apart"
         if keep then
           kept := some { decls := prog.decls, rest, platform, st := Snapshot.strip (← get),
                          apart := old.apart }
@@ -11070,12 +11286,15 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
   -- (the position index and scripts are not snapshotted)
   if !index && script.isNone then
     if let some c := snap then
-      if let some fs := c.changed? prog.decls rest platform then
+      match c.changed? prog.decls rest platform uses with
+      | .error why => if onlyAgain then throw why
+      | .ok edit =>
         let st := { c.st with
           decls := fresh.decls, declIx := fresh.declIx, extSfx := fresh.extSfx,
           opSfx := fresh.opSfx, hiddenErrs, aliasSrc, traits := traitInfos, impls := implInfos }
         -- (any failure: the whole elaboration says what is wrong, in its order)
-        if let .ok (r, _) := (act (some fs)).run st then return r
+        if let .ok (r, _) := (act (some edit)).run st then return r
+  if onlyAgain then throw "not to be elaborated alone"
   let (r, s) ← (act none).run fresh
   pure { r with index := s.index.getD #[], snap := if !index && script.isNone then r.snap else none }
 

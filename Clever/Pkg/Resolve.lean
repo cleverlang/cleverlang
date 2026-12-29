@@ -275,6 +275,8 @@ structure PFile where
   hdr : Header
   decls : List Decl
   mods : List (Pos × Modifier)
+  /-- How many lines the file has (`Pkg.Align`: had, in the build whose lines it is read in). -/
+  lines : Nat := 0
   /-- Names the file's text and place in the build, where they are known (`Build.AstCache`): two
   files of one key are the same. -/
   key : String := ""
@@ -768,7 +770,7 @@ structure Resolved where
   kept : Option Kept := none
   deriving Inhabited
 
-private def lexFile (s : Seg) : Except String (Array Token) := do
+def lexFile (s : Seg) : Except String (Array Token) := do
   let toks ← Lexer.tokenize s.text |>.mapError fun e =>
     -- a lexer error is `line:col: msg` in the file: move it to the combined source
     match e.splitOn ":" with
@@ -778,10 +780,13 @@ private def lexFile (s : Seg) : Except String (Array Token) := do
     | _ => e
   return toks.map (Parse.Packages.shiftTok (s.start - 1))
 
-/-- Parse one file: header, modifiers, declarations, checked against the package the loader
-put it in; also its tokens (moved to the combined source's lines). -/
-def parseFile (s : Seg) (i : Nat) : Except String (PFile × Array Token) := do
-  let toks ← lexFile s
+/-- The number of lines of a file's text. -/
+def Seg.lineCount (s : Seg) : Nat :=
+  s.text.toUTF8.foldl (fun n b => if b == 10 then n + 1 else n) 1
+
+/-- The file with the tokens `toks`: header, modifiers, declarations, checked against the package
+the loader put it in. -/
+def parseToks (s : Seg) (i : Nat) (toks : Array Token) (lines : Nat) : Except String PFile := do
   let (hdr, rest) ← Parse.Packages.splitHeader toks
   let (rest, mods) ← Parse.Packages.stripModifiers rest
   let prog ← Parser.parseTokens rest
@@ -796,7 +801,12 @@ def parseFile (s : Seg) (i : Nat) : Except String (PFile × Array Token) := do
   for (p, m) in mods do
     unless prog.decls.any (·.pos == p) do
       throw (p.errorAt s!"`{m.toString}` applies to a top-level declaration")
-  return ({ seg := s, idx := i, hdr, decls := prog.decls, mods }, toks)
+  return { seg := s, idx := i, hdr, decls := prog.decls, mods, lines }
+
+/-- Parse one file (`parseToks`); also its tokens (moved to the combined source's lines). -/
+def parseFile (s : Seg) (i : Nat) : Except String (PFile × Array Token) := do
+  let toks ← lexFile s
+  return (← parseToks s i toks s.lineCount, toks)
 
 /-- Parse every file (`parseFile`), each in its own task; the first error in file order is
 the error, as if they were parsed one after the other. Also the tokens of every file, in file
@@ -1042,10 +1052,9 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
     | .const c => return .const { c with name := gn c.name, ty := ← env.ty c.ty, value := ← env.expr c.value }
     | .data dd => do
       -- a private field is visible in the lines of this file only (SPEC-v3 §8.1)
-      let lines := (f.seg.text.splitOn "\n").length
       let tenv := env.bind (dd.tparams.map (·.2))
       let fields ← (← tenv.fields dd.fields).mapM fun fd => do
-        let privLines := if fd.priv then some (f.seg.start, f.seg.start + lines) else none
+        let privLines := if fd.priv then some (f.seg.start, f.seg.start + f.lines) else none
         return { fd with privLines }
       let requires ← dd.requires.mapM fun (p, e) => do
         return (p, ← (tenv.bind (dd.fields.map (·.name))).expr e)
