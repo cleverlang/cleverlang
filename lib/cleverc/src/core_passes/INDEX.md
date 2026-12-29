@@ -30,6 +30,9 @@ Counts use `wc -l` including comments and blank lines. Complete means the execut
 | `Arenas.lean` | 207 | [`arenas.clvr`](arenas.clvr) 174 | Complete |
 | `RangeProofs.lean` | 809 | [`range_proofs.clvr`](range_proofs.clvr) 166, [`range_spec.clvr`](range_spec.clvr) 173 | Partial |
 | `Kernel.lean` | 60 | [`kernel.clvr`](kernel.clvr) 84 | Complete |
+| `Ownership.lean` (0.5) | — | [`shares.clvr`](shares.clvr) | Complete |
+| `StackCost.lean` (0.5) | — | [`stack_temps.clvr`](stack_temps.clvr) | Complete |
+| `Elab.lean`, `badZeros?` | — | [`zeros.clvr`](zeros.clvr) | Complete |
 | Parallel checks | — | [`checks.clvr`](checks.clvr) 85 | Support |
 | Reading every body on several threads | — | [`scan.clvr`](scan.clvr) 233 | Support |
 | Types a pass changes | — | [`keep.clvr`](keep.clvr) 18 | Support |
