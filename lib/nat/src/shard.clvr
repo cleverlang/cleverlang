@@ -14,7 +14,7 @@ package nat
 // the image is the same for every number of jobs.
 //
 //   level 0, 1:  [ SSA, scalar passes, selection, allocation, emission ]          one round
-//   level 2, 3:  [ SSA, scalar passes ]  inlining (serial)  [ the rest, emission ]  two rounds
+//   level 2, 3:  [ SSA, scalar passes ]  inlining (in waves)  [ the rest, emission ]  two rounds
 // =============================================================================================
 
 const SH_PRE: U64 = 1u64       // SSA construction and the first scalar round
@@ -580,7 +580,8 @@ partial fun packCode(m: &M, f: U32, gBase: U64, o: &mut Obj, vec: Bool, callees:
 }
 
 // one worker: functions from the queue until it is empty, one record each, then its counters
-partial fun shardWork(m: &M, queue: &Buf<U32>, next: &Atomic<U64>, mode: U64): Buf<U32> {
+// bodies: the packed functions, if it is not empty; they are the module's otherwise
+partial fun shardWork(m: &M, bodies: &Bodies, queue: &Buf<U32>, next: &Atomic<U64>, mode: U64): Buf<U32> {
   var out = Buf<U32>()
   var k = next.fetchAdd(1u64)
   if (k >= queue.len) { return out }
@@ -599,9 +600,10 @@ partial fun shardWork(m: &M, queue: &Buf<U32>, next: &Atomic<U64>, mode: U64): B
     tmp.clear()
     w.clearCode()
     w.copySignature(m, f.toU64())
-    var ok = m.packFn(f, gBase, mp, tmp)
+    var ok = bodies.parts.len != 0u64 || m.packFn(f, gBase, mp, tmp)
     if (ok) {
-      w.unpackFn(tmp, 0u64)
+      if (bodies.parts.len != 0u64) { w.unpackFn(bodies.parts[bodies.part[f.toU64()].toU64()], bodies.at[f.toU64()]) }
+      else { w.unpackFn(tmp, 0u64) }
       if ((mode & SH_PRE) != 0u64) { ok = preFn(w, f, opt, zero, clk, pt) }
       if (ok && (mode & SH_POST) != 0u64) { ok = postFn(w, f, clk, pt) }
       if (ok && (mode & SH_CODE) == 0u64) { ok = w.packFn(f, gBase, mp, out) }
@@ -641,18 +643,20 @@ partial fun shardWork(m: &M, queue: &Buf<U32>, next: &Atomic<U64>, mode: U64): B
   out
 }
 
-suspend fun shardRun(m: &M, queue: &Buf<U32>, mode: U64, jobs: U64): Buf<Buf<U32>> {
+suspend fun shardRun(m: &M, queue: &Buf<U32>, mode: U64, jobs: U64): Buf<Buf<U32>> =
+  shardRunOf(m, Bodies(Buf<Buf<U32>>(), Buf<U32>(), Buf<U64>()), queue, mode, jobs)
+suspend fun shardRunOf(m: &M, bodies: &Bodies, queue: &Buf<U32>, mode: U64, jobs: U64): Buf<Buf<U32>> {
   var parts = Buf<Buf<U32>>()
   val next = Atomic<U64>(0u64)
   if (jobs <= 1u64) {
-    parts.push(shardWork(m, queue, next, mode))
+    parts.push(shardWork(m, bodies, queue, next, mode))
     return parts
   }
   scope {
     val done = Channel<Buf<U32>>(jobs)
     for (j in 0u64 until jobs) {
       spawn {
-        val r = shardWork(m, queue, next, mode)
+        val r = shardWork(m, bodies, queue, next, mode)
         done.send(r)
       }
     }
@@ -662,6 +666,38 @@ suspend fun shardRun(m: &M, queue: &Buf<U32>, mode: U64, jobs: U64): Buf<Buf<U32
     }
   }
   parts
+}
+
+// The records of the first round as the bodies of the functions. The constants that a function got
+// become globals of the module, in the order of the functions, and its record then names them so.
+partial fun takeBodies(m: &mut M, ix: &ShardIndex, parts: Buf<Buf<U32>>): Bodies {
+  val nf = m.fName.len
+  var b = Bodies(parts, Buf<U32>.zeros(nf), Buf<U64>.zeros(nf))
+  var again = Buf<U32>()
+  for (f in 0u64 until nf) {
+    if (ix.part[f] != 0u32) {
+      val p = ix.part[f].toU64() - 1u64
+      b.part[f] = ix.part[f] - 1u32
+      b.at[f] = ix.at[f]
+      m.fn_flags[f] = b.parts[p][ix.at[f] + 3u64].toU64()
+      if (b.parts[p][ix.at[f] + 6u64] != 0u32) {
+        m.unpackFn(b.parts[p], ix.at[f])
+        again.push(f.truncU32())
+      }
+    }
+  }
+  if (again.len != 0u64) {
+    var out = Buf<U32>()
+    var mp = PackMaps(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>.zeros(1u64))
+    for (k in 0u64 until again.len) {
+      b.part[again[k].toU64()] = b.parts.len.truncU32()
+      b.at[again[k].toU64()] = out.len
+      // (what was packed once has no dangling reference)
+      val ok = m.packFn(again[k], m.gOff.len, mp, out)
+    }
+    b.parts.push(out)
+  }
+  b
 }
 
 // where each function's record is (part + 1, word); adds the workers' counters to m
@@ -773,7 +809,9 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
   markRuntime(m)
   t = tick(clk, wall, SW_PREP, t)
   var weight = 0u64
+  var bodies = Bodies(Buf<Buf<U32>>(), Buf<U32>(), Buf<U64>())
   if (opt >= 2u64) {
+    val keep = m.addressTaken()
     val queue = shardQueue(m, 0u64, weight)
     val parts = shardRun(m, queue, SH_PRE, shardJobs(jobs, weight, queue.len))
     val ix = indexParts(m, parts)
@@ -784,23 +822,32 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
       }
     }
     dropBodies(m)
-    for (f in 0u64 until nf) {
-      if (ix.part[f] != 0u32) { m.unpackFn(parts[ix.part[f].toU64() - 1u64], ix.at[f]) }
-    }
+    bodies = takeBodies(m, ix, parts)
     t = tick(clk, wall, SW_OPT, t)
-    if ((m.regs[R_PASSMASK] & 64u64) != 0u64) {
-      var none = newIncr()
-      m.inlineModule(none)
-      if (!m.verifyModule(b"inline")) {
-        errs.append(m.errs)
-        return false
+    if ((m.regs[R_PASSMASK] & 64u64) != 0u64 && !inlineModuleJobs(m, jobs, keep, bodies)) {
+      errs.append(b"internal error: dangling reference after inlining\n")
+      return false
+    }
+    // Code generation reads the packed bodies. This module gets those that this thread compiles, and
+    // the sizes, for the queue.
+    val verify = m.regs[R_VERIFY] != 0u64
+    for (f in 0u64 until nf) {
+      if (m.fDefined[f] == 1u8) {
+        val p = bodies.part[f].toU64()
+        if (verify || (m.fFlags[f] & FF_PRESERVE) != 0u64) { m.unpackFn(bodies.parts[p], bodies.at[f]) }
+        m.fNI[f] = bodies.parts[p][bodies.at[f] + 4u64]
+        m.fNB[f] = bodies.parts[p][bodies.at[f] + 5u64]
       }
+    }
+    if (!m.verifyModule(b"inline")) {
+      errs.append(m.errs)
+      return false
     }
     t = tick(clk, wall, SW_INLINE, t)
   }
   val queue = shardQueue(m, FF_PRESERVE, weight)
   val mode = SH_CODE | (if (opt >= 2u64) SH_POST else SH_PRE)
-  val parts = shardRun(m, queue, mode, shardJobs(jobs, weight, queue.len))
+  val parts = shardRunOf(m, bodies, queue, mode, shardJobs(jobs, weight, queue.len))
   t = tick(clk, wall, SW_CODE, t)
   val ix = indexParts(m, parts)
   var none = NoClock(0u8)

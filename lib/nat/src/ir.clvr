@@ -859,11 +859,17 @@ partial fun M.replaceAllUses(&mut this, f: U32, old: U32, nw: U32) {
 // instead records old -> new in a forwarding table (indexed by local number), forwards the
 // operands of each instruction when it reaches it (fwdOperands: chains are followed), and
 // forwards the whole function once at the end (fwdFinish): O(n) per pass.
-// (entries hold the new value + 1; 0: not replaced, so a fresh table is zero-filled memory)
-partial fun M.fwdNew(&this, f: U32): Buf<U32> = Buf<U32>.zeros(this.nLoc(f))
+// (entries hold the new value + 1; 0: not replaced. The table is empty until the first replacement:
+// a pass that replaces nothing pays nothing)
+partial fun M.fwdNew(&this, f: U32): Buf<U32> = Buf<U32>()
 partial fun M.fwdSet(&this, fw: &mut Buf<U32>, old: U32, nw: U32) {
   val l = this.li(old.toU64())
-  while (fw.len <= l) { fw.push(0u32) }
+  if (fw.len <= l) {
+    // room for every local number of the function, and for the instructions a pass goes on to add
+    val n = this.nLoc(this.iLocF[old.toU64()])
+    if (fw.len == 0u64) { fw = Buf<U32>.zeros(n + 16u64) }
+    while (fw.len <= l) { fw.push(0u32) }
+  }
   fw[l] = nw + 1u32
 }
 // the value v stands for now (v itself when it was not replaced)
@@ -878,6 +884,7 @@ partial fun M.fwdGet(&this, fw: &Buf<U32>, v: U32): U32 {
   r
 }
 partial fun M.fwdOperands(&mut this, fw: &Buf<U32>, i: U32) {
+  if (fw.len == 0u64) { return }
   // the fields of M.operandsInto, in place
   val ii = i.toU64()
   val op = this.iOp[ii]
@@ -906,6 +913,7 @@ partial fun M.fwdOperands(&mut this, fw: &Buf<U32>, i: U32) {
   if (c != NONE) { val r = this.fwdGet(fw, c); if (r != c) { this.iC[ii] = r } }
 }
 partial fun M.fwdFinish(&mut this, f: U32, fw: &Buf<U32>) {
+  if (fw.len == 0u64) { return }
   val bs = this.blocksOf(f)
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
