@@ -7,6 +7,7 @@ and optimized (--standalone-opt):
   check   `clever check` and `cleverc check` accept and reject the same programs
   lib     .flow and .ll of the module (`cleverc both`)
   exe     .flow and .ll of the executable with its runtime (`cleverc bundle`), for tests/io
+  self    .flow and .ll of the source of cleverc, a package of many files (not run by default)
   matrix  programs built by {cleverc, Lean} x {nat, llvm} run alike
 
 The reference .flow and .ll come from tests/flow/Golden.lean, linked with the objects of
@@ -193,14 +194,15 @@ class Parity:
     # .flow and .ll
 
     def references(self, d, target, mode, rows):
-        """{stem: error or None} of the Lean side."""
+        """{stem: accepted} of the Lean side."""
         flags = ["--no-opt"] if mode == "no-opt" else []
 
         def batch(k):
             part = rows[k::self.o.jobs]
             manifest = d / f"batch{k}"
             manifest.write_text("".join(f"{p.relative_to(ROOT)}\t{stem}\t{kind}\n" for p, stem, kind in part))
-            code, out, err = run([self.oracle, target, manifest, *flags], 3600)
+            code, out, err = run([self.oracle, target, manifest, *flags], 3600,
+                                 env=dict(os.environ, CLEVER_TOOLCHAIN=str(ROOT)))
             if code != 0:
                 raise SystemExit(f"the reference failed on {manifest}: {last(err + out)}")
 
@@ -212,15 +214,19 @@ class Parity:
         d = self.o.work / target / mode
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
-        rows = [(p, d / f"lean-{p.parent.name}-{p.stem}", "lib") for p in self.sources]
-        rows += [(p, d / f"lean-exe-{p.stem}", "exe") for p in self.sources if p in self.io]
+        rows = []
+        if "bytes" in self.o.parts:
+            rows += [(p, d / f"lean-{p.parent.name}-{p.stem}", "lib") for p in self.sources]
+            rows += [(p, d / f"lean-exe-{p.stem}", "exe") for p in self.sources if p in self.io]
+        if "self" in self.o.parts:
+            rows.append((CLEVERC / "src/main.clvr", d / "lean-self", "self"))
         accepted = self.references(d, target, mode, rows)
 
         def one(row):
             p, stem, kind = row
             new = stem.with_name(stem.name.replace("lean-", "new-", 1))
             code, out, err = run([self.o.compiler, "bundle" if kind == "exe" else "both", rel(p), "-o", rel(new),
-                                  "--toolchain", ".", "--platform", target, MODES[mode]])
+                                  "--toolchain", ".", "--platform", target, MODES[mode]], 1800 if kind == "self" else 120)
             same = {}
             if code == 0 and accepted[stem]:
                 for ext in (".flow", ".ll"):
@@ -231,9 +237,9 @@ class Parity:
                         b.unlink()
             return row, code, out + err, same
 
-        count = {k: Counter() for k in ("lib", "exe")}
+        count = {k: Counter() for k in ("lib", "exe", "self")}
         for (p, stem, kind), code, log, same in self.pool.map(one, rows):
-            name, n = f"{target} {mode} {kind} {p.relative_to(ROOT / 'tests')}", count[kind]
+            name, n = f"{target} {mode} {kind} {p.relative_to(ROOT if kind == 'self' else ROOT / 'tests')}", count[kind]
             if crashed(code, log):
                 self.differ(name, f"cleverc exit {code}: {last(log)}")
             elif (code == 0) != accepted[stem]:
@@ -317,7 +323,7 @@ class Parity:
         self.total, self.runs = Counter(), 0
         if "check" in o.parts:
             self.check()
-        if "bytes" in o.parts:
+        if {"bytes", "self"} & set(o.parts):
             self.oracle = oracle(o.work)
             for target in o.target or TARGETS[:1]:
                 for mode in o.mode or MODES:
@@ -336,7 +342,7 @@ def main():
     ap.add_argument("--lean", type=Path, default=ROOT / ".lake/build/bin/clever")
     ap.add_argument("--target", action="append", choices=TARGETS, help="may be repeated; darwin-arm64 if not given")
     ap.add_argument("--parts", type=lambda s: s.split(","), default=["check", "bytes", "matrix"],
-                    help="a comma-separated part of check,bytes,matrix")
+                    help="a comma-separated part of check,bytes,self,matrix")
     ap.add_argument("--mode", action="append", choices=MODES, help="may be repeated; both if not given")
     ap.add_argument("--shard", type=lambda s: tuple(map(int, s.split("/"))), default=(1, 1), metavar="K/N",
                     help="every N-th program from the K-th on; give shards that run together their own --work")
