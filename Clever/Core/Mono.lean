@@ -487,7 +487,8 @@ as they are. Monomorphic code never reaches here with such a read (Elab rejects 
 Elab's `shareOwned` builds it. -/
 partial def shareOfPlace (env : RecordEnv) (pos : Pos) (pl : Place) : Expr :=
   let t := pl.ty
-  if t.isHeap || env.isHeapEnum t then .sliceOp t pos .bufShare [pl] [] false
+  -- Keep indexed aggregate shares intact, including after generic substitution.
+  if t.isHeap || env.isHeapEnum t || (viaIndex pl && env.isHeapRecord t) then .sliceOp t pos .bufShare [pl] [] false
   else match t with
     | .record rn =>
       match env.find? rn with

@@ -39,7 +39,7 @@ partial fun ElabContext.heapRecE(&mut this,h: &ResolveHooks,id: U64): Result<Boo
 partial fun CoreArena.viaIndex(&this,id: U64): Bool {
   val p = this.places[id].share()
   when (p) {
-    is Place.Index -> this.types.ts[this.places[p.base].typeId()].share() is Ty.Array
+    is Place.Index -> true
     is Place.Field -> this.viaIndex(p.base)
     is Place.VariantField -> this.viaIndex(p.base)
     else -> false
@@ -49,17 +49,17 @@ fun CoreArena.bufShare(&mut this,p: Pos,pl: U64): U64 {
   val t = this.places[pl].typeId()
   this.addExpr(Expr.SliceOp(t,p,SliceOp.BufShare,coreOne(pl),Buf<U64>(),false))
 }
-partial fun ElabContext.shareOwned(&mut this,h: &ResolveHooks,p: Pos,pl: U64,inHeap: Bool): Result<U64,Bytes> {
+partial fun ElabContext.shareOwned(&mut this,h: &ResolveHooks,p: Pos,pl: U64): Result<U64,Bytes> {
   val id = this.a.places[pl].typeId()
   if (this.a.types.hasTvar(id) || this.a.types.isHeap(id)) { return Ok(this.a.bufShare(p,pl)) }
   if (this.heapEnumE(h,id)?) { return Ok(this.a.bufShare(p,pl)) }
   val rec = this.heapRecE(h,id)?
   if (!rec) {
-    if (inHeap && this.a.viaIndex(pl)) { return Ok(this.a.addExpr(Expr.OfPlace(id,pl))) }
     return Ok(this.a.placeExpr(pl))
   }
   val t = this.a.types.ts[id].share()
-  if (t is Ty.Array) { return Ok(this.a.bufShare(p,pl)) }
+  // Share an indexed aggregate from one address, retaining all nested handles.
+  if (t is Ty.Array || this.a.viaIndex(pl)) { return Ok(this.a.bufShare(p,pl)) }
   val d = if (t is Ty.Record) this.getData(h,p,t.name)? else {
     val env = this.s.datas.share()
     val generic = this.a.types.genericRecord(env,id)
@@ -69,7 +69,7 @@ partial fun ElabContext.shareOwned(&mut this,h: &ResolveHooks,p: Pos,pl: U64,inH
   var fs = Buf<U64>()
   for (i in 0u64 until d.fields.len) {
     val q = this.a.addPlace(Place.Field(d.fields[i].ty,pl,d.name.share(),d.fields[i].name.share(),i))
-    fs.push(this.shareOwned(h,p,q,true)?)
+    fs.push(this.shareOwned(h,p,q)?)
   }
   Ok(this.a.addExpr(Expr.Record(id,d.name.share(),fs)))
 }
