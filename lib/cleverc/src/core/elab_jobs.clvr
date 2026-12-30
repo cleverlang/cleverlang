@@ -1,6 +1,7 @@
 package cleverc
 
-import self.wire.{wireResolve}
+import self.core_passes.{MpTy,MpValue}
+import self.wire.{passTables,wireResolve}
 
 // Function bodies on several threads. Everything they are elaborated against (records, constants,
 // the declarations) is ready by then, and a worker has its own copy of it (elab_own.clvr). It
@@ -93,8 +94,9 @@ partial fun ownContext(m: &ElabContext): ElabContext {
   s.fnArms = ownBufInstance(m.s.fnArms)
   s.hiddenErrs = ownBufPosAlias(m.s.hiddenErrs)
   s.aliasSrc = ownBufPosAlias(m.s.aliasSrc)
-  val a = CoreArena(TypePool(ownBufTy(m.a.types.ts),ownWords(m.a.types.slots)),ownBufLabels(m.a.labels),ownBufValue(m.a.values),
+  var a = CoreArena(TypePool(ownBufTy(m.a.types.ts),ownWords(m.a.types.slots)),ownBufLabels(m.a.labels),ownBufValue(m.a.values),
     ownBufExpr(m.a.exprs),ownBufPlace(m.a.places),ownBufStmt(m.a.stmts))
+  a.passed = passTables(a)
   ElabContext(s,a,sx,Buf<PeekEntry>(),ownOptIndex(m.fields))
 }
 
@@ -244,6 +246,12 @@ partial fun ElabContext.takeChunk(&mut this,h: &ProgramHooks,m: &ElabContext,wor
 }
 // All functions of the program, with the errors of a single pass in its order.
 suspend fun ElabContext.elabFuncs(&mut this,h: &ProgramHooks,jobs: U64,errs: &mut Buf<Bytes>) {
+  this.a.passed = passTables(this.a)
+  this.elabFuncsJobs(h,jobs,errs)
+  // from here on the tables may change
+  this.a.passed = Passed(Buf<MpTy>(),Buf<MpValue>())
+}
+suspend fun ElabContext.elabFuncsJobs(&mut this,h: &ProgramHooks,jobs: U64,errs: &mut Buf<Bytes>) {
   val work = this.funcDecls()
   val width = coreMin(coreMin(coreMin(jobs,EJ_MOST),1+this.sx.exprs.len/EJ_GRAIN),work.len)
   val plain = errs.len == 0 && this.s.tplMemo.len == 0 && this.s.spawnTbl.len == 0 && this.s.index.share() == null &&

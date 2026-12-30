@@ -1,0 +1,116 @@
+package cleverc
+
+// Optimized functions kept between builds by -O3, by the route through LLVM and by the builds with lib/nat that have
+// no snapshot. A build adds one compressed file (base/slab.clvr) with all that it made and never changes an old one:
+//
+//   pieces-<32 hex>.bin   number of pieces; for each its key and its length; the pieces
+//
+// The build that finds PIECE_FILES of them writes one file instead and removes the others.
+// A file that is damaged has no pieces.
+
+import self.base.{slabIs,slabPack,slabRead,slabSum,slabWhole}
+import self.pkg.{directoryNames,hexBytes,readBinary,writeCacheAtomic}
+
+const PIECE_FILES: U64 = 8
+const PIECE_BYTES: U64 = 134217728   // more than this is not carried over into a new file: the oldest goes
+// What costs less (mfPlanBatch) is made again each time: that takes no longer than to look it up, and most functions are such.
+const PIECE_LEAST: U64 = 96
+
+// slabs: the files' contents. place: by key in ix, the number of its slab, where it is and its length.
+// fresh, sizes: what this build adds, and for each piece its key and length.
+data PieceStore(val dir: String,val files: Buf<String>,val slabs: Buf<Bytes>,val ix: FlowIndex,val place: Buf<U64>,
+  val fresh: Buf<U8>,val sizes: Buf<U64>)
+
+fun pieceKey(key: U64): Bytes { var b = Bytes(); b.pushLe64(key); b }
+partial fun pieceFile(name: &String): Bool {
+  val b = name.utf8
+  if (b.len != 43 || !name.startsWith("pieces-") || !name.endsWith(".bin")) { return false }
+  for (j in 7u64 until 39u64) { if (!((b[j] >= 48 && b[j] <= 57) || (b[j] >= 97 && b[j] <= 102))) { return false } }
+  true
+}
+// dir: "" for none
+suspend fun pieceStore(fs: &mut Fs,dir: &String,jobs: U64): PieceStore {
+  var s = PieceStore(dir.share(),Buf<String>(),Buf<Bytes>(),flowIndex(1000),Buf<U64>(),Buf<U8>(),Buf<U64>())
+  if (dir == "") { return s }
+  val names = directoryNames(fs,dir)
+  if (names is Err) { return s }
+  val ns = names!!
+  // newest first
+  var times = Buf<U64>()
+  for (j in 0u64 until ns.len) {
+    if (!pieceFile(ns[j])) { continue }
+    val path = "$dir/${ns[j]}"
+    val st = fs.stat(path.utf8)
+    if (st == null) { continue }
+    s.files.push(path)
+    times.push(st.mtime)
+    var k = s.files.len-1
+    while (k > 0 && times[k-1] < times[k]) {
+      val t = times[k]; times[k] = times[k-1]; times[k-1] = t
+      val f = s.files[k].share(); val g = s.files[k-1].share(); s.files[k] = g; s.files[k-1] = f
+      k -= 1
+    }
+  }
+  for (j in 0u64 until s.files.len) {
+    val b = readBinary(fs,s.files[j])
+    if (b is Err) { continue }
+    val file = b!!
+    if (!slabWhole(file)) { continue }
+    s.open(slabRead(file,Bytes(),true,jobs))
+  }
+  s
+}
+partial fun PieceStore.open(&mut this,b: Bytes) {
+  if (b.len < 8) { return }
+  val n = b.loadLe64(0)
+  if (n > (b.len-8)/16) { return }
+  val k = this.slabs.len
+  var at = 8+16*n
+  for (j in 0u64 until n) {
+    val len = b.loadLe64(16+16*j)
+    if (len > b.len-at) { break }
+    val known = this.ix.keys.len
+    if (this.ix.add(pieceKey(b.loadLe64(8+16*j))) > known) { this.place.push(k); this.place.push(at); this.place.push(len) }
+    at += len
+  }
+  this.slabs.push(b)
+}
+// The piece under this key, or none.
+partial fun PieceStore.find(&this,key: U64): Bytes {
+  val id = this.ix.find(pieceKey(key))
+  if (id == 0) { return Bytes() }
+  val at = this.place[3*id-2]
+  this.slabs[this.place[3*id-3]].sub(at,this.place[3*id-1]).toBuf()
+}
+partial fun PieceStore.add(&mut this,key: U64,b: &Bytes) {
+  this.sizes.push(key)
+  this.sizes.push(b.len)
+  this.fresh.append(b)
+}
+suspend fun PieceStore.save(&this,fs: &mut Fs,suffix: &String,jobs: U64) {
+  if (this.dir == "" || this.sizes.len == 0) { return }
+  var sizes = this.sizes.toBuf()
+  var all = this.fresh.toBuf()
+  val merge = this.files.len+1 >= PIECE_FILES
+  if (merge) {
+    // the index has the newest file's pieces first
+    for (j in 0u64 until this.ix.keys.len) {
+      val len = this.place[3*j+2]
+      if (all.len+len > PIECE_BYTES) { break }
+      sizes.push(this.ix.keys[j].loadLe64(0))
+      sizes.push(len)
+      all.append(this.slabs[this.place[3*j]].sub(this.place[3*j+1],len))
+    }
+  }
+  var b = Buf<U8>.withCapacity(8+8*sizes.len+all.len)
+  b.pushLe64(sizes.len/2)
+  for (j in 0u64 until sizes.len) { b.pushLe64(sizes[j]) }
+  b.append(all)
+  var name = Bytes()
+  name.pushLe64(slabSum(b,0,b.len))
+  name.pushLe64(slabSum(b,0,8+8*sizes.len))
+  val path = "${this.dir}/pieces-${hexBytes(name)}.bin"
+  val kept = writeCacheAtomic(fs,path,slabPack(b,b.len,b.len,jobs),suffix)
+  // a build that runs now has read them, or makes the pieces again
+  if (merge && kept is Ok) { for (j in 0u64 until this.files.len) { if (this.files[j] != path) { val gone = fs.remove(this.files[j].utf8) } } }
+}

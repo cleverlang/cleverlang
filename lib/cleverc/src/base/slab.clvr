@@ -1,0 +1,654 @@
+package cleverc
+
+// Compressed cache files. A snapshot and a pack (slice.clvr, lib/nat/src/incr.clvr) have a large first
+// part, which stays until it is written anew, and a small tail, which each edit replaces. Here the
+// first part is compressed in blocks, which several threads code and decode; the tail stays as it is,
+// so an edit still writes only that.
+//
+//   header   magic, length of header and blocks, length of the first part, how much of it a reader needs
+//            at once, number of blocks; the first 64 bytes of the first part; for each block its length
+//            and its checksum; checksum of the header
+//   blocks   SLAB_BLOCK bytes of the first part each
+//   tail     as it is
+//
+// The numbers of blocks and their contents do not depend on the number of threads.
+//
+// A block is stored (0), or coded (1): matches against the block itself, with Huffman codes of at most
+// SLAB_BITS bits for literals (four streams), for the lengths of literal runs and matches and for
+// distances. Distances repeat often, so the last two have codes of their own.
+// The reader takes any bytes: a damaged file is none.
+
+const SLAB_HEAD: U64 = 104
+const SLAB_COPY: U64 = 40      // where the copy of the first 64 bytes is
+const SLAB_BLOCK: U64 = 2097152
+const SLAB_LEAST: U64 = 1048576   // a shorter first part is stored: it is small already, and each edit would decode it
+const SLAB_BITS: U64 = 11
+const SLAB_SIZE: U64 = 2048
+const SLAB_LONG: U64 = 17      // bits of the tables of the matcher: 8 bytes, 5 bytes
+const SLAB_SHORT: U64 = 16
+const SLAB_PAD: U64 = 16       // zeros behind the streams of a block: a read of a word begins up to 7 bytes behind them
+const SLAB_ROOM: U64 = 32      // behind the output while it is made
+const SLAB_MUL: U64 = 0x9FB21C651E98DF25u64
+
+fun slabMagic(): Bytes = b"CLVSLAB1"
+fun slabMin(a: U64,b: U64): U64 = if (a < b) a else b
+// The word sums of image.clvr, over [from ..to)
+partial fun slabSum(b: &Bytes,from: U64,to: U64): U64 {
+  var x = 0x9E3779B97F4A7C15u64
+  var y = 0xC2B2AE3D27D4EB4Fu64
+  var z = 0x165667B19E3779F9u64
+  var w = 0x27D4EB2F165667C5u64 ^ (to-%from)
+  var p = from
+  while (p+32 <= to) {
+    x = (x ^ b.loadLe64(p)) *% SLAB_MUL
+    y = (y ^ b.loadLe64(p+8)) *% SLAB_MUL
+    z = (z ^ b.loadLe64(p+16)) *% SLAB_MUL
+    w = (w ^ b.loadLe64(p+24)) *% SLAB_MUL
+    x = x ^ (x >> 29)
+    y = y ^ (y >> 29)
+    z = z ^ (z >> 29)
+    w = w ^ (w >> 29)
+    p += 32
+  }
+  while (p < to) {
+    x = (x ^ b[p].toU64()) *% SLAB_MUL
+    x = x ^ (x >> 29)
+    p += 1
+  }
+  var h = x
+  h = (h ^ y) *% 0xD6E8FEB86659FD93u64; h = h ^ (h >> 32)
+  h = (h ^ z) *% 0xD6E8FEB86659FD93u64; h = h ^ (h >> 32)
+  h = (h ^ w) *% 0xD6E8FEB86659FD93u64
+  h ^ (h >> 32)
+}
+
+// ---- codes ----
+
+// the highest set bit of v > 0
+fun slabLog(v: U64): U64 = 63 -% clz(v)
+// A length below 2^low is its own code. Of a longer one the code has the highest two bits. In one word:
+// the code, the number of the other bits << 8.
+fun slabCode(v: U64,low: U64): U64 {
+  if (v < (1u64 << low)) { return v }
+  val g = slabLog(v)
+  ((1u64 << low) +% 2*(g-%low) +% ((v >> (g-%1)) & 1)) | ((g-%1) << 8)
+}
+// what a code stands for: number of bits to add, and the length without them << 8
+fun slabValue(c: U64,low: U64): U64 {
+  val n = 1u64 << low
+  if (c < n) { return c << 8 }
+  val g = low +% ((c-%n) >> 1)
+  (g-%1) | (((2u64 | ((c-%n) & 1)) << (g-%1)) << 8)
+}
+// Lengths of the codes of the symbols with a count, none above SLAB_BITS.
+partial fun slabLengths(counts: &Buf<U32>): Bytes {
+  val n = counts.len
+  var lens = Bytes.zeros(n)
+  var order = Buf<U64>()
+  for (s in 0u64 until n) {
+    if (counts[s] != 0) {
+      order.push((counts[s].toU64() << 16) | s)
+      var k = order.len-1
+      while (k > 0 && order[k-1] > order[k]) { val t = order[k]; order[k] = order[k-1]; order[k-1] = t; k -= 1 }
+    }
+  }
+  val m = order.len
+  if (m == 0) { return lens }
+  if (m == 1) { lens[order[0] & 0xffff] = 1; return lens }
+  // two queues: the symbols by count, and the inner nodes in the order they are made
+  var weight = Buf<U64>()
+  for (k in 0u64 until m) { weight.push(order[k] >> 16) }
+  var up = Buf<U64>.zeros(2*m)
+  var a = 0u64
+  var b = m
+  while (weight.len < 2*m-1) {
+    var sum = 0u64
+    for (pick in 0u64 until 2u64) {
+      var t = b
+      if (a < m && (b >= weight.len || weight[a] <= weight[b])) { t = a; a += 1 } else { b += 1 }
+      up[t] = weight.len
+      sum += weight[t]
+    }
+    weight.push(sum)
+  }
+  var depth = Buf<U64>.zeros(2*m)
+  var used = 0u64
+  for (k in 1u64 until 2*m-1) {
+    val t = 2*m-2-k
+    depth[t] = depth[up[t]]+1
+    if (t < m) {
+      val d = slabMin(depth[t],SLAB_BITS)
+      lens[order[t] & 0xffff] = d.truncU8()
+      used += SLAB_SIZE >> d
+    }
+  }
+  // the limit made some codes too short: lengthen rare ones until all fit
+  while (used > SLAB_SIZE) {
+    var best = m
+    for (k in 0u64 until m) {
+      val l = lens[order[k] & 0xffff].toU64()
+      if (l < SLAB_BITS && (best == m || l > lens[order[best] & 0xffff].toU64())) { best = k }
+    }
+    val s = order[best] & 0xffff
+    lens[s] = lens[s]+1
+    used -= SLAB_SIZE >> lens[s].toU64()
+  }
+  lens
+}
+// Code and length << 16 of each symbol; the first bit of a code is the lowest. Empty: these are not lengths of a code.
+partial fun slabCodes(lens: &Bytes): Buf<U32> {
+  var count = Buf<U64>.zeros(SLAB_BITS+1)
+  for (s in 0u64 until lens.len) {
+    if (lens[s].toU64() > SLAB_BITS) { return Buf<U32>() }
+    count[lens[s].toU64()] += 1
+  }
+  count[0] = 0
+  var next = Buf<U64>.zeros(SLAB_BITS+1)
+  for (l in 1u64 until SLAB_BITS+1) {
+    next[l] = (next[l-1]+count[l-1]) << 1
+    if (next[l]+count[l] > (1u64 << l)) { return Buf<U32>() }
+  }
+  var out = Buf<U32>.zeros(lens.len)
+  for (s in 0u64 until lens.len) {
+    val l = lens[s].toU64()
+    if (l != 0) {
+      var c = next[l]
+      next[l] += 1
+      var r = 0u64
+      for (k in 0u64 until l) { r = (r << 1) | (c & 1); c = c >> 1 }
+      out[s] = (r | (l << 16)).truncU32()
+    }
+  }
+  out
+}
+// By the next SLAB_BITS bits: length of the code, or 0 for none, and what the symbol stands for << 8. low: as in
+// slabValue; SLAB_PLAIN for the symbol itself, SLAB_DIST for a distance.
+const SLAB_PLAIN: U64 = 64
+const SLAB_DIST: U64 = 65
+const SLAB_SAME: U64 = 2097152   // stands for the distance before the last; 0 for the last
+partial fun slabTable(lens: &Bytes,low: U64): Buf<U32> {
+  val codes = slabCodes(lens)
+  if (codes.len == 0) { return codes }
+  var t = Buf<U32>.zeros(SLAB_SIZE)
+  for (s in 0u64 until lens.len) {
+    val l = lens[s].toU64()
+    if (l == 0) { continue }
+    // bits 0..4: length, 5..9: bits to add, 10..: value
+    var e = l
+    if (low == SLAB_PLAIN) { e = e | (s << 10) }
+    else if (low == SLAB_DIST) { if (s < 2) { e = e | ((s*SLAB_SAME) << 10) } else { e = e | ((s-2) << 5) | ((1u64 << (s-2)) << 10) } }
+    else { val v = slabValue(s,low); e = e | ((v & 255) << 5) | ((v >> 8) << 10) }
+    var p = codes[s].toU64() & 0xffff
+    while (p < SLAB_SIZE) { t[p] = e.truncU32(); p += 1u64 << l }
+  }
+  t
+}
+
+// ---- writing a block ----
+
+data SlabBits(val out: Bytes,val at: U64,val bb: U64,val bc: U64)
+private inline fun slabPut(o: &mut SlabBits,x: U64,n: U64) {
+  o.bb = o.bb | (x << (o.bc & 63))
+  o.bc = o.bc +% n
+  if (o.bc >= 32) {
+    o.out.storeLe32(o.at,o.bb.truncU32())
+    o.at = o.at +% 4
+    o.bb = o.bb >> 32
+    o.bc = o.bc -% 32
+  }
+}
+partial fun SlabBits.flush(&mut this) {
+  while (this.bc > 0) {
+    this.out[this.at] = this.bb.truncU8()
+    this.at += 1
+    this.bb = this.bb >> 8
+    this.bc = if (this.bc > 8) this.bc-8 else 0u64
+  }
+  this.bb = 0
+}
+partial fun slabPutLens(out: &mut Buf<U8>,lens: &Bytes) {
+  // half a byte each
+  for (k in 0u64 until (lens.len+1)/2) { out.push(lens[2*k] | ((if (2*k+1 < lens.len) lens[2*k+1] else 0u8) << 4)) }
+}
+partial fun slabStored(b: &Bytes,from: U64,n: U64): Bytes {
+  var out = Buf<U8>.withCapacity(n+1)
+  out.push(0)
+  out.append(b.sub(from,n))
+  out
+}
+// how many bytes from a are those from b < a
+private partial fun slabSame(p: &Bytes,a: U64,b: U64,n: U64): U64 {
+  var c = 0u64
+  while (a+c+8 <= n) {
+    val x = p.loadLe64(a+c) ^ p.loadLe64(b+c)
+    if (x != 0) { return c+(63-%clz(x & (0u64-%x)))/8 }
+    c += 8
+  }
+  c
+}
+// About what a match saves, in half bits: 4.5 bits for each literal, less its distance and codes. 0: nothing.
+private partial fun slabGain(p: &Bytes,a: U64,b: U64,n: U64): U64 {
+  val x = 9*slabSame(p,a,b,n)
+  val y = 2*slabLog(a-b)+12
+  if (x > y) x-y else 0u64
+}
+// Sequences: literals, length of the match, distance (3 words each). The literals go to `lits`; those behind the last
+// match belong to none.
+private partial fun slabMatches(p: &Bytes,n: U64,lits: &mut Bytes,seqs: &mut Buf<U32>,count: &mut U64): U64 {
+  var long = Buf<U32>.zeros(1u64 << SLAB_LONG)
+  var short = Buf<U32>.zeros(1u64 << SLAB_SHORT)
+  var i = 1u64
+  var done = 0u64
+  var nl = 0u64
+  var nq = 0u64
+  var last = 0u64
+  while (i+16 < n) {
+    val x = p.loadLe64(i)
+    val hl = (x *% SLAB_MUL) >> (64-SLAB_LONG)
+    val hs = ((x << 24) *% 0x9E3779B185EBCA87u64) >> (64-SLAB_SHORT)
+    var at = i
+    var m = 0u64
+    var again = false
+    if (last != 0 && i >= last && p.loadLe32(i+1) == p.loadLe32(i+1-last)) {
+      at = i+1
+      m = at-last
+      again = true
+      long[hl] = i.truncU32()
+      short[hs] = i.truncU32()
+    } else {
+      val q = long[hl].toU64()
+      val s = short[hs].toU64()
+      long[hl] = i.truncU32()
+      short[hs] = i.truncU32()
+      // the better match of the two tables, unless one a byte on is better still
+      var best = 0u64
+      if (q != 0 && p.loadLe64(q) == x) { m = q; best = slabGain(p,i,q,n) }
+      if (s != 0 && s != q && p.loadLe32(s) == x.truncU32()) {
+        val g = slabGain(p,i,s,n)
+        if (g > best) { m = s; best = g }
+      }
+      if (m != 0) {
+        val y = p.loadLe64(i+1)
+        val h = (y *% SLAB_MUL) >> (64-SLAB_LONG)
+        val z = long[h].toU64()
+        long[h] = (i+1).truncU32()
+        if (z != 0 && p.loadLe64(z) == y && slabGain(p,i+1,z,n) > best+9) { m = z; at = i+1 }
+      }
+      if (best == 0) { m = 0 }
+      if (m == 0) { i += 1+((i-done) >> 8); continue }
+    }
+    var e = at+4
+    var k = m+4
+    while (e+8 <= n && p.loadLe64(e) == p.loadLe64(k)) { e += 8; k += 8 }
+    while (e < n && p[e] == p[k]) { e += 1; k += 1 }
+    if (!again) { while (at > done && m > 0 && p[at-1] == p[m-1]) { at -= 1; m -= 1 } }
+    // literals, eight at a time; `lits` has room behind the end
+    val run = at-done
+    var c = 0u64
+    while (c < run) { lits.storeLe64(nl+c,p.loadLe64(done+c)); c += 8 }
+    nl += run
+    last = at-m
+    seqs[nq] = run.truncU32()
+    seqs[nq+1] = (e-at).truncU32()
+    seqs[nq+2] = last.truncU32()
+    nq += 3
+    if (at+10 < n) {
+      val y = p.loadLe64(at+2)
+      long[(y *% SLAB_MUL) >> (64-SLAB_LONG)] = (at+2).truncU32()
+      short[((y << 24) *% 0x9E3779B185EBCA87u64) >> (64-SLAB_SHORT)] = (at+2).truncU32()
+    }
+    if (e+8 < n) {
+      long[(p.loadLe64(e-2) *% SLAB_MUL) >> (64-SLAB_LONG)] = (e-2).truncU32()
+      short[((p.loadLe64(e-1) << 24) *% 0x9E3779B185EBCA87u64) >> (64-SLAB_SHORT)] = (e-1).truncU32()
+    }
+    i = e
+    done = e
+  }
+  for (j in done until n) { lits[nl] = p[j]; nl += 1 }
+  count = nq/3
+  nl
+}
+// Block b[from ..from+n]:
+//   1, literals, sequences, 4 lengths of streams (4 bytes each); the lengths of the four codes; the streams: literals 0, 1, 2, 3
+//   and sequences; zeros
+partial fun slabBlock(b: &Bytes,from: U64,n: U64): Bytes {
+  if (n < 64) { return slabStored(b,from,n) }
+  var lits = Bytes.zeros(n+16)
+  var seqs = Buf<U32>.zeros(3*(n/4+2))
+  var nq = 0u64
+  val nl = slabMatches(b.sub(from,n),n,lits,seqs,nq)
+  var c0 = Buf<U32>.zeros(256)
+  var c1 = Buf<U32>.zeros(64)
+  var c2 = Buf<U32>.zeros(64)
+  var c3 = Buf<U32>.zeros(64)
+  for (j in 0u64 until nl) { val s = lits[j].toU64(); c0[s] = c0[s] +% 1 }
+  // the codes of the distances
+  var ds = Bytes.zeros(nq)
+  var r1 = 0u64
+  var r2 = 0u64
+  for (q in 0u64 until nq) {
+    val x = slabCode(seqs[3*q].toU64(),4) & 255
+    val y = slabCode(seqs[3*q+1].toU64()-4,5) & 255
+    val d = seqs[3*q+2].toU64()
+    val z = if (d == r1) 0u64 else if (d == r2) 1u64 else 2+slabLog(d)
+    if (d != r1) { r2 = r1; r1 = d }
+    ds[q] = z.truncU8()
+    c1[x] = c1[x] +% 1
+    c2[y] = c2[y] +% 1
+    c3[z] = c3[z] +% 1
+  }
+  val l0 = slabLengths(c0)
+  val l1 = slabLengths(c1)
+  val l2 = slabLengths(c2)
+  val l3 = slabLengths(c3)
+  val k0 = slabCodes(l0)
+  val k1 = slabCodes(l1)
+  val k2 = slabCodes(l2)
+  val k3 = slabCodes(l3)
+  // no more than 11 bits for a literal and 91 for a sequence
+  var o = SlabBits(Bytes.zeros(1000+2*nl+12*nq),0,0,0)
+  var head = Bytes()
+  head.push(1)
+  head.pushLe32(nl.truncU32())
+  head.pushLe32(nq.truncU32())
+  val quarter = (nl+3)/4
+  for (k in 0u64 until 4u64) {
+    val start = o.at
+    for (j in slabMin(k*quarter,nl) until slabMin((k+1)*quarter,nl)) {
+      val c = k0[lits[j].toU64()].toU64()
+      slabPut(o,c & 0xffff,c >> 16)
+    }
+    o.flush()
+    head.pushLe32((o.at-start).truncU32())
+  }
+  for (q in 0u64 until nq) {
+    val run = seqs[3*q].toU64()
+    val len = seqs[3*q+1].toU64()-4
+    val d = seqs[3*q+2].toU64()
+    val x = slabCode(run,4)
+    val a = k1[x & 255].toU64()
+    slabPut(o,a & 0xffff,a >> 16)
+    if ((x >> 8) != 0) { slabPut(o,run & ((1u64 << (x >> 8))-%1),x >> 8) }
+    val y = slabCode(len,5)
+    val e = k2[y & 255].toU64()
+    slabPut(o,e & 0xffff,e >> 16)
+    if ((y >> 8) != 0) { slabPut(o,len & ((1u64 << (y >> 8))-%1),y >> 8) }
+    val z = ds[q].toU64()
+    val f = k3[z].toU64()
+    slabPut(o,f & 0xffff,f >> 16)
+    if (z > 2) { slabPut(o,d & ((1u64 << (z-2))-%1),z-2) }
+  }
+  o.flush()
+  var out = Buf<U8>.withCapacity(o.at+400)
+  out.append(head)
+  slabPutLens(out,l0)
+  slabPutLens(out,l1)
+  slabPutLens(out,l2)
+  slabPutLens(out,l3)
+  out.append(o.out.sub(0,o.at+SLAB_PAD))
+  if (out.len > n) { return slabStored(b,from,n) }
+  out
+}
+
+// ---- reading a block ----
+
+partial fun slabGetLens(b: &Bytes,at: U64,n: U64): Bytes {
+  var lens = Bytes.zeros(n)
+  for (k in 0u64 until n) { lens[k] = (b[at+k/2] >> (if (k%2 == 0) 0u8 else 4u8)) & 15 }
+  lens
+}
+const SLAB_CODES: U64 = 25+128+3*32
+// The literals of four streams. false: damaged.
+private partial fun slabLiterals(b: &Bytes,at: &Array<U64, 5>,nl: U64,t: &Buf<U32>,out: &mut Bytes): Bool {
+  val quarter = (nl+3)/4
+  // while all four have five literals and their words are inside the block
+  var p0 = at[0]
+  var p1 = at[1]
+  var p2 = at[2]
+  var p3 = at[3]
+  var b0 = 0u64
+  var b1 = 0u64
+  var b2 = 0u64
+  var b3 = 0u64
+  var n0 = 0u64
+  var n1 = 0u64
+  var n2 = 0u64
+  var n3 = 0u64
+  val short = if (nl > 3*quarter) nl-3*quarter else 0u64
+  val limit = b.len-8
+  var j = 0u64
+  while (j+5 <= short && p0 <= limit && p1 <= limit && p2 <= limit && p3 <= limit) {
+    b0 = b0 | (b.loadLe64(p0) << (n0 & 63)); p0 = p0 +% ((63 -% n0) >> 3); n0 = n0 | 56
+    b1 = b1 | (b.loadLe64(p1) << (n1 & 63)); p1 = p1 +% ((63 -% n1) >> 3); n1 = n1 | 56
+    b2 = b2 | (b.loadLe64(p2) << (n2 & 63)); p2 = p2 +% ((63 -% n2) >> 3); n2 = n2 | 56
+    b3 = b3 | (b.loadLe64(p3) << (n3 & 63)); p3 = p3 +% ((63 -% n3) >> 3); n3 = n3 | 56
+    for (k in 0u64 until 5u64) {
+      val e0 = t[b0 & 2047]
+      val e1 = t[b1 & 2047]
+      val e2 = t[b2 & 2047]
+      val e3 = t[b3 & 2047]
+      out[j+k] = (e0 >> 10).truncU8()
+      out[quarter+j+k] = (e1 >> 10).truncU8()
+      out[2*quarter+j+k] = (e2 >> 10).truncU8()
+      out[3*quarter+j+k] = (e3 >> 10).truncU8()
+      val s0 = (e0 & 31).toU64()
+      val s1 = (e1 & 31).toU64()
+      val s2 = (e2 & 31).toU64()
+      val s3 = (e3 & 31).toU64()
+      b0 = b0 >> s0; n0 = n0 -% s0
+      b1 = b1 >> s1; n1 = n1 -% s1
+      b2 = b2 >> s2; n2 = n2 -% s2
+      b3 = b3 >> s3; n3 = n3 -% s3
+    }
+    j += 5
+  }
+  // the rest of each
+  slabStream(b,p0,b0,n0,slabMin(quarter,nl),t,out,slabMin(j,nl)) &&
+    slabStream(b,p1,b1,n1,slabMin(2*quarter,nl),t,out,slabMin(quarter+j,nl)) &&
+    slabStream(b,p2,b2,n2,slabMin(3*quarter,nl),t,out,slabMin(2*quarter+j,nl)) &&
+    slabStream(b,p3,b3,n3,nl,t,out,slabMin(3*quarter+j,nl))
+}
+private partial fun slabStream(b: &Bytes,p: U64,bits: U64,have: U64,end: U64,t: &Buf<U32>,out: &mut Bytes,from: U64): Bool {
+  var at = p
+  var bb = bits
+  var bc = have
+  for (j in from until end) {
+    if (bc < SLAB_BITS) {
+      if (at+8 > b.len) { return false }
+      bb = bb | (b.loadLe64(at) << (bc & 63)); at += (63 -% bc) >> 3; bc = bc | 56
+    }
+    val e = t[bb & 2047]
+    val s = (e & 31).toU64()
+    if (s == 0) { return false }
+    out[j] = (e >> 10).truncU8()
+    bb = bb >> s
+    bc = bc -% s
+  }
+  true
+}
+// The n bytes of block b, or nothing if it is damaged.
+partial fun slabUnblock(b: &Bytes,n: U64): Bytes {
+  if (b.len == 0) { return Bytes() }
+  if (b[0] == 0) { return if (b.len == n+1) b.sub(1,n).toBuf() else Bytes() }
+  if (b.len < SLAB_CODES+SLAB_PAD) { return Bytes() }
+  val nl = b.loadLe32(1).toU64()
+  val nq = b.loadLe32(5).toU64()
+  if (nl > n || nq > n/4+1) { return Bytes() }
+  var at = [SLAB_CODES,0u64,0u64,0u64,0u64]
+  for (k in 0u64 until 4u64) {
+    at[k+1] = at[k]+b.loadLe32(9+4*k).toU64()
+    if (at[k+1] > b.len-SLAB_PAD) { return Bytes() }
+  }
+  val t0 = slabTable(slabGetLens(b,25,256),SLAB_PLAIN)
+  val t1 = slabTable(slabGetLens(b,153,64),4)
+  val t2 = slabTable(slabGetLens(b,185,64),5)
+  val t3 = slabTable(slabGetLens(b,217,64),SLAB_DIST)
+  if (t0.len == 0 || t1.len == 0 || t2.len == 0 || t3.len == 0) { return Bytes() }
+  var lits = Bytes.zeros(nl+16)
+  if (!slabLiterals(b,at,nl,t0,lits)) { return Bytes() }
+  var out = Bytes.zeros(n+SLAB_ROOM)
+  var ip = at[4]
+  var bb = 0u64
+  var bc = 0u64
+  var op = 0u64
+  var lp = 0u64
+  var r1 = 0u64
+  var r2 = 0u64
+  val limit = b.len-8
+  for (q in 0u64 until nq) {
+    if (ip > limit) { return Bytes() }
+    bb = bb | (b.loadLe64(ip) << (bc & 63)); ip = ip +% ((63 -% bc) >> 3); bc = bc | 56
+    // the run: at most 11+19 bits
+    val e1 = t1[bb & 2047].toU64()
+    bb = bb >> (e1 & 31)
+    val x1 = (e1 >> 5) & 31
+    val run = (e1 >> 10) +% (bb & ((1u64 << x1) -% 1))
+    bb = bb >> x1
+    bc = bc -% (e1 & 31) -% x1
+    if (bc < 31) {
+      if (ip > limit) { return Bytes() }
+      bb = bb | (b.loadLe64(ip) << (bc & 63)); ip = ip +% ((63 -% bc) >> 3); bc = bc | 56
+    }
+    val e2 = t2[bb & 2047].toU64()
+    bb = bb >> (e2 & 31)
+    val x2 = (e2 >> 5) & 31
+    val len = (e2 >> 10) +% (bb & ((1u64 << x2) -% 1)) +% 4
+    bb = bb >> x2
+    bc = bc -% (e2 & 31) -% x2
+    if (bc < 32) {
+      if (ip > limit) { return Bytes() }
+      bb = bb | (b.loadLe64(ip) << (bc & 63)); ip = ip +% ((63 -% bc) >> 3); bc = bc | 56
+    }
+    val e3 = t3[bb & 2047].toU64()
+    bb = bb >> (e3 & 31)
+    val x3 = (e3 >> 5) & 31
+    var d = (e3 >> 10) +% (bb & ((1u64 << x3) -% 1))
+    bb = bb >> x3
+    bc = bc -% (e3 & 31) -% x3
+    if ((e1 & 31) == 0 || (e2 & 31) == 0 || (e3 & 31) == 0) { return Bytes() }
+    if (d == 0) { d = r1 }
+    else {
+      if (d == SLAB_SAME) { d = r2 }
+      r2 = r1
+      r1 = d
+    }
+    if (run > nl-lp || run > n-op || len > n-op-run || d == 0 || d > op+run) { return Bytes() }
+    var c = 0u64
+    while (c < run) { out.storeLe64(op+c,lits.loadLe64(lp+c)); c += 8 }
+    lp += run
+    op += run
+    c = 0
+    if (d >= 8) { while (c < len) { out.storeLe64(op+c,out.loadLe64(op+c-d)); c += 8 } }
+    else { while (c < len) { out[op+c] = out[op+c-d]; c += 1 } }
+    op += len
+  }
+  if (nl-lp != n-op) { return Bytes() }
+  while (op < n) { out[op] = lits[lp]; op += 1; lp += 1 }
+  out.truncate(n)
+  out
+}
+
+// ---- the file ----
+
+// place of what is known of block k: its length, its checksum
+fun slabAt(k: U64): U64 = SLAB_HEAD+12*k
+suspend fun slabWork(b: &Bytes,end: U64,next: &Atomic<U64>,done: &Channel<Bytes>) {
+  val blocks = (end+SLAB_BLOCK-1)/SLAB_BLOCK
+  var k = next.fetchAdd(1u64)
+  while (k < blocks) {
+    val n = slabMin(SLAB_BLOCK,end-k*SLAB_BLOCK)
+    var x = if (end < SLAB_LEAST) slabStored(b,k*SLAB_BLOCK,n) else slabBlock(b,k*SLAB_BLOCK,n)
+    // its checksum and number behind it
+    val sum = slabSum(x,0,x.len)
+    x.pushLe64(sum)
+    x.pushLe64(k)
+    done.send(x)
+    k = next.fetchAdd(1u64)
+  }
+}
+// b[0 ..end] compressed, then the rest of b. front: how much of the first part is always read.
+suspend fun slabPack(b: &Bytes,end: U64,front: U64,jobs: U64): Bytes {
+  val blocks = (end+SLAB_BLOCK-1)/SLAB_BLOCK
+  var parts = Buf<Bytes>()
+  for (k in 0u64 until blocks) { parts.push(Bytes()) }
+  val next = Atomic<U64>(0u64)
+  val width = slabMin(jobs,blocks)
+  scope {
+    val done = Channel<Bytes>(blocks+1)
+    for (j in 0u64 until width) { spawn { slabWork(b,end,next,done) } }
+    for (j in 0u64 until blocks) { val r = done.receive(); val k = r.loadLe64(r.len-8); parts[k] = r }
+  }
+  var size = slabAt(blocks)+8
+  for (k in 0u64 until blocks) { size += parts[k].len-16 }
+  var out = Buf<U8>.withCapacity(size+b.len-end)
+  out.append(slabMagic())
+  out.pushLe64(size)
+  out.pushLe64(end)
+  out.pushLe64(front)
+  out.pushLe64(blocks)
+  for (j in 0u64 until 64u64) { out.push(if (j < end) b[j] else 0u8) }
+  for (k in 0u64 until blocks) {
+    out.pushLe32((parts[k].len-16).truncU32())
+    out.pushLe64(parts[k].loadLe64(parts[k].len-16))
+  }
+  out.pushLe64(slabSum(out,0,out.len))
+  for (k in 0u64 until blocks) { out.append(parts[k].sub(0,parts[k].len-16)) }
+  out.append(b.sub(end,b.len-end))
+  out
+}
+partial fun slabIs(b: &Bytes): Bool = b.len >= SLAB_HEAD && b.loadLe64(0) == 0x3142414C53564C43u64
+// Is the header that of a file as long as b? What the blocks say is checked as they are read.
+partial fun slabWhole(b: &Bytes): Bool {
+  if (!slabIs(b)) { return false }
+  val size = b.loadLe64(8)
+  val end = b.loadLe64(16)
+  val blocks = b.loadLe64(32)
+  if (size > b.len || blocks > (b.len-SLAB_HEAD-8)/12 || end > blocks*SLAB_BLOCK || (blocks != 0 && end <= (blocks-1)*SLAB_BLOCK) || b.loadLe64(24) > end) { return false }
+  val at = slabAt(blocks)
+  if (size < at+8 || b.loadLe64(at) != slabSum(b,0,at)) { return false }
+  var sum = at+8
+  for (k in 0u64 until blocks) { sum += b.loadLe32(slabAt(k)).toU64() }
+  sum == size
+}
+partial fun slabGet(b: &Bytes,x: &Bytes,k: U64): Bytes =
+  if (slabSum(x,0,x.len) == b.loadLe64(slabAt(k)+4)) slabUnblock(x,slabMin(SLAB_BLOCK,b.loadLe64(16)-k*SLAB_BLOCK)) else Bytes()
+suspend fun slabReads(b: &Bytes,places: &Buf<U64>,from: U64,to: U64,next: &Atomic<U64>,done: &Channel<Bytes>) {
+  var k = from+next.fetchAdd(1u64)
+  val blocks = places.len-1
+  while (k < blocks) {
+    // of a block that is left for later, whether it is whole
+    var r = if (k < to) slabGet(b,b.sub(places[k],places[k+1]-places[k]),k)
+      else if (slabSum(b,places[k],places[k+1]) == b.loadLe64(slabAt(k)+4)) b"+" else Bytes()
+    r.pushLe64(k)
+    done.send(r)
+    k = from+next.fetchAdd(1u64)
+  }
+}
+// The first part of file b, for which slabWhole holds: all, or the blocks with what a reader always needs. have: its first blocks,
+// from an earlier call. Empty: b is damaged somewhere.
+suspend fun slabRead(b: &Bytes,have: Bytes,all: Bool,jobs: U64): Bytes {
+  val blocks = b.loadLe64(32)
+  val from = have.len/SLAB_BLOCK
+  val to = if (all) blocks else slabMin(blocks,(b.loadLe64(24)+SLAB_BLOCK-1)/SLAB_BLOCK)
+  if (have.len%SLAB_BLOCK != 0 || from >= blocks) { return have }
+  var places = Buf<U64>()
+  var at = slabAt(blocks)+8
+  for (k in 0u64 until blocks) { places.push(at); at += b.loadLe32(slabAt(k)).toU64() }
+  places.push(at)
+  var parts = Buf<Bytes>()
+  for (k in from until blocks) { parts.push(Bytes()) }
+  val next = Atomic<U64>(0u64)
+  val width = slabMin(jobs,blocks-from)
+  scope {
+    val done = Channel<Bytes>(blocks-from+1)
+    for (j in 0u64 until width) { spawn { slabReads(b,places,from,to,next,done) } }
+    for (j in from until blocks) { val r = done.receive(); val k = r.loadLe64(r.len-8); parts[k-from] = r }
+  }
+  var out = Buf<U8>.withCapacity(slabMin(to*SLAB_BLOCK,b.loadLe64(16)))
+  out.append(have)
+  for (k in 0u64 until parts.len) {
+    if (parts[k].len <= 8) { return Bytes() }
+    if (from+k < to) { out.append(parts[k].sub(0,parts[k].len-8)) }
+  }
+  out
+}

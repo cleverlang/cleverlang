@@ -403,21 +403,26 @@ partial fun Snap.refresh(&mut this,fs: &mut Fs,begin: U64,note: &mut SliceNote):
 // indexed: the source was made of the snapshot's and the files that changed. The times: of opening the
 // snapshot, of loading the source, of the slice, of unpacking the module.
 data IncrFront(val file: String,val config: Bytes,val snap: Snap,val have: Bool,val src: String,val note: SliceNote,
-  val indexed: Bool = false,val same: Bool = false,val opened: U64 = 0,val loaded: U64 = 0,val sliced: U64 = 0,val unpacked: U64 = 0)
+  val indexed: Bool = false,val same: Bool = false,val opened: U64 = 0,val loaded: U64 = 0,val sliced: U64 = 0,val unpacked: U64 = 0,val pack: Bytes = Bytes())
 partial fun noFront(): IncrFront = IncrFront("",Bytes(),newSnap(),false,"",SliceNote(""))
-suspend fun incrFront(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,previous: String?,wall: U64): Result<IncrFront,String> {
-  var x = noFront()
+partial fun incrWhat(r: &MirrorRequest,opts: &MirrorOptions): String {
   val std = r.load.stdDir.share() ?: "-"
   val back = if (opts.nat) opts.sec.key() else r.backend.share()
-  val what = "${natBuildId()} ${opts.target} ${r.level} $back root=${opts.root} std=$std store=${r.load.store} in=${r.path}"
-  x.file = "${r.ticket}/incr-${hexStr(what)}"
+  "${natBuildId()} ${opts.target} ${r.level} $back root=${opts.root} std=$std store=${r.load.store} in=${r.path}"
+}
+// the files of the program in the cache, without the ending
+partial fun incrFile(r: &MirrorRequest,opts: &MirrorOptions): String = "${r.ticket}/incr-${hexStr(incrWhat(r,opts))}"
+suspend fun incrFront(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,previous: String?,wall: U64,packs: Bool = false): Result<IncrFront,String> {
+  var x = noFront()
+  val what = incrWhat(r,opts)
+  x.file = incrFile(r,opts)
   // the preludes are part of the program too
   val preludes = ticketHash(fs,opts.root,"") ?: ""
   x.config = snapDigest("$what $preludes".utf8)
   x.note = SliceNote("no snapshot")
   val old = readBinary(fs,"${x.file}.snap")
   if (old is Ok) {
-    val s = snapDecode(old.value.share(),x.config)
+    val s = snapDecode(old.value.share(),x.config,opts.jobs)
     if (s != null) { x.snap = s; x.have = true }
   }
   x.opened = t.tick(c)
@@ -433,8 +438,24 @@ suspend fun incrFront(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut
   }
   if (!x.indexed) { snap.files = Buf<SourceStamp>() }
   x.loaded = t.tick(c); t.load += x.loaded
+  // packs: the machine code of the last build is wanted too. It is unpacked beside the slice, which does not need it.
+  var packed = Bytes()
+  if (packs) {
+    val stored = readBinary(fs,"${x.file}.pack")
+    if (stored is Ok) { packed = stored.value.share() }
+  }
+  val few = opts.jobs
+  if (packed.len != 0 && (!x.have || opts.jobs < 2)) { x.pack = natOpenPack(packed,opts.jobs); packed = Bytes() }
   if (x.have) {
-    val done = sliceUpdate(fs,snap,x.src,opts,c,t,note)
+    var sliced: Result<Bool,String> = Ok(true)
+    if (packed.len != 0) {
+      scope {
+        val job = spawn { natOpenPack(packed,few) }
+        sliced = sliceUpdate(fs,snap,x.src,opts,c,t,note)
+        x.pack = job.await()
+      }
+    } else { sliced = sliceUpdate(fs,snap,x.src,opts,c,t,note) }
+    val done = sliced
     if (done is Err) { note.why = done.error.share(); x.have = false }
     else { note.why = "used" }
   }
@@ -453,7 +474,7 @@ partial fun IncrFront.show(&this,err: &mut Out) {
   err.println("[source] indexed=${this.snap.files.len} reused=${this.indexed}".utf8)
   err.println("[slice] ${this.note.why}: funcs=${this.note.funcs} changed=${this.note.changed} bytes=${this.note.bytes} of ${this.src.len} stubs=${this.note.stubs}".utf8)
 }
-partial fun IncrFront.save(&mut this,fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,wall: U64,n: &mut NatStats) {
+suspend fun IncrFront.save(&mut this,fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,wall: U64,n: &mut NatStats) {
   // as in incrCommand: a ticket would refuse files as recent as these
   for (j in 0u64 until this.snap.files.len) { if (this.snap.files[j].time == 0) { n.recent = true } }
   if (!this.have) { return }
@@ -461,7 +482,9 @@ partial fun IncrFront.save(&mut this,fs: &mut Fs,r: &MirrorRequest,c: &mut Clock
     val stamps = this.snap.indexFiles(fs,r,wall)
     if (stamps != null) { this.snap.files = stamps }
   }
-  val kept = natPublish(fs,c,"${this.file}.snap",this.snap.encode(this.config,this.snap.encodeStamps()),384)
+  val config = this.config.share()
+  val b = this.snap.written(config,r.opts.jobs)
+  if (b.len != 0) { val kept = natPublish(fs,c,"${this.file}.snap",b,384) }
 }
 // The program for the LLVM route. After an edit the front end compiles a slice, and all else is from the
 // snapshot. At --dev and -O0 every pass on Flow works on one function, so the snapshot has the code that
@@ -477,7 +500,7 @@ suspend fun llvmUnit(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut 
   var u = MirrorUnit(front.src.share(),main,mfEmptyModule(Bytes()),env.core.share(),PassFacts(false))
   if (front.same) { return Ok(u) }
   if (front.have) {
-    u.full = front.snap.unit()
+    if (front.snap.fill(opts.jobs)) { u.full = front.snap.unit() }
     if (u.full.funcs.len == 0) { front.have = false; front.note.why = "a damaged snapshot" }
   }
   if (!front.have) {

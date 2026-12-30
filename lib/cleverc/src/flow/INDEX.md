@@ -133,6 +133,7 @@ Counts include comments and blank lines. Each linked file is followed by its own
 - [`nat_par.clvr`](nat_par.clvr) 660 lines: `natModuleJobs`, from lowered Flow to the SSA module of `lib/nat`. One task does all steps for a function: Linear, ghost code, zero fills, validation, tail calls, legalization of those with 128-bit integers, NatIR. The parent joins the results in function order; they stay packed until code generation (`packs.clvr` of `lib/nat`).
 - [`nat_fold.clvr`](nat_fold.clvr) 377 lines: `natFoldScan`, functions with the same code. One of them is built and called for all. A digest without names and positions, then the coarsest partition in which callees agree too. A function of secrets is never one with a function of public values (`tests/mirror/exe_fold.py`).
 - [`nat_incr.clvr`](nat_incr.clvr) 508 lines: `natExecutableIncr`, the same for `exe --cache`: digests of lowered functions, and a plan in which unchanged functions take part with their records (`lib/nat/src/incr.clvr`) and are only declared.
+- [`pieces.clvr`](pieces.clvr) 116 lines: `pieceStore`, the optimized functions that `--cache` keeps for `-O3`, the route through LLVM and builds without a snapshot: one compressed file for each build that adds some, at most eight. The most that a cache may have is `CLEVER_CACHE_MAX_MB` (`cacheEvict` in `main.clvr`).
 - [`executor.clvr`](executor.clvr) 678 lines
 - [`expand_cost.clvr`](expand_cost.clvr) 205 lines
 - [`native.clvr`](native.clvr) 64 lines
