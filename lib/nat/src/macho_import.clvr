@@ -1,0 +1,108 @@
+package nat
+
+// =============================================================================================
+// Functions of libSystem that the runtime may call on macOS.
+//
+// dyld writes the address of entry k into runtime global RT_IMPORT0 + k before main runs, and the
+// runtime calls through it: `__import(k, ..)`. To add a function, add its line at the
+// end of importName and use its number in the runtime.
+//
+// The table costs nothing until it is used: the writer binds the entries that the linked code
+// refers to. A program that refers to none gets the image it always had, with no fixups at all.
+// =============================================================================================
+const RT_IMPORT0: U64 = 384u64      // the first of the runtime globals reserved for addresses
+const RT_IMPORTS: U64 = 64u64       // how many are reserved
+
+// the name of entry k, empty past the end
+fun importName(k: U64): Bytes {
+  if (k == 0) { return b"_pthread_create" }
+  if (k == 1) { return b"_pthread_join" }
+  if (k == 2) { return b"_pthread_self" }
+  if (k == 3) { return b"_pthread_attr_init" }
+  if (k == 4) { return b"_pthread_attr_setstack" }
+  if (k == 5) { return b"_pthread_attr_destroy" }
+  if (k == 6) { return b"_pthread_mutex_init" }
+  if (k == 7) { return b"_pthread_mutex_lock" }
+  if (k == 8) { return b"_pthread_mutex_unlock" }
+  if (k == 9) { return b"_pthread_mutex_destroy" }
+  if (k == 10) { return b"_pthread_cond_init" }
+  if (k == 11) { return b"_pthread_cond_wait" }
+  if (k == 12) { return b"_pthread_cond_signal" }
+  if (k == 13) { return b"_pthread_cond_broadcast" }
+  if (k == 14) { return b"_pthread_cond_destroy" }
+  if (k == 15) { return b"_sysconf" }
+  if (k == 16) { return b"_usleep" }
+  if (k == 17) { return b"_sandbox_init" }
+  if (k == 18) { return b"_pthread_jit_write_protect_np" }
+  if (k == 19) { return b"_sys_icache_invalidate" }
+  if (k == 20) { return b"_pipe" }
+  if (k == 21) { return b"_dlopen" }
+  if (k == 22) { return b"_dlsym" }
+  b""
+}
+
+// the entries that the code of o refers to, in order
+partial fun importsUsed(o: &Obj): Buf<U64> {
+  val lo = 0xFFFF0000u64 + RT_IMPORT0
+  var seen = Bytes.zeros(RT_IMPORTS)
+  for (k in 0u64 until o.fixOff.len) {
+    val t = o.fixTgt[k]
+    if (o.fixKind[k] == FX_ADRP && t >= lo && t < lo + RT_IMPORTS) { seen[t - lo] = 1u8 }
+  }
+  var out = Buf<U64>()
+  for (k in 0u64 until RT_IMPORTS) { if (seen[k] != 0u8) { out.push(k) } }
+  out
+}
+
+// Put the bind records into d, the bytes of the data segment: DYLD_CHAINED_PTR_64 pointers, each
+// with the number of its import and the distance to the next in 4-byte units.
+partial fun importBinds(d: &mut Buf<U8>, used: &Buf<U64>) {
+  for (j in 0u64 until used.len) {
+    val next = if (j + 1u64 < used.len) (used[j + 1u64] - used[j]) * 2u64 else 0u64
+    val w = (1u64 << 63u64) | (next << 51u64) | j
+    val at = 8u64 * (RT_IMPORT0 + used[j])
+    patch32(d, at, w & 0xFFFFFFFFu64)
+    patch32(d, at + 4u64, w >> 32u64)
+  }
+}
+
+// The payload of LC_DYLD_CHAINED_FIXUPS: one chain, in the first page of segment 2 (__DATA, at
+// dataOff from the image base), of imports from library 1 (libSystem). A multiple of 16 bytes.
+partial fun importFixups(used: &Buf<U64>, dataOff: U64): Bytes {
+  var b = Bytes()
+  if (used.len == 0u64) { return b }
+  val starts = 32u64
+  val seg = 24u64                       // starts_in_image: a count and four offsets, padded to 8
+  val imports = starts + seg + 24u64
+  val names = imports + 4u64 * used.len
+  put32(b, 0u64)                        // version
+  put32(b, starts)
+  put32(b, imports)
+  put32(b, names)
+  put32(b, used.len)
+  put32(b, 1u64)                        // DYLD_CHAINED_IMPORT
+  put32(b, 0u64)                        // names are not compressed
+  put32(b, 0u64)
+  put32(b, 4u64)                        // __PAGEZERO, __TEXT, __DATA, __LINKEDIT
+  put32(b, 0u64)
+  put32(b, 0u64)
+  put32(b, seg)
+  put32(b, 0u64)
+  put32(b, 0u64)
+  // starts_in_segment
+  put32(b, 24u64)
+  put32(b, MO_PAGE | (2u64 << 16u64))   // page size, DYLD_CHAINED_PTR_64
+  put64(b, dataOff)
+  put32(b, 0u64)
+  put32(b, 1u64 | ((8u64 * (RT_IMPORT0 + used[0])) << 16u64))   // one page and its first record
+  var text = Bytes()
+  text.push(0u8)
+  for (j in 0u64 until used.len) {
+    put32(b, 1u64 | (text.len << 9u64))
+    text.append(importName(used[j]))
+    text.push(0u8)
+  }
+  b.append(text)
+  while (b.len % 16u64 != 0u64) { b.push(0u8) }
+  b
+}

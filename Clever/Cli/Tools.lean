@@ -6,7 +6,7 @@ import Clever.Tools.Equiv
 /-!
 # Clever.Cli.Tools — the law tools (SPEC-v1 §11.1–§11.3)
 
-    clever test [F.clv | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--all]
+    clever test [F.clv | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--skip-proven] [--no-cache]
     clever spec-mutate F.clv [--fn NAME] [--max 200] [--n 300] [--seed S] [--fuel N]
                              [--vectors F.expect | --no-vectors] [--all] [-o R.json]
     clever mutate F.clv [--fn NAME] [--max N] [--timeout 60] [--n 100] [--seed S] [--all]
@@ -24,7 +24,7 @@ Owner: tooling.
 namespace Clever.Cli.Tools
 
 def usage : List String :=
-  ["clever test [F | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--all]",
+  ["clever test [F | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--skip-proven] [--no-cache]",
    "clever spec-mutate F [--fn NAME] [--max 200] [--n 300] [--seed S] [--fuel N] [--vectors E | --no-vectors] [--all] [-o R.json]",
    "clever equiv F f g [--n 10000] [--seed S] [--timeout 60]",
    "clever mutate F [--fn NAME] [--max N] [--timeout 60] [--n 100] [--seed S] [--all] [--json] [-o FILE] [--cache DIR]"]
@@ -65,11 +65,11 @@ def usageError (line : String) : IO UInt32 := do
 def dispatch (argv : List String) : Option (IO UInt32) :=
   match argv with
   | "test" :: rest => some <|
-    match parseArgs ["--law", "--n", "--seed"] ["--json", "--all"] rest with
+    match parseArgs ["--law", "--n", "--seed"] ["--json", "--all", "--skip-proven", "--no-cache"] rest with
     | some a =>
       match a.pos, a.nat "--n" 1000, a.nat "--seed" 1 with
-      | [file], some n, some seed => Tools.cmdTest file (a.opt "--law") n seed (a.flag "--json") (a.flag "--all")
-      | [], some n, some seed => Tools.cmdTest "." (a.opt "--law") n seed (a.flag "--json") (a.flag "--all")
+      | [file], some n, some seed => Tools.cmdTest file (a.opt "--law") n seed (a.flag "--json") (!a.flag "--skip-proven") (!a.flag "--no-cache" && !a.flag "--all")
+      | [], some n, some seed => Tools.cmdTest "." (a.opt "--law") n seed (a.flag "--json") (!a.flag "--skip-proven") (!a.flag "--no-cache" && !a.flag "--all")
       | _, _, _ => usageError (usage.headD "")
     | none => usageError (usage.headD "")
   | "spec-mutate" :: rest => some <|
@@ -88,11 +88,12 @@ def dispatch (argv : List String) : Option (IO UInt32) :=
     | some a =>
       match a.pos, a.nat "--max" 0, a.nat "--timeout" 60, a.nat "--n" 100, a.nat "--seed" 1 with
       | [file], some max, some timeout, some n, some seed =>
+        (a.opt "--cache").elim Proof.defaultCacheDir (pure ·) >>= fun cache =>
         match a.opt "--worker" with
-        | some job => Tools.runWorker file job (a.opt "--cache" |>.getD "out/proof-cache")
+        | some job => Tools.runWorker file job cache
         | none => Tools.cmdProveMutate file
           { only := a.opt "--fn", max, timeout, n, seed, json := a.flag "--json",
-            all := a.flag "--all", out := a.opt "-o", cache := a.opt "--cache" }
+            all := a.flag "--all", out := a.opt "-o", cache := some cache.toString }
       | _, _, _, _, _ => usageError usage[3]!
     | none => usageError usage[3]!
   | "equiv" :: rest => some <|

@@ -1,0 +1,1064 @@
+package cleverc
+
+import nat.{M, NONE, CC_EQ, CC_NE, CC_ULT, T_I16, T_I64, T_V8X16, T_V16X8, T_V32X4, T_V64X2}
+import nat.{O_SHL, O_LSHR, O_ASHR, O_ROTL, O_ROTR, O_ADD, O_SUB, O_MUL, O_AND, O_OR, O_XOR, O_UMIN, O_UMAX, O_CONST, O_ZEXT, O_TRUNC, O_BITCAST,
+  O_SPLAT, O_EXTRACT, O_INSERT, O_REDADD, O_VCMPEQ, O_VCMGT, O_VCMHI, O_VTBL1, O_VBSL, O_VBITMASK}
+
+// Vectors as v128 values, the only vectors of lib/nat. A wider vector (Vec<U8,64>, Vec<U16,16>, ..)
+// becomes several v128 locals, one per 128 bits, in signatures too. An operation without a v128 form
+// takes the lanes of its operands apart, by itself: the rest of the function keeps its vectors.
+// NatState.vec, below, has the v128 forms.
+//
+// Neither step branches on a value or reads memory at an address that depends on one, so functions
+// of secrets go through here like any other.
+//
+// s: the scalarizer, for those lanes; it also has the new locals and the code.
+data MfVec128(val s: MfScalarize,val parts: Buf<Buf<U64>>,val types: Buf<FTy>,val simd: Bool)
+
+// 128-bit pieces of a vector type; 0: it does not divide evenly
+fun mfPieces(t: FTy): U64 {
+  val bits = t.lanes * t.w
+  if (t.w < 8 || t.w > 64 || bits % 128 != 0) 0u64 else bits / 128
+}
+// Whether NatState.vec has the operation on 128 bits. simd: for WebAssembly.
+partial fun mfVecNative(p: &LPrim,simd: Bool): Bool {
+  val l = p.num(0)
+  if (p.op(b"mulWide") || p.op(b"mulWideS")) { return l < 32 }
+  if (p.op(b"bin")) {
+    if (p.sub(b"mul")) { return simd || l != 64 }
+    if (p.sub(b"mulHi") || p.sub(b"mulHiDbl") || p.sub(b"mulHiDblRound")) { return l < 32 }
+  }
+  true
+}
+partial fun mfShiftOp(n: &Bytes): U8 =
+  if (feq(n, b"shl")) O_SHL else if (feq(n, b"shr")) O_LSHR else if (feq(n, b"sar")) O_ASHR
+else if (feq(n, b"rotl")) O_ROTL else if (feq(n, b"rotr")) O_ROTR else NAT_BAD
+// A function of up to 9 results, all vectors made of whole v128 values.
+partial fun mfVec128Ok(f: &FFunc): Bool {
+  for (j in 0u64 until f.locals.len) {
+    val t = f.locals[j].t
+    if (t.lanes != 0 && mfPieces(t) == 0) { return false }
+  }
+  var results = 0u64
+  for (j in 0u64 until f.results.len) { results += if (f.results[j].lanes == 0) 1u64 else mfPieces(f.results[j]) }
+  results <= 9
+}
+// Whether v128 pays: the scalar instructions it saves against the lanes it packs and unpacks. Code
+// that only moves scalars through vectors, such as the portable SHA-256 rounds, is faster in scalars.
+data MfGain(val saved: U64, val spent: U64, val calls: Buf<MfCallAt>)
+data MfCallAt(val to: U64, val times: U64)
+partial fun MfGain.prim(&mut this, p: &LPrim, args: &Buf<FOp>, times: U64) {
+  if (p.words.len == 0 || !feq(p.words[0], b"vec")) { return }
+  val l = p.num(0)
+  val n = p.num(1)
+  val k = l * n / 128
+  if (p.op(b"eor3") || p.op(b"rax1") || p.op(b"xar") || p.op(b"bcax")) { this.saved += times * 2 * l; this.spent += times * 2 * l; return }
+  if (p.op(b"compress") || p.op(b"compressWide")) {
+    val lanes = if (p.op(b"compress")) l else n
+    this.saved += times * lanes * lanes
+    this.spent += times * 4 * lanes
+    return
+  }
+  if (p.op(b"maskBits")) { this.saved += times * 4 * l; this.spent += times * l / 4; return }
+  if (!mfVecNative(p, true)) { this.saved += times * n; this.spent += times * 4 * n; return }
+  if (p.op(b"bin") && (lprefix(p.words[2], b"mulHi") || lcontains(p.words[2], b"Sat"))) { this.saved += times * 4 * n; this.spent += times * 12 * k }
+  else if (p.op(b"blend") || p.op(b"popcount") || p.op(b"mulAcc") || p.op(b"mulLane")) { this.saved += times * 3 * n; this.spent += times * 4 * k }
+  else if (p.op(b"reduce") || p.op(b"mulWide") || p.op(b"mulWideS")) { this.saved += times * n; this.spent += times * 4 * k }
+  else if (p.op(b"bin") && p.sub(b"mul") && l == 64) { this.saved += times * n; this.spent += times * 4 * k }
+  else if (p.op(b"shift") && mfShiftOp(p.words[2]) >= O_ROTL && p.num(2) % 8 != 0) { this.saved += times * n; this.spent += times * 3 * k }
+  else if (p.op(b"bin") || p.op(b"not") || p.op(b"shift") || p.op(b"lookup") || p.op(b"tbl16")) { this.saved += times * n; this.spent += times * k }
+  else if (p.op(b"shuffle") || p.op(b"shuffle2") || p.op(b"splat")) { this.spent += times * k }
+  else if (p.op(b"lane") || p.op(b"withLane")) { this.spent += times * 2 }
+  else if (p.op(b"cons")) { for (j in 0u64 until args.len) { if (args[j].w == 0) { this.spent += times * 2 } } }
+}
+// times: how often the body runs, a loop counting as 8 rounds
+partial fun MfGain.body(&mut this, m: &FModule, names: &FlowIndex, id: U64, times: U64) {
+  for (j in 0u64 until m.bodies[id].len) {
+    val i = m.bodies[id][j].share()
+    if (i is FI.Prim) { this.prim(lprim(i.prim), i.args, times) }
+    else if (i is FI.Vload) { this.saved += times * i.n; this.spent += times * mfPieces(FTy(
+      i.w,
+      i.n
+    )) }
+    else if (i is FI.Vstore) { this.saved += times * i.n; this.spent += times * mfPieces(FTy(
+      i.w,
+      i.n
+    )) }
+    else if (i is FI.Select && i.t.lanes != 0) { this.saved += times * i.t.lanes; this.spent += times * mfPieces(i.t) }
+    else if (i is FI.Direct) {
+      val c = names.find(i.name)
+      if (c != 0) { if (mfVecSignature(m.funcs[c - 1])) { this.calls.push(MfCallAt(
+        c - 1,
+        times
+      )) } }
+    }
+    val ids = mfChildren(i)
+    val inner = if (i is FI.Loop) mfMin64(times * 8, 4096) else times
+    for (q in 0u64 until ids.len) { this.body(m, names, ids[q], inner) }
+  }
+}
+// Whether a function of lib/nat keeps its vectors. Those that pass vectors to each other all do, so
+// a function alone decides. Others become scalar code when that is clearly less.
+partial fun natNativeVec(m: &FModule, f: &FFunc): Bool {
+  if (mfVecSignature(f)) { return true }
+  var types = Buf<U64>.zeros(mfNext(f))
+  for (j in 0u64 until f.locals.len) { types[f.locals[j].id] = f.locals[j].t.lanes }
+  val xs = mfAll(m.bodies, f.body)
+  for (k in 0u64 until xs.len) {
+    val i = m.bodies[xs[k].id][xs[k].index].share()
+    if (i is FI.Direct) {
+      for (j in 0u64 until i.ds.len) { if (types[i.ds[j]] != 0) { return true } }
+      for (j in 0u64 until i.args.len) { if (i.args[j].w == 0) { if (types[i.args[j].v.truncU64()] != 0) { return true } } }
+    }
+  }
+  var g = MfGain(0, 0, Buf<MfCallAt>())
+  g.body(m, flowIndex(0), f.body, 1)
+  2 * g.saved >= g.spent
+}
+partial fun mfVecSignature(f: &FFunc): Bool {
+  for (k in 0u64 until f.params.len) { if (mfType(f, f.params[k]).lanes != 0) { return true } }
+  for (k in 0u64 until f.results.len) { if (f.results[k].lanes != 0) { return true } }
+  false
+}
+partial fun mfRootOf(roots: &Buf<U64>, j: U64): U64 {
+  var at = j
+  while (roots[at] != at) { at = roots[at] }
+  at
+}
+// The functions that keep their vectors. Functions that pass vectors to each other keep or lose
+// them together.
+partial fun mfKeep128(m: &FModule): Buf<Bytes> {
+  val names = mfNames(m)
+  val n = m.funcs.len
+  var gains = Buf<MfGain>()
+  var roots = Buf<U64>()
+  for (j in 0u64 until n) {
+    var g = MfGain(0, 0, Buf<MfCallAt>())
+    if (mfHasVec(m.funcs[j])) { g.body(m, names, m.funcs[j].body, 1) }
+    gains.push(g)
+    roots.push(j)
+  }
+  // how often each function runs: a helper called in a loop counts that often
+  var runs = Buf<U64>()
+  for (j in 0u64 until n) { runs.push(1) }
+  for (pass in 0u64 until 6u64) {
+    var next = Buf<U64>()
+    for (j in 0u64 until n) { next.push(if (mfVecSignature(m.funcs[j])) 0u64 else 1u64) }
+    for (j in 0u64 until n) {
+      for (k in 0u64 until gains[j].calls.len) {
+        val c = gains[j].calls[k]
+        next[c.to] = mfMin64(next[c.to] + runs[j] * c.times, 1u64 << 20)
+        if (pass == 0) { roots[mfRootOf(roots, j)] = mfRootOf(roots, c.to) }
+      }
+    }
+    runs = next
+  }
+  var saved = Buf<U64>.zeros(n)
+  var spent = Buf<U64>.zeros(n)
+  for (j in 0u64 until n) {
+    if (!mfHasVec(m.funcs[j])) { continue }
+    val r = mfRootOf(roots, j)
+    val times = if (runs[j] == 0) 1u64 else runs[j]
+    saved[r] = saved[r] + gains[j].saved * times
+    spent[r] = mfMin64(
+      spent[r] + (if (mfVec128Ok(m.funcs[j])) gains[j].spent * times else 1u64 << 60),
+      1u64 << 62
+    )
+  }
+  var keep = Buf<Bytes>()
+  for (j in 0u64 until m.funcs.len) {
+    val r = mfRootOf(roots, j)
+    if (mfHasVec(m.funcs[j]) && saved[r] > spent[r]) { keep.push(m.funcs[j].name.share()) }
+  }
+  keep
+}
+partial fun MfVec128.wide(&this, d: U64): Bool = d < this.parts.len && this.parts[d].len != 0
+partial fun MfVec128.push(&mut this, i: FI) { this.s.out.push(i) }
+partial fun MfVec128.fresh(&mut this, t: FTy, name: Bytes, mutable: Bool): U64 {
+  val id = this.s.next
+  this.s.locals.push(FLocal(id, name, t, mutable, 0))
+  this.s.next += 1
+  this.s.bytesOf.push(MfLaneByte(mfAbsent(), 0, 0))
+  id
+}
+partial fun MfVec128.ids(&this, ds: &Buf<U64>): Buf<U64> {
+  var xs = Buf<U64>()
+  for (j in 0u64 until ds.len) { if (this.wide(ds[j])) { xs.append(this.parts[ds[j]]) } else { xs.push(ds[j]) } }
+  xs
+}
+partial fun MfVec128.ops(&this, args: &Buf<FOp>): Buf<FOp> {
+  var xs = Buf<FOp>()
+  for (j in 0u64 until args.len) {
+    val a = args[j]
+    if (a.w == 0 && this.wide(a.v.truncU64())) { xs.append(mfLocals(this.parts[a.v.truncU64()])) } else { xs.push(a) }
+  }
+  xs
+}
+// The pieces of each argument. One that is also a result is copied: a later piece may read it.
+partial fun MfVec128.read(&mut this, ds: &Buf<U64>, args: &Buf<FOp>): Buf<Buf<FOp>> {
+  var xs = Buf<Buf<FOp>>()
+  for (j in 0u64 until args.len) {
+    val a = args[j]
+    val d = a.v.truncU64()
+    var ps = mfArg(a)
+    if (a.w == 0 && this.wide(d)) { ps = mfLocals(this.parts[d]) }
+    if (a.w == 0 && d < this.types.len && this.types[d].lanes != 0 && mfHas(ds, d)) {
+      val t = mfV128(this.types[d].w)
+      for (k in 0u64 until ps.len) {
+        val c = this.fresh(t, b"part_copy", false)
+        this.push(FI.Mov(c, ps[k]))
+        ps[k] = lloc(c)
+      }
+    }
+    xs.push(ps)
+  }
+  xs
+}
+fun mfV128(w: U64): FTy = FTy(w, 128 / w)
+// `op` for vectors of w-bit lanes, one v128 of them; more follows the type
+partial fun mfPrim128(op: &Bytes, sub: &Bytes, w: U64, more: &Bytes): Bytes {
+  val kind = if (sub.len == 0) b"" else ll4(
+    if (feq(op, b"shift")) b" (Clever.VShift." else if (feq(op, b"reduce")) b" (Clever.VRed." else b" (Clever.VBin.",
+    sub,
+    b")",
+    b""
+  )
+  ll5(
+    ll3(b"Clever.Prim.vec (Clever.VecPrim.", op, kind),
+    ll3(b" (Clever.Flow.W.w", lnum(w), b") "),
+    lnum(128 / w),
+    more,
+    b")"
+  )
+}
+// ---- one v128 operation ----
+partial fun MfVec128.one(&mut this, t: FTy, prim: Bytes, args: Buf<FOp>): FOp {
+  val d = this.fresh(t, b"part", false)
+  val p = lprim(prim)
+  if (mfVecNative(p, this.simd)) { this.push(FI.Prim(mfOne(d), prim, args)); return lloc(d) }
+  // lane by lane; the operands have the same type
+  val w = p.num(0)
+  var xs = Buf<Buf<FOp>>()
+  for (j in 0u64 until args.len) {
+    var ls = Buf<FOp>()
+    for (k in 0u64 until 128 / w) {
+      val x = this.s.tmp(w)
+      this.push(FI.Prim(mfOne(x), mfPrim128(b"lane", b"", w, ll2(b" ", lnum(k))), mfArg(args[j])))
+      ls.push(lloc(x))
+    }
+    xs.push(ls)
+  }
+  var vs = Buf<FOp>()
+  for (k in 0u64 until t.lanes) { val v = this.s.laneOp(p, xs, k); vs.push(v) }
+  this.push(FI.Prim(mfOne(d), mfPrim128(b"cons", b"", t.w, b""), vs))
+  lloc(d)
+}
+partial fun MfVec128.bin(&mut this, op: &Bytes, w: U64, a: FOp, b: FOp): FOp =
+  this.one(mfV128(w), mfPrim128(b"bin", op, w, b""), mfArgs(a, b))
+partial fun MfVec128.splat(&mut this, w: U64, a: FOp): FOp = this.one(mfV128(w), mfPrim128(b"splat", b"", w, b""), mfArg(a))
+partial fun MfVec128.cast(&mut this, w: U64, to: U64, a: FOp): FOp =
+  this.one(mfV128(to), mfPrim128(b"cast", b"", w, ll4(b" (Clever.Flow.W.w", lnum(to), b") ", lnum(128 / to))), mfArg(a))
+// Lanes from any pieces: idx counts through the lanes of all of them.
+partial fun MfVec128.pick(&mut this, w: U64, src: &Buf<FOp>, idx: &Buf<U64>): FOp {
+  val k = 128 / w
+  var from = Buf<U64>()
+  for (q in 0u64 until k) { if (!mfHas(from, idx[q] / k)) { from.push(idx[q] / k) } }
+  if (from.len == 1) {
+    var same = true
+    for (q in 0u64 until k) { if (idx[q] % k != q) { same = false } }
+    if (same) { return src[from[0]] }
+    return this.one(mfV128(w), mfPrim128(b"shuffle", b"", w, mfIndexes(idx, from[0], from[0], k)), mfArg(src[from[0]]))
+  }
+  var acc = this.one(mfV128(w), mfPrim128(b"shuffle2", b"", w, mfIndexes(idx, from[0], from[1], k)), mfArgs(src[from[0]], src[from[1]]))
+  for (j in 2u64 until from.len) {
+    var list = b" ["
+    for (q in 0u64 until k) {
+      if (q != 0) { list.append(b", ") }
+      list.append(lnum(if (idx[q] / k == from[j]) k + idx[q] % k else q))
+    }
+    list.push(93)
+    acc = this.one(mfV128(w), mfPrim128(b"shuffle2", b"", w, list), mfArgs(acc, src[from[j]]))
+  }
+  acc
+}
+// the lanes of idx that are in pieces a and b, as a shuffle of these two counts them
+partial fun mfIndexes(idx: &Buf<U64>, a: U64, b: U64, k: U64): Bytes {
+  var list = b" ["
+  for (q in 0u64 until k) {
+    if (q != 0) { list.append(b", ") }
+    val x = idx[q]
+    list.append(lnum(if (x / k == a) x % k else if (x / k == b) k + x % k else q))
+  }
+  list.push(93)
+  list
+}
+// lane j of the result is lane j+by (up) or j-by of v, or zero
+partial fun MfVec128.slide(&mut this, w: U64, v: FOp, by: U64, up: Bool): FOp {
+  val k = 128 / w
+  val src = mfArgs(v, this.splat(w, FOp(w, 0)))
+  var idx = Buf<U64>()
+  for (q in 0u64 until k) { idx.push(if (up) (if (q + by < k) q + by else k) else if (q >= by) q - by else k) }
+  this.pick(w, src, idx)
+}
+// piece by piece; b may be one piece for all of a
+partial fun MfVec128.each(&mut this, op: &Bytes, w: U64, a: &Buf<FOp>, b: &Buf<FOp>): Buf<FOp> {
+  var out = Buf<FOp>()
+  for (j in 0u64 until a.len) { val x = this.bin(op, w, a[j], if (b.len == 1) b[0] else b[j]); out.push(x) }
+  out
+}
+// Move the lanes that mask selects to the front. In one v128 that takes log2(k) steps: each lane
+// goes down by the number of lanes dropped before it, one bit of that number at a time (LL.compress
+// in llvm_vector.clvr). Then piece q starts below 16*q bytes by all that the pieces before it
+// dropped: a table lookup with these indices gives its bytes in each piece of the result, and
+// zeros elsewhere.
+partial fun MfVec128.compress(&mut this, w: U64, a: &Buf<FOp>, mask: FOp): Buf<FOp> {
+  val k = 128 / w
+  var bits = Buf<FOp>()
+  for (q in 0u64 until k) { bits.push(FOp(w, 1u128 << (q % w).toU128())) }
+  val bit = this.one(mfV128(w), mfPrim128(b"cons", b"", w, b""), bits)
+  val one = this.splat(w, FOp(w, 1))
+  var bytes = Buf<FOp>()
+  for (q in 0u64 until 16u64) { bytes.push(FOp(8, q.toU128())) }
+  val here = this.one(mfV128(8), mfPrim128(b"cons", b"", 8, b""), bytes)
+  var out = Buf<FOp>()
+  var dropped = here
+  for (j in 0u64 until a.len) {
+    val m = if (j == 0) mask else this.s.bin(10, 64, mask, mfLaneImm(64, j * k))
+    var x = mask
+    if (w == 8) {
+      val y = this.s.tr(64, 16, m)
+      val z = this.splat(16, y)
+      val b = this.cast(16, 8, z)
+      var idx = Buf<U64>()
+      for (q in 0u64 until k) { idx.push(q / 8) }
+      x = this.pick(8, mfArg(b), idx)
+    } else { val y = if (w == 64) m else this.s.tr(64, w, m); x = this.splat(w, y) }
+    val y = this.bin(b"and", w, x, bit)
+    val keep = this.bin(b"eq", w, y, bit)
+    // the lanes dropped up to this one
+    var gaps = this.bin(b"add", w, keep, one)
+    var by = 1u64
+    while (by < k) {
+      val right = this.slide(w, gaps, by, false)
+      gaps = this.bin(b"add", w, gaps, right)
+      by = by * 2
+    }
+    val all = gaps
+    var v = this.bin(b"and", w, a[j], keep)
+    gaps = this.bin(b"and", w, gaps, keep)
+    by = 1
+    while (by < k) {
+      val b = this.splat(w, FOp(w, by.toU128()))
+      val hit = this.bin(b"and", w, gaps, b)
+      val go = this.bin(b"eq", w, hit, b)
+      v = this.compact(w, v, go, by)
+      if (by * 2 < k) { gaps = this.compact(w, gaps, go, by) }
+      by = by * 2
+    }
+    if (j == 0) { out.push(v) }
+    else {
+      // dropped: byte i has i + (bytes dropped by the pieces before)
+      for (r in 0u64 until j + 1) {
+        val back = this.splat(8, mfLaneImm(8, 16 * (j - r)))
+        val at = if (r == j) dropped else this.bin(b"sub", 8, dropped, back)
+        val t = if (w == 8) v else this.cast(w, 8, v)
+        val z = this.one(mfV128(8), b"Clever.Prim.vec (Clever.VecPrim.tbl16)", mfArgs(t, at))
+        val c = if (w == 8) z else this.cast(8, w, z)
+        if (r == j) { out.push(c) } else { val o = this.bin(b"or", w, out[r], c); out[r] = o }
+      }
+    }
+    if (j + 1 < a.len) {
+      val d = if (w == 8) all else this.cast(w, 8, all)
+      var idx = Buf<U64>()
+      for (q in 0u64 until 16u64) { idx.push(16 - w / 8) }
+      val e = this.pick(8, mfArg(d), idx)
+      val size = if (w == 8) 0u64 else if (w == 16) 1u64 else if (w == 32) 2u64 else 3u64
+      val f = if (size == 0) e else this.one(mfV128(8), mfPrim128(b"shift", b"shl", 8, ll2(b" ", lnum(size))), mfArg(e))
+      dropped = this.bin(b"add", 8, dropped, f)
+    }
+  }
+  out
+}
+partial fun MfVec128.compact(&mut this, w: U64, v: FOp, go: FOp, by: U64): FOp {
+  val moved = this.bin(b"and", w, v, go)
+  val fixed = this.bin(b"xor", w, v, moved)
+  val down = this.slide(w, moved, by, true)
+  this.bin(b"or", w, fixed, down)
+}
+// 64-bit x with bit j of piece q's word at q*k+j
+partial fun MfVec128.words(&mut this, op: Bytes, k: U64, x: &Buf<FOp>): FOp {
+  var acc = lword(0)
+  for (j in 0u64 until x.len) {
+    val m = this.one(mfBv(64), op.share(), mfArg(x[j]))
+    val y = if (j == 0) m else this.s.bin(9, 64, m, mfLaneImm(64, j * k))
+    acc = if (j == 0) y else this.s.bin(7, 64, acc, y)
+  }
+  acc
+}
+partial fun MfVec128.reduce(&mut this, p: &LPrim, l: U64, x: &Buf<FOp>): FOp {
+  if (p.sub(b"mask")) { return this.words(mfPrim128(b"reduce", b"mask", l, b""), 128 / l, x) }
+  // all lanes are nonzero when their smallest is
+  val by = if (p.sub(b"max")) b"max" else if (p.sub(b"min") || p.sub(b"all")) b"min" else b"or"
+  var acc = x[0]
+  for (j in 1u64 until x.len) { acc = this.bin(by, l, acc, x[j]) }
+  this.one(mfBv(if (p.sub(b"any") || p.sub(b"all")) 1u64 else l), mfPrim128(b"reduce", p.words[2], l, b""), mfArg(acc))
+}
+// m, all ones or zeros in 64 bits, selects between vectors of w-bit lanes
+partial fun MfVec128.choose(&mut this, w: U64, m: FOp, xs: &Buf<FOp>, ys: &Buf<FOp>): Buf<FOp> {
+  val s = this.splat(64, m)
+  val mask = if (w == 64) s else this.cast(64, w, s)
+  var out = Buf<FOp>()
+  for (k in 0u64 until xs.len) {
+    val v = this.one(mfV128(w), mfPrim128(b"blend", b"", w, b""), mfArgs3(mask, xs[k], ys[k]))
+    out.push(v)
+  }
+  out
+}
+// lanes f(0), f(1), .. of the operands' pieces, for the shuffles with a fixed stride:
+// a lane of result j is lane (at + q*step) of the pieces; 0: interleaved, one lane of each operand in turn
+partial fun MfVec128.stride(&mut this, src: &Buf<FOp>, at: U64, step: U64): FOp {
+  var idx = Buf<U64>()
+  for (q in 0u64 until 16u64) {
+    val i = at + q
+    idx.push(if (step == 0) (i % src.len) * 16 + i / src.len else at + q * step)
+  }
+  this.pick(8, src, idx)
+}
+partial fun MfVec128.prim(&mut this, ds: &Buf<U64>, prim: &Bytes, p: &LPrim, args: &Buf<FOp>) {
+  val xs = this.read(ds, args)
+  val l = p.num(0)
+  val n = p.num(1)
+  if (xs.len == 0 || ds.len == 0) { this.s.error = ll2(b"v128: unexpected ", prim); return }
+  val a = xs[0].share()
+  var rs = Buf<FOp>()
+  if (p.op(b"eor3") || p.op(b"rax1") || p.op(b"xar") || p.op(b"bcax")) {
+    val op = ll5(b"Clever.Prim.vec (Clever.VecPrim.", p.words[1], b" 2", if (p.op(b"xar")) ll2(b" ", lnum(n)) else b"", b")")
+    for (j in 0u64 until a.len) {
+      var vs = Buf<FOp>()
+      for (q in 0u64 until xs.len) { vs.push(xs[q][j]) }
+      val v = this.one(mfV128(64), op.share(), vs)
+      rs.push(v)
+    }
+  } else if (p.op(b"deinterleave3") || p.op(b"deinterleave4")) {
+    for (j in 0u64 until ds.len) { val v = this.stride(a, j, ds.len); rs.push(v) }
+  } else if (p.op(b"interleave3") || p.op(b"interleave4")) {
+    val src = this.ops(args)
+    for (j in 0u64 until src.len) { val v = this.stride(src, 16 * j, 0); rs.push(v) }
+  } else if (p.op(b"maskBits")) {
+    val v = this.words(b"Clever.Prim.vec (Clever.VecPrim.maskBits 16)", 16, a)
+    rs.push(v)
+  } else if (p.op(b"compress") || p.op(b"compressWide")) {
+    val wide = p.op(b"compressWide")
+    val lanes = if (wide) n else l
+    rs = this.compress(if (wide) l else 8u64, a, xs[1][0])
+    val m = if (lanes == 64) xs[1][0] else this.s.bin(6, 64, xs[1][0], FOp(64, lmask(lanes)))
+    val c = this.s.pop(64, m)
+    rs.push(c)
+  } else if (p.op(b"tbl16") || p.op(b"lookup")) {
+    // each 16 bytes of the table give a zero for the indices outside
+    for (j in 0u64 until xs[1].len) {
+      var acc = lword(0)
+      for (q in 0u64 until a.len) {
+        val i = if (q == 0) xs[1][j] else { val by = this.splat(8, mfLaneImm(8, 16 * q)); this.bin(b"sub", 8, xs[1][j], by) }
+        val v = this.one(mfV128(8), b"Clever.Prim.vec (Clever.VecPrim.tbl16)", mfArgs(a[q], i))
+        acc = if (q == 0) v else this.bin(b"or", 8, acc, v)
+      }
+      rs.push(acc)
+    }
+  } else {
+    val k = if (l < 8) 0u64 else 128 / l
+    if (k == 0) { this.s.error = ll2(b"v128: unexpected ", prim); return }
+    val t = mfV128(l)
+    if (p.op(b"lane")) {
+      val i = p.num(2)
+      val v = this.one(mfBv(l), mfPrim128(b"lane", b"", l, ll2(b" ", lnum(i % k))), mfArg(a[i / k]))
+      rs.push(v)
+    } else if (p.op(b"splat")) {
+      val v = this.splat(l, a[0])
+      for (j in 0u64 until n / k) { rs.push(v) }
+    } else if (p.op(b"cons")) {
+      for (j in 0u64 until n / k) {
+        var ls = Buf<FOp>()
+        for (q in j * k until j * k + k) { ls.push(xs[q][0]) }
+        val v = this.one(t, mfPrim128(b"cons", b"", l, b""), ls)
+        rs.push(v)
+      }
+    } else if (p.op(b"withLane")) {
+      val i = p.num(2)
+      rs = a.share()
+      val v = this.one(t, mfPrim128(b"withLane", b"", l, ll2(b" ", lnum(i % k))), mfArgs(a[i / k], xs[1][0]))
+      rs[i / k] = v
+    } else if (p.op(b"cast")) {
+      for (j in 0u64 until a.len) { val v = if (p.num(2) == l) a[j] else this.cast(l, p.num(2), a[j]); rs.push(v) }
+    } else if (p.op(b"shuffle") || p.op(b"shuffle2")) {
+      val src = this.flat(xs)
+      for (j in 0u64 until (p.nums.len - 2) / k) {
+        var idx = Buf<U64>()
+        for (q in 0u64 until k) { idx.push(p.num(j * k + q + 2)) }
+        val v = this.pick(l, src, idx)
+        rs.push(v)
+      }
+    } else if (p.op(b"concat")) { rs = this.flat(xs) }
+    else if (p.op(b"half")) {
+      if (n * l < 256) { this.s.error = ll2(b"v128: no split form of ", prim); return }
+      for (j in 0u64 until a.len / 2) { rs.push(a[if (p.flag(0)) a.len / 2 + j else j]) }
+    } else if (p.op(b"reduce")) { val v = this.reduce(p, l, a); rs.push(v) }
+    else if (p.op(b"mulLane") || p.op(b"mulAcc")) {
+      val acc = p.op(b"mulAcc")
+      val by = if (acc) 2u64 else 1u64
+      var y = xs[by].share()
+      if (p.nums.len > 2) {
+        var idx = Buf<U64>()
+        for (q in 0u64 until k) { idx.push(p.num(2)) }
+        y = mfArg(this.pick(l, xs[by], idx))
+      }
+      rs = this.each(if (!acc && p.flag(0)) b"mulHiDblRound" else b"mul", l, xs[by - 1], y)
+      if (acc) { rs = this.each(if (p.flag(0)) b"sub" else b"add", l, a, rs) }
+    } else if (p.op(b"mulWide") || p.op(b"mulWideS")) {
+      val sg = p.op(b"mulWideS")
+      val acc = sg && p.flag(0)
+      val first = if (p.flag(if (sg) 1u64 else 0u64)) n / 2 else 0u64
+      val o = if (acc) 1u64 else 0u64
+      for (j in 0u64 until n / k) {
+        val at = first + j * (k / 2)
+        val hi = if (at % k != 0) b"true" else b"false"
+        val op = ll7(b"Clever.Prim.vec (Clever.VecPrim.", if (sg) b"mulWideS false " else b"mulWide ", hi, b" (Clever.Flow.W.w", lnum(l), b") ", ll2(lnum(k), b")"))
+        val v = this.one(mfV128(2 * l), op, mfArgs(xs[o][at / k], xs[o + 1][at / k]))
+        val r = if (acc) this.bin(b"add", 2 * l, a[j], v) else v
+        rs.push(r)
+      }
+    } else if (p.op(b"bin") || p.op(b"not") || p.op(b"shift") || p.op(b"blend") || p.op(b"popcount")) {
+      val op = mfPrim128(p.words[1], if (p.words.len > 2) lcopy(p.words[2]) else Bytes(), l, if (p.op(b"shift")) ll2(b" ", lnum(p.num(2))) else b"")
+      for (j in 0u64 until a.len) {
+        var vs = Buf<FOp>()
+        for (q in 0u64 until xs.len) { vs.push(xs[q][j]) }
+        val v = this.one(t, op.share(), vs)
+        rs.push(v)
+      }
+    } else { this.s.error = ll2(b"v128: no split form of ", prim); return }
+  }
+  this.give(ds, rs, prim)
+}
+partial fun MfVec128.flat(&this, xs: &Buf<Buf<FOp>>): Buf<FOp> {
+  var out = Buf<FOp>()
+  for (j in 0u64 until xs.len) { out.append(xs[j]) }
+  out
+}
+partial fun MfVec128.give(&mut this, ds: &Buf<U64>, rs: &Buf<FOp>, prim: &Bytes) {
+  val out = this.ids(ds)
+  if (out.len != rs.len) { this.s.error = ll2(b"v128: result shape of ", prim); return }
+  for (j in 0u64 until out.len) { this.push(FI.Mov(out[j], rs[j])) }
+}
+partial fun MfVec128.vec(&this, d: U64): Bool = d < this.types.len && this.types[d].lanes != 0
+partial fun MfVec128.inst(&mut this, i: &FI) {
+  if (i is FI.Prim) {
+    val p = lprim(i.prim)
+    if (p.words.len > 1 && feq(p.words[0], b"vec")) {
+      // an operation on single v128 values stays as it is
+      var plain = mfVecNative(p, this.simd) && !p.op(b"compress") && !p.op(b"compressWide") && !p.op(b"mulLane") && !p.op(b"mulAcc") &&
+        !(p.op(b"mulWideS") && p.flag(0))
+      for (j in 0u64 until i.ds.len) { if (this.wide(i.ds[j])) { plain = false } }
+      for (j in 0u64 until i.args.len) { if (i.args[j].w == 0 && this.wide(i.args[j].v.truncU64())) { plain = false } }
+      if (plain) { this.push(i.share()) } else { this.prim(i.ds, i.prim, p, i.args) }
+      return
+    }
+    if (i.ds.len == 1 && this.vec(i.ds[0])) {
+      val xs = this.read(i.ds, i.args)
+      if (p.op(b"declassify") || p.op(b"expect")) { this.give(i.ds, xs[0], i.prim); return }
+      if (xs.len != 3) { this.s.error = ll2(b"v128: vector result from ", i.prim); return }
+      val c = if (p.op(b"select")) this.s.z(1, 64, xs[0][0]) else xs[0][0]
+      val m = this.s.bin(1, 64, lword(0), c)
+      val rs = this.choose(this.types[i.ds[0]].w, m, xs[1], xs[2])
+      this.give(i.ds, rs, i.prim)
+      return
+    }
+  }
+  if (i is FI.Mov && this.wide(i.d)) {
+    val xs = this.ops(mfArg(i.a))
+    for (k in 0u64 until this.parts[i.d].len) { this.push(FI.Mov(this.parts[i.d][k], xs[k])) }
+    return
+  }
+  if (i is FI.Select && i.t.lanes != 0) {
+    val xs = this.read(mfOne(i.d), mfArgs(i.a, i.b))
+    val c = this.s.z(1, 64, i.cond)
+    val m = this.s.bin(1, 64, lword(0), c)
+    val rs = this.choose(i.t.w, m, xs[0], xs[1])
+    this.give(mfOne(i.d), rs, b"select")
+    return
+  }
+  if (i is FI.Vload && this.wide(i.d)) {
+    // an address in a wide vector's own pieces does not occur: vectors are not addresses
+    for (k in 0u64 until this.parts[i.d].len) { this.push(FI.Vload(
+      this.parts[i.d][k],
+      i.w,
+      128 / i.w,
+      mfLaneAddr(i.addr, 128, k)
+    )) }
+    return
+  }
+  if (i is FI.Vstore) {
+    val xs = this.ops(mfArg(i.v))
+    if (xs.len > 1) {
+      for (k in 0u64 until xs.len) { this.push(FI.Vstore(
+        i.w,
+        128 / i.w,
+        mfLaneAddr(i.addr, 128, k),
+        xs[k]
+      )) }
+      return
+    }
+  }
+  if (i is FI.Direct) { val ds = this.ids(i.ds); val xs = this.ops(i.args); this.push(FI.Direct(ds, i.name.share(), xs)); return }
+  if (i is FI.Extern) { val ds = this.ids(i.ds); val xs = this.ops(i.args); this.push(FI.Extern(ds, i.name.share(), xs)); return }
+  if (i is FI.Ret) { val xs = this.ops(i.args); this.push(FI.Ret(xs)); return }
+  this.push(i.share())
+}
+partial fun MfVec128.body(&mut this, bs: &mut Buf<Buf<FI>>, id: U64): U64 {
+  val saved = this.s.out.share()
+  this.s.out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    if (this.s.error.len > 0) { break }
+    val i = bs[id][j].share()
+    var ids = mfChildren(i)
+    if (ids.len == 0) { this.inst(i) }
+    else {
+      for (q in 0u64 until ids.len) { ids[q] = this.body(bs, ids[q]) }
+      this.push(mfRebuild(i, ids))
+    }
+  }
+  val result = mfBody(bs, this.s.out.share())
+  this.s.out = saved
+  result
+}
+// The vectors of a function as v128 values.
+partial fun mfSplit128(bs: &mut Buf<Buf<FI>>, f: &mut FFunc, simd: Bool): Bytes {
+  if (!mfHasVec(f) && !mfVecSignature(f)) { return Bytes() }
+  val n = mfNext(f)
+  var s = MfVec128(MfScalarize(Buf<FLocal>(), n, Buf<Buf<U64>>(), Buf<U64>.zeros(n), Buf<FI>(), Buf<U64>(),
+    Buf<Bytes>(), Buf<FData>(), Buf<U64>(), Buf<MfLaneByte>(), Bytes()), Buf<Buf<U64>>(), Buf<FTy>(), simd)
+  for (j in 0u64 until n) { s.parts.push(Buf<U64>()); s.types.push(FTy(0, 0)); s.s.bytesOf.push(MfLaneByte(mfAbsent(), 0, 0)) }
+  for (j in 0u64 until f.locals.len) {
+    val l = f.locals[j].share()
+    s.types[l.id] = l.t
+    if (l.t.lanes == 0 || mfPieces(l.t) == 1) { s.s.locals.push(l) }
+    else {
+      var ds = Buf<U64>()
+      for (k in 0u64 until mfPieces(l.t)) { val d = s.fresh(mfV128(l.t.w), ll3(l.name, b"_", lnum(k)), l.mutable); ds.push(d) }
+      if (ds.len == 0) { return ll2(b"v128: the type of ", l.name) }
+      s.parts[l.id] = ds
+    }
+  }
+  f.params = s.ids(f.params)
+  var rs = Buf<FTy>()
+  for (j in 0u64 until f.results.len) {
+    val t = f.results[j]
+    if (t.lanes == 0) { rs.push(t) } else { for (k in 0u64 until mfPieces(t)) { rs.push(mfV128(t.w)) } }
+  }
+  f.results = rs
+  f.body = s.body(bs, f.body)
+  f.locals = s.s.locals.share()
+  s.s.error.share()
+}
+// the head of a function that keeps its vectors, as its callers see it
+partial fun mfHead128(f: FFunc): FFunc {
+  if (!mfVecSignature(f)) { return f }
+  var h = f
+  var bs = Buf<Buf<FI>>()
+  bs.push(Buf<FI>())
+  h.body = 0
+  val err = mfSplit128(bs, h, false)
+  h.body = 0
+  h
+}
+
+// ---- v128 operations in NatIR ----
+// Every operation used here exists for v128 on arm64, x86-64 and WebAssembly. Constants are values
+// like others; the optimizer shares them and moves them out of loops.
+
+// a constant with the same w-bit lanes
+partial fun NatState.same(&mut this, g: &mut M, t: U8, w: U64, x: U64): U32 {
+  var v = x
+  var k = w
+  while (k < 64) { v = v | (v << k); k = k * 2 }
+  this.bytes16(g, t, v, v)
+}
+partial fun NatState.as(&mut this, g: &mut M, t: U8, x: U32): U32 = this.cast(g, O_BITCAST, g.iTy[x.toU64()], t, x)
+partial fun NatState.shiftV(&mut this, g: &mut M, op: U8, t: U8, x: U32, k: U64): U32 {
+  if (k == 0) { return x }
+  val n = this.konst(g, natLane(t), k)
+  this.value(g, op, t, x, n)
+}
+// Bytes of a and b, chosen by at: 0..15 are those of a, 16..31 of b, others zero.
+partial fun NatState.pick(&mut this, g: &mut M, at: &Buf<U64>, a: U32, b: U32): U32 {
+  var one = true
+  var two = true
+  var stay = true
+  var useA = false
+  var useB = false
+  for (j in 0u64 until 16u64) {
+    if (at[j] != j) { one = false }
+    if (at[j] != j + 16) { two = false }
+    if (at[j] != j && at[j] != j + 16) { stay = false }
+    if (at[j] < 16) { useA = true } else if (at[j] < 32) { useB = true }
+  }
+  if (one) { return a }
+  if (two) { return b }
+  var r = NONE
+  if (stay) {
+    val m = this.mask16(g, at, 0, true)
+    return this.inst(g, O_VBSL, T_V8X16, m, a, b, 0, 0)
+  }
+  if (useA) { val m = this.mask16(g, at, 0, false); r = this.value(g, O_VTBL1, T_V8X16, a, m) }
+  if (useB) {
+    val m = this.mask16(g, at, 16, false)
+    val x = this.value(g, O_VTBL1, T_V8X16, b, m)
+    r = if (r == NONE) x else this.value(g, O_OR, T_V8X16, r, x)
+  }
+  if (r == NONE) this.bytes16(g, T_V8X16, 0, 0) else r
+}
+// the table indices of at for its operand base.., or with ones the bytes that it takes from there
+partial fun NatState.mask16(&mut this, g: &mut M, at: &Buf<U64>, base: U64, ones: Bool): U32 {
+  var lo = 0u64
+  var hi = 0u64
+  for (j in 0u64 until 16u64) {
+    val hit = at[j] >= base && at[j] < base + 16
+    val x = if (ones) (if (hit) 255u64 else 0u64) else if (hit) at[j] - base else 255u64
+    if (j < 8) { lo = lo | (x << (8 * j)) } else { hi = hi | (x << (8 * (j - 8))) }
+  }
+  this.bytes16(g, T_V8X16, lo, hi)
+}
+partial fun NatState.shuffleV(&mut this, g: &mut M, p: &LPrim, t: U8, a: U32, b: U32): U32 {
+  val size = p.num(0) / 8
+  var at = Buf<U64>()
+  for (j in 0u64 until 16u64) { at.push(p.num(j / size + 2) * size + j % size) }
+  val x = this.as(g, T_V8X16, a)
+  val y = if (b == NONE) x else this.as(g, T_V8X16, b)
+  val r = this.pick(g, at, x, y)
+  this.as(g, t, r)
+}
+// half of the lanes of a, each in the low (or high) half of a lane of twice the width, else zeros
+partial fun NatState.spread(&mut this, g: &mut M, t: U8, a: U32, w: U64, upper: Bool, high: Bool): U32 {
+  val size = w / 8
+  var at = Buf<U64>()
+  for (j in 0u64 until 16u64) {
+    val q = j % (2 * size)
+    val inside = if (high) q >= size else q < size
+    at.push(if (inside) (if (upper) 8u64 else 0u64) + j / (2 * size) * size + q % size else 255u64)
+  }
+  val x = this.as(g, T_V8X16, a)
+  val r = this.pick(g, at, x, x)
+  this.as(g, t, r)
+}
+partial fun NatState.sar(&mut this, g: &mut M, t: U8, w: U64, x: U32, k: U64): U32 {
+  if (k == 0) { return x }
+  if (this.simd) { return this.shiftV(g, O_ASHR, t, x, k) }
+  if (k == w - 1) { val z = this.same(g, t, 64, 0); return this.value(g, O_VCMGT, t, z, x) }
+  val m = this.same(g, t, w, 1u64 << (w - 1 - k))
+  val s = this.shiftV(g, O_LSHR, t, x, k)
+  val f = this.value(g, O_XOR, t, s, m)
+  this.value(g, O_SUB, t, f, m)
+}
+fun natTwice(t: U8): U8 = if (t == T_V8X16) T_V16X8 else if (t == T_V16X8) T_V32X4 else T_V64X2
+// is this a splat of a constant other than the least signed lane?
+partial fun natNotLeast(g: &M, v: U32, w: U64): Bool {
+  val i = v.toU64()
+  if (g.iOp[i] != O_SPLAT) { return false }
+  val x = g.iA[i].toU64()
+  g.iOp[x] == O_CONST && (g.iImm[x] & lmask(w).truncU64()) != (1u64 << (w - 1))
+}
+// The high half of products of 16-bit lanes (or 8-bit ones, unsigned only), from the products of the
+// even and the odd lanes in lanes of twice the width.
+partial fun NatState.mulHigh(&mut this, g: &mut M, t: U8, w: U64, a0: U32, b0: U32, kind: U64): U32 {
+  val t2 = natTwice(t)
+  var a = a0
+  var b = b0
+  // what is done to b alone moves out of a loop when b is a constant
+  if (g.iOp[a.toU64()] == O_SPLAT) { a = b0; b = a0 }
+  val low = this.same(g, t2, 2 * w, lmask(w).truncU64())
+  if (kind != 0) {
+    val top = this.same(g, t, w, 1u64 << (w - 1))
+    a = this.value(g, O_XOR, t, a, top)
+    b = this.value(g, O_XOR, t, b, top)
+  }
+  val a2 = this.as(g, t2, a)
+  val b2 = this.as(g, t2, b)
+  val ae = this.value(g, O_AND, t2, a2, low)
+  val ao = this.shiftV(g, O_LSHR, t2, a2, w)
+  var be = this.value(g, O_AND, t2, b2, low)
+  var bo = this.shiftV(g, O_LSHR, t2, b2, w)
+  if (kind == 0) {
+    val e = this.value(g, O_MUL, t2, ae, be)
+    val o = this.value(g, O_MUL, t2, ao, bo)
+    val eh = this.shiftV(g, O_LSHR, t2, e, w)
+    val r = this.inst(g, O_VBSL, t2, low, eh, o, 0, 0)
+    return this.as(g, t, r)
+  }
+  // kind 1: sat(2ab >> w), 2: rounded. With h = 2^(w-1) and a+h unsigned, ab = (a+h)*b - h*b.
+  val h = this.same(g, t2, 2 * w, 1u64 << (w - 1))
+  val round = this.same(g, t2, 2 * w, if (kind == 2) 1u64 << (w - 2) else 0u64)
+  be = this.value(g, O_SUB, t2, be, h)
+  bo = this.value(g, O_SUB, t2, bo, h)
+  val he = this.shiftV(g, O_SHL, t2, be, w - 1)
+  val ho = this.shiftV(g, O_SHL, t2, bo, w - 1)
+  val ce = this.value(g, O_SUB, t2, round, he)
+  val co = this.value(g, O_SUB, t2, round, ho)
+  val pe = this.value(g, O_MUL, t2, ae, be)
+  val po = this.value(g, O_MUL, t2, ao, bo)
+  val se = this.value(g, O_ADD, t2, pe, ce)
+  val so = this.value(g, O_ADD, t2, po, co)
+  val re = this.shiftV(g, O_LSHR, t2, se, w - 1)
+  val ro = this.shiftV(g, O_SHL, t2, so, 1)
+  val r = this.inst(g, O_VBSL, t2, low, re, ro, 0, 0)
+  val v = this.as(g, t, r)
+  if (natNotLeast(g, a0, w) || natNotLeast(g, b0, w)) { return v }
+  // the least lane results from h*h only, and stands for its complement
+  val least = this.same(g, t, w, 1u64 << (w - 1))
+  val sat = this.value(g, O_VCMPEQ, t, v, least)
+  this.value(g, O_XOR, t, v, sat)
+}
+partial fun NatState.binV(&mut this, g: &mut M, p: &LPrim, t: U8, a: U32, b: U32): U32 {
+  val w = p.num(0)
+  if (p.sub(b"eq")) { return this.value(g, O_VCMPEQ, t, a, b) }
+  if (p.sub(b"lt")) { return this.value(g, O_VCMHI, t, b, a) }
+  if (p.sub(b"ltS")) { return this.value(g, O_VCMGT, t, b, a) }
+  if (p.sub(b"mulHi")) { return this.mulHigh(g, t, w, a, b, 0) }
+  if (p.sub(b"mulHiDbl")) { return this.mulHigh(g, t, w, a, b, 1) }
+  if (p.sub(b"mulHiDblRound")) { return this.mulHigh(g, t, w, a, b, 2) }
+  if (p.sub(b"mul") && w == 8) {
+    val low = this.same(g, T_V16X8, 16, 255)
+    val a2 = this.as(g, T_V16X8, a)
+    val b2 = this.as(g, T_V16X8, b)
+    val e = this.value(g, O_MUL, T_V16X8, a2, b2)
+    val ao = this.shiftV(g, O_LSHR, T_V16X8, a2, 8)
+    val bo = this.shiftV(g, O_LSHR, T_V16X8, b2, 8)
+    val o = this.value(g, O_MUL, T_V16X8, ao, bo)
+    val oh = this.shiftV(g, O_SHL, T_V16X8, o, 8)
+    val r = this.inst(g, O_VBSL, T_V16X8, low, e, oh, 0, 0)
+    return this.as(g, t, r)
+  }
+  if (p.sub(b"min") || p.sub(b"max")) {
+    if (w < 64) { return this.value(g, if (p.sub(b"min")) O_UMIN else O_UMAX, t, a, b) }
+    val m = this.value(g, O_VCMHI, t, b, a)
+    return if (p.sub(b"min")) this.inst(g, O_VBSL, t, m, a, b, 0, 0) else this.inst(g, O_VBSL, t, m, b, a, 0, 0)
+  }
+  if (p.sub(b"minS") || p.sub(b"maxS")) {
+    val m = this.value(g, O_VCMGT, t, b, a)
+    return if (p.sub(b"minS")) this.inst(g, O_VBSL, t, m, a, b, 0, 0) else this.inst(g, O_VBSL, t, m, b, a, 0, 0)
+  }
+  if (p.sub(b"addSat")) {
+    val s = this.value(g, O_ADD, t, a, b)
+    val m = this.value(g, O_VCMHI, t, a, s)
+    return this.value(g, O_OR, t, s, m)
+  }
+  if (p.sub(b"subSat")) {
+    val s = this.value(g, O_SUB, t, a, b)
+    val m = this.value(g, O_VCMHI, t, a, b)
+    return this.value(g, O_AND, t, s, m)
+  }
+  if (p.sub(b"addSatS") || p.sub(b"subSatS")) {
+    val add = p.sub(b"addSatS")
+    val r = this.value(g, if (add) O_ADD else O_SUB, t, a, b)
+    val x = this.value(g, O_XOR, t, a, if (add) r else b)
+    val y = this.value(g, O_XOR, t, if (add) b else a, r)
+    val z = this.value(g, O_AND, t, x, y)
+    val zero = this.same(g, t, 64, 0)
+    val over = this.value(g, O_VCMGT, t, zero, z)
+    val neg = this.value(g, O_VCMGT, t, zero, a)
+    val most = this.same(g, t, w, (1u64 << (w - 1)) - 1)
+    val sat = this.value(g, O_XOR, t, neg, most)
+    return this.inst(g, O_VBSL, t, over, sat, r, 0, 0)
+  }
+  this.value(g, if (p.words.len > 2) natOp(p.words[2]) else NAT_BAD, t, a, b)
+}
+partial fun NatState.popcountV(&mut this, g: &mut M, t: U8, w: U64, a: U32): U32 {
+  val x = this.as(g, T_V8X16, a)
+  val table = this.bytes16(g, T_V8X16, 0x0302020102010100, 0x0403030203020201)
+  val low = this.same(g, T_V8X16, 8, 15)
+  val l = this.value(g, O_AND, T_V8X16, x, low)
+  val h = this.shiftV(g, O_LSHR, T_V8X16, x, 4)
+  val cl = this.value(g, O_VTBL1, T_V8X16, table, l)
+  val ch = this.value(g, O_VTBL1, T_V8X16, table, h)
+  val c = this.value(g, O_ADD, T_V8X16, cl, ch)
+  var r = this.as(g, t, c)
+  if (w == 8) { return r }
+  var k = 8u64
+  while (k < w) {
+    val s = this.shiftV(g, O_LSHR, t, r, k)
+    r = this.value(g, O_ADD, t, r, s)
+    k = k * 2
+  }
+  val m = this.same(g, t, w, 255)
+  this.value(g, O_AND, t, r, m)
+}
+// are the lanes of v all zeros or all ones, as far as its operations show?
+partial fun natMask(g: &M, v: U32, depth: U64): Bool {
+  val i = v.toU64()
+  val op = g.iOp[i]
+  if (op == O_VCMPEQ || op == O_VCMGT || op == O_VCMHI) { return true }
+  if (depth == 0) { return false }
+  if (op == O_OR || op == O_AND || op == O_XOR) { return natMask(g, g.iA[i], depth - 1) && natMask(g, g.iB[i], depth - 1) }
+  false
+}
+// Bit j of a word from byte j of v, which is zero or has the bit j%8: the bytes j and j+8 side by
+// side are a 16-bit lane, and the sum of these has all 16 bits. arm64 only.
+partial fun NatState.sumBits(&mut this, g: &mut M, v: U32): U32 {
+  var at = Buf<U64>()
+  for (j in 0u64 until 16u64) { at.push(j / 2 + 8 * (j % 2)) }
+  val z = this.pick(g, at, v, v)
+  val h = this.as(g, T_V16X8, z)
+  val s = this.value(g, O_REDADD, T_I16, h, NONE)
+  this.value(g, O_ZEXT, T_I64, s, NONE)
+}
+const NAT_BITS: U64 = 0x8040201008040201u64
+partial fun NatState.reduceV(&mut this, g: &mut M, p: &LPrim, a: U32): U32 {
+  val w = p.num(0)
+  val t = g.iTy[a.toU64()]
+  if (p.sub(b"mask")) {
+    if (!this.neon || w == 64) { return this.value(g, O_VBITMASK, T_I64, a, NONE) }
+    var m = a
+    if (!natMask(g, a, 4)) { val z = this.same(g, t, 64, 0); m = this.value(g, O_VCMGT, t, z, a) }
+    if (w == 8) {
+      val bits = this.bytes16(g, t, NAT_BITS, NAT_BITS)
+      val x = this.value(g, O_AND, t, m, bits)
+      return this.sumBits(g, x)
+    }
+    val bits = if (w == 16) this.bytes16(g, t, 0x0008000400020001, 0x0080004000200010) else this.bytes16(g, t, 0x0000000200000001, 0x0000000800000004)
+    val x = this.value(g, O_AND, t, m, bits)
+    val s = this.value(g, O_REDADD, natLane(t), x, NONE)
+    return this.value(g, O_ZEXT, T_I64, s, NONE)
+  }
+  if (p.sub(b"max") || p.sub(b"min")) {
+    // fold the halves onto each other; what comes into the upper lanes does not matter
+    val op = if (p.sub(b"max")) O_UMAX else O_UMIN
+    val wide = this.as(g, T_V64X2, a)
+    val top = this.inst(g, O_EXTRACT, T_I64, wide, NONE, NONE, 1, 0)
+    val s = this.value(g, O_SPLAT, T_V64X2, top, NONE)
+    val b = this.as(g, t, s)
+    if (w == 64) {
+      val low = this.inst(g, O_EXTRACT, T_I64, wide, NONE, NONE, 0, 0)
+      val c = this.icmp(g, CC_ULT, low, top)
+      return if (op == O_UMIN) this.select(g, T_I64, c, low, top) else this.select(g, T_I64, c, top, low)
+    }
+    var x = this.value(g, op, t, a, b)
+    var k = 32u64
+    while (k >= w) {
+      val y = this.as(g, T_V64X2, x)
+      val z = this.shiftV(g, O_LSHR, T_V64X2, y, k)
+      val q = this.as(g, t, z)
+      x = this.value(g, op, t, x, q)
+      k = k / 2
+    }
+    return this.inst(g, O_EXTRACT, natLane(t), x, NONE, NONE, 0, 0)
+  }
+  var v = a
+  if (p.sub(b"all")) { val z = this.same(g, t, 64, 0); v = this.value(g, O_VCMPEQ, t, a, z) }
+  val wide = this.as(g, T_V64X2, v)
+  val l = this.inst(g, O_EXTRACT, T_I64, wide, NONE, NONE, 0, 0)
+  val h = this.inst(g, O_EXTRACT, T_I64, wide, NONE, NONE, 1, 0)
+  var x = this.value(g, O_OR, T_I64, l, h)
+  if (p.sub(b"or")) {
+    var k = 32u64
+    while (k >= w) {
+      val n = this.num(g, k)
+      val y = this.value(g, O_LSHR, T_I64, x, n)
+      x = this.value(g, O_OR, T_I64, x, y)
+      k = k / 2
+    }
+    return this.cast(g, O_TRUNC, T_I64, natLane(t), x)
+  }
+  val z = this.num(g, 0)
+  this.icmp(g, if (p.sub(b"all")) CC_EQ else CC_NE, x, z)
+}
+partial fun NatState.consV(&mut this, g: &mut M, t: U8, w: U64, xs: &Buf<FOp>): U32 {
+  var lo = 0u64
+  var hi = 0u64
+  var first = xs.len
+  var known = 0u64
+  for (k in 0u64 until xs.len) {
+    if (xs[k].w == 0) { if (first == xs.len) { first = k }; continue }
+    known += 1
+    val x = xs[k].v.truncU64() & lmask(w).truncU64()
+    if (k * w < 64) { lo = lo | (x << (k * w)) } else { hi = hi | (x << (k * w - 64)) }
+  }
+  var v = NONE
+  var from = 0u64
+  if (known > 0) { v = this.bytes16(g, t, lo, hi) }
+  else {
+    val x = this.op(g, xs[0])
+    val y = this.lane(g, xs[0], x, t)
+    v = this.value(g, O_SPLAT, t, y, NONE)
+    from = 1
+  }
+  for (k in from until xs.len) {
+    if (xs[k].w != 0) { continue }
+    val x = this.op(g, xs[k])
+    val y = this.lane(g, xs[k], x, t)
+    v = this.inst(g, O_INSERT, t, v, y, NONE, k, 0)
+  }
+  v
+}
+// lane k of v when v was put together from scalars, else NONE
+partial fun natLaneOf(g: &M, v: U32, k: U64): U32 {
+  var i = v.toU64()
+  while (g.iOp[i] == O_INSERT) {
+    if (g.iImm[i] == k) { return g.iB[i] }
+    i = g.iA[i].toU64()
+  }
+  if (g.iOp[i] == O_SPLAT) g.iA[i] else NONE
+}
+// one operation on v128 values (mfVecNative)
+partial fun NatState.vec(&mut this, g: &mut M, ds: &Buf<U64>, p: &LPrim, prim: &Bytes, xs: &Buf<FOp>) {
+  val d = ds[0]
+  val t = this.types[d]
+  if (p.op(b"cons")) { val v = this.consV(g, t, p.num(0), xs); this.put(g, d, v); return }
+  val vs = this.args(g, xs)
+  if (this.error != "") { return }
+  val a = vs[0]
+  val b = if (vs.len > 1) vs[1] else NONE
+  val w = p.num(0)
+  var v = NONE
+  if (p.op(b"tbl16") || p.op(b"lookup")) { v = this.value(g, O_VTBL1, t, a, b) }
+  else if (p.op(b"splat")) { val x = this.lane(g, xs[0], a, t); v = this.value(g, O_SPLAT, t, x, NONE) }
+  else if (p.op(b"lane")) {
+    val s = natLane(g.iTy[a.toU64()])
+    val known = natLaneOf(g, a, p.num(2))
+    val x = if (known == NONE) this.inst(g, O_EXTRACT, s, a, NONE, NONE, p.num(2), 0) else known
+    v = this.cast(g, O_ZEXT, s, t, x)
+  } else if (p.op(b"withLane")) {
+    val x = this.lane(g, xs[1], b, t)
+    v = this.inst(g, O_INSERT, t, a, x, NONE, p.num(2), 0)
+  } else if (p.op(b"not")) { val ones = this.same(g, t, 8, 255); v = this.value(g, O_XOR, t, a, ones) }
+  else if (p.op(b"shift")) {
+    v = if (p.sub(b"sar")) this.sar(g, t, w, a, p.num(2)) else this.shiftV(g, mfShiftOp(p.words[2]), t, a, p.num(2))
+  } else if (p.op(b"cast")) { v = this.as(g, t, a) }
+  else if (p.op(b"shuffle") || p.op(b"shuffle2")) { v = this.shuffleV(g, p, t, a, b) }
+  else if (p.op(b"bin")) { v = this.binV(g, p, t, a, b) }
+  else if (p.op(b"blend")) { v = this.inst(g, O_VBSL, t, a, b, vs[2], 0, 0) }
+  else if (p.op(b"popcount")) { v = this.popcountV(g, t, w, a) }
+  else if (p.op(b"eor3")) { val x = this.value(g, O_XOR, t, a, b); v = this.value(g, O_XOR, t, x, vs[2]) }
+  else if (p.op(b"rax1")) { val x = this.shiftV(g, O_ROTL, t, b, 1); v = this.value(g, O_XOR, t, a, x) }
+  else if (p.op(b"xar")) { val x = this.value(g, O_XOR, t, a, b); v = this.shiftV(g, O_ROTR, t, x, p.num(1) % 64) }
+  else if (p.op(b"bcax")) {
+    // b & ~c = b ^ (b & c)
+    val x = this.value(g, O_AND, t, b, vs[2])
+    val y = this.value(g, O_XOR, t, b, x)
+    v = this.value(g, O_XOR, t, a, y)
+  } else if (p.op(b"mulWide") || p.op(b"mulWideS")) {
+    val sg = p.op(b"mulWideS")
+    val upper = p.flag(if (sg) 1u64 else 0u64)
+    val x = this.spread(g, t, a, w, upper, sg)
+    val y = this.spread(g, t, b, w, upper, sg)
+    val x2 = if (sg) this.sar(g, t, 2 * w, x, w) else x
+    val y2 = if (sg) this.sar(g, t, 2 * w, y, w) else y
+    v = this.value(g, O_MUL, t, x2, y2)
+  } else if (p.op(b"reduce")) {
+    val x = this.reduceV(g, p, a)
+    v = this.cast(g, O_ZEXT, g.iTy[x.toU64()], t, x)
+  } else if (p.op(b"maskBits")) {
+    val bits = this.bytes16(g, T_V8X16, NAT_BITS, NAT_BITS)
+    val x = this.value(g, O_AND, T_V8X16, a, bits)
+    if (this.neon) { v = this.sumBits(g, x) }
+    else { val y = this.value(g, O_VCMPEQ, T_V8X16, x, bits); v = this.value(g, O_VBITMASK, T_I64, y, NONE) }
+  } else { this.fail("unsupported primitive ${String(lcopy(prim))}"); return }
+  this.put(g, d, v)
+}

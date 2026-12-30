@@ -1,0 +1,1743 @@
+package nat
+import isa.*
+
+// =============================================================================================
+// Register allocation that scales (see regalloc.clvr for the choice): a linear scan over live
+// intervals for -O0 and -O1, and further down the greedy allocator over exact live ranges for -O2
+// and up. Both start from the same liveness.
+//
+// The interval scan is O(V log N) for V registers and N instructions. Liveness uses memory
+// proportional to N plus the size of the live sets:
+//   1. liveness one variable at a time: each upward-exposed use is propagated backwards through
+//      the predecessors until the blocks that define the register (the work and the memory
+//      are the size of the live-out sets, not blocks x registers);
+//   2. live ranges block by block, backwards (Wimmer & Franz, "Linear Scan Register Allocation
+//      on SSA Form", CGO 2010, BuildIntervals, without SSA): a range per block a register is
+//      live in, a point for a dead definition. Positions: a use at instruction i is 2i, a def
+//      is 2i + 1, so an instruction may write the register of an operand it reads last;
+//   3. physical registers (argument / result registers, call and system-call clobbers, x86-64
+//      fixed operands) keep their exact ranges, sorted per register, and constrain the scan:
+//      a virtual register never takes a physical register that is live anywhere inside its
+//      interval (a binary search over that register's ranges);
+//   4. linear scan (Poletto & Sarkar, TOPLAS 1999) over intervals = the hull of each virtual
+//      register's ranges, sorted by start (radix sort), with copy hints and a spill choice by
+//      weight (uses and defs scaled by 8^loop depth) per unit of length; spilled registers are
+//      rewritten into short reload / store ranges (Mf.rewriteSpills) and the scan repeats.
+// =============================================================================================
+
+const POS_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+// radix sort of 64-bit keys carrying a 64-bit payload (LSD, 8 bits per pass; passes whose digit
+// is the same in every key are skipped); stable
+partial fun sortKV(keys: &mut Buf<U64>, vals: &mut Buf<U64>) {
+  val n = keys.len
+  if (n < 2u64) { return }
+  if (n <= 48u64) {
+    // clearing the counters would cost more than an insertion sort
+    for (k in 1u64 until n) {
+      val x = keys[k]
+      val y = vals[k]
+      var j = k
+      while (j > 0u64 && keys[j - 1u64] > x) {
+        keys[j] = keys[j - 1u64]
+        vals[j] = vals[j - 1u64]
+        j = j - 1u64
+      }
+      keys[j] = x
+      vals[j] = y
+    }
+    return
+  }
+  var tk = Buf<U64>.zeros(n)
+  var tv = Buf<U64>.zeros(n)
+  var cnt = Buf<U64>.zeros(256u64)
+  var any = 0u64
+  var all = 0xFFFFFFFFFFFFFFFFu64
+  for (k in 0u64 until n) {
+    any = any | keys[k]
+    all = all & keys[k]
+  }
+  val varying = any ^ all
+  var inTmp = false
+  for (pass in 0u64 until 8u64) {
+    val sh = pass * 8u64
+    if (((varying >> sh) & 255u64) != 0u64) {
+      for (d in 0u64 until 256u64) { cnt[d] = 0u64 }
+      for (k in 0u64 until n) {
+        val x = if (inTmp) tk[k] else keys[k]
+        val d = (x >> sh) & 255u64
+        cnt[d] = cnt[d] + 1u64
+      }
+      var sum = 0u64
+      for (d in 0u64 until 256u64) {
+        val c = cnt[d]
+        cnt[d] = sum
+        sum = sum + c
+      }
+      for (k in 0u64 until n) {
+        if (inTmp) {
+          val x = tk[k]
+          val d = (x >> sh) & 255u64
+          keys[cnt[d]] = x
+          vals[cnt[d]] = tv[k]
+          cnt[d] = cnt[d] + 1u64
+        } else {
+          val x = keys[k]
+          val d = (x >> sh) & 255u64
+          tk[cnt[d]] = x
+          tv[cnt[d]] = vals[k]
+          cnt[d] = cnt[d] + 1u64
+        }
+      }
+      inTmp = !inTmp
+    }
+  }
+  if (inTmp) {
+    for (k in 0u64 until n) {
+      keys[k] = tk[k]
+      vals[k] = tv[k]
+    }
+  }
+}
+
+// predecessors of every block, compressed: preds of b are pList[pStart[b] .. pStart[b + 1]]
+partial fun Mf.predsCsr(&this, pStart: &mut Buf<U32>, pList: &mut Buf<U32>) {
+  val nb = this.bStart.len
+  var cnt = Buf<U32>.zeros(nb + 1u64)
+  var su = Buf<U32>()
+  var eFrom = Buf<U32>()
+  var eTo = Buf<U32>()
+  for (b in 0u64 until nb) {
+    this.succsOf(b, su)
+    for (k in 0u64 until su.len) {
+      val s = su[k].toU64()
+      if (s < nb) {
+        eFrom.push(b.truncU32())
+        eTo.push(su[k])
+        cnt[s] = cnt[s] + 1u32
+      }
+    }
+  }
+  pStart.clear()
+  var sum = 0u32
+  for (b in 0u64 until nb) {
+    pStart.push(sum)
+    sum = sum + cnt[b]
+  }
+  pStart.push(sum)
+  pList.clear()
+  for (k in 0u64 until sum.toU64()) { pList.push(0u32) }
+  var fill = Buf<U32>.zeros(nb)
+  for (k in 0u64 until eFrom.len) {
+    val t = eTo[k].toU64()
+    pList[(pStart[t] + fill[t]).toU64()] = eFrom[k]
+    fill[t] = fill[t] + 1u32
+  }
+}
+
+// group (key, value) pairs by key: values of key k are out[start[k] .. start[k + 1]]
+partial fun csrGroup(keys: &Buf<U32>, vals: &Buf<U32>, nk: U64, start: &mut Buf<U32>, out: &mut Buf<U32>) {
+  var cnt = Buf<U32>.zeros(nk + 1u64)
+  for (k in 0u64 until keys.len) { cnt[keys[k].toU64()] = cnt[keys[k].toU64()] + 1u32 }
+  start.clear()
+  var sum = 0u32
+  for (k in 0u64 until nk) {
+    start.push(sum)
+    sum = sum + cnt[k]
+  }
+  start.push(sum)
+  out.clear()
+  for (k in 0u64 until keys.len) { out.push(0u32) }
+  var fill = Buf<U32>.zeros(nk)
+  for (k in 0u64 until keys.len) {
+    val g = keys[k].toU64()
+    out[(start[g] + fill[g]).toU64()] = vals[k]
+    fill[g] = fill[g] + 1u32
+  }
+}
+
+// live-out sets of every block, compressed (registers live out of b: loList[loStart[b] ..
+// loStart[b + 1]]), computed one register at a time from its upward-exposed uses; registers below
+// `from` are left out
+partial fun Mf.liveOutSparse(&this, from: U64, loStart: &mut Buf<U32>, loList: &mut Buf<U32>) {
+  val nb = this.bStart.len
+  val nv = this.vClass.len
+  // upward-exposed uses (register, block) and defining blocks (register, block)
+  var ueR = Buf<U32>()
+  var ueB = Buf<U32>()
+  var dfR = Buf<U32>()
+  var dfB = Buf<U32>()
+  var defStamp = Buf<U32>.zeros(nv)
+  var ueStamp = Buf<U32>.zeros(nv)
+  var ds = Buf<U32>()
+  var us = Buf<U32>()
+  for (b in 0u64 until nb) {
+    val st = (b + 1u64).truncU32()
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      this.usesOf(i, us)
+      for (k in 0u64 until us.len) {
+        val r = us[k].toU64()
+        if (r >= from && r < nv && defStamp[r] != st && ueStamp[r] != st) {
+          ueStamp[r] = st
+          ueR.push(us[k])
+          ueB.push(b.truncU32())
+        }
+      }
+      this.defsOf(i, ds)
+      for (k in 0u64 until ds.len) {
+        val r = ds[k].toU64()
+        if (r >= from && r < nv && defStamp[r] != st) {
+          defStamp[r] = st
+          dfR.push(ds[k])
+          dfB.push(b.truncU32())
+        }
+      }
+    }
+  }
+  var ueStart = Buf<U32>()
+  var ueList = Buf<U32>()
+  csrGroup(ueR, ueB, nv, ueStart, ueList)
+  var dfStart = Buf<U32>()
+  var dfList = Buf<U32>()
+  csrGroup(dfR, dfB, nv, dfStart, dfList)
+  var pStart = Buf<U32>()
+  var pList = Buf<U32>()
+  this.predsCsr(pStart, pList)
+  // per register: a backward walk from its upward-exposed uses
+  var inSt = Buf<U32>.zeros(nb)
+  var outSt = Buf<U32>.zeros(nb)
+  var defSt = Buf<U32>.zeros(nb)
+  var work = Buf<U32>()
+  var loR = Buf<U32>()
+  var loB = Buf<U32>()
+  for (r in 0u64 until nv) {
+    val u0 = ueStart[r].toU64()
+    val u1 = ueStart[r + 1u64].toU64()
+    if (u1 > u0) {
+      val st = (r + 1u64).truncU32()
+      for (k in dfStart[r].toU64() until dfStart[r + 1u64].toU64()) { defSt[dfList[k].toU64()] = st }
+      work.clear()
+      for (k in u0 until u1) {
+        val b = ueList[k].toU64()
+        if (inSt[b] != st) {
+          inSt[b] = st
+          work.push(ueList[k])
+        }
+      }
+      while (work.len > 0u64) {
+        val b = work[work.len - 1u64].toU64()
+        work.pop()
+        for (q in pStart[b].toU64() until pStart[b + 1u64].toU64()) {
+          val p = pList[q].toU64()
+          if (outSt[p] != st) {
+            outSt[p] = st
+            loR.push(r.truncU32())
+            loB.push(pList[q])
+            if (defSt[p] != st && inSt[p] != st) {
+              inSt[p] = st
+              work.push(pList[q])
+            }
+          }
+        }
+      }
+    }
+  }
+  csrGroup(loB, loR, nb, loStart, loList)
+}
+
+// may physical register r (sorted ranges prS/prE of r between pStart[r] and pStart[r + 1],
+// prefix maxima of the ends in prMax) be live anywhere in [s, e]?
+partial fun physBusy(pStart: &Buf<U32>, prS: &Buf<U64>, prMax: &Buf<U64>, r: U64, s: U64, e: U64): Bool {
+  val lo0 = pStart[r].toU64()
+  val hi0 = pStart[r + 1u64].toU64()
+  if (lo0 == hi0) { return false }
+  // the last range with start <= e
+  var lo = lo0
+  var hi = hi0
+  while (lo < hi) {
+    val mid = (lo + hi) / 2u64
+    if (prS[mid] <= e) { lo = mid + 1u64 } else { hi = mid }
+  }
+  if (lo == lo0) { return false }
+  prMax[lo - 1u64] >= s
+}
+
+// linear-scan allocation of every virtual register; spilled ones go to `spilled`; colors in
+// this.color (physical registers map to themselves)
+partial fun Mf.linearScan(&mut this, spilled: &mut Buf<U32>, alias: &mut Buf<U32>): U64 {
+  val nb = this.bStart.len
+  val nv = this.vClass.len
+  var loStart = Buf<U32>()
+  var loList = Buf<U32>()
+  // A single block with no successor cannot have a live-out, including physical registers.
+  if (nb == 1u64) {
+    var succ = Buf<U32>()
+    this.succsOf(0u64, succ)
+    if (succ.len == 0u64) { loStart.push(0u32); loStart.push(0u32) }
+  }
+  if (loStart.len == 0u64) { this.liveOutSparse(0u64, loStart, loList) }
+  // ---- intervals: hulls of the virtual registers, exact ranges of the physical ones ----
+  var hs = Buf<U64>()
+  var he = Buf<U64>()
+  for (v in 0u64 until nv) {
+    hs.push(POS_NONE)
+    he.push(0u64)
+  }
+  var cost = Buf<U64>.zeros(nv)
+  var phR = Buf<U32>()
+  var phS = Buf<U64>()
+  var phE = Buf<U64>()
+  var openEnd = Buf<U64>()
+  for (v in 0u64 until nv) { openEnd.push(POS_NONE) }
+  var openList = Buf<U32>()
+  var ds = Buf<U32>()
+  var us = Buf<U32>()
+  for (b in 0u64 until nb) {
+    val bs = this.bStart[b].toU64()
+    val be = this.bEnd[b].toU64()
+    var wgt = 1u64
+    for (d in 0u64 until this.bDepth[b].toU64()) { if (wgt < 1000000u64) { wgt = wgt * 8u64 } }
+    openList.clear()
+    if (be > bs) {
+      for (k in loStart[b].toU64() until loStart[b + 1u64].toU64()) {
+        val r = loList[k].toU64()
+        openEnd[r] = 2u64 * be - 1u64
+        openList.push(loList[k])
+      }
+    }
+    var i = be
+    while (i > bs) {
+      i = i - 1u64
+      this.defsOf(i, ds)
+      this.usesOf(i, us)
+      val dp = 2u64 * i + 1u64
+      for (k in 0u64 until ds.len) {
+        val d = ds[k].toU64()
+        if (d < nv) {
+          val e = if (openEnd[d] != POS_NONE) openEnd[d] else dp
+          openEnd[d] = POS_NONE
+          if (d < RG_FIRSTV.toU64()) {
+            phR.push(ds[k])
+            phS.push(dp)
+            phE.push(e)
+          } else {
+            if (dp < hs[d]) { hs[d] = dp }
+            if (e > he[d]) { he[d] = e }
+            cost[d] = cost[d] +% wgt
+          }
+        }
+      }
+      for (k in 0u64 until us.len) {
+        val u = us[k].toU64()
+        if (u < nv) {
+          if (openEnd[u] == POS_NONE) {
+            openEnd[u] = 2u64 * i
+            openList.push(us[k])
+          }
+          if (u >= RG_FIRSTV.toU64()) { cost[u] = cost[u] +% wgt }
+        }
+      }
+    }
+    for (k in 0u64 until openList.len) {
+      val r = openList[k].toU64()
+      if (openEnd[r] != POS_NONE) {
+        val s = 2u64 * bs
+        val e = openEnd[r]
+        openEnd[r] = POS_NONE
+        if (r < RG_FIRSTV.toU64()) {
+          phR.push(openList[k])
+          phS.push(s)
+          phE.push(e)
+        } else {
+          if (s < hs[r]) { hs[r] = s }
+          if (e > he[r]) { he[r] = e }
+        }
+      }
+    }
+  }
+  // physical ranges sorted by (register, start); prefix maxima of the ends per register
+  var pk = Buf<U64>()
+  var pe = Buf<U64>()
+  var cnt = Buf<U32>.zeros(RG_FIRSTV.toU64())
+  for (k in 0u64 until phR.len) {
+    pk.push((phR[k].toU64() << 58u64) | phS[k])
+    pe.push(phE[k])
+    cnt[phR[k].toU64()] = cnt[phR[k].toU64()] + 1u32
+  }
+  sortKV(pk, pe)
+  var pStart = Buf<U32>.zeros(RG_FIRSTV.toU64() + 1u64)
+  var prS = Buf<U64>()
+  var prMax = Buf<U64>()
+  var sum = 0u32
+  for (r in 0u64 until RG_FIRSTV.toU64()) {
+    pStart[r] = sum
+    sum = sum + cnt[r]
+  }
+  pStart[RG_FIRSTV.toU64()] = sum
+  for (r in 0u64 until RG_FIRSTV.toU64()) {
+    var mx = 0u64
+    for (k in pStart[r].toU64() until pStart[r + 1u64].toU64()) {
+      prS.push(pk[k] & 0x3FFFFFFFFFFFFFFu64)
+      if (pe[k] > mx) { mx = pe[k] }
+      prMax.push(mx)
+    }
+  }
+  // ---- copy hints: the other side of each register-to-register move ----
+  var hint = filled32(nv, NONE)
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_MOV && this.mD[i] != NONE && this.mA[i] != NONE) {
+      val d = this.mD[i]
+      val a = this.mA[i]
+      if (d.toU64() < nv && a.toU64() < nv && this.vClass[d.toU64()] == this.vClass[a.toU64()]) {
+        if (d >= RG_FIRSTV && hint[d.toU64()] == NONE) { hint[d.toU64()] = a }
+        if (a >= RG_FIRSTV && hint[a.toU64()] == NONE) { hint[a.toU64()] = d }
+      }
+    }
+  }
+  // ---- the scan ----
+  var keys = Buf<U64>()
+  var kv = Buf<U64>()
+  for (v in RG_FIRSTV.toU64() until nv) {
+    if (hs[v] != POS_NONE) {
+      keys.push(hs[v])
+      kv.push(v)
+    }
+  }
+  sortKV(keys, kv)
+  this.color.clear()
+  for (v in 0u64 until nv) { this.color.push(if (v < RG_FIRSTV.toU64()) v.truncU32() else NONE) }
+  var busy = filled32(RG_FIRSTV.toU64(), NONE)          // active interval holding each physical register (NONE: free)
+  var act = Buf<U32>()           // active virtual registers
+  var nspill = 0u64
+  for (q in 0u64 until keys.len) {
+    val v = kv[q].truncU32()
+    val vi = v.toU64()
+    val s = hs[vi]
+    val e = he[vi]
+    val cls = this.vClass[vi]
+    // expire
+    var k = 0u64
+    while (k < act.len) {
+      val x = act[k].toU64()
+      if (he[x] < s) {
+        busy[this.color[x].toU64()] = NONE
+        act[k] = act[act.len - 1u64]
+        act.pop()
+      } else { k = k + 1u64 }
+    }
+    var chosen = NONE
+    // the hint: a physical register, or the register of an already colored copy partner
+    val h = hint[vi]
+    if (h != NONE) {
+      val hc = this.color[h.toU64()]
+      if (hc != NONE && this.isAllocatable(hc) && busy[hc.toU64()] == NONE && !physBusy(pStart, prS, prMax, hc.toU64(), s, e)) { chosen = hc }
+    }
+    if (chosen == NONE) {
+      for (j in 0u64 until this.ordLen(cls)) {
+        val r = this.ordAt(cls, j)
+        if (busy[r.toU64()] == NONE && !physBusy(pStart, prS, prMax, r.toU64(), s, e)) { chosen = r; break }
+      }
+    }
+    if (chosen == NONE) {
+      // spill the cheapest of v and the active intervals whose register v could take
+      val myW = if (this.vNoSpill[vi] == 1u8) 0xFFFFFFFFFFFFFFFFu64 else (if (this.vRemat[vi] == 1u8) cost[vi] / 4u64 else cost[vi]) *% 1024u64 / (e - s + 1u64)
+      var victim = NONE
+      var vw = myW
+      for (j in 0u64 until act.len) {
+        val x = act[j].toU64()
+        val r = this.color[x]
+        if (this.vClass[x] == cls && this.vNoSpill[x] == 0u8 && !physBusy(pStart, prS, prMax, r.toU64(), s, e)) {
+          val xw = (if (this.vRemat[x] == 1u8) cost[x] / 4u64 else cost[x]) *% 1024u64 / (he[x] - hs[x] + 1u64)
+          if (xw < vw || (victim == NONE && this.vNoSpill[vi] == 1u8)) {
+            vw = xw
+            victim = act[j]
+          }
+        }
+      }
+      if (victim == NONE) {
+        if (this.vNoSpill[vi] == 1u8) { return 0xFFFFFFFFFFFFFFFFu64 }
+        spilled.push(v)
+        nspill = nspill + 1u64
+      } else {
+        val x = victim.toU64()
+        val r = this.color[x]
+        this.color[x] = NONE
+        spilled.push(victim)
+        nspill = nspill + 1u64
+        var j = 0u64
+        while (j < act.len) {
+          if (act[j] == victim) {
+            act[j] = act[act.len - 1u64]
+            act.pop()
+          } else { j = j + 1u64 }
+        }
+        busy[r.toU64()] = NONE
+        chosen = r
+      }
+    }
+    if (chosen != NONE) {
+      this.color[vi] = chosen
+      busy[chosen.toU64()] = v
+      act.push(v)
+    }
+  }
+  if (nspill != 0u64) { this.shareSpills(spilled, alias, hs, he) }
+  nspill
+}
+
+// A second sweep over just the spills, one class at a time. Reuse the
+// representative of a slot only after its previous interval has ended.
+// Distinct rewrite rounds have different position spaces and never share.
+// Rematerializations have no slot and must retain their own definition.
+partial fun Mf.shareSpills(&this, spilled: &mut Buf<U32>, alias: &mut Buf<U32>, hs: &Buf<U64>, he: &Buf<U64>) {
+  for (v in 0u64 until this.vClass.len) { alias.push(v.truncU32()) }
+  var reps = Buf<U32>()
+  for (cls in 0u64 until 2u64) {
+    var starts = Buf<U64>()
+    var ends = Buf<U64>()
+    var entering = Buf<U64>()
+    var leaving = Buf<U64>()
+    for (k in 0u64 until spilled.len) {
+      val v = spilled[k].toU64()
+      if (this.vClass[v].toU64() == cls) {
+        if (this.vRemat[v] == 1u8) { reps.push(spilled[k]) }
+        else {
+          starts.push(hs[v])
+          entering.push(v)
+          ends.push(he[v])
+          leaving.push(v)
+        }
+      }
+    }
+    sortKV(starts, entering)
+    sortKV(ends, leaving)
+    var free = Buf<U32>()
+    var j = 0u64
+    for (i in 0u64 until entering.len) {
+      while (j < ends.len && ends[j] < starts[i]) {
+        free.push(alias[leaving[j]])
+        j = j + 1u64
+      }
+      val v = entering[i]
+      if (free.len == 0u64) { reps.push(v.truncU32()) }
+      else {
+        alias[v] = free[free.len - 1u64]
+        free.pop()
+      }
+    }
+  }
+  spilled.clear()
+  for (k in 0u64 until reps.len) { spilled.push(reps[k]) }
+}
+
+// the linear-scan allocator: scan, spill, rewrite, repeat; then replace registers by colors
+partial fun Mf.allocateLinear(&mut this): Bool {
+  var rounds = 0u64
+  while (rounds < 16u64) {
+    rounds = rounds + 1u64
+    var spilled = Buf<U32>()
+    var alias = Buf<U32>()
+    val ns = this.linearScan(spilled, alias)
+    this.regs[MR_ROUNDS] = rounds
+    if (ns == 0xFFFFFFFFFFFFFFFFu64) { return false }
+    if (ns == 0u64) {
+      this.applyColors()
+      return true
+    }
+    this.regs[MR_SPILLED] = this.regs[MR_SPILLED] + ns
+    this.rewriteSpills(spilled, alias)
+  }
+  false
+}
+
+// =============================================================================================
+// The greedy allocator (-O2 and up): exact live ranges, holes included, allocated by spill weight.
+//
+//   segments   a live range is the list of its exact pieces, each inside one block;
+//   occupancy  one 64-bit register mask per position, plus two per block (registers that hold
+//              something anywhere in it / through all of it), so the registers free over a range
+//              are one pass over its segments and a range through a whole block costs one word;
+//   coalescing copies whose two ranges are disjoint, heaviest first, become one range;
+//   order      by weight per live position (LEN_BASE more for each range), heaviest first. Everything already placed is at least
+//              as heavy as the range at hand, so there is never a lighter one to evict;
+//   splitting  a range that finds no register lives in a stack slot and is cut into one piece per
+//              block, a piece that finds none into one per call-free run, and then into one per
+//              instruction, which always fits. The pieces of one slot ask for the same register,
+//              and Mf.forwardSlots drops the reloads between pieces that got it;
+//   constants  a copy of a one-instruction constant is that instruction, so constants do not join variables
+//              (Mf.rematCopies); constants and addresses are computed again instead of spilled;
+//   saves      a callee-saved register whose ranges cost less in memory than its save and restore is
+//              given up (Mf.closeCallee);
+//   loops      what a loop still reloads afterwards moves to its entry, where a register is free in the
+//              whole loop (Mf.hoistReloads);
+//   copies     a range takes the register most of its copies ask for, and moves there later if it
+//              was placed first; Mf.bridgeReloads does the same for the pieces of a slot.
+// =============================================================================================
+const GS_FULL: U32 = 0x80000000u32     // sgB: the segment covers its whole block
+
+// what one piece of a spilled range may span. A stretch: a block and, onward from it, the blocks
+// whose only predecessor is in the stretch
+const CUT_STRETCH: U8 = 1u8
+const CUT_RUN: U8 = 2u8        // the calls in a stretch end pieces
+const CUT_BLOCK: U8 = 3u8      // and so do the ends of blocks
+const CUT_INST: U8 = 4u8
+
+data Gr(
+  val loStart: Buf<U32>,    // registers live out of each block
+  val loList: Buf<U32>,
+  val sgB: Buf<U32>,        // segments: block (| GS_FULL), first and last position; descending
+  val sgS: Buf<U32>,        // within one register
+  val sgE: Buf<U32>,
+  val off: Buf<U32>,        // the segments of register v: off[v] until off[v] + len[v]
+  val len: Buf<U32>,
+  val weight: Buf<U64>,     // per block
+  val cost: Buf<U64>,
+  val size: Buf<U64>,       // live positions
+  val slot: Buf<U32>,       // the stack slot of a piece of a spilled range
+  val stage: Buf<U8>        // how far the range was cut already (CUT_*; 0: whole)
+)
+
+// which registers (or slots of a bank) are taken where: a bit each
+data Occ(
+  val at: Buf<U64>,         // per position, for segments that are not GS_FULL
+  val all: Buf<U64>,        // per block: taken through all of it
+  val any: Buf<U64>         // per block: taken somewhere in it
+)
+
+const LEN_BASE: U64 = 1024u64  // positions added to every length: short ranges are not all that urgent
+const BW_ONE: U64 = 64u64      // the weight of a block outside loops that every run passes through
+
+// How often each block runs, estimated: 8 times more per loop, divided evenly at branches that stay
+// in the loop, and next to nothing on the ways that never return (failed checks).
+partial fun Mf.blockWeights(&this): Buf<U64> {
+  val nb = this.bStart.len
+  var pStart = Buf<U32>()
+  var pList = Buf<U32>()
+  this.predsCsr(pStart, pList)
+  // the blocks that reach a return
+  var warm = Buf<U8>.zeros(nb)
+  var todo = Buf<U32>()
+  for (b in 0u64 until nb) {
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      if (this.mShape[i] == SH_RET && warm[b] == 0u8) { warm[b] = 1u8; todo.push(b.truncU32()) }
+    }
+  }
+  val returns = todo.len > 0u64
+  while (todo.len > 0u64) {
+    val b = todo[todo.len - 1u64].toU64()
+    todo.pop()
+    for (k in pStart[b].toU64() until pStart[b + 1u64].toU64()) {
+      val p = pList[k].toU64()
+      if (warm[p] == 0u8) { warm[p] = 1u8; todo.push(pList[k]) }
+    }
+  }
+  val one = 0x100000u64
+  var part = Buf<U64>.zeros(nb)        // the share of the runs of the loop around it, of `one`
+  var su = Buf<U32>()
+  if (nb > 0u64) { part[0] = one }
+  var w = Buf<U64>()
+  for (b in 0u64 until nb) {
+    if (returns && warm[b] == 0u8) { w.push(1u64) }
+    else {
+      if (part[b] > one) { part[b] = one }
+      var x = part[b] / (one / BW_ONE)
+      if (x < 2u64) { x = 2u64 }
+      for (d in 0u64 until this.bDepth[b].toU64()) { if (x < 0x4000000u64) { x = x * 8u64 } }
+      w.push(x)
+      this.succsOf(b, su)
+      var n = 0u64
+      for (k in 0u64 until su.len) {
+        val t = su[k].toU64()
+        if (t < nb && (!returns || warm[t] == 1u8) && this.bDepth[t] >= this.bDepth[b]) { n = n + 1u64 }
+      }
+      for (k in 0u64 until su.len) {
+        val t = su[k].toU64()
+        if (t < nb && t > b) {
+          // an exit runs once per loop, whichever branch takes it
+          part[t] = part[t] + (if (this.bDepth[t] < this.bDepth[b] || n == 0u64) part[b] else part[b] / n)
+        }
+      }
+    }
+  }
+  w
+}
+
+// exact segments and costs of the virtual registers; physical ranges go straight to the masks
+partial fun Mf.greedySegments(&this, g: &mut Gr, o: &mut Occ) {
+  val nb = this.bStart.len
+  val nv = this.vClass.len
+  o.at = Buf<U64>.zeros(2u64 * this.mOp.len + 2u64)
+  o.all = Buf<U64>.zeros(nb)
+  o.any = Buf<U64>.zeros(nb)
+  g.cost = Buf<U64>.zeros(nv)
+  g.size = Buf<U64>.zeros(nv)
+  var tV = Buf<U32>()
+  var tB = Buf<U32>()
+  var tS = Buf<U32>()
+  var tE = Buf<U32>()
+  var openEnd = filled32(nv, NONE)
+  var openList = Buf<U32>()
+  var ds = Buf<U32>()
+  var us = Buf<U32>()
+  var b = nb
+  while (b > 0u64) {
+    b = b - 1u64
+    val bs = this.bStart[b].toU64()
+    val be = this.bEnd[b].toU64()
+    if (be > bs) {
+      val wgt = g.weight[b]
+      val first = (2u64 * bs).truncU32()
+      val last = (2u64 * be - 1u64).truncU32()
+      openList.clear()
+      for (k in g.loStart[b].toU64() until g.loStart[b + 1u64].toU64()) {
+        openEnd[g.loList[k].toU64()] = last
+        openList.push(g.loList[k])
+      }
+      var i = be
+      while (i > bs) {
+        i = i - 1u64
+        this.defsOf(i, ds)
+        val dp = (2u64 * i + 1u64).truncU32()
+        for (k in 0u64 until ds.len) {
+          val d = ds[k].toU64()
+          val e = if (openEnd[d] != NONE) openEnd[d] else dp
+          openEnd[d] = NONE
+          if (d < 64u64) {
+            for (p in dp.toU64() until e.toU64() + 1u64) { o.at[p] = o.at[p] | (1u64 << d) }
+            o.any[b] = o.any[b] | (1u64 << d)
+          } else {
+            tV.push(ds[k])
+            tB.push(b.truncU32())
+            tS.push(dp)
+            tE.push(e)
+            g.size[d] = g.size[d] + (e - dp).toU64() + 1u64
+            g.cost[d] = g.cost[d] +% wgt
+          }
+        }
+        this.usesOf(i, us)
+        for (k in 0u64 until us.len) {
+          val u = us[k].toU64()
+          if (openEnd[u] == NONE) {
+            openEnd[u] = dp - 1u32
+            openList.push(us[k])
+          }
+          if (u >= 64u64) { g.cost[u] = g.cost[u] +% wgt }
+        }
+      }
+      for (k in 0u64 until openList.len) {
+        val r = openList[k].toU64()
+        val e = openEnd[r]
+        if (e != NONE) {
+          openEnd[r] = NONE
+          if (r < 64u64) {
+            for (p in first.toU64() until e.toU64() + 1u64) { o.at[p] = o.at[p] | (1u64 << r) }
+            o.any[b] = o.any[b] | (1u64 << r)
+          } else {
+            tV.push(openList[k])
+            tB.push(b.truncU32() | (if (e == last) GS_FULL else 0u32))
+            tS.push(first)
+            tE.push(e)
+            g.size[r] = g.size[r] + (e - first).toU64() + 1u64
+          }
+        }
+      }
+    }
+  }
+  // group by register; the order within one stays descending
+  g.off = Buf<U32>.zeros(nv)
+  g.len = Buf<U32>.zeros(nv)
+  for (k in 0u64 until tV.len) { g.len[tV[k].toU64()] = g.len[tV[k].toU64()] + 1u32 }
+  var sum = 0u32
+  for (v in 0u64 until nv) {
+    g.off[v] = sum
+    sum = sum + g.len[v]
+    g.len[v] = 0u32
+  }
+  g.sgB = Buf<U32>.zeros(tV.len)
+  g.sgS = Buf<U32>.zeros(tV.len)
+  g.sgE = Buf<U32>.zeros(tV.len)
+  for (k in 0u64 until tV.len) {
+    val v = tV[k].toU64()
+    val q = (g.off[v] + g.len[v]).toU64()
+    g.len[v] = g.len[v] + 1u32
+    g.sgB[q] = tB[k]
+    g.sgS[q] = tS[k]
+    g.sgE[q] = tE[k]
+  }
+}
+
+// do the ranges of a and b share a position?
+partial fun Gr.overlap(&this, a: U64, b: U64): Bool {
+  var i = this.off[a].toU64()
+  var j = this.off[b].toU64()
+  val ie = i + this.len[a].toU64()
+  val je = j + this.len[b].toU64()
+  while (i < ie && j < je) {
+    if (this.sgS[i] > this.sgE[j]) { i = i + 1u64 }
+    else if (this.sgS[j] > this.sgE[i]) { j = j + 1u64 }
+    else { return true }
+  }
+  false
+}
+
+// the range of b joins that of a (the merged list goes to the end of the segment arrays)
+partial fun Gr.join(&mut this, a: U64, b: U64) {
+  var i = this.off[a].toU64()
+  var j = this.off[b].toU64()
+  val ie = i + this.len[a].toU64()
+  val je = j + this.len[b].toU64()
+  val at = this.sgB.len.truncU32()
+  while (i < ie || j < je) {
+    var q = i
+    if (i >= ie || (j < je && this.sgS[j] > this.sgS[i])) { q = j; j = j + 1u64 } else { i = i + 1u64 }
+    val sb = this.sgB[q]
+    val ss = this.sgS[q]
+    val se = this.sgE[q]
+    this.sgB.push(sb)
+    this.sgS.push(ss)
+    this.sgE.push(se)
+  }
+  this.off[a] = at
+  this.len[a] = this.len[a] + this.len[b]
+  this.len[b] = 0u32
+  this.cost[a] = this.cost[a] +% this.cost[b]
+  this.size[a] = this.size[a] + this.size[b]
+}
+
+// merge the two sides of every copy whose ranges are disjoint, heaviest copy first, and rename
+partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr) {
+  val nv = this.vClass.len
+  var keys = Buf<U64>()
+  var at = Buf<U64>()
+  for (b in 0u64 until this.bStart.len) {
+    val w = g.weight[b]
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      if (this.mShape[i] == SH_MOV && this.mD[i] >= RG_FIRSTV && this.mA[i] >= RG_FIRSTV) {
+        keys.push(0xFFFFFFFFu64 - w)
+        at.push(i)
+      }
+    }
+  }
+  if (keys.len == 0u64) { return }
+  sortKV(keys, at)
+  var alias = Buf<U32>()
+  for (v in 0u64 until nv) { alias.push(v.truncU32()) }
+  var merged = 0u64
+  for (k in 0u64 until at.len) {
+    var a = this.mD[at[k]]
+    while (alias[a.toU64()] != a) { a = alias[a.toU64()] }
+    var b = this.mA[at[k]]
+    while (alias[b.toU64()] != b) { b = alias[b.toU64()] }
+    if (a != b && this.vClass[a.toU64()] == this.vClass[b.toU64()] && !g.overlap(a.toU64(), b.toU64())) {
+      g.join(a.toU64(), b.toU64())
+      alias[b.toU64()] = a
+      this.vRemat[a.toU64()] = 0u8
+      this.vRemat[b.toU64()] = 0u8
+      merged = merged + 1u64
+    }
+  }
+  if (merged == 0u64) { return }
+  for (v in 64u64 until nv) {
+    var r = v.truncU32()
+    while (alias[r.toU64()] != r) { r = alias[r.toU64()] }
+    alias[v] = r
+  }
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mD[i] != NONE) { this.mD[i] = alias[this.mD[i].toU64()] }
+    if (this.mA[i] != NONE) { this.mA[i] = alias[this.mA[i].toU64()] }
+    if (this.mB[i] != NONE) { this.mB[i] = alias[this.mB[i].toU64()] }
+    if (this.mC[i] != NONE) { this.mC[i] = alias[this.mC[i].toU64()] }
+    if (this.mShape[i] == SH_MOV && this.mD[i] == this.mA[i]) { this.emptyInst(i) }
+  }
+  // the live-out sets under the new names (merged ranges are disjoint: no duplicates)
+  for (k in 0u64 until g.loList.len) { g.loList[k] = alias[g.loList[k].toU64()] }
+}
+
+// the registers (or slots of one bank) in use somewhere in the range of v; stops when `all` are
+partial fun Gr.busyOver(&this, v: U64, o: &Occ, all: U64): U64 {
+  var m = 0u64
+  for (k in this.off[v].toU64() until this.off[v].toU64() + this.len[v].toU64()) {
+    val sb = this.sgB[k]
+    if ((sb & GS_FULL) != 0u32) { m = m | o.any[(sb & 0x7FFFFFFFu32).toU64()] }
+    else {
+      m = m | o.all[sb.toU64()]
+      for (p in this.sgS[k].toU64() until this.sgE[k].toU64() + 1u64) { m = m | o.at[p] }
+    }
+    if ((m & all) == all) { return m }
+  }
+  m
+}
+
+partial fun Gr.occupy(&this, v: U64, bit: U64, o: &mut Occ) {
+  for (k in this.off[v].toU64() until this.off[v].toU64() + this.len[v].toU64()) {
+    val b = (this.sgB[k] & 0x7FFFFFFFu32).toU64()
+    o.any[b] = o.any[b] | bit
+    if ((this.sgB[k] & GS_FULL) != 0u32) { o.all[b] = o.all[b] | bit }
+    else { for (p in this.sgS[k].toU64() until this.sgE[k].toU64() + 1u64) { o.at[p] = o.at[p] | bit } }
+  }
+}
+
+// v gives up the register of `bit` (blockwise ORs are redone from the positions)
+partial fun Gr.vacate(&this, v: U64, bit: U64, o: &mut Occ, bStart: &Buf<U32>, bEnd: &Buf<U32>) {
+  for (k in this.off[v].toU64() until this.off[v].toU64() + this.len[v].toU64()) {
+    val b = (this.sgB[k] & 0x7FFFFFFFu32).toU64()
+    if ((this.sgB[k] & GS_FULL) != 0u32) {
+      o.all[b] = o.all[b] & ~bit
+      o.any[b] = o.any[b] & ~bit
+    } else {
+      for (p in this.sgS[k].toU64() until this.sgE[k].toU64() + 1u64) { o.at[p] = o.at[p] & ~bit }
+      var m = 0u64
+      for (p in 2u64 * bStart[b].toU64() until 2u64 * bEnd[b].toU64()) { m = m | o.at[p] }
+      if ((m & bit) == 0u64) { o.any[b] = o.any[b] & ~bit }
+    }
+  }
+}
+
+// copies by register: the other sides of the copies of v are mvO[mvS[v] .. mvS[v + 1]]
+partial fun Mf.copyPartners(&this, weight: &Buf<U64>, mvS: &mut Buf<U32>, mvO: &mut Buf<U32>, mvW: &mut Buf<U32>) {
+  var ks = Buf<U32>()
+  var os = Buf<U32>()
+  var ws = Buf<U32>()
+  for (b in 0u64 until this.bStart.len) {
+    val w = weight[b].truncU32()
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      if (this.mShape[i] == SH_MOV) {
+        val d = this.mD[i]
+        val a = this.mA[i]
+        if (d >= RG_FIRSTV) { ks.push(d); os.push(a); ws.push(w) }
+        if (a >= RG_FIRSTV) { ks.push(a); os.push(d); ws.push(w) }
+      }
+    }
+  }
+  csrGroup(ks, os, this.vClass.len, mvS, mvO)
+  csrGroup(ks, ws, this.vClass.len, mvS, mvW)
+}
+
+// a register for every range, by weight; those that find none go to `spilled`.
+// false: a range that cannot be cut any further found none
+partial fun Mf.greedyColor(&mut this, g: &mut Gr, o: &mut Occ, spilled: &mut Buf<U32>): Bool {
+  val nv = this.vClass.len
+  this.color.clear()
+  for (v in 0u64 until nv) { this.color.push(if (v < 64u64) v.truncU32() else NONE) }
+  var mvS = Buf<U32>()
+  var mvO = Buf<U32>()
+  var mvW = Buf<U32>()
+  this.copyPartners(g.weight, mvS, mvO, mvW)
+  var clsAll = Buf<U64>.zeros(2u64)
+  for (c in 0u64 until 2u64) {
+    for (k in 0u64 until this.ordLen(c.truncU8())) { clsAll[c] = clsAll[c] | (1u64 << this.ordAt(c.truncU8(), k).toU64()) }
+  }
+  var keys = Buf<U64>()
+  var order = Buf<U64>()
+  for (v in 64u64 until nv) {
+    if (g.len[v] != 0u32) {
+      var w = 0xFFFFFFFFFFu64
+      if (this.vNoSpill[v] == 0u8) {
+        val c = if (this.vRemat[v] == 1u8) g.cost[v] / 4u64 else g.cost[v]
+        w = (c *% 4096u64) / (g.size[v] + LEN_BASE)
+        if (w > 0xFFFFFFFFFEu64) { w = 0xFFFFFFFFFEu64 }
+      }
+      keys.push(0xFFFFFFFFFFu64 - w)
+      order.push(v)
+    }
+  }
+  sortKV(keys, order)
+  // the callee-saved registers, and those in use
+  var callee = clsAll[0] | clsAll[1]
+  for (k in 0u64 until this.tCaller.len) { callee = callee & ~(1u64 << this.tCaller[k].toU64()) }
+  var opened = 0u64
+  // the physical registers each range is copied from or to, directly or through one other range;
+  // the registers of arguments and results are left to those as long as others are free
+  var near = Buf<U64>.zeros(nv)
+  for (v in 0u64 until nv) {
+    if (v < 64u64) { near[v] = 1u64 << v }
+    else { for (k in mvS[v].toU64() until mvS[v + 1u64].toU64()) { if (mvO[k] < 64u32) { near[v] = near[v] | (1u64 << mvO[k].toU64()) } } }
+  }
+  var wanted = 0u64
+  for (k in 0u64 until this.tArgG.len) { wanted = wanted | (1u64 << this.tArgG[k].toU64()) }
+  for (k in 0u64 until this.tArgF.len) { wanted = wanted | (1u64 << this.tArgF[k].toU64()) }
+  var last = filled32(this.spillClass.len, NONE)   // the register the pieces of a slot got last
+  var score = Buf<U64>.zeros(64u64)
+  for (q in 0u64 until order.len) {
+    val v = order[q]
+    val cls = this.vClass[v]
+    val all = clsAll[cls.toU64()]
+    val free = all & ~g.busyOver(v, o, all)
+    if (free == 0u64) {
+      if (this.vNoSpill[v] == 1u8) { return false }
+      spilled.push(v.truncU32())
+    } else {
+      // the free register most copies ask for, or the first in allocation order
+      var chosen = NONE
+      var best = 0u64
+      var seen = 0u64
+      for (k in mvS[v].toU64() until mvS[v + 1u64].toU64()) {
+        val c = this.color[mvO[k].toU64()]
+        if (c != NONE && ((free >> c.toU64()) & 1u64) == 1u64) {
+          val ci = c.toU64()
+          if (((seen >> ci) & 1u64) == 0u64) { score[ci] = 0u64; seen = seen | (1u64 << ci) }
+          score[ci] = score[ci] + mvW[k].toU64()
+          if (score[ci] > best) { best = score[ci]; chosen = c }
+        }
+      }
+      val sl = g.slot[v]
+      if (chosen == NONE && sl != NONE) {
+        val c = last[sl.toU64()]
+        if (c != NONE && ((free >> c.toU64()) & 1u64) == 1u64) { chosen = c }
+      }
+      if (chosen == NONE) {
+        var ask = near[v]
+        for (k in mvS[v].toU64() until mvS[v + 1u64].toU64()) { ask = ask | near[mvO[k].toU64()] }
+        var from = free & ask
+        if (from == 0u64) { from = free & ~wanted & ~callee }
+        if (from == 0u64) { from = free }
+        for (k in 0u64 until this.ordLen(cls)) {
+          val r = this.ordAt(cls, k)
+          if (((from >> r.toU64()) & 1u64) == 1u64) { chosen = r; break }
+        }
+      }
+      if (sl != NONE) { last[sl.toU64()] = chosen }
+      this.color[v] = chosen
+      opened = opened | (1u64 << chosen.toU64())
+      g.occupy(v, 1u64 << chosen.toU64(), o)
+    }
+  }
+  if (spilled.len == 0u64 && this.regs[MR_ROUNDS] <= CLOSE_ROUNDS) { this.closeCallee(g, callee & clsAll[0], opened, order, spilled) }
+  if (spilled.len == 0u64) {
+    this.recolorCopies(g, o, clsAll, order, mvS, mvO, mvW)
+    if (this.regs[MR_NSPILL] > 0u64) { this.bridgeReloads(g, o, clsAll, opened | ~callee) }
+  }
+  true
+}
+
+const CLOSE_ROUNDS: U64 = 2u64       // rounds that may still give up a callee-saved register
+
+// A callee-saved register costs a store and a load in every run of the function (half of each when it is
+// saved as one of a pair). Where the ranges in it cost less than that in memory, they are spilled instead.
+// (`order` only has ranges with a color.)
+partial fun Mf.closeCallee(&this, g: &Gr, callee: U64, opened: U64, order: &Buf<U64>, spilled: &mut Buf<U32>) {
+  if ((opened & callee) == 0u64) { return }
+  var total = Buf<U64>.zeros(64u64)
+  var most = Buf<U64>.zeros(64u64)       // the heaviest block of each: the save may be wrapped around it
+  for (q in 0u64 until order.len) {
+    val v = order[q]
+    val r = this.color[v].toU64()
+    if (((callee >> r) & 1u64) == 1u64) {
+      if (this.vNoSpill[v] == 1u8 || g.slot[v] != NONE) { total[r] = 0x100000000u64 }
+      total[r] = total[r] + (if (this.vRemat[v] == 1u8) g.cost[v] / 2u64 else g.cost[v])
+      for (k in g.off[v].toU64() until (g.off[v] + g.len[v]).toU64()) {
+        val w = g.weight[(g.sgB[k] & 0x7FFFFFFFu32).toU64()]
+        if (w > most[r]) { most[r] = w }
+      }
+    }
+  }
+  // the registers by what their ranges cost
+  var keys = Buf<U64>()
+  var regs = Buf<U64>()
+  for (r in 0u64 until 32u64) { if (((opened & callee) >> r & 1u64) == 1u64) { keys.push(total[r]); regs.push(r) } }
+  sortKV(keys, regs)
+  var close = 0u64
+  var k = 0u64
+  while (k < regs.len) {
+    // the one without a partner, or two
+    val n = if (((regs.len - k) & 1u64) == 1u64) 1u64 else 2u64
+    var sum = 0u64
+    var w = 0u64
+    for (j in k until k + n) {
+      sum = sum + keys[j]
+      if (most[regs[j]] > w) { w = most[regs[j]] }
+    }
+    if (w > BW_ONE) { w = BW_ONE }
+    if (sum >= 2u64 * w) { break }
+    for (j in k until k + n) { close = close | (1u64 << regs[j]) }
+    k = k + n
+  }
+  if (close == 0u64) { return }
+  for (q in 0u64 until order.len) { if (((close >> this.color[order[q]].toU64()) & 1u64) == 1u64) { spilled.push(order[q].truncU32()) } }
+}
+
+// ranges placed before the other sides of their copies: move them to the register that saves the
+// most copies, where it is free over the whole range
+partial fun Mf.recolorCopies(&mut this, g: &Gr, o: &mut Occ, clsAll: &Buf<U64>, order: &Buf<U64>, mvS: &Buf<U32>, mvO: &Buf<U32>, mvW: &Buf<U32>) {
+  var score = Buf<U64>.zeros(64u64)
+  var again = true
+  var pass = 0u64
+  while (again && pass < 3u64) {
+    again = false
+    pass = pass + 1u64
+    for (q in 0u64 until order.len) {
+      val v = order[q]
+      if (mvS[v] != mvS[v + 1u64]) {
+        val now = this.color[v]
+        val all = clsAll[this.vClass[v].toU64()]
+        var seen = 1u64 << now.toU64()
+        score[now.toU64()] = 0u64
+        for (k in mvS[v].toU64() until mvS[v + 1u64].toU64()) {
+          val c = this.color[mvO[k].toU64()].toU64()
+          if (((seen >> c) & 1u64) == 0u64) { score[c] = 0u64; seen = seen | (1u64 << c) }
+          score[c] = score[c] + mvW[k].toU64()
+        }
+        // (own positions count as taken only in the current register)
+        var want = 0u64
+        var x = seen & all
+        while (x != 0u64) {
+          val c = ctz(x)
+          x = dropLowest(x)
+          if (score[c] > score[now.toU64()]) { want = want | (1u64 << c) }
+        }
+        if (want != 0u64) {
+          var free = want & ~g.busyOver(v, o, want)
+          var best = now.toU64()
+          while (free != 0u64) {
+            val c = ctz(free)
+            free = dropLowest(free)
+            if (score[c] > score[best]) { best = c }
+          }
+          if (best != now.toU64()) {
+            g.vacate(v, 1u64 << now.toU64(), o, this.bStart, this.bEnd)
+            g.occupy(v, 1u64 << best, o)
+            this.color[v] = best.truncU32()
+            again = true
+          }
+        }
+      }
+    }
+  }
+}
+
+// immediate dominators (NONE: the entry, and blocks no path reaches)
+partial fun Mf.idoms(&this, pStart: &Buf<U32>, pList: &Buf<U32>): Buf<U32> {
+  val nb = this.bStart.len
+  var su = Buf<U32>()
+  var num = filled32(nb, NONE)         // number in postorder
+  var post = Buf<U32>()
+  var seen = Buf<U8>.zeros(nb)
+  var stB = Buf<U32>()
+  stB.push(0u32)
+  while (stB.len > 0u64) {
+    val b = stB[stB.len - 1u64].toU64()
+    if (seen[b] == 0u8) {
+      seen[b] = 1u8
+      this.succsOf(b, su)
+      for (k in 0u64 until su.len) { if (su[k].toU64() < nb && seen[su[k].toU64()] == 0u8) { stB.push(su[k]) } }
+    } else {
+      stB.pop()
+      if (seen[b] == 1u8) {
+        seen[b] = 2u8
+        num[b] = post.len.truncU32()
+        post.push(b.truncU32())
+      }
+    }
+  }
+  var idom = filled32(nb, NONE)
+  idom[0] = 0u32
+  var changed = true
+  while (changed) {
+    changed = false
+    var k = post.len
+    while (k > 0u64) {
+      k = k - 1u64
+      val b = post[k].toU64()
+      if (b != 0u64) {
+        var d = NONE
+        for (q in pStart[b].toU64() until pStart[b + 1u64].toU64()) {
+          var p = pList[q]
+          if (idom[p.toU64()] != NONE) {
+            if (d == NONE) { d = p } else {
+              while (p != d) {
+                if (num[p.toU64()] < num[d.toU64()]) { p = idom[p.toU64()] } else { d = idom[d.toU64()] }
+              }
+            }
+          }
+        }
+        if (d != idom[b]) {
+          idom[b] = d
+          changed = true
+        }
+      }
+    }
+  }
+  idom[0] = NONE
+  idom
+}
+
+const BRIDGE_BLOCKS: U64 = 64u64     // blocks a bridge may cover
+const BRIDGE_DOMS: U64 = 24u64       // dominators looked at for the access before a reload
+const BRIDGE_SEGS: U32 = 1024u32     // segments of a chain of pieces
+
+// Pieces of a slot whose registers ended up different, or taken over in between: where one register
+// is free over a piece, the piece reloaded after it and all the ways between them, both move there
+// and hold it on the way. Mf.forwardSlots then finds the value in place and drops the reload; this
+// only picks registers. Heaviest reloads first.
+partial fun Mf.bridgeReloads(&mut this, g: &mut Gr, o: &mut Occ, clsAll: &Buf<U64>, usable: U64) {
+  val nb = this.bStart.len
+  val nv = this.vClass.len
+  // the accesses of each slot in instruction order, and the reloads by weight
+  var aS = Buf<U32>()
+  var aI = Buf<U32>()
+  var aB = Buf<U32>()
+  var keys = Buf<U64>()
+  var loads = Buf<U64>()
+  for (b in 0u64 until nb) {
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      val s = this.slotOf(i)
+      if (s != NONE) {
+        aS.push(s)
+        aI.push(i.truncU32())
+        aB.push(b.truncU32())
+        if (this.mShape[i] == SH_DEF && g.slot[this.mD[i].toU64()] == s) {
+          keys.push(0xFFFFFFFFu64 - g.weight[b])
+          loads.push((b << 32u64) | i)
+        }
+      }
+    }
+  }
+  if (loads.len == 0u64) { return }
+  sortKV(keys, loads)
+  var sS = Buf<U32>()
+  var sI = Buf<U32>()
+  var sB = Buf<U32>()
+  csrGroup(aS, aI, this.spillClass.len, sS, sI)
+  csrGroup(aS, aB, this.spillClass.len, sS, sB)
+  var pStart = Buf<U32>()
+  var pList = Buf<U32>()
+  this.predsCsr(pStart, pList)
+  val idom = this.idoms(pStart, pList)
+  var alias = Buf<U32>()
+  for (v in 0u64 until nv) { alias.push(v.truncU32()) }
+  var mark = Buf<U32>.zeros(nb)
+  var ways = Buf<U32>()
+  for (q in 0u64 until loads.len) {
+    val b = loads[q] >> 32u64
+    val i = loads[q] & 0xFFFFFFFFu64
+    val t2 = this.mD[i]
+    val s = this.slotOf(i).toU64()
+    // the access before it: in the block, or the last one of the nearest dominator that has any
+    var at = lastAccess(sS, sB, sI, s, b, i)
+    var p = b.truncU32()
+    var steps = 0u64
+    while (at == NONE && idom[p.toU64()] != NONE && steps < BRIDGE_DOMS) {
+      p = idom[p.toU64()]
+      steps = steps + 1u64
+      at = lastAccess(sS, sB, sI, s, p.toU64(), 0xFFFFFFFFu64)
+    }
+    if (at != NONE) {
+      val j = at.toU64()
+      val t1 = if (this.mShape[j] == SH_DEF) this.mD[j] else this.mA[j]
+      if (t1 >= RG_FIRSTV && g.slot[t1.toU64()].toU64() == s) {
+        // the ways from there: positions for the ends, whole blocks between
+        val o0 = g.sgB.len
+        var ok = true
+        if (p.toU64() == b && steps == 0u64) { g.addSeg(b, 2u64 * j + 1u64, 2u64 * i) }
+        else {
+          ways.clear()
+          val st = (q + 1u64).truncU32()
+          mark[p.toU64()] = st
+          ways.push(b.truncU32())
+          var h = 0u64
+          var around = false
+          while (h < ways.len && ok) {
+            val x = ways[h].toU64()
+            h = h + 1u64
+            for (k in pStart[x].toU64() until pStart[x + 1u64].toU64()) {
+              val y = pList[k].toU64()
+              if (y == b) { around = true }
+              else if (mark[y] != st) {
+                mark[y] = st
+                ways.push(pList[k])
+                if (ways.len > BRIDGE_BLOCKS || this.storesTo(sS, sB, sI, s, y)) { ok = false }
+              }
+            }
+          }
+          if (around && ok && this.storesTo(sS, sB, sI, s, b)) { ok = false }
+          if (ok) {
+            g.addSeg(p.toU64(), 2u64 * j + 1u64, 2u64 * this.bEnd[p.toU64()].toU64() - 1u64)
+            for (k in 1u64 until ways.len) { g.addBlock(ways[k].toU64(), this.bStart, this.bEnd) }
+            if (around) { g.addBlock(b, this.bStart, this.bEnd) }
+            else { g.addSeg(b, 2u64 * this.bStart[b].toU64(), 2u64 * i) }
+          }
+        }
+        if (ok) { this.bridge(g, o, alias, t1, t2, o0, clsAll[this.vClass[t2.toU64()].toU64()] & usable) }
+        else { while (g.sgB.len > o0) { g.sgB.pop(); g.sgS.pop(); g.sgE.pop() } }
+      }
+    }
+  }
+  for (v in 64u64 until nv) {
+    var r = v.truncU32()
+    while (alias[r.toU64()] != r) { r = alias[r.toU64()] }
+    if (this.color[r.toU64()] != NONE) { this.color[v] = this.color[r.toU64()] }
+  }
+}
+
+partial fun Gr.addSeg(&mut this, b: U64, s: U64, e: U64) {
+  if (s > e) { return }
+  this.sgB.push(b.truncU32())
+  this.sgS.push(s.truncU32())
+  this.sgE.push(e.truncU32())
+}
+partial fun Gr.addBlock(&mut this, b: U64, bStart: &Buf<U32>, bEnd: &Buf<U32>) {
+  if (bStart[b] == bEnd[b]) { return }
+  this.addSeg(b, 2u64 * bStart[b].toU64(), 2u64 * bEnd[b].toU64() - 1u64)
+  val k = this.sgB.len - 1u64
+  this.sgB[k] = this.sgB[k] | GS_FULL
+}
+
+// the last access of slot s in block b before instruction i, or NONE
+partial fun lastAccess(sS: &Buf<U32>, sB: &Buf<U32>, sI: &Buf<U32>, s: U64, b: U64, i: U64): U32 {
+  var lo = sS[s].toU64()
+  var hi = sS[s + 1u64].toU64()
+  val first = lo
+  while (lo < hi) {
+    val m = (lo + hi) / 2u64
+    if (sB[m].toU64() < b || (sB[m].toU64() == b && sI[m].toU64() < i)) { lo = m + 1u64 } else { hi = m }
+  }
+  if (lo > first && sB[lo - 1u64].toU64() == b) sI[lo - 1u64] else NONE
+}
+
+partial fun Mf.storesTo(&this, sS: &Buf<U32>, sB: &Buf<U32>, sI: &Buf<U32>, s: U64, b: U64): Bool {
+  var lo = sS[s].toU64()
+  var hi = sS[s + 1u64].toU64()
+  val end = hi
+  while (lo < hi) {
+    val m = (lo + hi) / 2u64
+    if (sB[m].toU64() < b) { lo = m + 1u64 } else { hi = m }
+  }
+  while (lo < end && sB[lo].toU64() == b) {
+    if (this.mShape[sI[lo].toU64()] == SH_USE) { return true }
+    lo = lo + 1u64
+  }
+  false
+}
+
+// one register for the chains of t1 and t2 and the segments from o0 on, if there is one
+partial fun Mf.bridge(&mut this, g: &mut Gr, o: &mut Occ, alias: &mut Buf<U32>, t1: U32, t2: U32, o0: U64, all: U64) {
+  var a = t1
+  while (alias[a.toU64()] != a) { a = alias[a.toU64()] }
+  var c = t2
+  while (alias[c.toU64()] != c) { c = alias[c.toU64()] }
+  val ai = a.toU64()
+  val ci = c.toU64()
+  val total = g.sgB.len - o0 + g.len[ai].toU64() + (if (a == c) 0u64 else g.len[ci].toU64())
+  if (total > BRIDGE_SEGS.toU64()) {
+    while (g.sgB.len > o0) { g.sgB.pop(); g.sgS.pop(); g.sgE.pop() }
+    return
+  }
+  val was = 1u64 << this.color[ai].toU64()
+  val wasC = 1u64 << this.color[ci].toU64()
+  g.vacate(ai, was, o, this.bStart, this.bEnd)
+  if (a != c) { g.vacate(ci, wasC, o, this.bStart, this.bEnd) }
+  // the segments of both chains after the new ones
+  val aOff = g.off[ai]
+  val aLen = g.len[ai]
+  for (k in aOff.toU64() until (aOff + aLen).toU64()) { g.copySeg(k) }
+  if (a != c) { for (k in g.off[ci].toU64() until (g.off[ci] + g.len[ci]).toU64()) { g.copySeg(k) } }
+  g.off[ai] = o0.truncU32()
+  g.len[ai] = total.truncU32()
+  val free = all & ~g.busyOver(ai, o, all)
+  if (free != 0u64) {
+    val pick = if ((free & was) != 0u64) was else if ((free & wasC) != 0u64) wasC else (free & ~(free -% 1u64))
+    g.occupy(ai, pick, o)
+    this.color[ai] = ctz(pick).truncU32()
+    if (a != c) { alias[ci] = a }
+    return
+  }
+  g.off[ai] = aOff
+  g.len[ai] = aLen
+  while (g.sgB.len > o0) { g.sgB.pop(); g.sgS.pop(); g.sgE.pop() }
+  g.occupy(ai, was, o)
+  if (a != c) { g.occupy(ci, wasC, o) }
+}
+
+partial fun Gr.copySeg(&mut this, k: U64) {
+  val b = this.sgB[k]
+  val s = this.sgS[k]
+  val e = this.sgE[k]
+  this.sgB.push(b)
+  this.sgS.push(s)
+  this.sgE.push(e)
+}
+
+// a stack slot for every spilled range that has none; ranges that are never live together share
+// one (the masks of Occ again, a bank of 64 slots at a time), the two sides of a copy by choice
+partial fun Mf.greedySlots(&mut this, g: &mut Gr, spilled: &Buf<U32>) {
+  var left = Buf<U32>()
+  for (k in 0u64 until spilled.len) {
+    if (this.vRemat[spilled[k].toU64()] == 0u8 && g.slot[spilled[k].toU64()] == NONE) { left.push(spilled[k]) }
+  }
+  for (cls in 0u64 until 2u64) {
+    var todo = Buf<U32>()
+    for (k in 0u64 until left.len) { if (this.vClass[left[k].toU64()].toU64() == cls) { todo.push(left[k]) } }
+    while (todo.len > 0u64) {
+      var o = Occ(Buf<U64>.zeros(2u64 * this.mOp.len + 2u64), Buf<U64>.zeros(this.bStart.len), Buf<U64>.zeros(this.bStart.len))
+      val base = this.spillClass.len
+      var rest = Buf<U32>()
+      for (k in 0u64 until todo.len) {
+        val v = todo[k].toU64()
+        val m = g.busyOver(v, o, 0xFFFFFFFFFFFFFFFFu64)
+        if (m == 0xFFFFFFFFFFFFFFFFu64) { rest.push(todo[k]) }
+        else {
+          val s = ctz(~m)
+          while (this.spillClass.len <= base + s) { this.spillClass.push(cls.truncU8()) }
+          g.slot[v] = (base + s).truncU32()
+          g.occupy(v, 1u64 << s, o)
+        }
+      }
+      todo = rest
+    }
+  }
+  this.regs[MR_NSPILL] = this.spillClass.len
+}
+
+// the instruction stream under construction, and the current piece of every spilled range
+data Cut(
+  val op: Buf<U8>, val sh: Buf<U8>, val d: Buf<U32>, val a: Buf<U32>, val b: Buf<U32>, val c: Buf<U32>,
+  val im: Buf<U64>, val ax: Buf<U64>,
+  val sp: Buf<U8>,          // the stage a spilled register is cut to (0: not spilled)
+  val piece: Buf<U32>,
+  val born: Buf<U64>,       // when the piece began or was taken over from the block before
+  val since: Buf<U64>,      // [stage]: a piece born before this is over; [0]: the clock
+  val open: Buf<U32>        // the registers that got a piece in this block
+)
+
+partial fun Cut.put(&mut this, op: U8, sh: U8, d: U32, a: U32, b: U32, c: U32, im: U64, ax: U64) {
+  this.op.push(op)
+  this.sh.push(sh)
+  this.d.push(d)
+  this.a.push(a)
+  this.b.push(b)
+  this.c.push(c)
+  this.im.push(im)
+  this.ax.push(ax)
+}
+
+partial fun Mf.newPiece(&mut this, g: &mut Gr, x: &mut Cut, v: U64): U32 {
+  val t = this.newVreg(this.vClass[v])
+  g.slot.push(g.slot[v])
+  g.stage.push(x.sp[v])
+  x.piece[v] = t
+  x.born[v] = x.since[0]
+  x.open.push(v.truncU32())
+  t
+}
+
+// the register that holds r at this instruction, reloaded when no piece is current
+partial fun Mf.pieceFor(&mut this, g: &mut Gr, x: &mut Cut, r: U32): U32 {
+  if (r == NONE || r.toU64() >= x.sp.len || x.sp[r.toU64()] == 0u8) { return r }
+  val v = r.toU64()
+  if (x.born[v] >= x.since[x.sp[v].toU64()]) { return x.piece[v] }
+  val t = this.newPiece(g, x, v)
+  if (this.vRemat[v] == 1u8) { this.vRemat[t.toU64()] = 2u8; x.put(this.vRematOp[v], SH_DEF, t, NONE, NONE, NONE, this.vRematImm[v], 0u64) }
+  else {
+    val o = if (this.vClass[v] == 0u8) this.regs[MR_LOADOP] else this.regs[MR_FLOADOP]
+    x.put(o.truncU8(), SH_DEF, t, NONE, NONE, NONE, g.slot[v].toU64(), 0xFFFFu64)
+  }
+  t
+}
+
+partial fun Mf.storePiece(&this, g: &Gr, x: &mut Cut, r: U32, t: U32) {
+  val o = if (this.vClass[r.toU64()] == 0u8) this.regs[MR_STOREOP] else this.regs[MR_FSTOREOP]
+  x.put(o.truncU8(), SH_USE, NONE, t, NONE, NONE, g.slot[r.toU64()].toU64(), 0xFFFFu64)
+}
+
+// cut the spilled ranges into pieces around their slots: a reload where a piece begins with a
+// use, a store after every definition (so the slot is always current)
+partial fun Mf.greedySplit(&mut this, g: &mut Gr, spilled: &Buf<U32>, late: Bool) {
+  val nv0 = this.vClass.len
+  var x = Cut(Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(),
+    Buf<U8>.zeros(nv0), Buf<U32>.zeros(nv0), Buf<U64>.zeros(nv0), Buf<U64>.zeros(5u64), Buf<U32>())
+  for (k in 0u64 until spilled.len) {
+    val v = spilled[k].toU64()
+    var st = g.stage[v] + 1u8
+    if (st == 1u8 && g.len[v] > 0u32) {
+      // within one block already
+      val o = g.off[v].toU64()
+      if ((g.sgB[o] & 0x7FFFFFFFu32) == (g.sgB[o + g.len[v].toU64() - 1u64] & 0x7FFFFFFFu32)) { st = CUT_RUN }
+    }
+    if (late || this.vRemat[v] == 1u8 || st > CUT_INST) { st = CUT_INST }
+    x.sp[v] = st
+  }
+  // the pieces current at the end of each block that a later block goes on from
+  var pStart = Buf<U32>()
+  var pList = Buf<U32>()
+  this.predsCsr(pStart, pList)
+  val nb = this.bStart.len
+  var feeds = Buf<U8>.zeros(nb)
+  var before = filled32(nb, NONE)
+  for (b in 1u64 until nb) {
+    if (pStart[b + 1u64] == pStart[b] + 1u32 && pList[pStart[b].toU64()].toU64() < b) {
+      before[b] = pList[pStart[b].toU64()]
+      feeds[before[b].toU64()] = 1u8
+    }
+  }
+  var endS = Buf<U32>.zeros(nb)
+  var endN = Buf<U32>.zeros(nb)
+  var endV = Buf<U32>()
+  var endP = Buf<U32>()
+  for (b in 0u64 until nb) {
+    val from = x.op.len.truncU32()
+    x.since[0] = x.since[0] + 1u64
+    for (c in 1u64 until 4u64) { x.since[c] = x.since[0] }
+    x.open.clear()
+    if (before[b] != NONE) {
+      val p = before[b].toU64()
+      for (k in endS[p].toU64() until (endS[p] + endN[p]).toU64()) {
+        val v = endV[k].toU64()
+        x.piece[v] = endP[k]
+        x.born[v] = x.since[0]
+        x.open.push(endV[k])
+      }
+    }
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      x.since[0] = x.since[0] + 1u64
+      x.since[4] = x.since[0]
+      val s = this.mShape[i]
+      var rd = this.mD[i]
+      var ra = this.mA[i]
+      var rb = this.mB[i]
+      var rc = this.mC[i]
+      val d0 = rd
+      val c0 = rc
+      val dSp = rd != NONE && x.sp[rd.toU64()] != 0u8
+      val two = s == SH_DEF2 || s == SH_DEF2U
+      val cSp = two && rc != NONE && x.sp[rc.toU64()] != 0u8
+      // the slot access of a piece that is cut again: the new pieces have their own
+      val own = this.slotOf(i)
+      val skip = (own != NONE && ((dSp && g.slot[rd.toU64()] == own) || (s == SH_USE && x.sp[ra.toU64()] != 0u8 && g.slot[ra.toU64()] == own))) || (dSp && this.vRemat[rd.toU64()] == 1u8) ||
+        (s == SH_MOV && dSp && x.sp[ra.toU64()] != 0u8 && g.slot[rd.toU64()] == g.slot[ra.toU64()] && g.slot[rd.toU64()] != NONE)
+      if (skip && s == SH_MOV) {
+        // the slot has the value; the piece of the source, if any, goes on as one of the target
+        x.piece[rd.toU64()] = x.piece[ra.toU64()]
+        x.born[rd.toU64()] = x.born[ra.toU64()]
+        x.open.push(rd)
+      }
+      if (!skip && s != SH_NONE) {
+        if (s != SH_RET && s != SH_SYS) {
+          ra = this.pieceFor(g, x, ra)
+          if (s != SH_CALL && s != SH_MOV) {
+            rb = this.pieceFor(g, x, rb)
+            if (s != SH_BR && s != SH_DEF2) { rc = this.pieceFor(g, x, rc) }
+          }
+          if (s == SH_DU) { rd = this.pieceFor(g, x, rd) }
+          else if (dSp) { rd = this.newPiece(g, x, rd.toU64()) }
+          if (s == SH_DEF2 && cSp) { rc = this.newPiece(g, x, rc.toU64()) }
+        }
+      }
+      val gone = s == SH_NONE && this.mAux[i] == 0u64 && this.mOp[i].toU64() == this.regs[MR_MOVOP]
+      if (!skip && !gone) {
+        x.put(this.mOp[i], s, rd, ra, rb, rc, this.mImm[i], this.mAux[i])
+        if (dSp) { this.storePiece(g, x, d0, rd) }
+        if (cSp) { this.storePiece(g, x, c0, rc) }
+      }
+      if (s == SH_CALL || s == SH_SYS) {
+        x.since[0] = x.since[0] + 1u64
+        x.since[2] = x.since[0]
+        x.since[3] = x.since[0]
+      }
+    }
+    this.bStart[b] = from
+    this.bEnd[b] = x.op.len.truncU32()
+    if (feeds[b] == 1u8) {
+      endS[b] = endV.len.truncU32()
+      for (k in 0u64 until x.open.len) {
+        val v = x.open[k].toU64()
+        if (x.sp[v] <= CUT_RUN && x.born[v] != 0u64 && x.born[v] >= x.since[x.sp[v].toU64()]) {
+          endV.push(x.open[k])
+          endP.push(x.piece[v])
+          x.born[v] = 0u64       // listed once
+        }
+      }
+      endN[b] = endV.len.truncU32() - endS[b]
+    }
+  }
+  this.mOp = x.op.share()
+  this.mShape = x.sh.share()
+  this.mD = x.d.share()
+  this.mA = x.a.share()
+  this.mB = x.b.share()
+  this.mC = x.c.share()
+  this.mImm = x.im.share()
+  this.mAux = x.ax.share()
+}
+
+// the live-out sets after a cut: the registers from nv0 on are new, the spilled ones are gone
+partial fun Mf.greedyLiveOut(&this, g: &mut Gr, spilled: &Buf<U32>, nv0: U64) {
+  var gone = Buf<U8>.zeros(nv0)
+  for (k in 0u64 until spilled.len) { gone[spilled[k].toU64()] = 1u8 }
+  var ps = Buf<U32>()
+  var pl = Buf<U32>()
+  this.liveOutSparse(nv0, ps, pl)
+  var kept = Buf<U32>()
+  for (b in 0u64 until this.bStart.len) {
+    val k0 = g.loStart[b].toU64()
+    g.loStart[b] = kept.len.truncU32()
+    for (k in k0 until g.loStart[b + 1u64].toU64()) { if (gone[g.loList[k].toU64()] == 0u8) { kept.push(g.loList[k]) } }
+    for (k in ps[b].toU64() until ps[b + 1u64].toU64()) { kept.push(pl[k]) }
+  }
+  g.loStart[this.bStart.len] = kept.len.truncU32()
+  g.loList = kept
+}
+
+// does instruction i begin a piece: a load from its slot, or its constant again (vRemat 2)?
+partial fun Mf.refills(&this, i: U64): Bool =
+  this.mShape[i] == SH_DEF && (this.slotOf(i) != NONE || (this.mD[i] != NONE && this.mD[i] >= RG_FIRSTV && this.vRemat[this.mD[i].toU64()] == 2u8))
+
+// Registers of the last cut (from nv0 on) that only pass a value on: a reload that is only copied
+// loads into the target of the copy; a copy that is only stored stores its source.
+partial fun Mf.foldPieces(&mut this, nv0: U64) {
+  var seen = Buf<U32>.zeros(this.vClass.len)    // instructions that touch each register, slot accesses included
+  var rs = Buf<U32>()
+  var us = Buf<U32>()
+  for (i in 0u64 until this.mOp.len) {
+    this.touchedBy(i, rs, us)
+    for (k in 0u64 until rs.len) { seen[rs[k].toU64()] = seen[rs[k].toU64()] + 1u32 }
+  }
+  for (b in 0u64 until this.bStart.len) {
+    for (i in this.bStart[b].toU64() + 1u64 until this.bEnd[b].toU64()) {
+      val p = i - 1u64
+      if (this.mShape[i] == SH_MOV && this.mA[i].toU64() >= nv0 && seen[this.mA[i].toU64()] == 2u32 &&
+          this.mD[p] == this.mA[i] && this.refills(p)) {
+        this.mD[p] = this.mD[i]
+        this.emptyInst(i)
+      } else if (this.slotOf(i) != NONE && this.mShape[i] == SH_USE && this.mA[i].toU64() >= nv0 && seen[this.mA[i].toU64()] == 2u32 &&
+          this.mShape[p] == SH_MOV && this.mD[p] == this.mA[i]) {
+        this.mA[i] = this.mA[p]
+        this.emptyInst(p)
+      }
+    }
+  }
+}
+
+// the registers instruction i defines or uses, once each
+partial fun Mf.touchedBy(&this, i: U64, out: &mut Buf<U32>, us: &mut Buf<U32>) {
+  this.defsOf(i, out)
+  this.usesOf(i, us)
+  for (k in 0u64 until us.len) {
+    var dup = false
+    for (j in 0u64 until out.len) { if (out[j] == us[k]) { dup = true } }
+    if (!dup) { out.push(us[k]) }
+  }
+}
+
+// A piece (registers from `first` on) that spans one instruction and its slot accesses gains
+// nothing from being cut again: it must get a register.
+partial fun Mf.pinPieces(&mut this, first: U64) {
+  val nv = this.vClass.len
+  var touch = Buf<U32>.zeros(nv)
+  var lo = filled32(nv, NONE)
+  var hi = Buf<U32>.zeros(nv)
+  var rs = Buf<U32>()
+  var us = Buf<U32>()
+  for (i in 0u64 until this.mOp.len) {
+    val n = if (this.slotOf(i) == NONE && !this.refills(i)) 1u32 else 0u32
+    this.touchedBy(i, rs, us)
+    for (k in 0u64 until rs.len) {
+      val r = rs[k].toU64()
+      touch[r] = touch[r] + n
+      if (lo[r] == NONE) { lo[r] = i.truncU32() }
+      hi[r] = i.truncU32()
+    }
+  }
+  // up to three reloads, the instruction and two stores
+  for (v in first until nv) { if (touch[v] <= 1u32 && lo[v] != NONE && hi[v] - lo[v] <= 5u32) { this.vNoSpill[v] = 1u8 } }
+}
+
+// Values that are cheaper to compute again than to keep. Addresses of globals and functions join the
+// constants and slot addresses that instruction selection marked. And a copy of a value that takes one
+// instruction to make becomes that instruction: a constant shared by many copies (the arms of a phi)
+// would otherwise be coalesced into one of them and need a register, then a slot, like any variable.
+partial fun Mf.rematCopies(&mut this) {
+  val nv = this.vClass.len
+  val arm = this.regs[MR_LOADOP] == A_LDR.toU64() && this.isCaller(30u32)
+  var defs = Buf<U32>.zeros(nv)
+  var ds = Buf<U32>()
+  for (i in 0u64 until this.mOp.len) {
+    this.defsOf(i, ds)
+    for (k in 0u64 until ds.len) { defs[ds[k].toU64()] = defs[ds[k].toU64()] + 1u32 }
+  }
+  for (i in 0u64 until this.mOp.len) {
+    val op = this.mOp[i]
+    val d = this.mD[i]
+    if (this.mShape[i] == SH_DEF && d != NONE && d >= RG_FIRSTV && defs[d.toU64()] == 1u32 && this.vRemat[d.toU64()] == 0u8 &&
+        this.mAux[i] == 0u64 && this.mA[i] == NONE && this.mB[i] == NONE && this.mC[i] == NONE &&
+        (if (arm) (op == A_ADRG || op == A_ADRF) else (op == X_LEARIP || op == X_LEAFN))) {
+      this.vRemat[d.toU64()] = 1u8
+      this.vRematOp[d.toU64()] = op
+      this.vRematImm[d.toU64()] = this.mImm[i]
+    }
+  }
+  var changed = false
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_MOV && this.mA[i] >= RG_FIRSTV && this.mA[i] != this.mD[i]) {
+      val a = this.mA[i].toU64()
+      if (this.vRemat[a] == 1u8 && (if (arm) (this.vRematOp[a] == A_MOVI && oneMovA64(this.vRematImm[a])) else this.vRematOp[a] == X_MOVI)) {
+        this.mOp[i] = this.vRematOp[a]
+        this.mShape[i] = SH_DEF
+        this.mA[i] = NONE
+        this.mImm[i] = this.vRematImm[a]
+        this.mAux[i] = 0u64
+        val d = this.mD[i].toU64()
+        if (d >= 64u64 && defs[d] == 1u32) {
+          this.vRemat[d] = 1u8
+          this.vRematOp[d] = this.vRematOp[a]
+          this.vRematImm[d] = this.vRematImm[a]
+        }
+        changed = true
+      }
+    }
+  }
+  if (!changed) { return }
+  // definitions left without a use
+  var used = Buf<U8>.zeros(nv)
+  for (i in 0u64 until this.mOp.len) {
+    this.usesOf(i, ds)
+    for (k in 0u64 until ds.len) { used[ds[k].toU64()] = 1u8 }
+  }
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_DEF && this.mD[i] != NONE && this.mD[i] >= RG_FIRSTV) {
+      val d = this.mD[i].toU64()
+      if (used[d] == 0u8 && this.vRemat[d] == 1u8) { this.emptyInst(i) }
+    }
+  }
+}
+
+// does emitMovImm make this constant with one instruction?
+partial fun oneMovA64(v: U64): Bool {
+  var zeros = 0u64
+  var ones = 0u64
+  for (h in 0u64 until 4u64) {
+    val part = (v >> (16u64 * h)) & 0xFFFFu64
+    if (part == 0u64) { zeros = zeros + 1u64 }
+    if (part == 0xFFFFu64) { ones = ones + 1u64 }
+  }
+  zeros >= 3u64 || ones >= 3u64
+}
+
+partial fun Mf.allocateGreedy(&mut this): Bool {
+  this.rematCopies()
+  val nv = this.vClass.len
+  var loStart = Buf<U32>()
+  var loList = Buf<U32>()
+  this.liveOutSparse(0u64, loStart, loList)
+  var g = Gr(loStart, loList, Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), this.blockWeights(), Buf<U64>(), Buf<U64>(),
+    filled32(nv, NONE), Buf<U8>.zeros(nv))
+  var o = Occ(Buf<U64>(), Buf<U64>(), Buf<U64>())
+  for (round in 1u64 until 100u64) {
+    this.greedySegments(g, o)
+    if (round == 1u64) { this.greedyCoalesce(g) }
+    var spilled = Buf<U32>()
+    this.regs[MR_ROUNDS] = round
+    if (!this.greedyColor(g, o, spilled)) { return false }
+    if (spilled.len == 0u64) {
+      this.applyColors()
+      return true
+    }
+    this.regs[MR_SPILLED] = this.regs[MR_SPILLED] + spilled.len
+    this.greedySlots(g, spilled)
+    val nv0 = this.vClass.len
+    this.greedySplit(g, spilled, round > 7u64)
+    this.foldPieces(nv0)
+    this.pinPieces(nv)
+    this.greedyLiveOut(g, spilled, nv0)
+  }
+  false
+}

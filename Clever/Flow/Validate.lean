@@ -51,6 +51,12 @@ whatever locals hold them (value numbering). Constants fold with the interpreter
   cell the loop does not change keeps its entry value (`entryKeep`), checked at every back
   edge (`checkKeep`).
 
+* Stack buffers and loads the output touches must be good where the input's are. The `alloca`
+  of a buffer that escapes is an operation on the world with its size (it zeroes the buffer
+  each time it runs). An access at an offset that is not fixed needs a buffer as large as the
+  input's (`inBuffer`). A load is performed only where the input performs the same one before
+  the next instruction both sides meet at, or at a fixed offset inside a non-escaping buffer (`noteLoad`).
+
 Anything the validator cannot match is a rejection, with a reason: it never guesses.
 
 ## What is proven, what it relies on
@@ -176,6 +182,10 @@ structure Side where
   truth : Std.TreeMap Nat Bool := {}
   /-- Order facts on this path: `a ↦ [(rel, b)]` for `a rel b`. -/
   rel   : Std.TreeMap Nat (List (Rel × Nat)) := {}
+  /-- Loads of this path (`Node.load` ids, `noteLoad`). Input: those it has performed; a term
+  names its memory state, so what was valid stays valid. Output: those it performed before the
+  input did, which the input must have performed when the sides next meet (`loadsMatched`). -/
+  loaded : Std.TreeMap Nat Unit := {}
   deriving Inhabited
 
 /-- What is fixed for one function pair. -/
@@ -207,6 +217,11 @@ structure Cfg where
   then checked on entry and at every back edge like any other. -/
   shadows : Std.HashSet LocalId := {}
   heads   : Std.HashMap String (Std.HashSet LocalId) := {}
+  /-- The stack buffers whose `alloca` is an event on the world, on both sides
+  (`escapingAllocas`). -/
+  allocEvents : Std.HashSet LocalId := {}
+  /-- The size of each stack buffer of the input. -/
+  inSizes : Std.HashMap LocalId Nat := {}
 
 structure St where
   store : Store := {}
@@ -220,6 +235,11 @@ structure St where
   /-- The guards the linear engine removed that the walk passed: site ↦ did the validator show
   by itself, every time it passed one, that the guard cannot fire (`Recheck`)? -/
   linear : Std.HashMap Nat Bool := {}
+  /-- `Side.loaded` of the input on the path being walked: set each time the input side has
+  run (`advance`), read by the output side, which runs next. -/
+  inLoaded : Std.TreeMap Nat Unit := {}
+  /-- The input stopped at something the output need not have (`skippedAlone`). -/
+  inAhead : Bool := false
 
 abbrev M := ReaderT Cfg (ExceptT String (StateM St))
 
@@ -505,6 +525,28 @@ def addrR (side : Nat) (s : Side) (a : Addr) : M (Nat × Nat × Option LocalId) 
         return (← mk (.alloc g) anyRng, ← mk (.op "at" [p] []) anyRng, some g)
   return (root, off, none)
 
+/-- An access of the output at `off` (`n` bytes) in its buffer `g`, of size `size`: inside the
+buffer when both are fixed. Otherwise the walker does not know which bytes it touches, and the
+input's buffer must be as large: then the access is inside whenever the input's is. -/
+def inBuffer (side : Nat) (what : String) (g : LocalId) (size : Nat) (off n : Option Nat) :
+    M Unit := do
+  if side == 1 then
+    match off, n with
+    | some o, some n =>
+      if n > 0 && o + n > size then
+        throw s!"{what} buffer {g} at {o} ({n}B) is outside it (size {size})"
+    | _, _ =>
+      unless (← read).inSizes.get? g == some size do
+        throw s!"{what} buffer {g} at an offset or length that is not fixed: its size changed to {size}"
+
+/-- The load `t` runs here. The output may only perform a load the input performs before the
+next instruction both sides meet at: one moved above the check that guards it could fail where
+the input traps. (A load at a fixed offset inside a buffer that does not escape cannot fail and
+is not noted.) -/
+def noteLoad (side : Nat) (s : Side) (t : Nat) : M Side := do
+  if side == 1 && (← get).inLoaded.contains t then return s
+  return { s with loaded := s.loaded.insert t () }
+
 def memK (k : Nat) (args : List Nat) (nums : List Nat) : M Nat := mk (.mem k args nums) anyRng
 
 /-- Kinds of `Node.mem`. -/
@@ -635,7 +677,10 @@ def copyOp (side : Nat) (s : Side) (d src : Addr) (nT : Nat) (nFix : Option Nat)
     M Side := do
   let (sroot, soff, rg_src) ← addrR side s src
   let srcState ← match rg_src with
-    | some g => pure (s.regs.get? g).get!.state
+    | some g => do
+      let r := (s.regs.get? g).get!
+      inBuffer side "copy from" g r.size (← immOf? soff) nFix
+      pure r.state
     | none => match ← node sroot with
       | .data _ => pure sroot
       | _ => pure s.world
@@ -643,6 +688,7 @@ def copyOp (side : Nat) (s : Side) (d src : Addr) (nT : Nat) (nFix : Option Nat)
   let (root, off, rg_root) ← addrR side s d
   match rg_root with
   | some g =>
+    inBuffer side "copy to" g (s.regs.get? g).get!.size (← immOf? off) nFix
     let r := dropCells (s.regs.get? g).get! (← immOf? off) nFix false
     return setReg s g { r with state := ← memK k [r.state, off, srcState, sp, nT] [] }
   | none =>
@@ -672,6 +718,8 @@ def callRegions (side : Nat) (s : Side) (kind : CallKind) (callee : String)
         | some km => km.testBit k
         | none => true
       if keeps then throw s!"buffer {g} escapes through the call of {callee}"
+      -- the callee may read or write any of it
+      inBuffer side "call with" g (s.regs.get? g).get!.size none none
       unless gs.contains g do gs := gs.push g
       let writes := match cfg.written.get? callee with
         | some wm => wm.testBit k
@@ -702,6 +750,12 @@ def showTerm : Nat → Nat → M String
   | .lphi j k sd => return s!"lphi{j}.{k}.{sd}"
   | .op n as _ => return s!"({n} {← as.mapM r})"
   | .res e k => return s!"{← r e}.{k}"
+
+/-- The input has performed every load of the output, `s`. -/
+def loadsMatched (s : Side) : M Unit := do
+  let have_ := (← get).inLoaded
+  if let some (t, _) := s.loaded.toList.find? fun (t, _) => !have_.contains t then
+    throw s!"the output performs a load the input has not performed here: {← showTerm 4 t}"
 
 /-! ## One side: the instructions between synchronisation points -/
 
@@ -1002,8 +1056,10 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
   | .alloca d size _ =>
     let p ← mk (.alloc d) anyRng
     s := bind s d p
-    -- a fresh buffer is not an effect: a buffer that escapes is part of the world
-    -- from here on, reached only through its (fresh) address
+    -- a buffer that escapes is part of the world from here on: allocating it zeroes `size`
+    -- bytes there, each time it runs. One that escapes on neither side is not an effect
+    if (← read).allocEvents.contains d then
+      s := { s with world := ← memK kAlloca [s.world, p] [size] }
     if (← read).regions[side]!.contains d then
       s := setReg s d { state := ← mk (.zero d) anyRng, size }
   | .dataAddr d seg => s := bind s d (← mk (.data seg) anyRng)
@@ -1016,30 +1072,33 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
     match rg_root with
     | some g =>
       let r := (s.regs.get? g).get!
-      if let some o ← immOf? off then
-        if side == 1 && o + w.bytes > r.size then
-          throw s!"load from buffer {g} at {o} ({w.bytes}B) is outside it (size {r.size})"
+      inBuffer side "load from" g r.size (← immOf? off) (some w.bytes)
       let v ← loadReg r off w
+      if (← immOf? off).isNone then s ← noteLoad side s v
       s ← bindR s d v rt
     | none =>
       let st ← match ← node root with
         | .data _ => pure root
         | _ => pure s.world
-      s ← bindR s d (← mk (.load st (← mkPtr root off) w.bits 0) (Rng.full w)) rt
+      let v ← mk (.load st (← mkPtr root off) w.bits 0) (Rng.full w)
+      s ← noteLoad side s v
+      s ← bindR s d v rt
   | .vload d lane n a =>
     let (root, off, rg_root) ← addrR side s a
     match rg_root with
     | some g =>
       let r := (s.regs.get? g).get!
-      if let some o ← immOf? off then
-        if side == 1 && o + lane.bytes * n > r.size then
-          throw s!"vload from buffer {g} at {o} is outside it (size {r.size})"
-      s := bind s d (← mk (.load r.state off lane.bits n) anyRng)
+      inBuffer side "vload from" g r.size (← immOf? off) (some (lane.bytes * n))
+      let v ← mk (.load r.state off lane.bits n) anyRng
+      if (← immOf? off).isNone then s ← noteLoad side s v
+      s := bind s d v
     | none =>
       let st ← match ← node root with
         | .data _ => pure root
         | _ => pure s.world
-      s := bind s d (← mk (.load st (← mkPtr root off) lane.bits n) anyRng)
+      let v ← mk (.load st (← mkPtr root off) lane.bits n) anyRng
+      s ← noteLoad side s v
+      s := bind s d v
   | .store w a v =>
     let (root, off, rg_root) ← addrR side s a
     noEscape s [← use side s v] "a store"
@@ -1059,9 +1118,7 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
     | some g =>
       let r := (s.regs.get? g).get!
       let o ← immOf? off
-      if let some ov := o then
-        if side == 1 && ov + w.bytes > r.size then
-          throw s!"store to buffer {g} at {ov} ({w.bytes}B) is outside it (size {r.size})"
+      inBuffer side "store to" g r.size o (some w.bytes)
       let r := dropCells r o (some w.bytes) o.isSome
       let r := match o with
         | some o => { r with cells := r.cells.insert o (w, v) }
@@ -1076,9 +1133,7 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
     | some g =>
       let r := (s.regs.get? g).get!
       let o ← immOf? off
-      if let some ov := o then
-        if side == 1 && ov + lane.bytes * n > r.size then
-          throw s!"vstore to buffer {g} at {ov} is outside it (size {r.size})"
+      inBuffer side "vstore to" g r.size o (some (lane.bytes * n))
       let r := dropCells r o (some (lane.bytes * n)) false
       s := setReg s g { r with state := ← memK kVStore [r.state, off, v] [lane.bytes, n] }
     | none =>
@@ -1089,9 +1144,7 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
     | some g =>
       let r := (s.regs.get? g).get!
       let o ← immOf? off
-      if let some ov := o then
-        if side == 1 && n > 0 && ov + n > r.size then
-          throw s!"memset of buffer {g} at {ov} ({n}B) is outside it (size {r.size})"
+      inBuffer side "memset of" g r.size o (some n)
       if o == some 0 && n == r.size && byte == 0 then
         s := setReg s g { r with state := ← mk (.zero g) anyRng, cells := {}, clean := true }
       else
@@ -1106,6 +1159,7 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
     let n ← use side s n
     match rg_root with
     | some g =>
+      inBuffer side "fill of" g (s.regs.get? g).get!.size (← immOf? off) (← immOf? n)
       let r := dropCells (s.regs.get? g).get! none none false
       s := setReg s g { r with state := ← memK kFillN [r.state, off, byte, n] [] }
     | none =>
@@ -1191,8 +1245,19 @@ def advanceF : Nat → Nat → List Inst → Side → M (Option Inst × List Ins
       if isLocal i then advanceF fuel side rest (← exec1 side i s)
       else return (some i, rest, s)
 
+/-- Does `walk` go past this instruction of the input without the output (ghost code, an
+assumption)? Then the output may have run on past loads the input still has to reach. -/
+def skippedAlone : Option Inst → Bool
+  | some (.block l _) => isGhost l
+  | some (.assume ..) => true
+  | _ => false
+
 def advance (side : Nat) (xs : List Inst) (s : Side) : M (Option Inst × List Inst × Side) := do
-  advanceF ((← read).budget + 1) side xs s
+  let r ← advanceF ((← read).budget + 1) side xs s
+  if side == 0 then
+    modify fun st => { st with inLoaded := r.2.2.loaded, inAhead := skippedAlone r.1 }
+  else unless (← get).inAhead do loadsMatched r.2.2
+  return r
 
 /-- The condition "term `t` (a `bv w`) is one of `ks`" (nonempty): an `eq` per key, `or`ed. -/
 def keysCond (s : Side) (w : W) (t : Nat) : List Nat → M Nat
@@ -1320,7 +1385,7 @@ def memWritesI (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap Stri
   | .arenaEnter .., (gs, _) | .arenaExit .., (gs, _) => (gs, true)
   | .alloca d .., (gs, w) => match roots.get? d with
     | some g => (gs.push g, w)
-    | none => (gs, w)
+    | none => (gs, true)
   | .block _ b, acc | .loop _ b, acc => memWritesL roots written b acc
   | .ite _ t e, acc => memWritesL roots written e (memWritesL roots written t acc)
   | .switch _ _ as d, acc => memWritesL roots written d (memWritesA roots written as acc)
@@ -2359,6 +2424,64 @@ partial def liveInsts (mutable : Std.HashSet LocalId) (known : Std.HashMap Local
     | .not d w a => (def_ d ((constOf known a).map (Interp.notNat w)), acc)
     | i => ((writesOfI i).foldl (fun k d => k.erase d) known, acc)) (known, acc)
 
+/-- `xs` without the arms of `ite`s and `switch`es that a constant condition never takes, and
+without `brIf`s on constants, tracking constants as `liveInsts` does. Nothing relies on it being
+right: `verdict` has the validator check its result against `xs`. -/
+partial def foldBranches (mutable : Std.HashSet LocalId) (known : Std.HashMap LocalId Nat)
+    (xs : List Inst) : Std.HashMap LocalId Nat × List Inst := Id.run do
+  let forget (k : Std.HashMap LocalId Nat) (ws : List LocalId) : Std.HashMap LocalId Nat :=
+    ws.foldl (fun k d => if mutable.contains d then k.erase d else k) k
+  let meet (a b : Std.HashMap LocalId Nat) : Std.HashMap LocalId Nat :=
+    a.fold (fun m x v => if b.get? x == some v then m.insert x v else m) {}
+  let mut known := known
+  let mut out : Array Inst := #[]
+  for i in xs do
+    match i with
+    | .loop l b =>
+      let ws := writesOf b
+      let (k, b') := foldBranches mutable (forget known ws) b
+      known := forget k ws
+      out := out.push (.loop l b')
+    | .block l b =>
+      let (k, b') := foldBranches mutable known b
+      known := forget k (writesOf b)
+      out := out.push (.block l b')
+    | .ite c t e =>
+      match constOf known c with
+      | some n =>
+        let (k, b) := foldBranches mutable known (if n != 0 then t else e)
+        known := k
+        out := out ++ b
+      | none =>
+        let (k1, t') := foldBranches mutable known t
+        let (k2, e') := foldBranches mutable known e
+        known := meet k1 k2
+        out := out.push (.ite c t' e')
+    | .switch c w as d =>
+      match constOf known c with
+      | some n =>
+        let (k, b) := foldBranches mutable known (Inst.pick n as d)
+        known := k
+        out := out ++ b
+      | none =>
+        let (k0, d') := foldBranches mutable known d
+        let mut k := k0
+        let mut as' : Array (List Nat × List Inst) := #[]
+        for (ks, b) in as do
+          let (kb, b') := foldBranches mutable known b
+          k := meet k kb
+          as' := as'.push (ks, b')
+        known := k
+        out := out.push (.switch c w as'.toList d')
+    | .brIf c l =>
+      match constOf known c with
+      | some n => if n != 0 then out := out.push (.br l)
+      | none => out := out.push i
+    | i =>
+      known := (liveInsts mutable known [i] #[]).1
+      out := out.push i
+  return (known, out.toList)
+
 /-! ## Buffers lent to calls
 
 A stack buffer whose address is an argument of a call is still a region when the callee
@@ -3127,6 +3250,20 @@ def expandInlinedFast (m : Module) (f : Func) (always body : List InlinedCall) :
     f := { f with body := st.hoisted.toList ++ b, locals }
   return f
 
+/-- The stack buffers of `f`: each `alloca`'s local and size. -/
+def allocasOf (f : Func) : List (LocalId × Nat) :=
+  (flatL f.body #[]).toList.filterMap fun
+    | .alloca d n _ => some (d, n)
+    | _ => none
+
+/-- The buffers whose `alloca` both sides must run at the same points: those the output
+allocates that escape on a side (`rIn`, `rOut`: the ones that do not, `regionScan`). One the
+output does not allocate has no address there, so nothing of it can be observed. -/
+def escapingAllocas (f g : Func) (rIn rOut : Std.HashSet LocalId) : Std.HashSet LocalId :=
+  let ins := setOf ((allocasOf f).map (·.1))
+  (allocasOf g).foldl (fun s (d, _) =>
+    if !rOut.contains d || (ins.contains d && !rIn.contains d) then s.insert d else s) {}
+
 /-- What the optimizer hands the validator besides the two functions. -/
 structure Hints where
   /-- `promote`'s certificate: output local ↦ (buffer, offset, width). -/
@@ -3181,7 +3318,9 @@ def checkFunc (f g : Func) (h : Hints := {}) : Except String Checked := do
     cert := h.cert.foldl (fun m (x, gg, o, w) => m.insert x (gg, o, w)) {},
     linSites := h.linSites.foldl (fun s k => s.insert k) {}, kept := h.kept, written := h.written,
     shadows := h.shadows.foldl (fun s x => s.insert x) {},
-    heads := h.shadowHeads.foldl (fun m (l, x) => m.insert l ((m.getD l {}).insert x)) {} }
+    heads := h.shadowHeads.foldl (fun m (l, x) => m.insert l ((m.getD l {}).insert x)) {},
+    allocEvents := escapingAllocas f g rIn rOut,
+    inSizes := (allocasOf f).foldl (fun m (d, n) => m.insert d n) {} }
   let act : M Unit := do
     let world ← mk (.op "world" [] []) anyRng
     let mut a : Side := { world }
@@ -3242,7 +3381,23 @@ def verdict (f0 f g : Func) (h : Hints := {}) (keep : Bool := false) : Verdict :
       | .error e => (false, e)
     | none => (false, "no log")
   let h' := { h with module := none, inlAlways := [], inlBody := [] }
-  match checkFunc f g h' with
+  -- A local or buffer that a loop of the input writes only in an arm no run takes has no
+  -- counterpart in the output, whose folder deleted the arm, and `loopBoth` cannot relate the
+  -- two. So a rejected function gets a second try in two steps, each a full check: the input
+  -- against the input with its constant branches folded (`foldBranches`; both sides still read
+  -- the same slots, no hint is used), then that one against the output. Refinement is
+  -- transitive, so accepting both rests on nothing new.
+  let checked : Except String Checked := match checkFunc f g h' with
+    | .ok r => .ok r
+    | .error e =>
+      let mutable : Std.HashSet LocalId :=
+        f.locals.foldl (fun s l => if l.mutable then s.insert l.id else s) {}
+      let p := { f with body := (foldBranches mutable {} f.body).2 }
+      if p.body == f.body then .error e else
+      match checkFunc f p { kept := h.kept, written := h.written }, checkFunc p g h' with
+      | .ok r1, .ok r2 => .ok { r2 with steps := r1.steps + r2.steps }
+      | _, _ => .error e
+  match checked with
   | .ok r =>
     let known (k : Nat) : Bool := r.linear.get? k == some true
     let (linRechecked, linAssumed) := h.linSites.eraseDups.partition known

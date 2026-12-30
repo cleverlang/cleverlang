@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 77). -/
+Keep in sync with the embedded files (include_str revision 88). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -96,8 +96,10 @@ def linuxSources : List (String × String) := [
   ("laws.clvr", include_str "../../lib/std/src/sys/cleverlibc/laws.clvr"),
   ("mem.clvr", include_str "../../lib/std/src/sys/cleverlibc/mem.clvr"),
   ("threads.clvr", include_str "../../lib/std/src/sys/cleverlibc/threads.clvr"),
+  ("domains.clvr", include_str "../../lib/std/src/sys/cleverlibc/domains.clvr"),
   ("io.clvr", include_str "../../lib/std/src/sys/cleverlibc/io.clvr"),
   ("jit.clvr", include_str "../../lib/std/src/sys/cleverlibc/jit.clvr"),
+  ("addon.clvr", include_str "../../lib/std/src/sys/cleverlibc/addon.clvr"),
   ("fs.clvr", include_str "../../lib/std/src/sys/cleverlibc/fs.clvr"),
   ("mapping.clvr", include_str "../../lib/std/src/sys/cleverlibc/mapping.clvr"),
   ("scan.clvr", include_str "../../lib/std/src/sys/cleverlibc/scan.clvr"),
@@ -112,7 +114,8 @@ def linuxSources : List (String × String) := [
   ("clock.clvr", include_str "../../lib/std/src/sys/clock.clvr"),
   ("args.clvr", include_str "../../lib/std/src/sys/args.clvr")]
 
-def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false) (guarded := false)
+def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false)
+    (addon := false) (domains := false) (guarded := false)
     (ringPoller := false) : Except String LinuxUnit := do
   let mut ds := []
   let mut globals := []
@@ -125,8 +128,15 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
   let files := if guarded then files.filter (·.1 != "signals.clvr") ++
     [("guard.clvr", include_str "../../lib/std/src/sys/cleverlibc/guard.clvr")] else files
   for (file, src) in files do
+    if !addon && file == "addon.clvr" then continue
+    if !domains && file == "domains.clvr" then continue
     let mut lines := #[]
     for line in src.splitOn "\n" do
+      -- The descriptor and OS domain ABI do not exist on hosted targets.
+      if line == "@domains" then
+        if domains then continue else break
+      if !domains && line.startsWith "@domains " then continue
+      let line := if line.startsWith "@domains " then (line.drop 9).toString else line
       match line.splitOn " " with
       | ["@sys_global", ty, n, sym] =>
         let width ← match ty with
@@ -155,12 +165,12 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
       -- Shared world routines declare the host adapters as externs. On Linux
       -- their definitions instead come from the checked unit above.
       if let .func f := d then
-        if f.isExtern && file != "abi.clvr" && file != "guard.clvr" && !file.startsWith "darwin_arm64/" then continue
+        if f.isExtern && file != "abi.clvr" && file != "addon.clvr" && file != "guard.clvr" && !file.startsWith "darwin_arm64/" then continue
         if file == "console.clvr" then
           if own.contains f.name then continue
         else own := own.insert f.name
       ds := mark (.system file) d :: ds
-  let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}\nconst ringPoller: Bool = {ringPoller}"
+  let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}\nconst ringPoller: Bool = {ringPoller}\nconst dynamicHost: Bool = {addon}\nconst withDomains: Bool = {domains}"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"
   return { sharedHeap, ast := { decls := limit.decls ++ ds.reverse }, globals := globals.reverse, entry }
 
@@ -245,6 +255,9 @@ static inline void sysabi_invoke(uint64_t fn,uint64_t ctx,uint64_t lo,uint64_t h
 }
 static inline uint64_t sysabi_dispatch(uint64_t cb,uint64_t fn,uint8_t *frame,uint8_t *s) {
   return ((uint64_t(*)(uint64_t,uint8_t *,uint8_t *))cb)(fn,frame,s);
+}
+static inline uint64_t sysabi_addon_call(uint64_t fn,uint64_t env,uint64_t arg) {
+  return (uintptr_t)((void *(*)(void *,void *))fn)((void *)env,(void *)arg);
 }
 static inline uint64_t sysabi_jit_call4(uint64_t fn,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3) {
   return ((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t))fn)(a0,a1,a2,a3);

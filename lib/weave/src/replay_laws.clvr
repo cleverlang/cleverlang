@@ -1,0 +1,243 @@
+package weave
+
+import isa.*
+
+// =============================================================================================
+// Machine-checked BV laws for Weave IR Stage 2 (replay_decode.clvr, replay.clvr). Every law
+// quantifies over full words. Laws relate the replay decoder to lib/isa's encoders (what the code
+// generators emit is classified, and its operands, flags and targets recovered, exactly), and
+// state the invariants the one-pass replay relies on. Guarded laws (`G || C`, `!A || C`) have
+// guards that fail on most inputs: `clever laws src/replay_laws.clvr --vacuity` shows none holds
+// vacuously.
+// =============================================================================================
+
+// ---- 1. ARM64: the per-bit flag model of the ADDS / ADCS / CMP / CSEL carry chain ----------------
+
+// ADDS writes all of N Z C V and reads none
+law a64_adds_writes_nzcv(sf: U32, rd: U32, rn: U32, rm: U32): {
+  val w = encAddsReg(sf, rd, rn, rm)
+  a64Group(w) == 24u32 && a64FlagsWritten(w) == FL_ALL && a64FlagsRead(w) == 0u32 && a64FlagsZeroed(w) == 0u32
+}
+  proof by bv
+
+// ADCS reads exactly the carry and writes all four flags: the link a CMP in between would break
+law a64_adcs_reads_carry(sf: U32, rd: U32, rn: U32, rm: U32): {
+  val w = encAdcs(sf, rd, rn, rm)
+  a64Group(w) == 26u32 && a64FlagsRead(w) == FL_C && a64FlagsWritten(w) == FL_ALL
+}
+  proof by bv
+
+// CMP (SUBS xzr) writes all four flags, so it clobbers a pending carry; its destination is discarded
+law a64_cmp_clobbers_carry(sf: U32, rn: U32, rm: U32): {
+  val w = encSubsReg(sf, 31u32, rn, rm)
+  a64Group(w) == 24u32 && (a64FlagsWritten(w) & FL_C) == FL_C && a64G(w & 31u32) == NOREG
+}
+  proof by bv
+
+// CSEL reads exactly the flags of its condition and writes none
+law a64_csel_reads_cond(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): {
+  val w = encCsel(sf, rd, rn, rm, cond)
+  a64Group(w) == 28u32 && a64FlagsRead(w) == wCondFlags(cond & 15u32) && a64FlagsWritten(w) == 0u32
+}
+  proof by bv
+
+// B.cond reads exactly the flags of its condition
+law a64_bcond_reads_cond(imm19: U32, cond: U32): {
+  val w = encBcond(imm19, cond)
+  a64Group(w) == 7u32 && a64FlagsRead(w) == wCondFlags(cond & 15u32) && a64FlagsWritten(w) == 0u32
+}
+  proof by bv
+
+// a condition and its negation read the same flags (AL / NV read none)
+law cond_negation_same_flags(c: U32): wCondFlags(c) == wCondFlags(c ^ 1u32)
+  proof by bv
+
+// MOV (ORR from xzr) touches no flag: a register move may sit inside a carry chain
+law a64_mov_keeps_flags(sf: U32, rd: U32, rm: U32): {
+  val w = encMovReg(sf, rd, rm)
+  a64Group(w) == 23u32 && a64FlagsWritten(w) == 0u32 && a64FlagsRead(w) == 0u32
+}
+  proof by bv
+
+// ---- 2. ARM64: frames, spill slots and the stack pointer ---------------------------------------------
+
+// ADD / SUB immediate: the class and the exact signed addend the replay applies to SP
+law a64_add_imm_delta(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): {
+  val w = encAddImm(sf, rd, rn, imm12, sh)
+  a64Group(w) == 2u32 && a64AddImm(w) == ((imm12 & 4095u32) << ((sh & 1u32) * 12u32)).toU64()
+}
+  proof by bv
+law a64_sub_imm_delta(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): {
+  val w = encSubImm(sf, rd, rn, imm12, sh)
+  a64Group(w) == 2u32 && a64AddImm(w) == 0u64 -% ((imm12 & 4095u32) << ((sh & 1u32) * 12u32)).toU64()
+}
+  proof by bv
+
+// a prologue `sub sp, sp, #n` and an epilogue `add sp, sp, #n` balance exactly
+law a64_sp_adjust_balances(imm12: U32, sh: U32):
+  a64AddImm(encSubImm(1u32, 31u32, 31u32, imm12, sh)) +% a64AddImm(encAddImm(1u32, 31u32, 31u32, imm12, sh)) == 0u64
+  proof by bv
+
+// STP pre-index (callee-save push): 8-byte pair, SP moves first, by the scaled signed imm7
+law a64_stp_pre_frame(rt: U32, rt2: U32, rn: U32, imm7: U32): {
+  val w = encStpPre(rt, rt2, rn, imm7)
+  a64Group(w) == 19u32 && a64PairWidth(w) == 8u32 && a64PairWb(w) == WB_PRE &&
+    a64PairOff(w) == wSext((imm7 & 127u32).toU64(), 7u64) *% 8u64
+}
+  proof by bv
+
+// LDP post-index (callee-save pop): 8-byte pair, SP moves after the access
+law a64_ldp_post_frame(rt: U32, rt2: U32, rn: U32, imm7: U32): {
+  val w = encLdpPost(rt, rt2, rn, imm7)
+  a64Group(w) == 19u32 && a64PairWidth(w) == 8u32 && a64PairWb(w) == WB_POST &&
+    a64PairOff(w) == wSext((imm7 & 127u32).toU64(), 7u64) *% 8u64
+}
+  proof by bv
+
+// LDR / STR unsigned offset (spill reload / spill): direction and width are recovered
+law a64_ldr_imm_reload(size: U32, rt: U32, rn: U32, imm12: U32): {
+  val w = encLdrImm(size, rt, rn, imm12)
+  a64Group(w) == 20u32 && a64LsKind(w) == MK_LOAD && a64LsWidth(w) == 1u32 << (size & 3u32)
+}
+  proof by bv
+law a64_str_imm_spill(size: U32, rt: U32, rn: U32, imm12: U32): {
+  val w = encStrImm(size, rt, rn, imm12)
+  a64Group(w) == 20u32 && a64LsKind(w) == MK_STORE && a64LsWidth(w) == 1u32 << (size & 3u32)
+}
+  proof by bv
+
+// ---- 3. ARM64: control flow --------------------------------------------------------------------------
+
+// B / BL / B.cond / CBZ: the replay recovers exactly the target the emitter encoded
+law a64_b_target(d: U64, pc: U64):
+  (d & 3u64) != 0u64 || (d >= 0x8000000u64 && d < 0xFFFFFFFFF8000000u64) ||
+  (a64Group(encB(dispImm26(d))) == 15u32 && a64Target(encB(dispImm26(d)), pc) == pc +% d)
+  proof by bv
+law a64_bl_target(d: U64, pc: U64):
+  (d & 3u64) != 0u64 || (d >= 0x8000000u64 && d < 0xFFFFFFFFF8000000u64) ||
+  (a64Group(encBl(dispImm26(d))) == 15u32 && a64Target(encBl(dispImm26(d)), pc) == pc +% d)
+  proof by bv
+law a64_bcond_target(d: U64, c: U32, pc: U64):
+  (d & 3u64) != 0u64 || (d >= 0x100000u64 && d < 0xFFFFFFFFFFF00000u64) ||
+  a64Target(encBcond(dispImm19(d), c), pc) == pc +% d
+  proof by bv
+law a64_cbz_target(sf: U32, rt: U32, d: U64, pc: U64):
+  (d & 3u64) != 0u64 || (d >= 0x100000u64 && d < 0xFFFFFFFFFFF00000u64) ||
+  (a64Group(encCbz(sf, rt, dispImm19(d))) == 16u32 && a64Target(encCbz(sf, rt, dispImm19(d)), pc) == pc +% d)
+  proof by bv
+
+// RET, SVC and BRK are classified for every immediate (block terminators and system effects)
+law a64_terminator_classes(imm16: U32):
+  a64Group(encRet()) == 12u32 && a64Group(encSvc(imm16)) == 8u32 && a64Group(encBrk(imm16)) == 9u32
+  proof by bv
+
+// ---- 4. x86-64 ---------------------------------------------------------------------------------------
+
+// REX + ModRM: the decoder recovers the full 4-bit register numbers the encoder split
+law x64_modrm_inverse(w: U32, x: U32, md: U32, reg: U32, rm: U32): {
+  val rex = xRex(w, reg >> 3u32, x, rm >> 3u32)
+  val m = xModrm(md, reg, rm)
+  xmReg(rex, m) == (reg & 15u32) && xmRm(rex, m) == (rm & 15u32) && xmMod(m) == (md & 3u32)
+}
+  proof by bv
+
+// a register-register instruction as lib/nat / lib/ssa emit it (REX op ModRM)
+law x64_rr_operands(w: U32, op: U32, reg: U32, rm: U32): {
+  val v = xRR(w, op, reg, rm)
+  val m = (v >> 16u32) & 255u32
+  xmReg(v & 255u32, m) == (reg & 15u32) && xmRm(v & 255u32, m) == (rm & 15u32) && xmMod(m) == 3u32 &&
+    ((v >> 8u32) & 255u32) == (op & 255u32)
+}
+  proof by bv
+
+// register 4 (rsp) is the stack pointer, never a value location; every other register is itself
+law x64_loc_sp(r: U32):
+  (x64Loc(r) == LOC_SP) == ((r & 15u32) == 4u32) && (x64Loc(r) == LOC_SP || x64Loc(r) == (r & 15u32))
+  proof by bv
+
+// rel32 / rel8: a displacement computed from the target recovers the target
+law x64_rel32_roundtrip(next: U64, tgt: U64):
+  ((tgt -% next) >= 0x80000000u64 && (tgt -% next) < 0xFFFFFFFF80000000u64) ||
+  xRel32Target(next, (tgt -% next).truncU32()) == tgt
+  proof by bv
+law x64_rel8_roundtrip(next: U64, tgt: U64):
+  ((tgt -% next) >= 0x80u64 && (tgt -% next) < 0xFFFFFFFFFFFFFF80u64) ||
+  xRel8Target(next, (tgt -% next).truncU32()) == tgt
+  proof by bv
+
+// a Jcc's displacement field decodes to the target it was patched with
+law x64_jcc_patch(cc: U32, rel: U32, pc: U64):
+  xRel32Target(pc +% 6u64, ((xJcc32(cc, rel) >> 16u64) & 0xFFFFFFFFu64).truncU32()) == pc +% 6u64 +% wSext(rel.toU64(), 32u64)
+  proof by bv
+
+// a condition and its negation read the same flags; parity is never treated as tracked
+law x64_cond_negation_same_flags(cc: U32):
+  xCondFlags(cc) == xCondFlags(cc ^ 1u32) && ((xCondFlags(cc) & FL_P) == 0u32 || xCondFlags(cc) == FL_P)
+  proof by bv
+
+// a group-1 ALU op defines every tracked flag (written or cleared, never both); ADC / SBB read C
+law x64_alu_flags(op: U32):
+  (xAluFw(op) | xAluFz(op)) == FL_ALL && (xAluFw(op) & xAluFz(op)) == 0u32 &&
+  (xAluFr(op) == FL_C) == ((op & 6u32) == 2u32) && (xAluFr(op) == 0u32 || xAluFr(op) == FL_C)
+  proof by bv
+
+// INC / DEC keep the carry (a carry chain may run across them); NEG writes it
+law x64_incdec_keep_carry(op: U32):
+  (op & 7u32) > 1u32 || ((xIncDecFw(op) & FL_C) == 0u32 && xIncDecFw(op) == (FL_N | FL_Z | FL_V))
+  proof by bv
+
+// ---- 5. replay state invariants ----------------------------------------------------------------------
+
+// an in-frame access only touches pieces of the 1280-piece frame model, at most 5 of them, and
+// a whole-piece access exactly w / 4. (The masks keep the sampled inputs near the frame; they
+// cut nothing off: wrInFrame needs w <= 16, depth <= 32768, red <= 512 and dist <= depth + red.)
+law frame_pieces_in_bounds(d: U32, w: U32, dp: U32, rz: U32):
+  !wrInFrame(d & 0xFFFFu32, w & 31u32, dp & 0xFFFFu32, rz & 0x3FFu32) ||
+  (wrPieceHi(d & 0xFFFFu32).toU64() < WR_PIECES && wrPieceLo(d & 0xFFFFu32, w & 31u32) <= wrPieceHi(d & 0xFFFFu32) &&
+   wrPieceHi(d & 0xFFFFu32) - wrPieceLo(d & 0xFFFFu32, w & 31u32) <= 4u32 &&
+   (!wrAligned(d & 0xFFFFu32, w & 31u32) || wrPieceHi(d & 0xFFFFu32) - wrPieceLo(d & 0xFFFFu32, w & 31u32) + 1u32 == (w & 31u32) / 4u32))
+  proof by bv
+
+// a frame piece's tag (piece j of an n-piece value) survives its 8-bit WeaveBind encoding
+law cell_tag_bind_roundtrip(j: U32, n: U32): wrTagOfBind(wrBindTag(wrCellTag(j, n))) == wrCellTag(j, n)
+  proof by bv
+
+// SP-relative tokens: exact, disjoint from values, incoming values and ANYB, and carry their depth
+law sprel_token(d: U32): {
+  val t = wrSpRel(d)
+  wrIsSpRel(t) && wrSpRelD(t) == (d & 0xFFFFu32) && wrExact(t) && !wIsValue(t) && !wIsIncoming(t) && t != WT_ANYB
+}
+  proof by bv
+
+// the token spaces are disjoint: a lifted def is never a plan value, an exact token or ANYB
+law lift_token_disjoint(step: U64, x: U32): {
+  val t = wrLift(step)
+  !wIsValue(t) && !wrExact(t) && t != WT_UNDEF && t != WT_ANYB && t != WT_ZEROV &&
+    t != (WT_ENTRY | (x & 0x0FFFFFFFu32))
+}
+  proof by bv
+
+// CutMap: a packet lane's offset maps back to the lane, and every packet offset names a valid lane
+law cutmap_lane_offset(lane: U32):
+  lane >= WP_SLOTS || cmLaneOf(wpSlotOffset(lane).toU64()) == lane
+  proof by bv
+law cutmap_offset_lane_valid(off: U64):
+  cmLaneOf(off) == 255u32 || (cmLaneValid(cmLaneOf(off)) && wpSlotOffset(cmLaneOf(off)).toU64() == off)
+  proof by bv
+law cutmap_entry_roundtrip(lane: U32, kind: U32, width: U32): {
+  val x = cmPack(lane, kind, width)
+  cmLane(x) == (lane & 255u32) && cmKind(x) == (kind & 255u32) && cmWidth(x) == (width & 255u32)
+}
+  proof by bv
+
+// diagnostics: class, step and pc come back from the packed result
+law err_roundtrip(c: U64, s: U64, pc: U64):
+  c >= 256u64 || s >= 0x1000000u64 || pc >= 0x100000000u64 ||
+  (wrErrClass(wrErr(c, s, pc)) == c && wrErrStep(wrErr(c, s, pc)) == s && wrErrPc(wrErr(c, s, pc)) == pc)
+  proof by bv
+
+// sign extension keeps the low bits and is idempotent
+law sext_low_bits(x: U64, b: U64):
+  b == 0u64 || b >= 64u64 ||
+  ((wSext(x, b) & ((1u64 << b) -% 1u64)) == (x & ((1u64 << b) -% 1u64)) && wSext(wSext(x, b), b) == wSext(x, b))
+  proof by bv

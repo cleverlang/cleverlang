@@ -571,7 +571,6 @@ partial def trInst (i : Inst) : TM (List Inst × Option (Nat × Nat)) := do
   | _ => pure ([i], none)
 end
 
-/-- The allocas of a body, in order. -/
 partial def replaceSave (save : List Inst) (xs : List Inst) : List Inst := xs.flatMap fun
   | .call .direct [] n [] => if n == saveMarker then save else [.call .direct [] n []]
   | .block l b => [.block l (replaceSave save b)]
@@ -868,16 +867,17 @@ def run (m : Module) (susp tasks : List String) (seed : Nat) (actors : List Acto
   if fuse then
     for f in m.funcs do
       if susp.contains f.name && waitWrapper c f then wrappers := wrappers.insert f.name f
-  let mut out : List Func := []
+  let suspIx := Std.HashSet.ofList susp
+  let mut out : Array Func := #[]
   for f in m.funcs do
-    if susp.contains f.name then
+    if suspIx.contains f.name then
       let (nf, sf) ← transform c f wrappers
-      out := out ++ [nf, sf]
+      out := (out.push nf).push sf
       if entries.contains f.name then
         out := out ++ entryFuncs f seed ((c.fnids.lookup (f.name ++ "$body")).getD 0)
-    else out := out ++ [f]
+    else out := out.push f
   for a in actors do
-    out := out ++ [← actorStep m a]
+    out := out.push (← actorStep m a)
   -- `clv$actor$dropstate(fn, blk)`: the heap fields of a live actor, dropped by the run's end
   let heapActors := actors.filter (!·.heapFields.isEmpty)
   if !heapActors.isEmpty then
@@ -894,8 +894,8 @@ def run (m : Module) (susp tasks : List String) (seed : Nat) (actors : List Acto
         drops := drops ++ [.load h .w64 { base := .local 1, offset := 32 + off },
                            .call .direct [] Heap.dropFn [.local h]]
       body := body ++ [.bin hit .eq .w64 (.local 0) (.imm .w64 fid), .ite (.local hit) drops []]
-    out := out ++ [{ name := dropStateFn, params := [0, 1], results := [], locals
-                     body := body ++ [.ret []], aliased := [1] }]
+    out := out.push { name := dropStateFn, params := [0, 1], results := [], locals
+                      body := body ++ [.ret []], aliased := [1] }
   let site := m.sites.size
   let sites := m.sites.push { reason := .deadlock, text := "scheduler" }
     |>.push { reason := .unreachable, text := "task dispatch" }
@@ -916,7 +916,7 @@ def run (m : Module) (susp tasks : List String) (seed : Nat) (actors : List Acto
   let dispatch : Func := { name := dispatchFn, params := [0, 1, 2], results := [.bv .w64],
                            locals := dlocals, body := dbody ++ [.trap .unreachable (site + 1)], aliased := [1, 2] }
   let heap := m.funcs.any (·.name == Heap.dropFn)
-  pure { m with funcs := out ++ helpers site heap (!heapActors.isEmpty) ++ [dispatch], sites
+  pure { m with funcs := out.toList ++ helpers site heap (!heapActors.isEmpty) ++ [dispatch], sites
                 imports := m.imports.filter (!isConc ·.name) }
 
 end Clever.Flow.Coro

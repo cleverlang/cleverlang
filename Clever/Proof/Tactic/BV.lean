@@ -31,8 +31,17 @@ def cadical : IO String := do
     if let some r ← Toolchain.root then
       let p := r / "bin" / "cadical"
       if (← Toolchain.installed r) && (← p.pathExists) then return p.toString
+    -- elan's matching Lean toolchain ships cadical directly in bin/ without spawning `lean`
+    if let some d ← Toolchain.elanLeanDir then
+      let p := d / "bin" / "cadical"
+      if ← p.pathExists then return p.toString
     try
       let lean ← Toolchain.leanExe
+      let lp : System.FilePath := lean
+      if lp.isAbsolute then
+        if let some bin := lp.parent then
+          let p := bin / "cadical"
+          if ← p.pathExists then return p.toString
       let pre := (← IO.Process.output { cmd := lean, args := #["--print-prefix"] }).stdout.trimAscii.toString
       let p : System.FilePath := pre ++ "/bin/cadical"
       if !pre.isEmpty && (← p.pathExists) then return p.toString
@@ -166,9 +175,20 @@ where
     | _, .ite c a b => do hashVisit; pure (mix 13 [← go c, ← go a, ← go b])
     | _, .assert c a => do hashVisit; pure (mix 14 [← go c, ← go a])
     | _, .seq a b => do hashVisit; pure (mix 15 [← go a, ← go b])
+    | _, .letE (w := w) i a b => do hashVisit; pure (mix 16 [num i, num w, ← go a, ← go b])
   hex (x : UInt64) : String :=
     let ds := Nat.toDigits 16 x.toNat
     String.ofList (List.replicate (16 - ds.length) '0' ++ ds)
+
+/-- A claim as the key of a table: hashed as `claimHash` does, compared as a term. -/
+structure ClaimKey where
+  claim : Tm .bool
+  name  : Option String
+
+def ClaimKey.of (claim : Tm .bool) : ClaimKey := { claim, name := claimHash claim }
+
+instance : BEq ClaimKey := ⟨fun a b => a.name == b.name && decide (a.claim = b.claim)⟩
+instance : Hashable ClaimKey := ⟨fun k => hash k.name⟩
 
 /-- The CNF of a translated claim, in DIMACS. -/
 def dimacsOfFormula (f : BVLogicalExpr) : String :=
@@ -186,20 +206,28 @@ inductive SolverResult where
   | error (msg : String)
 
 /-- Wait for `child` at most `timeout` seconds (then it is killed): its exit code. Most answers come
-in a few milliseconds, so it is asked often at first. -/
+in a few milliseconds, so it is asked every millisecond at first, then ever less often (a nap is at
+most an eighth of the time waited, and 5 ms). -/
 def waitFor {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) (timeout : Nat) :
     IO (Option UInt32) := do
   let start ← IO.monoMsNow
-  let mut nap : UInt32 := 1
   repeat
     if let some c ← child.tryWait then return some c
-    if (← IO.monoMsNow) - start > timeout * 1000 then
+    let waited := (← IO.monoMsNow) - start
+    if waited > timeout * 1000 then
       child.kill
       let _ ← child.wait
       return none
-    IO.sleep nap
-    nap := min 5 (nap + 1)
+    IO.sleep (max 1 (min 5 (waited / 8))).toUInt32
   return none
+
+/-- Wait for `child` and read its stdout without sleep-polling or background threads:
+`cadical` already receives `-t <timeout>` directly so it self-terminates cleanly on timeout. -/
+def waitWithStdout (child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped })
+    (_timeout : Nat) : IO (Option (UInt32 × String)) := do
+  let out ← child.stdout.readToEnd
+  let code ← child.wait
+  return some (code, out)
 
 /-- Run the solver on a translated claim with a time limit (seconds). Passes `-t <timeout>` directly to cadical
 so even if the parent process is killed (`SIGKILL`), the solver self-terminates cleanly and
@@ -215,10 +243,10 @@ def solveFormula (f : BVLogicalExpr) (timeout : Nat) : IO SolverResult := do
       "--unsat", "-t", toString (max 1 timeout)],
     stdin := .null, stdout := .piped, stderr := .piped }
   try
-    let some code ← waitFor child timeout | return .timeout
-    let out ← child.stdout.readToEnd
+    let some (code, out) ← waitWithStdout child timeout | return .timeout
     if out.startsWith "s UNSATISFIABLE" then return SolverResult.cert (← IO.FS.readFile lrat)
     else if out.startsWith "s SATISFIABLE" then return .sat
+    else if out.startsWith "s UNKNOWN" then return .timeout
     else return .error s!"the SAT solver failed (exit {code}): {(← child.stderr.readToEnd).take 300}"
   finally
     try child.kill catch _ => pure ()
@@ -326,6 +354,11 @@ def trimLrat (text : String) : Option String := Id.run do
       next := next + 1
   return some ("\n".intercalate out.toList ++ "\n")
 
+/-- What a refuted claim is reported as (`clever prove` replaces it by the inputs when it finds
+some for the whole law, `Proof.findWitness`). -/
+def satMessage : String :=
+  "false: the SAT solver found inputs for which the claim is false or traps"
+
 /-- Prove `claim` by `bv` and have the kernel check it. Returns the status message, the
 time spent in the solver and in the kernel (ms), and the certificate the kernel accepted.
 
@@ -351,15 +384,74 @@ def proveBV (claim : Tm .bool) (timeout : Nat) (cached : Option String := none)
   let t1 ← IO.monoMsNow
   match r with
   | .timeout => return (.error s!"the SAT solver timed out after {timeout} s (the kernel was not asked)", t1 - t0, 0, none)
-  | .sat => return (.error "false: the SAT solver found inputs for which the claim is false or traps", t1 - t0, 0, none)
+  | .sat => return (.error satMessage, t1 - t0, 0, none)
   | .error m => return (.error m, t1 - t0, 0, none)
   | .cert c =>
-    let short := trimLrat c
+    let short := if c.utf8ByteSize ≤ 65536 then trimLrat c else none
     if !check then return (.ok (), t1 - t0, 0, some (short.getD c))
     if let some s := short then
       let (res, tk) ← recheck claim s
       if res.isOk then return (res, t1 - t0, tk, some s)
     let (res, tk) ← recheck claim c
+    return (res, t1 - t0, tk, if res.isOk then some c else none)
+
+/-- Outcome of the solver returning binary LRAT bytes. -/
+inductive SolverResultBin where
+  | cert (lrat : ByteArray)
+  | sat
+  | timeout
+  | error (msg : String)
+
+/-- Run the solver on a translated claim asking for a binary LRAT refutation (`--binary=true`). -/
+def solveFormulaBin (f : BVLogicalExpr) (timeout : Nat) : IO SolverResultBin := do
+  let dir ← IO.FS.createTempDir
+  let cnf := dir / "goal.cnf"
+  let lrat := dir / "goal.lrat"
+  IO.FS.writeFile cnf (dimacsOfFormula f)
+  let child ← IO.Process.spawn {
+    cmd := ← cadical,
+    args := #[cnf.toString, lrat.toString, "--lrat", "--binary=true", "--quiet", "--shrink=0",
+      "--unsat", "-t", toString (max 1 timeout)],
+    stdin := .null, stdout := .piped, stderr := .piped }
+  try
+    let some (code, out) ← waitWithStdout child timeout | return .timeout
+    if out.startsWith "s UNSATISFIABLE" then return .cert (← IO.FS.readBinFile lrat)
+    else if out.startsWith "s SATISFIABLE" then return .sat
+    else if out.startsWith "s UNKNOWN" then return .timeout
+    else return .error s!"the SAT solver failed (exit {code}): {(← child.stderr.readToEnd).take 300}"
+  finally
+    try child.kill catch _ => pure ()
+    try let _ ← child.wait catch _ => pure ()
+    try IO.FS.removeDirAll dir catch _ => pure ()
+
+/-- Have the kernel check a binary (or textual) LRAT certificate; returns verdict and time (ms). -/
+def recheckBin (claim : Tm .bool) (cert : ByteArray) : IO (Except String Unit × Nat) := do
+  let t0 ← IO.monoMsNow
+  let res ← checkQuietly [] claim (.bvBin claim cert)
+  return (res.mapError ("the kernel rejected the certificate: " ++ ·), (← IO.monoMsNow) - t0)
+
+/-- `proveBV` using binary LRAT (`--binary=true`), skipping ASCII parsing and `trimLrat`. -/
+def proveBVBin (claim : Tm .bool) (timeout : Nat) (cached : Option ByteArray := none)
+    (check : Bool := true) (note : Nat → IO Unit := fun _ => pure ()) :
+    IO (Except String Unit × Nat × Nat × Option ByteArray) := do
+  let t ← match translate claim with
+    | .ok t => pure t
+    | .error m => return (.error m, 0, 0, none)
+  note t.gates
+  withGates t.gates do
+  if let some c := cached then
+    let (r, tk) ← recheckBin claim c
+    if r.isOk then return (r, 0, tk, some c)
+  let t0 ← IO.monoMsNow
+  let r ← solveFormulaBin t.formula timeout
+  let t1 ← IO.monoMsNow
+  match r with
+  | .timeout => return (.error s!"the SAT solver timed out after {timeout} s (the kernel was not asked)", t1 - t0, 0, none)
+  | .sat => return (.error satMessage, t1 - t0, 0, none)
+  | .error m => return (.error m, t1 - t0, 0, none)
+  | .cert c =>
+    if !check then return (.ok (), t1 - t0, 0, some c)
+    let (res, tk) ← recheckBin claim c
     return (res, t1 - t0, tk, if res.isOk then some c else none)
 
 end Clever.Proof.Tactic
@@ -388,7 +480,8 @@ inductive Search where
   | timeout
   | error (msg : String)
 
-def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search := do
+def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) (certify : Bool := true) :
+    IO Search := do
   let t ← match translate claim with
     | .ok t => pure t
     | .error m => return .error m
@@ -403,15 +496,15 @@ def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search
     cmd := solver, args := #[cnf.toString, "--quiet", "-t", toString (max 1 timeout)],
     stdin := .null, stdout := .piped, stderr := .piped }
   let out ← try
-    let some code ← waitFor child timeout | return .timeout
-    pure (some (code, ← child.stdout.readToEnd))
+    waitWithStdout child timeout
   finally
     try child.kill catch _ => pure ()
     try let _ ← child.wait catch _ => pure ()
     try IO.FS.removeDirAll dir catch _ => pure ()
   let some (exitCode, out) := out | return .timeout
   if out.startsWith "s UNSATISFIABLE" then
-    -- the kernel-checked route gives the certificate
+    -- the kernel-checked route gives the certificate (`certify := false`: only the answer)
+    if !certify then return .none ""
     match ← solveFormula t.formula timeout with
     | .cert c => return .none c
     | .sat => return .error "the solver disagrees with itself"

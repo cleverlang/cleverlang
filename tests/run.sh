@@ -187,10 +187,12 @@ inputs: tests/names/ Clever/Core/
 python3 tests/names/check.py
 
 @@ hardware intrinsics: prelude checks, instruction = reference (tests/hw)
-inputs: Clever/Tests/Hw.lean tests/hw/ tests/models/crypto/aes_model.py tests/models/crypto/keccak_ref.py
+inputs: Clever/Tests/Hw.lean tests/hw/ bench/sme2/gemm.clvr runtime/clever_sme.h tests/models/crypto/aes_model.py tests/models/crypto/keccak_ref.py
 lake env lean Clever/Tests/Hw.lean
 python3 tests/hw/check.py
 python3 tests/hw/keccak.py
+python3 tests/hw/i8mm.py -n 320
+python3 tests/hw/sme2.py -n 4
 
 @@ CUDA host fences: where the host waits for queued launches (SPEC-v3 §5.12)
 inputs: Clever/Tests/GpuFence.lean Clever/Flow/GpuFence.lean
@@ -214,9 +216,10 @@ lake env lean --run proofs/validate_audit.lean | tail -n 1
 inputs: Clever/Tests/Linear.lean
 .lake/build/bin/test-linear | tail -n 1
 
-@@ while loops: the Lean model's fuel is never exhausted (SPEC-v2 §5.4)
-inputs: Clever/Tests/LoopsProofs.lean
+@@ loop and recursion termination: strict checks and the Lean model (SPEC-v2 §5.4)
+inputs: Clever/Tests/LoopsProofs.lean tests/kernel/termination* tests/cases/termination_lex.*
 lake env lean Clever/Tests/LoopsProofs.lean
+tests/kernel/termination.sh
 
 @@ signed overflow tests and view checks: proofs (SPEC-v2 §2.5, §4.6)
 tier: full
@@ -429,6 +432,10 @@ tier: full
 inputs: tests/kernel/ tests/cases/ tests/crypto/ examples/ lib/ proofs/
 tests/kernel/run.sh | grep -E '^(ok|FAIL|KERNEL)'
 
+@@ Clever kernel: ac_rfl, tauto, by_contra, built-in simp rules, --cex shrinking (Clever/Kernel/AC.lean, Tauto.lean, Simp.lean)
+inputs: tests/kernel/ac_tauto* tests/laws/shrink* Clever/Kernel/ Clever/Proof/Tactic/ Clever/Tools/Laws.lean
+tests/kernel/ac_tauto_cex.sh | grep -E '^(ok|FAIL|KERNEL)'
+
 @@ contracts end to end: clever prove (cached results need no Lean), --use-proofs (SPEC-v1 §6.7, §11.4)
 inputs: tests/contracts/ examples/goldilocks_contracts.clvr examples/goldilocks_contracts.expect
 tests/contracts/run.sh
@@ -437,6 +444,29 @@ tests/contracts/run.sh
 tier: full
 inputs: tests/proof/ Clever/Proof/ Clever/Kernel/ Clever/Backend/LeanModel.lean tools/proof_audit.lean
 tests/proof/soundness.sh
+
+@@ proof manifests: a forged one is refused by every command that takes it (SPEC-v1 §11.4)
+inputs: tests/proof/manifest.sh tests/proof/forged_manifest.clvr tests/proof/honest_manifest.clvr Clever/Proof/ Clever/Cli/ Clever/Trust/Report.lean Main.lean
+tests/proof/manifest.sh
+
+@@ clever prove --strict, and the counterexamples of refuted laws (SPEC-v1 §11.4)
+inputs: tests/proof/strict_witness.sh tests/proof/strict/ Clever/Proof/ Clever/Kernel/ Clever/Cli/Core.lean
+tests/proof/strict_witness.sh
+
+@@ proof manifests: the committed ones are what clever prove says today (SPEC-v1 §11.4)
+tier: full
+inputs: tests/proof/committed.sh lib/ examples/verified-silicon/ tests/cases/vec_tbl16.clvr tests/cases/vec_tbl16.proofs.json Clever/
+weight: 100
+tests/proof/committed.sh
+
+@@ clever-nat: more names than the first name table holds (lib/nat/scripts/test_many_names.sh)
+tier: full
+inputs: lib/nat/ Clever/
+lib/nat/scripts/test_many_names.sh
+
+@@ trust report: unsafe code, declassify sites, stale kernel verdicts, clever.lock (SPEC-v3 §11.4)
+inputs: tests/trust/unsafe_check.sh Clever/Trust/ Clever/Cli/Trust.lean Clever/Pkg/
+tests/trust/unsafe_check.sh
 
 @@ proof cache: edits that hit and miss, damaged and forged entries, the shared directory (SPEC-v1 §11.4)
 tier: full
@@ -459,8 +489,16 @@ inputs: tests/keep_c/ tests/stack/exe.clvr tests/io/mapfile.clvr Main.lean Cleve
 tests/keep_c/run.sh
 
 @@ native executables: direct LLVM and cleverlibc by default, C where asked for or needed
-inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean lib/std/src/sys/
+inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Pkg/Direct.lean runtime/clever_llvm_ffi.c Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean Clever/Driver.lean Clever/Build/ Clever/Core/ Clever/Flow/ Clever/Pkg/Resolve.lean lib/std/src/sys/
 tests/cases/w4_llvm_default.sh | tail -n 1
+# builds answered before the compiler starts, and every change they have to see; `run --native`
+tests/buildsys/direct.sh | tail -n 1
+# checks and builds after an edit answer as cold ones do
+tests/buildsys/incr_check.sh | tail -n 1
+
+@@ cleverlibc: stale file handles, DNS names with zero bytes, a long resolv.conf (tests/cleverlibc/names_handles.sh)
+inputs: tests/cleverlibc/ lib/std/src/sys/cleverlibc/ Clever/Prelude/System.lean
+tests/cleverlibc/names_handles.sh
 
 @@ pinned performance expectations: static trap sites, check counts (SPEC-v2 §7.5)
 inputs: tools/perf_expect.py tests/perf/ tests/tools/ bench/crypto/ lib/
@@ -473,6 +511,10 @@ python3 tests/compile_cost/run.py
 @@ GPU graphics stages, workgroup memory, and binding reflection
 inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Syntax/Parser.lean Clever/Driver.lean
 python3 tests/gpu/stages.py
+
+@@ clever wgsl: atomicAdd declares atomic<u32> arrays, unsized buffers (WebGPU run needs deno)
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Driver.lean
+python3 tests/gpu/wgsl_atomics.py
 
 @@ Native SPIR-V shaders and hardware ray queries
 inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Driver.lean Main.lean

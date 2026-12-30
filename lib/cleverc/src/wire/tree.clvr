@@ -1,0 +1,659 @@
+package cleverc
+
+import self.syntax.*
+import self.core_passes.*
+
+// Pass nodes use one-based edges. Each source is the original syntax index
+// plus one. Keep the payload in the syntax arena until the rewrite finishes.
+data WireTree(val ns: Buf<MiNode>)
+partial fun wtNode(src: U64,k: String,p: Pos,n: String): MiNode =
+  MiNode(src,k,surfacePos(p),n,Buf<String>(),Buf<U64>(),Buf<U64>())
+partial fun WireTree.put(&mut this,node: MiNode): U64 {
+  this.ns.push(node)
+  this.ns.len
+}
+partial fun WireTree.length(&mut this,x: &ArrayLen): U64 {
+  if (x is ArrayLen.Name) { return this.put(wtNode(0,"lenName",x.pos,x.n.share())) }
+  if (x !is ArrayLen.Lit) { return 0 }
+  this.put(wtNode(0,"lenLit",Pos(),x.n.share()))
+}
+partial fun WireTree.readLength(&this,id: U64): ArrayLen {
+  val z = this.ns[id-1].share()
+  if (z.kind == "lenName") { return ArrayLen.Name(sourcePos(z.pos),z.name.share()) }
+  ArrayLen.Lit(z.name.share())
+}
+partial fun WireTree.args(&mut this,a: &SyntaxArena,z: &mut MiNode,args: &Buf<Arg>) {
+  for (j in 0u64 until args.len) {
+    val arg = args[j].share()
+    var q = wtNode(j+1,"arg",arg.pos,"")
+    q.kids.push(this.expr(a,arg.value))
+    z.kids.push(this.put(q))
+  }
+}
+partial fun WireTree.readArgs(&this,a: &mut SyntaxArena,z: &MiNode,offset: U64,args: &Buf<Arg>): Buf<Arg> {
+  var out = Buf<Arg>()
+  for (j in offset until z.kids.len) {
+    val q = this.ns[z.kids[j]-1].share()
+    val v = this.readExpr(a,q.kids[0])
+    if (q.source != 0 && q.source <= args.len) {
+      val arg = args[q.source-1].share()
+      out.push(Arg(arg.pos,arg.name.share(),v,arg.trailing))
+    } else { out.push(Arg(sourcePos(q.pos),null,v,false)) }
+  }
+  out
+}
+partial fun WireTree.block(&mut this,a: &SyntaxArena,b: &FunBody): U64 {
+  if (b is FunBody.None) { return 0 }
+  if (b is FunBody.Expr) { return this.expr(a,b.e) }
+  if (b !is FunBody.Block) { return 0 }
+  var z = wtNode(0,"funBlock",b.pos,"")
+  for (i in 0u64 until b.stmts.len) { z.body.push(this.stmt(a,b.stmts[i])) }
+  this.put(z)
+}
+partial fun WireTree.readBlock(&this,a: &mut SyntaxArena,id: U64): FunBody {
+  if (id == 0) { return FunBody.None }
+  val z = this.ns[id-1].share()
+  if (z.kind != "funBlock") { return FunBody.Expr(this.readExpr(a,id)) }
+  var ss = Buf<U64>()
+  for (i in 0u64 until z.body.len) { ss.push(this.readStmt(a,z.body[i])) }
+  FunBody.Block(sourcePos(z.pos),ss)
+}
+
+partial fun WireTree.ty(&mut this,a: &SyntaxArena,id: U64): U64 {
+  val x = a.types[id].share()
+  var z = wtNode(id+1,"",x.pos(),"")
+  if (x is TypeExpr.Named) {
+    z.kind = "named"
+    z.name = x.name.share()
+  }
+  if (x is TypeExpr.Array) {
+    z.kind = "array"
+    z.kids.push(this.ty(a,x.elem))
+    z.kids.push(this.length(x.len))
+  }
+  if (x is TypeExpr.App) {
+    z.kind = "app"
+    z.name = x.name.share()
+    for (j in 0u64 until x.args.len) { z.kids.push(this.ty(a,x.args[j])) }
+  }
+  if (x is TypeExpr.IntArg) {
+    z.kind = "intArg"
+  }
+  if (x is TypeExpr.Tuple) {
+    z.kind = "tuple"
+    for (j in 0u64 until x.elems.len) { z.kids.push(this.ty(a,x.elems[j])) }
+  }
+  if (x is TypeExpr.Optional) {
+    z.kind = "optional"
+    z.kids.push(this.ty(a,x.inner))
+  }
+  if (x is TypeExpr.Fn) {
+    z.kind = "fn"
+    for (j in 0u64 until x.params.len) { z.body.push(this.ty(a,x.params[j].ty)) }
+    z.kids.push(this.ty(a,x.ret))
+  }
+  this.put(z)
+}
+partial fun WireTree.readTy(&this,a: &mut SyntaxArena,id: U64): U64 {
+  val z = this.ns[id-1].share()
+  val p = sourcePos(z.pos)
+  if (z.kind == "named") { return a.addTypeExpr(TypeExpr.Named(p,z.name.share())) }
+  val x = a.types[z.source-1].share()
+  if (x is TypeExpr.Array) {
+    val elem = this.readTy(a,z.kids[0])
+    return a.addTypeExpr(TypeExpr.Array(p,elem,this.readLength(z.kids[1])))
+  }
+  if (x is TypeExpr.App) {
+    var args = Buf<U64>()
+    for (j in 0u64 until z.kids.len) { args.push(this.readTy(a,z.kids[j])) }
+    return a.addTypeExpr(TypeExpr.App(p,z.name.share(),args))
+  }
+  if (x is TypeExpr.Tuple) {
+    var elems = Buf<U64>()
+    for (j in 0u64 until z.kids.len) { elems.push(this.readTy(a,z.kids[j])) }
+    return a.addTypeExpr(TypeExpr.Tuple(p,elems))
+  }
+  if (x is TypeExpr.Optional) {
+    val inner = this.readTy(a,z.kids[0])
+    return a.addTypeExpr(TypeExpr.Optional(p,inner))
+  }
+  if (x is TypeExpr.Fn) {
+    var ps = Buf<FnParam>()
+    for (j in 0u64 until x.params.len) { ps.push(FnParam(x.params[j].mode,this.readTy(a,z.body[j]))) }
+    val ret = this.readTy(a,z.kids[0])
+    return a.addTypeExpr(TypeExpr.Fn(p,ps,ret,x.once,x.hasRecv))
+  }
+  z.source-1
+}
+partial fun WireTree.expr(&mut this,a: &SyntaxArena,id: U64): U64 {
+  val x = a.exprs[id].share()
+  var z = wtNode(id+1,"",x.pos(),"")
+  if (x is Expr.IntLit) {
+    z.kind = "intLit"
+  }
+  if (x is Expr.FloatLit) {
+    z.kind = "floatLit"
+  }
+  if (x is Expr.BoolLit) {
+    z.kind = "boolLit"
+  }
+  if (x is Expr.UnitLit) {
+    z.kind = "unitLit"
+  }
+  if (x is Expr.Ident) {
+    z.kind = "ident"
+    z.name = x.name.share()
+  }
+  if (x is Expr.Unary) {
+    z.kind = "unary"
+    z.kids.push(this.expr(a,x.arg))
+  }
+  if (x is Expr.Binary) {
+    z.kind = "binary"
+    z.kids.push(this.expr(a,x.lhs))
+    z.kids.push(this.expr(a,x.rhs))
+  }
+  if (x is Expr.Call) {
+    z.kind = "call"
+    z.name = x.callee.share()
+    this.args(a,z,x.args)
+  }
+  if (x is Expr.TyCall) {
+    z.kind = "tyCall"
+    z.name = x.callee.share()
+    for (j in 0u64 until x.tyArgs.len) { z.body.push(this.ty(a,x.tyArgs[j])) }
+    this.args(a,z,x.args)
+  }
+  if (x is Expr.MethodCall) {
+    z.kind = "methodCall"
+    z.kids.push(this.expr(a,x.recv))
+    z.name = x.method.share()
+    this.args(a,z,x.args)
+  }
+  if (x is Expr.Field) {
+    z.kind = "field"
+    z.kids.push(this.expr(a,x.recv))
+    z.name = x.name.share()
+  }
+  if (x is Expr.Index) {
+    z.kind = "index"
+    z.kids.push(this.expr(a,x.arr))
+    z.kids.push(this.expr(a,x.idx))
+  }
+  if (x is Expr.IfE) {
+    z.kind = "ifE"
+    z.kids.push(this.expr(a,x.cond))
+    z.kids.push(this.expr(a,x.thenB))
+    val opt = x.elseB
+    if (opt != null) { z.kids.push(this.expr(a,opt)) }
+  }
+  if (x is Expr.WhenE) {
+    z.kind = "whenE"
+    for (j in 0u64 until x.arms.len) {
+      z.kids.push(this.expr(a,x.arms[j].cond))
+      z.kids.push(this.expr(a,x.arms[j].body))
+    }
+    val opt = x.elseB
+    if (opt != null) { z.kids.push(this.expr(a,opt)) }
+  }
+  if (x is Expr.Block) {
+    z.kind = "block"
+    for (j in 0u64 until x.stmts.len) { z.body.push(this.stmt(a,x.stmts[j])) }
+  }
+  if (x is Expr.ArrayLit) {
+    z.kind = "arrayLit"
+    for (j in 0u64 until x.elems.len) { z.kids.push(this.expr(a,x.elems[j])) }
+  }
+  if (x is Expr.ArrayRepeat) {
+    z.kind = "arrayRepeat"
+    z.kids.push(this.expr(a,x.elem))
+    z.kids.push(this.length(x.count))
+  }
+  if (x is Expr.Tuple) {
+    z.kind = "tuple"
+    for (j in 0u64 until x.elems.len) { z.kids.push(this.expr(a,x.elems[j])) }
+  }
+  if (x is Expr.TupleField) {
+    z.kind = "tupleField"
+    z.kids.push(this.expr(a,x.recv))
+  }
+  if (x is Expr.VecCons) {
+    z.kind = "vecCons"
+    z.body.push(this.ty(a,x.lane))
+    z.body.push(this.ty(a,x.lanes))
+    this.args(a,z,x.args)
+  }
+  if (x is Expr.BytesLit) {
+    z.kind = "bytesLit"
+  }
+  if (x is Expr.StrLit) {
+    z.kind = "strLit"
+    for (j in 0u64 until x.exprs.len) { z.kids.push(this.expr(a,x.exprs[j])) }
+  }
+  if (x is Expr.BufCons) {
+    z.kind = "bufCons"
+    z.body.push(this.ty(a,x.elem))
+    this.args(a,z,x.args)
+  }
+  if (x is Expr.Null) {
+    z.kind = "null"
+  }
+  if (x is Expr.SafeMember) {
+    z.kind = "safeMember"
+    z.kids.push(this.expr(a,x.recv))
+    z.name = x.name.share()
+    val args = x.args.share()
+    if (args != null) { this.args(a,z,args) }
+  }
+  if (x is Expr.Elvis) {
+    z.kind = "elvis"
+    z.kids.push(this.expr(a,x.lhs))
+    z.kids.push(this.expr(a,x.rhs))
+  }
+  if (x is Expr.TryE) {
+    z.kind = "tryE"
+    z.kids.push(this.expr(a,x.e))
+  }
+  if (x is Expr.Unwrap) {
+    z.kind = "unwrap"
+    z.kids.push(this.expr(a,x.e))
+  }
+  if (x is Expr.IsE) {
+    z.kind = "isE"
+    z.kids.push(this.expr(a,x.e))
+    z.name = x.qual.share()
+  }
+  if (x is Expr.WhenS) {
+    z.kind = "whenS"
+    z.kids.push(this.expr(a,x.subj))
+    for (j in 0u64 until x.arms.len) {
+      z.kids.push(this.expr(a,x.arms[j].body))
+    }
+    val opt = x.elseB
+    if (opt != null) { z.kids.push(this.expr(a,opt)) }
+  }
+  if (x is Expr.ParReduce) {
+    z.kind = "parReduce"
+    val opt = x.grain
+    if (opt != null) { z.kids.push(this.expr(a,opt)) }
+    z.names.push(x.idx.share())
+    for (j in 0u64 until x.srcs.len) {
+      z.names.push(x.srcs[j].name.share())
+      z.kids.push(this.expr(a,x.srcs[j].src))
+      z.kids.push(this.expr(a,x.srcs[j].size))
+    }
+    z.kids.push(this.expr(a,x.body))
+  }
+  if (x is Expr.Lambda) {
+    z.kind = "lambda"
+    val ps = x.params.share()
+    if (ps != null) { for (j in 0u64 until ps.len) { z.names.push(ps[j].name.share()) } }
+    for (j in 0u64 until x.body.len) { z.body.push(this.stmt(a,x.body[j])) }
+  }
+  if (x is Expr.Arena) {
+    z.kind = "arena"
+    z.kids.push(this.expr(a,x.body))
+  }
+  this.put(z)
+}
+partial fun WireTree.readExpr(&this,a: &mut SyntaxArena,id: U64): U64 {
+  val z = this.ns[id-1].share()
+  val p = sourcePos(z.pos)
+  if (z.kind == "field" && z.source == 0) {
+    val recv = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.Field(p,recv,z.name.share()))
+  }
+  if (z.kind == "ident") { return a.addExpr(Expr.Ident(p,z.name.share())) }
+  if (z.kind == "call" || z.kind == "methodCall" || z.kind == "tyCall") {
+    var args = Buf<Arg>()
+    if (z.source != 0) {
+      val src = a.exprs[z.source-1].share()
+      if (src is Expr.Call) { args = src.args.share() }
+      if (src is Expr.MethodCall) { args = src.args.share() }
+      if (src is Expr.TyCall) { args = src.args.share() }
+    }
+    if (z.kind == "methodCall") {
+      val recv = this.readExpr(a,z.kids[0])
+      val xs = this.readArgs(a,z,1,args)
+      return a.addExpr(Expr.MethodCall(p,recv,z.name.share(),xs))
+    }
+    if (z.kind == "tyCall") {
+      var ts = Buf<U64>()
+      for (j in 0u64 until z.body.len) { ts.push(this.readTy(a,z.body[j])) }
+      val xs = this.readArgs(a,z,0,args)
+      return a.addExpr(Expr.TyCall(p,z.name.share(),ts,xs))
+    }
+    val xs = this.readArgs(a,z,0,args)
+    return a.addExpr(Expr.Call(p,z.name.share(),xs))
+  }
+  val x = a.exprs[z.source-1].share()
+  if (x is Expr.Unary) {
+    val arg = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.Unary(p,x.op,arg))
+  }
+  if (x is Expr.Binary) {
+    val lhs = this.readExpr(a,z.kids[0])
+    val rhs = this.readExpr(a,z.kids[1])
+    return a.addExpr(Expr.Binary(p,x.op,lhs,rhs))
+  }
+  if (x is Expr.Field) {
+    val recv = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.Field(p,recv,z.name.share()))
+  }
+  if (x is Expr.Index) {
+    val arr = this.readExpr(a,z.kids[0])
+    val idx = this.readExpr(a,z.kids[1])
+    return a.addExpr(Expr.Index(p,arr,idx))
+  }
+  if (x is Expr.IfE) {
+    val cond = this.readExpr(a,z.kids[0])
+    val thenB = this.readExpr(a,z.kids[1])
+    val elseB: U64? = if (z.kids.len > 2) Some(this.readExpr(a,z.kids[2])) else null
+    return a.addExpr(Expr.IfE(p,cond,thenB,elseB))
+  }
+  if (x is Expr.WhenE) {
+    var arms = x.arms.share()
+    var cursor = 0u64
+    for (j in 0u64 until x.arms.len) {
+      arms[j].cond = this.readExpr(a,z.kids[cursor])
+      cursor += 1
+      arms[j].body = this.readExpr(a,z.kids[cursor])
+      cursor += 1
+    }
+    val elseB: U64? = if (z.kids.len > cursor) Some(this.readExpr(a,z.kids[cursor])) else null
+    return a.addExpr(Expr.WhenE(p,arms,elseB))
+  }
+  if (x is Expr.Block) {
+    var stmts = Buf<U64>()
+    for (j in 0u64 until z.body.len) { stmts.push(this.readStmt(a,z.body[j])) }
+    return a.addExpr(Expr.Block(p,stmts))
+  }
+  if (x is Expr.ArrayLit) {
+    var elems = Buf<U64>()
+    for (j in 0u64 until z.kids.len) { elems.push(this.readExpr(a,z.kids[j])) }
+    return a.addExpr(Expr.ArrayLit(p,elems))
+  }
+  if (x is Expr.ArrayRepeat) {
+    val elem = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.ArrayRepeat(p,elem,this.readLength(z.kids[1])))
+  }
+  if (x is Expr.Tuple) {
+    var elems = Buf<U64>()
+    for (j in 0u64 until z.kids.len) { elems.push(this.readExpr(a,z.kids[j])) }
+    return a.addExpr(Expr.Tuple(p,elems))
+  }
+  if (x is Expr.TupleField) {
+    val recv = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.TupleField(p,recv,x.index.share()))
+  }
+  if (x is Expr.VecCons) {
+    val lane = this.readTy(a,z.body[0])
+    val lanes = this.readTy(a,z.body[1])
+    val args = this.readArgs(a,z,0,x.args)
+    return a.addExpr(Expr.VecCons(p,lane,lanes,x.method.share(),args))
+  }
+  if (x is Expr.StrLit) {
+    var exprs = Buf<U64>()
+    for (j in 0u64 until z.kids.len) { exprs.push(this.readExpr(a,z.kids[j])) }
+    return a.addExpr(Expr.StrLit(p,x.texts.share(),exprs))
+  }
+  if (x is Expr.BufCons) {
+    val elem = this.readTy(a,z.body[0])
+    val args = this.readArgs(a,z,0,x.args)
+    return a.addExpr(Expr.BufCons(p,elem,x.method.share(),args))
+  }
+  if (x is Expr.SafeMember) {
+    val recv = this.readExpr(a,z.kids[0])
+    val orig = x.args.share()
+    val args: Buf<Arg>? = if (orig != null) Some(this.readArgs(a,z,1,orig)) else null
+    return a.addExpr(Expr.SafeMember(p,recv,z.name.share(),args))
+  }
+  if (x is Expr.Elvis) {
+    val lhs = this.readExpr(a,z.kids[0])
+    val rhs = this.readExpr(a,z.kids[1])
+    return a.addExpr(Expr.Elvis(p,lhs,rhs))
+  }
+  if (x is Expr.TryE) {
+    val e = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.TryE(p,e))
+  }
+  if (x is Expr.Unwrap) {
+    val e = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.Unwrap(p,e))
+  }
+  if (x is Expr.IsE) {
+    val e = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.IsE(p,e,x.negated,z.name.share()))
+  }
+  if (x is Expr.WhenS) {
+    val subj = this.readExpr(a,z.kids[0])
+    var arms = x.arms.share()
+    var cursor = 1u64
+    for (j in 0u64 until x.arms.len) {
+      arms[j].body = this.readExpr(a,z.kids[cursor])
+      cursor += 1
+    }
+    val elseB: U64? = if (z.kids.len > cursor) Some(this.readExpr(a,z.kids[cursor])) else null
+    return a.addExpr(Expr.WhenS(p,subj,arms,elseB))
+  }
+  if (x is Expr.ParReduce) {
+    val grain: U64? = if (x.grain != null) Some(this.readExpr(a,z.kids[0])) else null
+    var srcs = x.srcs.share()
+    var cursor = if (x.grain != null) 1u64 else 0u64
+    for (j in 0u64 until x.srcs.len) {
+      srcs[j].src = this.readExpr(a,z.kids[cursor])
+      cursor += 1
+      srcs[j].size = this.readExpr(a,z.kids[cursor])
+      cursor += 1
+    }
+    val body = this.readExpr(a,z.kids[cursor])
+    return a.addExpr(Expr.ParReduce(p,x.gpu,grain,x.idx.share(),srcs,body))
+  }
+  if (x is Expr.Lambda) {
+    var body = Buf<U64>()
+    for (j in 0u64 until z.body.len) { body.push(this.readStmt(a,z.body[j])) }
+    return a.addExpr(Expr.Lambda(p,x.params.share(),body))
+  }
+  if (x is Expr.Arena) {
+    val body = this.readExpr(a,z.kids[0])
+    return a.addExpr(Expr.Arena(p,body))
+  }
+  z.source-1
+}
+partial fun WireTree.lv(&mut this,a: &SyntaxArena,id: U64): U64 {
+  val x = a.lvalues[id].share()
+  var z = wtNode(id+1,"",x.pos(),"")
+  if (x is LValue.Var) {
+    z.kind = "lvVar"
+    z.name = x.name.share()
+  }
+  if (x is LValue.Index) {
+    z.kind = "lvIndex"
+    z.kids.push(this.lv(a,x.base))
+    z.kids.push(this.expr(a,x.idx))
+  }
+  if (x is LValue.Field) {
+    z.kind = "lvField"
+    z.kids.push(this.lv(a,x.base))
+    z.name = x.name.share()
+  }
+  this.put(z)
+}
+partial fun WireTree.readLv(&this,a: &mut SyntaxArena,id: U64): U64 {
+  val z = this.ns[id-1].share()
+  val p = sourcePos(z.pos)
+  val x = a.lvalues[z.source-1].share()
+  if (x is LValue.Var) {
+    return a.addLValue(LValue.Var(p,z.name.share()))
+  }
+  if (x is LValue.Index) {
+    val base = this.readLv(a,z.kids[0])
+    val idx = this.readExpr(a,z.kids[1])
+    return a.addLValue(LValue.Index(p,base,idx))
+  }
+  if (x is LValue.Field) {
+    val base = this.readLv(a,z.kids[0])
+    return a.addLValue(LValue.Field(p,base,z.name.share()))
+  }
+  z.source-1
+}
+partial fun WireTree.stmt(&mut this,a: &SyntaxArena,id: U64): U64 {
+  val x = a.stmts[id].share()
+  var z = wtNode(id+1,"",x.pos(),"")
+  if (x is Stmt.ValDecl) {
+    z.kind = "valDecl"
+    z.name = x.name.share()
+    val opt = x.ty
+    if (opt != null) { z.kids.push(this.ty(a,opt)) } else { z.kids.push(0) }
+    z.kids.push(this.expr(a,x.init))
+  }
+  if (x is Stmt.VarDecl) {
+    z.kind = "varDecl"
+    z.name = x.name.share()
+    val opt = x.ty
+    if (opt != null) { z.kids.push(this.ty(a,opt)) } else { z.kids.push(0) }
+    z.kids.push(this.expr(a,x.init))
+  }
+  if (x is Stmt.Assign) {
+    z.kind = "assign"
+    z.kids.push(this.lv(a,x.target))
+    z.kids.push(this.expr(a,x.value))
+  }
+  if (x is Stmt.ForRange) {
+    z.kind = "forRange"
+    z.names.push(x.variable.share())
+    val opt = x.ty
+    if (opt != null) { z.kids.push(this.ty(a,opt)) } else { z.kids.push(0) }
+    z.kids.push(this.expr(a,x.lo))
+    z.kids.push(this.expr(a,x.hi))
+    for (j in 0u64 until x.body.len) { z.body.push(this.stmt(a,x.body[j])) }
+  }
+  if (x is Stmt.Ret) {
+    z.kind = "ret"
+    val opt = x.value
+    if (opt != null) { z.kids.push(this.expr(a,opt)) }
+  }
+  if (x is Stmt.Expr) {
+    z.kind = "expr"
+    z.kids.push(this.expr(a,x.e))
+  }
+  if (x is Stmt.ValTuple) {
+    z.kind = "valTuple"
+    for (j in 0u64 until x.pats.len) { val pat = x.pats[j].share(); if (pat != null) { z.names.push(pat.share()) } }
+    z.kids.push(this.expr(a,x.init))
+  }
+  if (x is Stmt.ForChunks) {
+    z.kind = "forChunks"
+    z.names.push(x.idx.share())
+    for (j in 0u64 until x.srcs.len) {
+      z.names.push(x.srcs[j].name.share())
+      z.kids.push(this.expr(a,x.srcs[j].src))
+      z.kids.push(this.expr(a,x.srcs[j].size))
+    }
+    for (j in 0u64 until x.body.len) { z.body.push(this.stmt(a,x.body[j])) }
+  }
+  if (x is Stmt.WhileLoop) {
+    z.kind = "whileLoop"
+    z.kids.push(this.expr(a,x.cond))
+    val opt = x.measure
+    if (opt != null) { z.kids.push(this.expr(a,opt)) }
+    for (j in 0u64 until x.body.len) { z.body.push(this.stmt(a,x.body[j])) }
+  }
+  if (x is Stmt.Brk) {
+    z.kind = "brk"
+  }
+  if (x is Stmt.Cont) {
+    z.kind = "cont"
+  }
+  if (x is Stmt.LanesFor) {
+    z.kind = "lanesFor"
+    z.names.push(x.variable.share())
+    val opt = x.ty
+    if (opt != null) { z.kids.push(this.ty(a,opt)) } else { z.kids.push(0) }
+    z.kids.push(this.expr(a,x.lo))
+    z.kids.push(this.expr(a,x.hi))
+    for (j in 0u64 until x.body.len) { z.body.push(this.stmt(a,x.body[j])) }
+  }
+  if (x is Stmt.ForIn) {
+    z.kind = "forIn"
+    z.names = x.vars.share()
+    z.kids.push(this.expr(a,x.src))
+    for (j in 0u64 until x.body.len) { z.body.push(this.stmt(a,x.body[j])) }
+  }
+  this.put(z)
+}
+partial fun WireTree.readStmt(&this,a: &mut SyntaxArena,id: U64): U64 {
+  val z = this.ns[id-1].share()
+  val p = sourcePos(z.pos)
+  val x = a.stmts[z.source-1].share()
+  if (x is Stmt.ValDecl) {
+    val ty: U64? = if (z.kids[0] != 0) Some(this.readTy(a,z.kids[0])) else null
+    val init = this.readExpr(a,z.kids[1])
+    return a.addStmt(Stmt.ValDecl(p,z.name.share(),ty,init))
+  }
+  if (x is Stmt.VarDecl) {
+    val ty: U64? = if (z.kids[0] != 0) Some(this.readTy(a,z.kids[0])) else null
+    val init = this.readExpr(a,z.kids[1])
+    return a.addStmt(Stmt.VarDecl(p,z.name.share(),ty,init))
+  }
+  if (x is Stmt.Assign) {
+    val target = this.readLv(a,z.kids[0])
+    val value = this.readExpr(a,z.kids[1])
+    return a.addStmt(Stmt.Assign(p,target,x.op,value))
+  }
+  if (x is Stmt.ForRange) {
+    val ty: U64? = if (z.kids[0] != 0) Some(this.readTy(a,z.kids[0])) else null
+    val lo = this.readExpr(a,z.kids[1])
+    val hi = this.readExpr(a,z.kids[2])
+    var body = Buf<U64>()
+    for (j in 0u64 until z.body.len) { body.push(this.readStmt(a,z.body[j])) }
+    return a.addStmt(Stmt.ForRange(p,x.variable.share(),ty,lo,hi,body))
+  }
+  if (x is Stmt.Ret) {
+    val value: U64? = if (z.kids.len > 0) Some(this.readExpr(a,z.kids[0])) else null
+    return a.addStmt(Stmt.Ret(p,value))
+  }
+  if (x is Stmt.Expr) {
+    val e = this.readExpr(a,z.kids[0])
+    return a.addStmt(Stmt.Expr(p,e))
+  }
+  if (x is Stmt.ValTuple) {
+    val init = this.readExpr(a,z.kids[0])
+    return a.addStmt(Stmt.ValTuple(p,x.pats.share(),init))
+  }
+  if (x is Stmt.ForChunks) {
+    var srcs = x.srcs.share()
+    var cursor = 0u64
+    for (j in 0u64 until x.srcs.len) {
+      srcs[j].src = this.readExpr(a,z.kids[cursor])
+      cursor += 1
+      srcs[j].size = this.readExpr(a,z.kids[cursor])
+      cursor += 1
+    }
+    var body = Buf<U64>()
+    for (j in 0u64 until z.body.len) { body.push(this.readStmt(a,z.body[j])) }
+    return a.addStmt(Stmt.ForChunks(p,x.par,x.idx.share(),srcs,body))
+  }
+  if (x is Stmt.WhileLoop) {
+    val cond = this.readExpr(a,z.kids[0])
+    val measure: U64? = if (z.kids.len > 1) Some(this.readExpr(a,z.kids[1])) else null
+    var body = Buf<U64>()
+    for (j in 0u64 until z.body.len) { body.push(this.readStmt(a,z.body[j])) }
+    return a.addStmt(Stmt.WhileLoop(p,cond,measure,body))
+  }
+  if (x is Stmt.LanesFor) {
+    val ty: U64? = if (z.kids[0] != 0) Some(this.readTy(a,z.kids[0])) else null
+    val lo = this.readExpr(a,z.kids[1])
+    val hi = this.readExpr(a,z.kids[2])
+    var body = Buf<U64>()
+    for (j in 0u64 until z.body.len) { body.push(this.readStmt(a,z.body[j])) }
+    return a.addStmt(Stmt.LanesFor(p,x.forPos,x.variable.share(),ty,lo,hi,body))
+  }
+  if (x is Stmt.ForIn) {
+    val src = this.readExpr(a,z.kids[0])
+    var body = Buf<U64>()
+    for (j in 0u64 until z.body.len) { body.push(this.readStmt(a,z.body[j])) }
+    return a.addStmt(Stmt.ForIn(p,x.vars.share(),src,body))
+  }
+  z.source-1
+}

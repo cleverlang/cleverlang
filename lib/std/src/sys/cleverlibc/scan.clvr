@@ -31,9 +31,8 @@ unsafe partial fun scanChild(fs: RawPtr, h: U64, p: RawPtr, n: U64, file: Bool, 
       return if (fused && kind == 2) sysFail -% 3 else sysFail
     }
   }
-  val code = track(fd, if (file) 1u64 else 6u64, wordAt(fs, 0))
-  if (code == 0) { return sysAgain }
-  if (file) code else code | (wordAt(slot(fd), 16) << 32)
+  val code = trackView(fd, if (file) 1u64 else 6u64, wordAt(fs, 0))
+  if (code == 0) sysAgain else code
 }
 unsafe partial fun clever_fs_scan_open(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 =
   scanChild(fs, h, p, n, false, false)
@@ -148,9 +147,12 @@ unsafe partial fun clever_fs_scan_read_names(fs: RawPtr, h: U64, p: RawPtr, n: U
 // The indexed API is sorted, unlike streaming scans. Cache the full sorted
 // entry table per thread so listing N entries by index is O(N log N) once and
 // O(1) per subsequent index (sequential or random), instead of O(N^2).
-// Directory inode, device, ctime and mtime invalidate the cache on mutation.
+// Directory inode, device, ctime and mtime invalidate the cache on mutation, and
+// so does the count of this program's own changes (`dirChanges`): timestamps can
+// be as coarse as seconds. A listing starts at k = 0, which always reads afresh,
+// so it also sees what another process changed within one timestamp.
 //
-// TLS cache header at tls(25344) (96 bytes):
+// TLS cache header at tls(25344) (104 bytes):
 //   0: valid (1 if populated)
 //   8: ino, 16: dev, 24: ctimeSec, 32: ctimeNsec
 //   40: count (number of entries)
@@ -159,6 +161,7 @@ unsafe partial fun clever_fs_scan_read_names(fs: RawPtr, h: U64, p: RawPtr, n: U
 //   64: namesPtr (NUL-terminated names packed contiguously)
 //   72: namesCap (bytes)
 //   80: mtimeSec, 88: mtimeNsec
+//   96: dirChanges() before the listing was read
 unsafe fun entryGrow(cache: RawPtr, ptrOff: U64, capOff: U64, need: U64): RawPtr {
   val oldCap = wordAt(cache, capOff)
   if (oldCap >= need) { return getPtr(cache, ptrOff) }
@@ -237,7 +240,7 @@ unsafe partial fun fillEntryCache(fd: U64, cache: RawPtr): Bool {
       val maxLen = stride -% linux_dirent64_name
       var l = 0u64
       while (l < maxLen && byteAt(name, l) != 0) { l = l +% 1 }
-      if (l == 0 || l > 255 || l == maxLen) { return false }
+      if (l == 0 || l == maxLen) { return false }
       val dot = byteAt(name, 0) == 46 && (l == 1 || (l == 2 && byteAt(name, 1) == 46))
       if (!dot) {
         val names = entryGrow(cache, 64, 72, namesUsed +% l +% 1)
@@ -267,6 +270,8 @@ unsafe partial fun clever_fs_entry(
   room: U64
 ): U64 {
   advance(fs, 16, 1)
+  // Before the read: a change during it makes the cache stale.
+  val changes = sysabi_load(dirChanges(), acquire)
   val fd = openDir(fs, p, n)
   if (failed(fd)) { return sysFail }
   if (!statFd(fd)) { closeFd(fd); return sysFail }
@@ -278,7 +283,8 @@ unsafe partial fun clever_fs_entry(
   val cnsec = get32(st, 104)
   val msec = wordAt(st, 112)
   val mnsec = get32(st, 120)
-  val hit = wordAt(cache, 0) == 1 && wordAt(cache, 8) == ino && wordAt(cache, 16) == dev &&
+  val hit = k != 0 && wordAt(cache, 0) == 1 && wordAt(cache, 96) == changes &&
+    wordAt(cache, 8) == ino && wordAt(cache, 16) == dev &&
     wordAt(cache, 24) == csec && wordAt(cache, 32) == cnsec &&
     wordAt(cache, 80) == msec && wordAt(cache, 88) == mnsec
   if (!hit) {
@@ -292,6 +298,7 @@ unsafe partial fun clever_fs_entry(
     putWord(cache, 32, cnsec)
     putWord(cache, 80, msec)
     putWord(cache, 88, mnsec)
+    putWord(cache, 96, changes)
     putWord(cache, 0, 1)
   } else {
     closeFd(fd)

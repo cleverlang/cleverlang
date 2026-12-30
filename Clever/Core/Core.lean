@@ -311,6 +311,10 @@ inductive SliceOp where
   each view's bounds check precedes it. Elab inserts it right before a call (or `copyFrom`)
   that borrows both views; `checked = false` when it was proved never to fire. -/
   | disjoint
+  /-- Proof predicate arguments `[off₁, len₁, off₂, len₂]`, all U64. -/
+  | rangesDisjoint
+  /-- Proof predicate arguments `[a, b, off, len]`, with matching sequence elements. -/
+  | rangeEq
   -- The `Buf<T>` operations of SPEC-v3 §2.2 (owner `bytes`). A `Buf` place is a variable
   -- of type `buf e` (a local, or a `&`/`&mut Buf<T>` parameter); it is also a slice place
   -- of its elements (`Place.index`, `sub`, the slice operations above, slice arguments).
@@ -572,10 +576,12 @@ inductive Stmt where
   iteration. `par`: written `par for` or `par(gpu) for` (v1 §10); the meaning is the same
   loop. -/
   | forChunks (pos : Pos) (par : ParMode) (idx : String) (srcs : List ChunkBind) (body : List Stmt)
-  /-- `while (cond) decreases (measure) body` (SPEC-v2 §5.2): `cond : bool`, `measure : uint w`
-  (`w ≤ 64`). Each iteration evaluates `cond` (exit if false), then `measure`, then traps
+  /-- `while (cond) decreases (measure) body` (SPEC-v2 §5.2): `cond : bool`, and each
+  measure component is an unsigned word. Each iteration evaluates `cond` (exit if false),
+  then the measure components in order, then traps
   `measure` unless this is the first iteration or the value is below the previous
-  iteration's; then runs `body`. `measure = none` (only in a `partial fun`, SPEC-v3 §4.2):
+  iteration's in lexicographic order; then runs `body`. `measure = none` (only in a
+  `partial fun`, SPEC-v3 §4.2):
   no measure, the loop may run forever. -/
   | «while» (pos : Pos) (cond : Expr) (measure : Option Expr) (body : List Stmt)
   /-- `break` (SPEC-v2 §5.1): leave the innermost enclosing `forRange`, `forChunks` or
@@ -606,6 +612,11 @@ def ChunkBind.src : ChunkBind → Place | .mk _ s .. => s
 def ChunkBind.elem : ChunkBind → Ty | .mk _ _ e .. => e
 def ChunkBind.n : ChunkBind → Nat | .mk _ _ _ n _ => n
 def ChunkBind.mode : ChunkBind → BorrowMode | .mk _ _ _ _ m => m
+
+/-- A measured loop has one expression, or a tuple of expressions in evaluation order. -/
+def Expr.measureComponents : Expr → List Expr
+  | .tuple _ es => es
+  | e => [e]
 
 /-- The type of an expression. -/
 def Expr.ty : Expr → Ty
@@ -759,10 +770,11 @@ structure Eff where
   abort     : Bool := true
   deriving Repr, BEq, Inhabited, DecidableEq
 
-/-- The set as written by `clever check --effects`: `{}`, `{abort}`, `{partial, abort}`. -/
-def Eff.render (e : Eff) : String :=
+/-- The set as written by `clever check --effects`: `{}`, `{abort}`, `{partial, abort}`; the
+custom capabilities `caps` the function uses come last (`{abort, cap:Eraser}`, `CapUse`). -/
+def Eff.render (e : Eff) (caps : List String := []) : String :=
   let xs := (if e.partial then ["partial"] else []) ++ (if e.suspend then ["suspend"] else []) ++
-    (if e.abort then ["abort"] else [])
+    (if e.abort then ["abort"] else []) ++ caps.map ("cap:" ++ ·)
   "{" ++ ", ".intercalate xs ++ "}"
 
 /-- Union of two effect sets. -/
@@ -775,6 +787,8 @@ def Eff.join (a b : Eff) : Eff :=
 ends in `Expr.unreachable ret` (invariant 8). -/
 structure Func where
   origin : ModuleOrigin := .user
+  /-- Retained through specialization, including an `unsafe` block with no raw operations. -/
+  usesUnsafe : Bool := false
   pos      : Pos := {}
   name     : String
   params   : List Param
@@ -929,6 +943,20 @@ calls with `requires` wrappers): the abstract check comes before the interpreter
 100000 nested calls, and the real stacks of 8 × the limit + 1 MiB stay small. -/
 def StackPoint.maxLimit : Nat := 1024 * 1024
 
+/-- The custom capabilities (a `cap class` of the program or of a package, not the standard
+world ones such as `Out`) one function uses. `Core.Caps.run` records it before it puts the
+models in their place, after which no type or call names a capability. The lists are sorted. -/
+structure CapUse where
+  /-- The function, under its name after `Core.Caps.run`. -/
+  func   : String
+  pos    : Pos := {}
+  /-- It takes or returns one (also inside a record, an enum, a tuple or a closure), or calls
+  a member of one. -/
+  direct : List String := []
+  /-- `direct`, and what every function it can call uses. -/
+  all    : List String := []
+  deriving Repr, BEq, Inhabited
+
 /-- An elaborated program. Each list is in source order. Names are unique across
 `consts`, `datas`, `funcs` and `laws`. -/
 structure Program where
@@ -974,6 +1002,10 @@ structure Program where
   /-- After `Caps.run`: each world member's host symbol and its model function, which the
   Lean model calls instead (SPEC-v3 §4.6). -/
   worldModels : List (String × String) := []
+  /-- The functions that use a custom capability, in the order of `funcs` (set by
+  `Caps.run`): for `clever check --effects`, `clever gate` and `clever trust`. No meaning of
+  its own, and no part of any hash. -/
+  capUses : List CapUse := []
   /-- Generic functions as elaborated (SPEC-v3 §3.2), checked once against their bounds.
   Not compiled: Mono puts one instance per use into `funcs` (`Func.instOf`); the Lean model
   emits both and proves each instance equal to its generic (`.mono`). -/

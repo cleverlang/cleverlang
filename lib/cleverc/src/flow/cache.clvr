@@ -1,0 +1,492 @@
+package cleverc
+
+import self.base.{imageSeal,imageValid}
+import self.pkg.{readBinary,writeAtomic}
+
+data MfStats(val total: U64,val hits: U64,val folded: U64,val stored: U64)
+// sched: the body of func after scheduling, or mfUnscheduled(). func keeps the one before it:
+// SmallAgg, which looks at the whole module, runs between the two.
+data MfPiece(val func: FFunc,val bodies: Buf<Buf<FI>>,val extra: Buf<FSite>,val sched: U64)
+fun mfUnscheduled(): U64 = 0xffffffffffffffffu64
+data MfBatch(val pieces: Buf<MfPiece>,val owners: Buf<U64>,val paths: Buf<String>,val hits: Bytes,
+  val head: Bytes,val blobs: Buf<Bytes>,val tasks: Buf<Bytes>,val stats: MfStats,val keys: Buf<U64>,val pending: U64)
+
+partial fun mfReader(b: Bytes): FReader = FReader(b,Buf<U64>.zeros(2),flowIndex(0),true,Buf<Buf<FI>>())
+
+// The name and external linkage of the original definition are restored at assembly time.
+partial fun mfPack(f: &FFunc,bs: &Buf<Buf<FI>>,b: &mut Buf<U8>) {
+  var m = mfEmptyModule(Bytes())
+  m.bodies = bs.share()
+  putFunc(b,m,f)
+}
+partial fun mfPutSched(b: &mut Buf<U8>,bs: &Buf<Buf<FI>>,id: U64) {
+  putBool(b,id != mfUnscheduled())
+  if (id != mfUnscheduled()) {
+    var f = mfStub(Bytes())
+    f.body = id
+    mfPack(f,bs,b)
+  }
+}
+partial fun mfReadSched(r: &mut FReader): U64 = if (r.readBool()) r.readFunc(512).body else mfUnscheduled()
+partial fun mfPiece(f: FFunc,bs: &Buf<Buf<FI>>,sites: Buf<FSite>): MfPiece {
+  var out = Buf<Buf<FI>>()
+  var fn = f
+  fn.body = mfCopyBody(bs,fn.body,out)
+  MfPiece(fn,out,sites,mfUnscheduled())
+}
+partial fun mfLoadPiece(fs: &mut Fs,path: &String,key: U64): MfPiece? {
+  val raw = readBinary(fs,path)
+  if (raw is Err) { return null }
+  val b = raw!!
+  if (!imageValid(b)) { return null }
+  var r = mfReader(b)
+  if (r.readNat() != key) { return null }
+  val f = r.readFunc(512)
+  val sched = mfReadSched(r)
+  val sites = r.readSites()
+  if (r.failed() || r.pos[0]+8 != r.bytes.len) { return null }
+  Some(MfPiece(f,r.bodies.share(),sites,sched))
+}
+// The bytes of a piece under this key, or none. The reader has to check what follows the key.
+partial fun mfLoadImage(fs: &mut Fs,path: &String,key: U64): Bytes {
+  val raw = readBinary(fs,path)
+  if (raw is Err) { return Bytes() }
+  val b = raw!!
+  if (!imageValid(b)) { return Bytes() }
+  var r = mfReader(b.share())
+  if (r.readNat() != key) { return Bytes() }
+  b
+}
+// packed: what mfPack wrote, of a piece without sites of its own
+partial fun mfStoreImage(fs: &mut Fs,path: &String,key: U64,packed: &Bytes,suffix: &String): Bool {
+  var b = Bytes()
+  putNat(b,key)
+  b.append(packed)
+  putBool(b,false)
+  putSites(b,Buf<FSite>())
+  imageSeal(b)
+  writeAtomic(fs,path,b,suffix) is Ok
+}
+partial fun mfStorePiece(fs: &mut Fs,path: &String,key: U64,p: &MfPiece,suffix: &String): Bool {
+  var b = Bytes()
+  putNat(b,key)
+  mfPack(p.func,p.bodies,b)
+  mfPutSched(b,p.bodies,p.sched)
+  putSites(b,p.extra)
+  imageSeal(b)
+  writeAtomic(fs,path,b,suffix) is Ok
+}
+
+// Tarjan emits callees first. A self-edge also retains singleton components
+// in mfGraph. Include every direct/par dependency (conservative for calls
+// that cannot inline), the exact input site numbers and referenced positions.
+// Bump the domain whenever the optimizer, scheduler or serial format changes.
+partial fun mfKeys(m: &FModule,plan: &MfOptPlan,sums: &Buf<MfSummary>,local: &Buf<U64>,hw: &Buf<Bytes>,dev: Bool): Buf<U64> {
+  var domain = b"mirror-flow-v8"
+  putBlob(domain,m.triple)
+  putBool(domain,dev)
+  putLimits(domain,m.limits)
+  putImports(domain,m.imports)
+  putStrings(domain,hw)
+  putStrings(domain,m.secretFns)
+  putNat(domain,m.sites.len)
+  val root = mfBytesHash(domain)
+  var edges = Buf<Buf<U64>>()
+  for (j in 0u64 until sums.len) {
+    var next = sums[j].calls.share()
+    next.push(j)
+    edges.push(next)
+  }
+  val graph = mfGraph(MfEdges(plan.ix.fns.share(),edges))
+  var keys = Buf<U64>.zeros(sums.len)
+  for (k in 0u64 until graph.comps.len) {
+    // mfGraph reverses Tarjan's completion order for its other clients.
+    val group = graph.comps[graph.comps.len-1-k].share()
+    var b = Bytes()
+    putNat(b,root)
+    for (a in 0u64 until group.len) {
+      val j = group[a]
+      putBlob(b,m.funcs[j].name)
+      putNat(b,local[j])
+      if (!dev) { putBlob(b,plan.kept.kept[j]); putBlob(b,plan.kept.written[j]) }
+      for (s in 0u64 until sums[j].sites.len) {
+        val id = sums[j].sites[s]
+        if (id < m.sites.len) { putSite(b,m.sites[id]) }
+      }
+      putNat(b,sums[j].calls.len)
+      for (i in 0u64 until sums[j].calls.len) { putNat(b,keys[sums[j].calls[i]]) }
+    }
+    val digest = mfBytesHash(b)
+    for (a in 0u64 until group.len) {
+      val j = group[a]
+      var name = m.funcs[j].name.share()
+      putNat(name,digest)
+      keys[j] = mfBytesHash(name)
+    }
+  }
+  keys
+}
+
+// Scope tasks cannot share an owning IR arena or return records. Pass only
+// borrowed serial bytes across the task boundary. Every worker decodes into
+// private storage and returns indexed bodies. No filesystem or clock in tasks.
+// The head holds what all functions share: names, parameter sets, options and
+// for each function the callees that inlining may copy into it.
+partial fun mfTaskHead(plan: &MfOptPlan,need: &Buf<Buf<U64>>,names: &Buf<Bytes>,hw: &Buf<Bytes>,secrets: &Buf<Bytes>,pure: &Bytes,
+    sites: U64,dev: Bool): Bytes {
+  var b = Bytes()
+  putBool(b,dev)
+  putNat(b,sites)
+  putStrings(b,names)
+  putStrings(b,hw)
+  putStrings(b,secrets)
+  putBlob(b,pure)
+  putStrings(b,plan.ix.mmio)
+  putStrings(b,plan.opts.off)
+  putStrings(b,plan.opts.inlineKeep)
+  putBool(b,plan.opts.inlineCap.present)
+  putNat(b,plan.opts.inlineCap.id)
+  putStrings(b,plan.kept.kept)
+  putStrings(b,plan.kept.written)
+  for (j in 0u64 until need.len) { putIds(b,need[j]) }
+  b
+}
+// A function the inliner may expand somewhere. The two tests are those of
+// MfInlineState.accept without the per-caller budget, so none is missed.
+partial fun mfInlinable(m: &FModule,plan: &MfOptPlan,j: U64): Bool {
+  val f = m.funcs[j].share()
+  if (f.hw.present || f.noinlineHint) { return false }
+  if (f.inlineHint) { return true }
+  if (!plan.opts.on(b"inline") || mfKernelMark(f.name)) { return false }
+  var count = 0u64
+  mfSmallCallee(m.bodies,f,plan.opts.inlineKeep,plan.ix.mmio,180,count)
+}
+// Never expanded: noinlineHint is set, inlineHint is not.
+partial fun mfStub(name: Bytes): FFunc =
+  FFunc(name,Buf<U64>(),Buf<FTy>(),Buf<FLocal>(),0,FOptStr(false,Bytes()),false,FOptStr(false,Bytes()),
+    Buf<U64>(),Buf<U64>(),Buf<FExtent>(),Buf<FBound>(),false,true,false,false,false,false,Buf<U64>())
+data MfWork(val m: FModule,val need: Buf<Buf<U64>>,val loaded: Bytes,val bad: Bool)
+partial fun MfWork.decode(&mut this,blobs: &Buf<Bytes>,j: U64) {
+  var r = mfReader(lcopy(blobs[j]))
+  r.bodies = this.m.bodies.share()
+  this.m.bodies = Buf<Buf<FI>>()
+  var f = r.readFunc(512)
+  if (r.failed()) { this.bad = true }
+  this.m.bodies = r.bodies.share()
+  r.bodies = Buf<Buf<FI>>()
+  f.name = this.m.funcs[j].name.share()
+  this.m.funcs[j] = f
+}
+partial fun MfWork.load(&mut this,blobs: &Buf<Bytes>,j: U64) {
+  for (k in 0u64 until this.need[j].len) {
+    val c = this.need[j][k]
+    if (this.loaded[c] == 0) {
+      this.loaded[c] = 1
+      this.decode(blobs,c)
+      this.load(blobs,c)
+    }
+  }
+}
+partial fun mfBatchWorker(head: &Bytes,blobs: &Buf<Bytes>,input: &Bytes): Bytes {
+  var h = mfReader(lcopy(head))
+  val dev = h.readBool()
+  val count = h.readNat()
+  val names = h.readStrings()
+  val hw = h.readStrings()
+  val secrets = h.readStrings()
+  val pure = h.readBlob()
+  val mmio = h.readStrings()
+  var opts = mfOptOptions()
+  opts.off = h.readStrings()
+  opts.inlineKeep = h.readStrings()
+  val capped = h.readBool()
+  opts.inlineCap = MfOption(capped,h.readNat())
+  val kept = h.readStrings()
+  val written = h.readStrings()
+  var w = MfWork(mfEmptyModule(Bytes()),Buf<Buf<U64>>(),Bytes.zeros(names.len),false)
+  var ix = flowIndex(names.len)
+  for (j in 0u64 until names.len) {
+    w.need.push(h.readIds())
+    ix.add(names[j])
+    w.m.funcs.push(mfStub(names[j].share()))
+  }
+  if (h.failed()) { return Bytes() }
+  // Copies of site j carry j+1 as their line. Sites made by the inliner have line 0.
+  if (!dev) { for (j in 0u64 until count) { w.m.sites.push(FSite(j+1,0,Bytes(),4,Buf<Bytes>())) } }
+  val plan = MfOptPlan(opts,false,MfParamSets(ix.share(),kept,written),MfFuncIx(ix,mmio),0,Buf<Buf<FI>>(),Buf<FFunc>(),
+    Buf<FSite>(),mfOptLog())
+  var r = mfReader(lcopy(input))
+  var b = Bytes()
+  while (r.pos[0] < r.bytes.len) {
+    val j = r.readNat()
+    val linear = r.readBool()
+    if (r.failed()) { return Bytes() }
+    if (!dev) { w.load(blobs,j) }
+    val mark = w.m.bodies.len
+    val own = w.loaded[j] == 0
+    if (own) { w.decode(blobs,j) }
+    if (w.bad) { return Bytes() }
+    putNat(b,j+1)
+    if (dev) {
+      var f = w.m.funcs[j].share()
+      var log = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+      mfFoldFunc(w.m.bodies,f,false,false,log)
+      f.body = mfPruneBody(w.m.bodies,f.body,Bytes(),true)
+      mfPrune(w.m.bodies,f)
+      mfPack(f,w.m.bodies,b)
+      putBool(b,false)
+      putSites(b,Buf<FSite>())
+    } else {
+      val x = plan.prepare(w.m,j)
+      var p = mfPiece(x.func.share(),w.m.bodies,x.sites.share())
+      if (linear && mfAsksLinear(p.bodies,p.func.body)) {
+        if (!mfLinearPiece(p)) { return Bytes() }
+      } else { mfFinishPiece(p) }
+      mfLatePiece(p,mfSecretFunc(secrets,p.func.name),plan.ix.fns,pure)
+      var order = Buf<Buf<FI>>()
+      val sched = mfCopyBody(p.bodies,p.func.body,order)
+      val e = msEnv(hw,p.bodies,p.func)
+      val path = msList(e,order,sched,false)
+      if (path is Err) { return Bytes() }
+      mfPack(p.func,p.bodies,b)
+      mfPutSched(b,order,sched)
+      putSites(b,p.extra)
+    }
+    w.m.bodies.truncate(mark)
+    if (own) { w.m.funcs[j] = mfStub(names[j].share()) }
+  }
+  b
+}
+suspend fun mfBatchWorkers(head: &Bytes,blobs: &Buf<Bytes>,tasks: &Buf<Bytes>,lo: U64,hi: U64): Bytes {
+  if (hi-lo == 1) { return mfBatchWorker(head,blobs,tasks[lo]) }
+  val mid = (lo+hi)/2
+  scope {
+    val a = spawn { mfBatchWorkers(head,blobs,tasks,lo,mid) }
+    val b = spawn { mfBatchWorkers(head,blobs,tasks,mid,hi) }
+    var result = a.await()
+    result.append(b.await())
+    result
+  }
+}
+
+// Linear alone, on whole serial functions. The lib/nat route has no other pass to run.
+partial fun mfWorker(input: &Bytes): Bytes {
+  var r = mfReader(lcopy(input))
+  var b = Bytes()
+  while (r.pos[0] < r.bytes.len) {
+    val j = r.readNat()
+    val f = r.readFunc(512)
+    if (r.failed()) { return Bytes() }
+    val res = mfLinearRunFunc(r.bodies,f,false)
+    if (res.errors.len != 0) { return Bytes() }
+    putNat(b,j+1)
+    mfPack(res.func,r.bodies,b)
+    r.bodies.truncate(0)
+  }
+  b
+}
+suspend fun mfWorkers(tasks: &Buf<Bytes>,lo: U64,hi: U64): Bytes {
+  if (hi-lo == 1) { return mfWorker(tasks[lo]) }
+  val mid = (lo+hi)/2
+  scope {
+    val a = spawn { mfWorkers(tasks,lo,mid) }
+    val b = spawn { mfWorkers(tasks,mid,hi) }
+    var result = a.await()
+    result.append(b.await())
+    result
+  }
+}
+
+partial fun mfPlanBatch(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: Bool,dir: &String,jobs: U64): MfBatch {
+  var opts = options.share()
+  if (dev) { opts.off.push(b"shadow"); opts.off.push(b"switch"); opts.off.push(b"inline") }
+  val plan = mfBeginOptimize(m,false,opts)
+  val n = m.funcs.len
+  var hw = Buf<Bytes>()
+  var blobs = Buf<Bytes>.withCapacity(n)
+  var sums = Buf<MfSummary>()
+  var weights = Buf<U64>()
+  var owners = Buf<U64>()
+  var local = Buf<U64>()
+  var pieces = Buf<MfPiece>()
+  var unique = flowIndex(n)
+  var first = Buf<U64>()
+  var stats = MfStats(n,0,0,0)
+  for (j in 0u64 until n) {
+    var f = m.funcs[j].share()
+    pieces.push(MfPiece(f.share(),Buf<Buf<FI>>(),Buf<FSite>(),mfUnscheduled()))
+    if (f.hw.present) { hw.push(f.name.share()) }
+    var s = MfSummary(0,0,Buf<U64>(),Buf<U64>())
+    s.scan(m.bodies,f.body,plan.ix.fns)
+    weights.push(s.weight)
+    sums.push(s)
+    // Structural equality is checked byte for byte, never by hash alone.
+    f.name = Bytes()
+    f.exportName = FOptStr(false,Bytes())
+    var b = Bytes()
+    putFunc(b,m,f)
+    if (dir != "") { local.push(mfBytesHash(b)) }
+    // the loop passes look at more than the code
+    var id = b.share()
+    if (mfSecretFunc(m.secretFns,m.funcs[j].name) || lprefix(m.funcs[j].name,b"gpu$")) { id.push(1) }
+    val index = unique.add(id)-1
+    blobs.push(b)
+    if (index == first.len) { first.push(j) } else { stats.folded += 1 }
+    owners.push(first[index])
+  }
+  val keys = if (dir != "") mfKeys(m,plan,sums,local,hw,dev) else Buf<U64>()
+  // Linear grows about quadratically with the function, and one function is
+  // one task. Workers beyond total cost over the longest function cannot
+  // finish the stage earlier.
+  var costs = Buf<U64>()
+  var total = 0u64
+  var longest = 1u64
+  for (j in 0u64 until n) {
+    val linear = !dev && (sums[j].flags & 37) != 0
+    val w = weights[j]
+    val cost = if (linear) 64+4*w+w*w/256 else 16+w
+    costs.push(cost)
+    if (owners[j] == j) { total += cost; if (cost > longest) { longest = cost } }
+  }
+  val order = cguSortDesc(costs)
+  // Each worker allocates from its own cache, so more of them do not contend. On the
+  // compiler itself linear takes 4.7 s with 2 workers, 2.9 s with 4, 1.6 s with 8
+  // and 1.5 s with 18.
+  val useful = total/longest+1
+  val count = mfMin64(n,mfMin64(jobs,useful))
+  var loads = Buf<U64>.zeros(count)
+  var tasks = Buf<Bytes>()
+  for (k in 0u64 until count) { tasks.push(Bytes()) }
+  var hits = Bytes.zeros(n)
+  var paths = Buf<String>()
+  for (j in 0u64 until n) { paths.push(if (dir == "") "" else "$dir/f-${keys[j]}.bin") }
+  var pending = 0u64
+  for (k in 0u64 until n) {
+    val j = order[k]
+    if (owners[j] == j && dir != "") {
+      val hit = mfLoadPiece(fs,paths[j],keys[j])
+      if (hit != null) {
+        pieces[j] = hit
+        hits[j] = 1
+        stats.hits += 1
+      }
+    }
+    if (owners[j] == j && hits[j] == 0) {
+      // Linear dominates where it runs.
+      val linear = !dev && (sums[j].flags & 37) != 0
+      var best = 0u64
+      for (w in 1u64 until count) { if (loads[w] < loads[best]) { best = w } }
+      loads[best] += costs[j]
+      putNat(tasks[best],j)
+      putBool(tasks[best],linear)
+      pending += 1
+    }
+  }
+  tasks.truncate(mfMin64(count,pending))
+  if (pending == 0) { return MfBatch(pieces,owners,paths,hits,Bytes(),blobs,tasks,stats,keys,pending) }
+  var usable = Bytes()
+  var pure = Bytes()
+  var names = Buf<Bytes>.withCapacity(n)
+  for (j in 0u64 until n) {
+    usable.push(if (!dev && mfInlinable(m,plan,j)) 1u8 else 0u8)
+    pure.push(if (!dev && mfPureFunc(m.bodies,m.funcs[j])) 1u8 else 0u8)
+    names.push(m.funcs[j].name.share())
+  }
+  var need = Buf<Buf<U64>>.withCapacity(n)
+  for (j in 0u64 until n) {
+    var ids = Buf<U64>()
+    for (k in 0u64 until sums[j].calls.len) {
+      val c = sums[j].calls[k]
+      if (usable[c] != 0 && !mfHas(ids,c)) { ids.push(c) }
+    }
+    need.push(ids)
+  }
+  MfBatch(pieces,owners,paths,hits,mfTaskHead(plan,need,names,hw,m.secretFns,pure,m.sites.len,dev),blobs,tasks,stats,keys,pending)
+}
+
+partial fun mfFinishPiece(p: &mut MfPiece) {
+  var f = p.func.share()
+  f.body = mfPruneBody(p.bodies,f.body,Bytes(),true)
+  var log = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+  mfFoldFunc(p.bodies,f,false,true,log)
+  mfPrune(p.bodies,f)
+  mfDropZeroFills(p.bodies,f)
+  p.func = f
+}
+partial fun mfJoinBatch(fs: &mut Fs,m: &mut FModule,batch: &mut MfBatch,result: Bytes,agg: Bool,c: &mut Clock): Bytes {
+  var r = mfReader(result)
+  for (k in 0u64 until batch.pending) {
+    val idx = r.readNat()
+    val f = r.readFunc(512)
+    if (r.failed() || idx == 0 || idx > m.funcs.len) { return b"Flow.Linear worker failed" }
+    val sched = mfReadSched(r)
+    var extra = r.readSites()
+    for (e in 0u64 until extra.len) {
+      if (extra[e].line != 0) {
+        var site = m.sites[extra[e].line-1].share()
+        site.inlinedAt.append(extra[e].inlinedAt)
+        extra[e] = site
+      }
+    }
+    if (r.failed()) { return b"Flow.Linear worker failed" }
+    batch.pieces[idx-1] = MfPiece(f,r.bodies.share(),extra,sched)
+    r.bodies = Buf<Buf<FI>>()
+  }
+  var dest = Buf<Buf<FI>>()
+  val base = m.sites.len
+  val suffix = ".tmp${c.now()}"
+  var shift = Buf<U64>.withCapacity(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) {
+    val id = batch.owners[j]
+    if (id == j && batch.hits[j] == 0) {
+      if (batch.paths[j] != "" && mfStorePiece(fs,batch.paths[j],batch.keys[j],batch.pieces[j],suffix)) { batch.stats.stored += 1 }
+    }
+    val p = batch.pieces[id].share()
+    var f = p.func.share()
+    f.name = m.funcs[j].name.share()
+    f.exportName = m.funcs[j].exportName.share()
+    shift.push(m.sites.len-base)
+    f.body = mfShiftSites(p.bodies,f.body,dest,base,m.sites.len-base)
+    m.sites.append(p.extra)
+    m.funcs[j] = f
+  }
+  m.bodies = dest
+  val changed = if (agg) mfSmallAgg(m) else Bytes.zeros(m.funcs.len)
+  // the scheduled body of a function SmallAgg left alone is known; schedule the others
+  var hw = Buf<Bytes>()
+  for (j in 0u64 until m.funcs.len) { if (m.funcs[j].hw.present) { hw.push(m.funcs[j].name.share()) } }
+  var last = Buf<Buf<FI>>()
+  for (j in 0u64 until m.funcs.len) {
+    val sched = batch.pieces[batch.owners[j]].sched
+    if (changed[j] == 0 && sched != mfUnscheduled()) {
+      val id = mfShiftSites(batch.pieces[batch.owners[j]].bodies,sched,last,base,shift[j])
+      m.funcs[j].body = id
+      continue
+    }
+    val id = mfCopyBody(m.bodies,m.funcs[j].body,last)
+    if (changed[j] != 0) {
+      val e = msEnv(hw,m.bodies,m.funcs[j])
+      if (msList(e,last,id,false) is Err) { return b"Flow.Sched failed" }
+    }
+    m.funcs[j].body = id
+  }
+  m.bodies = last
+  val prims = mfPrimTable(m)
+  m.primitives = prims
+  // mfLegalizeC in the caller validates the assembled module.
+  Bytes()
+}
+suspend fun mfCachedOptimize(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: Bool,dir: &String,jobs: U64,
+    c: &mut Clock,linear: &mut U64,sched: &mut U64,stats: &mut MfStats): Bytes {
+  var batch = mfPlanBatch(fs,m,options,dev,dir,jobs)
+  var result = Bytes()
+  if (batch.tasks.len > 0) {
+    val start = c.now()
+    result = mfBatchWorkers(batch.head,batch.blobs,batch.tasks,0,batch.tasks.len)
+    // Folding, Linear and scheduling of one function run in the same task.
+    if (!dev) { linear = c.now()-start }
+  }
+  val msg = mfJoinBatch(fs,m,batch,result,!dev && options.on(b"fold"),c)
+  stats = batch.stats
+  msg
+}

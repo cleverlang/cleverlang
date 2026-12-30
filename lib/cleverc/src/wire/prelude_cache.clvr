@@ -1,0 +1,43 @@
+package cleverc
+
+import self.syntax.*
+import self.pkg.{readText,readBinary,writeCacheAtomic}
+import self.base.{imageHash,imageValid,imageSeal}
+
+// dir: where the images are; "" for none
+data PreludeStore(val dir: String,val suffix: String)
+data PreludePart(val ids: Buf<U64>,val tokens: Buf<Token>)
+
+// Images contain a standalone arena, never parser state or user declarations.
+// The token stream is only needed for intrinsic dependencies and Json maps.
+partial fun appendImage(p: &mut Parsed,b: Bytes,key: U64): PreludePart? {
+  if (!imageValid(b)) { return null }
+  var r = imageIn(b)
+  if (r.loadU64long() != key || r.end+8 != r.b.len) { return null }
+  r.loadArena(p.arena)
+  val ids = r.loadBufU64decls()
+  Some(PreludePart(ids,r.loadBufToken()))
+}
+partial fun preludePart(p: &mut Parsed,fs: &mut Fs,root: &String,n: &String,store: &PreludeStore): Result<PreludePart,String> {
+  val src = readText(fs,"${root}Clever/Prelude/$n.clvr")?
+  val key = imageHash(src.utf8,src.utf8.len)
+  val file = "${store.dir}/${imageVersion()}-$n-$key.img"
+  val hit: Result<Bytes,String> = if (store.dir == "") Err("") else readBinary(fs,file)
+  if (hit is Ok) {
+    val part = appendImage(p,hit.value.share(),key)
+    if (part != null) { return Ok(part) }
+  }
+  val ts = tokenize(src)?
+  val parsed = parseTokens(ts.share())?
+  var o = imageOut()
+  saveU64long(o,key)
+  saveArena(o,parsed.arena)
+  saveBufU64decls(o,parsed.program.decls)
+  saveBufToken(o,if (n == "hw" || n == "gpu" || n == "text" || n == "json") ts else Buf<Token>())
+  var b = o.finish()
+  imageSeal(b)
+  // A read-only toolchain can still compile from source.
+  if (store.dir != "") { val saved = writeCacheAtomic(fs,file,b,store.suffix) }
+  val part = appendImage(p,b,key) ?: return Err("failed to relocate prelude $n")
+  Ok(part)
+}

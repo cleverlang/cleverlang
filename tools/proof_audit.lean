@@ -20,10 +20,16 @@ prints, per law,
                                           `<name>.stmt`, and these are its axioms
     LAW <name> bad <reason>               anything else; every law, when the replay fails
 
-and `EXTRA <constant>` for every constant of the real model that is neither in the
+`EXTRA <constant>` for every constant of the real model that is neither in the
 skeleton nor an auxiliary of a law (a name that extends a law's name, e.g. `L.proof_1`,
 or a private `_private.Model...` helper of one). Proof text must not add declarations:
 the caller fails the run on any `EXTRA` line.
+
+Every law is `bad` as well when a constant of the skeleton is missing from the real model or
+declared otherwise there: another kind, type or (theorems aside) value. Proof text can come
+before a statement or a definition (the `exists by` proof of an extern contract, SPEC-v3 §4.7)
+and change what it elaborates to, or replace the compiled file; a law would then say something
+else under its own name.
 -/
 open Lean
 
@@ -36,6 +42,12 @@ def modelConsts (env : Environment) : Array Name :=
   match env.getModuleIdx? `Model with
   | none => #[]
   | some idx => env.header.moduleData[idx.toNat]!.constNames
+
+/-- The declarations of module `Model` itself. -/
+def modelInfos (env : Environment) : Array ConstantInfo :=
+  match env.getModuleIdx? `Model with
+  | none => #[]
+  | some idx => env.header.moduleData[idx.toNat]!.constants
 
 /-- The environment of `Model`'s imports with every constant of `Model` added again by the
 kernel, which type-checks each one; throws when it refuses one. `Kernel.Environment.replay`
@@ -76,11 +88,36 @@ def auxOf (laws : List Name) (c : Name) : Bool :=
   else
     laws.any fun l => l != c && l.isPrefixOf c && !(l ++ `stmt).isPrefixOf c
 
+/-- Do `a` (the skeleton's) and `b` (the real model's) declare the same constant? Everything the
+kernel reads is compared; of a theorem only the statement, as its proof is the user's. -/
+def sameConst (a b : ConstantInfo) : Bool :=
+  a.name == b.name && a.levelParams == b.levelParams && a.type == b.type &&
+  match a, b with
+  | .thmInfo _, .thmInfo _ => true
+  | .axiomInfo x, .axiomInfo y => x.isUnsafe == y.isUnsafe
+  | .defnInfo x, .defnInfo y => x.value == y.value && x.safety == y.safety
+  | .opaqueInfo x, .opaqueInfo y => x.value == y.value && x.isUnsafe == y.isUnsafe
+  | .quotInfo _, .quotInfo _ => true
+  | .inductInfo x, .inductInfo y =>
+    x.numParams == y.numParams && x.numIndices == y.numIndices && x.all == y.all &&
+      x.ctors == y.ctors && x.numNested == y.numNested && x.isRec == y.isRec &&
+      x.isUnsafe == y.isUnsafe && x.isReflexive == y.isReflexive
+  | .ctorInfo x, .ctorInfo y =>
+    x.induct == y.induct && x.cidx == y.cidx && x.numParams == y.numParams &&
+      x.numFields == y.numFields && x.isUnsafe == y.isUnsafe
+  | .recInfo x, .recInfo y =>
+    x.all == y.all && x.numParams == y.numParams && x.numIndices == y.numIndices &&
+      x.numMotives == y.numMotives && x.numMinors == y.numMinors && x.k == y.k &&
+      x.isUnsafe == y.isUnsafe && x.rules.length == y.rules.length &&
+      (x.rules.zip y.rules).all fun (r, s) =>
+        r.ctor == s.ctor && r.nfields == s.nfields && r.rhs == s.rhs
+  | _, _ => false
+
 unsafe def main (args : List String) : IO UInt32 := do
-  let real :: skel :: lawArgs := args
+  let realDir :: skel :: lawArgs := args
     | IO.eprintln "usage: proof_audit REAL_DIR SKELETON_DIR LAW..."; return 2
   let laws := lawArgs.map String.toName
-  let env ← loadModel real
+  let env ← loadModel realDir
   let skelEnv ← loadModel skel
   let known : Std.HashSet Name := (modelConsts skelEnv).foldl (·.insert ·) {}
   for c in modelConsts env do
@@ -90,6 +127,13 @@ unsafe def main (args : List String) : IO UInt32 := do
         | _ => false
       if forbiddenKind || !auxOf laws c then
         IO.println s!"EXTRA {c}"
+  -- (compared as the files declare them: `replayModel` checks that a file names each of its
+  -- constants once, and by its own name)
+  let real : Std.HashMap Name ConstantInfo := (modelInfos env).foldl (fun m c => m.insert c.name c) {}
+  if let some a := (modelInfos skelEnv).find? fun a => !(real[a.name]?).any (sameConst a) then
+    for arg in lawArgs do
+      IO.println s!"LAW {arg} bad proof text changes declaration {a.name} of the model"
+    return 0
   -- nothing below reads `env`: only what the kernel has just checked counts
   let kenv ← match ← (replayModel env skelEnv).toBaseIO with
     | .ok env => pure env

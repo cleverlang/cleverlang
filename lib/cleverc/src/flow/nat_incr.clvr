@@ -1,0 +1,763 @@
+package cleverc
+
+import nat.{DevMap,machoLinked,M,Obj,Incr,incrOpen,incrDigest,incrText,natNewModule,natImage,newObj,synthStart,buildModuleIncr}
+import nat.{ncDeclareImports,ncMerge,ncVerifyImage,IB_FAILED,IB_AGAIN,IR_HEAD,IR_FLAGS}
+import nat.{NONE,fewOpen,buildFew,pagesPlaces,pagesSeal,pagesSize,icShort}
+import self.snapWhole
+import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
+
+// Incremental native builds: `cleverc exe --cache DIR` compiles only the functions whose lowered
+// Flow differs from the last build of the same program, and those that inline one of them. The
+// image is that of a clean build, byte for byte.
+//
+// The key of a function is a digest of everything the later stages read of it: its body with the
+// names of its callees and the contents of its data segments, its types, attributes and borrow
+// facts. Lowering has already put into the body what the function uses of other declarations: field
+// offsets, constants, checks of `requires` and of effects, copies that callees make unnecessary.
+// So an edit of a data type, a constant, a signature or a trait changes the key of every function
+// it reaches and of no other. Not in the key: positions and the numbers of trap sites, which native
+// code does not have.
+//
+// Everything between lowering and lib/nat is nat_par.clvr, the code of a clean build. An unchanged
+// function takes part in its plan with what its record says of it, and is then only declared:
+// lib/nat keeps the rest (lib/nat/src/incr.clvr). The plan depends on all functions together:
+// which are recursive (they check the stack), whether vectors are native, and which functions stand
+// for others with the same code (nat_fold.clvr). A function recorded under another plan is compiled
+// again. One that another stands for has no record.
+
+// flags of a record: the NS_ flags of its scan, and how it was built
+const NI_SCAN: U32 = 127
+const NI_REC: U32 = 128         // recursive
+const NI_ENTRY: U32 = 256       // a secret entry (nat_secure.clvr)
+const NI_SCALAR: U32 = 512      // its vectors are scalar code
+const NI_MODES: U32 = 896
+// its lists: the functions it calls, those it names as host functions, attributes and borrow facts,
+// its digest for folding, and what stood for the functions it calls
+const NI_LISTS: U64 = 5
+
+// ---- keys ----
+
+partial fun nk64(w: &mut Buf<U32>,x: U64) { w.push(x.truncU32()); w.push((x >> 32).truncU32()) }
+partial fun nkText(w: &mut Buf<U32>,b: &Bytes) { incrText(b,w) }
+partial fun nkOp(w: &mut Buf<U32>,x: FOp) {
+  w.push(x.w.truncU32())
+  nk64(w,x.v.truncU64())
+  if (x.w > 64 && x.w != 255) { nk64(w,(x.v >> 64).truncU64()) }
+}
+partial fun nkOps(w: &mut Buf<U32>,xs: &Buf<FOp>) {
+  w.push(xs.len.truncU32())
+  for (j in 0u64 until xs.len) { nkOp(w,xs[j]) }
+}
+partial fun nkIds(w: &mut Buf<U32>,xs: &Buf<U64>) {
+  w.push(xs.len.truncU32())
+  for (j in 0u64 until xs.len) { nk64(w,xs[j]) }
+}
+partial fun nkTy(w: &mut Buf<U32>,t: FTy) { w.push(t.w.truncU32()); w.push(t.lanes.truncU32()) }
+partial fun nkAddr(w: &mut Buf<U32>,a: &FAddr) {
+  nkOp(w,a.base)
+  nkOp(w,a.index)
+  nk64(w,a.scale)
+  nk64(w,a.offset)
+}
+partial fun nkOptStr(w: &mut Buf<U32>,s: &FOptStr) {
+  w.push(if (s.present) 1u32 else 0u32)
+  if (s.present) { nkText(w,s.text) }
+}
+// site: 1 + the number of the function's first trap site, or 0
+partial fun nkBody(w: &mut Buf<U32>,bs: &Buf<Buf<FI>>,id: U64,datas: &FlowIndex,digests: &Buf<U32>,site: &mut U64) {
+  w.push(bs[id].len.truncU32())
+  for (k in 0u64 until bs[id].len) { nkInst(w,bs,bs[id][k],datas,digests,site) }
+}
+partial fun nkInst(w: &mut Buf<U32>,bs: &Buf<Buf<FI>>,i: &FI,datas: &FlowIndex,digests: &Buf<U32>,site: &mut U64) {
+  when (i) {
+    is FI.Bin -> { w.push(0); nk64(w,i.d); w.push(i.op.toU32()); nk64(w,i.w); nkOp(w,i.a); nkOp(w,i.b) }
+    is FI.Not -> { w.push(1); nk64(w,i.d); nk64(w,i.w); nkOp(w,i.a) }
+    is FI.Zext -> { w.push(2); nk64(w,i.d); nk64(w,i.w); nk64(w,i.to); nkOp(w,i.a) }
+    is FI.Trunc -> { w.push(3); nk64(w,i.d); nk64(w,i.w); nk64(w,i.to); nkOp(w,i.a) }
+    is FI.Sext -> { w.push(4); nk64(w,i.d); nk64(w,i.w); nk64(w,i.to); nkOp(w,i.a) }
+    is FI.Select -> { w.push(5); nk64(w,i.d); nkTy(w,i.t); nkOp(w,i.cond); nkOp(w,i.a); nkOp(w,i.b) }
+    is FI.Mov -> { w.push(6); nk64(w,i.d); nkOp(w,i.a) }
+    is FI.Alloca -> { w.push(7); nk64(w,i.d); nk64(w,i.size); nk64(w,i.align) }
+    is FI.DataAddr -> {
+      w.push(8); nk64(w,i.d)
+      val z = datas.find(i.name)
+      if (z == 0) { w.push(0); nkText(w,i.name) }
+      else { for (q in 0u64 until 4u64) { w.push(digests[4*(z-1)+q]) } }
+    }
+    is FI.Addr -> { w.push(9); nk64(w,i.d); nkAddr(w,i.addr) }
+    is FI.Load -> { w.push(10); nk64(w,i.d); nk64(w,i.w); nkAddr(w,i.addr) }
+    is FI.Store -> { w.push(11); nk64(w,i.w); nkAddr(w,i.addr); nkOp(w,i.v) }
+    is FI.Memcpy -> { w.push(12); nkAddr(w,i.dst); nkAddr(w,i.src); nk64(w,i.size) }
+    is FI.Memset -> { w.push(13); nkAddr(w,i.dst); nk64(w,i.byte); nk64(w,i.size) }
+    is FI.Prim -> { w.push(14); nkIds(w,i.ds); nkText(w,i.prim); nkOps(w,i.args) }
+    is FI.Vload -> { w.push(15); nk64(w,i.d); nk64(w,i.w); nk64(w,i.n); nkAddr(w,i.addr) }
+    is FI.Vstore -> { w.push(16); nk64(w,i.w); nk64(w,i.n); nkAddr(w,i.addr); nkOp(w,i.v) }
+    is FI.Assume -> { w.push(17); nkOp(w,i.cond); nkText(w,i.origin) }
+    is FI.Par -> { w.push(18); nkText(w,i.name); nkOp(w,i.ctx); nkOp(w,i.count) }
+    is FI.CopyBytes -> { w.push(19); nkAddr(w,i.dst); nkAddr(w,i.src); nkOp(w,i.size) }
+    is FI.FillBytes -> { w.push(20); nkAddr(w,i.dst); nkOp(w,i.byte); nkOp(w,i.size) }
+    is FI.Direct -> { w.push(21); nkIds(w,i.ds); nkText(w,i.name); nkOps(w,i.args) }
+    is FI.Extern -> { w.push(22); nkIds(w,i.ds); nkText(w,i.name); nkOps(w,i.args) }
+    is FI.Trap -> {
+      // which traps share a site matters to Linear, the number does not
+      if (site == 0) { site = i.site+1 }
+      w.push(23); w.push(i.reason.toU32()); nk64(w,i.site+1 -% site)
+    }
+    is FI.Block -> { w.push(24); nkText(w,i.label); nkBody(w,bs,i.body,datas,digests,site) }
+    is FI.Loop -> { w.push(25); nkText(w,i.label); nkBody(w,bs,i.body,datas,digests,site) }
+    is FI.Ite -> { w.push(26); nkOp(w,i.cond); nkBody(w,bs,i.yes,datas,digests,site); nkBody(w,bs,i.no,datas,digests,site) }
+    is FI.Br -> { w.push(27); nkText(w,i.label) }
+    is FI.BrIf -> { w.push(28); nkOp(w,i.cond); nkText(w,i.label) }
+    is FI.Ret -> { w.push(29); nkOps(w,i.args) }
+    is FI.Halloc -> { w.push(30); nk64(w,i.d); nkOp(w,i.size); nk64(w,i.align) }
+    is FI.Hfree -> { w.push(31); nkOp(w,i.p) }
+    is FI.Hrealloc -> { w.push(32); nk64(w,i.d); nkOp(w,i.p); nkOp(w,i.size) }
+    is FI.ArenaEnter -> { w.push(33); nk64(w,i.d) }
+    is FI.ArenaExit -> { w.push(34); nkOp(w,i.a) }
+    is FI.Switch -> {
+      w.push(35); nkOp(w,i.cond); nk64(w,i.w); w.push(i.arms.len.truncU32())
+      for (a in 0u64 until i.arms.len) {
+        w.push(i.arms[a].keys.len.truncU32())
+        for (q in 0u64 until i.arms[a].keys.len) { nk64(w,i.arms[a].keys[q].truncU64()); nk64(w,(i.arms[a].keys[q] >> 64).truncU64()) }
+        nkBody(w,bs,i.arms[a].body,datas,digests,site)
+      }
+      nkBody(w,bs,i.fallback,datas,digests,site)
+    }
+  }
+}
+partial fun nkFunc(w: &mut Buf<U32>,bs: &Buf<Buf<FI>>,f: &FFunc,secret: Bool,datas: &FlowIndex,digests: &Buf<U32>) {
+  w.clear()
+  nkText(w,f.name)
+  nkIds(w,f.params)
+  w.push(f.results.len.truncU32())
+  for (j in 0u64 until f.results.len) { nkTy(w,f.results[j]) }
+  w.push(f.locals.len.truncU32())
+  for (j in 0u64 until f.locals.len) {
+    nk64(w,f.locals[j].id)
+    nkTy(w,f.locals[j].t)
+    w.push((if (f.locals[j].mutable) 1u32 else 0u32) | (f.locals[j].hint.toU32() << 1))
+    // named after a literal, which has a number
+    if (!lprefix(f.locals[j].name,b"clv$bytes")) { nkText(w,f.locals[j].name) } else { nkText(w,b"clv$bytes") }
+  }
+  nkOptStr(w,f.exportName)
+  nkOptStr(w,f.hw)
+  nkIds(w,f.readOnly)
+  nkIds(w,f.aliased)
+  nkIds(w,f.secretParams)
+  w.push(f.extents.len.truncU32())
+  for (j in 0u64 until f.extents.len) { nk64(w,f.extents[j].id); nkOp(w,f.extents[j].length); nk64(w,f.extents[j].stride) }
+  w.push(f.loadBounds.len.truncU32())
+  for (j in 0u64 until f.loadBounds.len) { nk64(w,f.loadBounds[j].id); nk64(w,f.loadBounds[j].hi.truncU64()); nk64(w,(f.loadBounds[j].hi >> 64).truncU64()) }
+  var bits = 0u32
+  if (f.sret) { bits = bits | 1 }
+  if (f.inlineHint) { bits = bits | 2 }
+  if (f.noinlineHint) { bits = bits | 4 }
+  if (f.cold) { bits = bits | 8 }
+  if (f.alwaysInline) { bits = bits | 16 }
+  if (f.musttail) { bits = bits | 32 }
+  if (f.preserveNone) { bits = bits | 64 }
+  if (secret) { bits = bits | 128 }
+  w.push(bits)
+  var site = 0u64
+  nkBody(w,bs,f.body,datas,digests,site)
+}
+// function, digest (4 words), function, digest, ..
+const NK_BATCH: U64 = 16
+partial fun nkWork(m: &FModule,secret: &Bytes,next: &Atomic<U64>,datas: &FlowIndex,digests: &Buf<U32>): Buf<U32> {
+  var out = Buf<U32>()
+  var w = Buf<U32>()
+  var j = next.fetchAdd(NK_BATCH)
+  while (j < m.funcs.len) {
+    for (k in j until mfMin64(j+NK_BATCH,m.funcs.len)) {
+      if (m.funcs[k].packed == 0) { nkFunc(w,m.bodies,m.funcs[k],secret[k] != 0,datas,digests) }
+      else {
+        var own = natOwn(m,k)
+        // a damaged one has no digest, and the build reports it
+        if (own.funcs.len == 0) { continue }
+        own.funcs[0].secretParams = ownIds(m.funcs[k].secretParams)
+        nkFunc(w,own.bodies,own.funcs[0],secret[k] != 0,datas,digests)
+      }
+      out.push(k.truncU32())
+      incrDigest(w,0,out)
+    }
+    j = next.fetchAdd(NK_BATCH)
+  }
+  out
+}
+suspend fun nkRun(m: &FModule,datas: &FlowIndex,digests: &Buf<U32>,jobs: U64): Buf<Buf<U32>> {
+  var parts = Buf<Buf<U32>>()
+  val next = Atomic<U64>(0u64)
+  val secret = natSecrets(m)
+  if (jobs <= 1) { parts.push(nkWork(m,secret,next,datas,digests)); return parts }
+  scope {
+    val done = Channel<Buf<U32>>(jobs)
+    for (j in 0u64 until jobs) { spawn { val r = nkWork(m,secret,next,datas,digests); done.send(r) } }
+    for (j in 0u64 until jobs) { val r = done.receive(); parts.push(r) }
+  }
+  parts
+}
+// A data segment's symbol. Literals and tables are numbered in the order the program mentions
+// them, and equal ones are one segment, so they go by their contents.
+partial fun natDataSym(d: &FData,digest: &Buf<U32>,at: U64): Bytes {
+  val lit = lprefix(d.name,b"clv$bytes") || lprefix(d.name,b"vec$lut")
+  var b = if (lit) b"#lit:" else ll2(b"#data:",d.name)
+  if (lit) { for (k in 0u64 until 4u64) { b.pushLe32(digest[at+k]) } }
+  b
+}
+partial fun natDataDigests(datas: &Buf<FData>): Buf<U32> {
+  var out = Buf<U32>()
+  var w = Buf<U32>()
+  for (j in 0u64 until datas.len) {
+    w.clear()
+    if (!lprefix(datas[j].name,b"clv$bytes") && !lprefix(datas[j].name,b"vec$lut")) { nkText(w,datas[j].name) }
+    nk64(w,datas[j].align)
+    nkText(w,datas[j].bytes)
+    incrDigest(w,0,out)
+  }
+  out
+}
+
+// ---- the build ----
+
+// a function without its body: what callers and attributes need
+partial fun natStub(f: &FFunc,body: U64): FFunc {
+  var g = f.share()
+  g.body = body
+  g.locals = Buf<FLocal>()
+  for (k in 0u64 until f.locals.len) { if (mfHas(f.params,f.locals[k].id)) { g.locals.push(f.locals[k].share()) } }
+  g.loadBounds = Buf<FBound>()
+  g.musttail = false
+  g
+}
+// callees of function s as functions of the module (at: by symbol, + 1), from its record's list k:
+// 2*callee + host, as in NatScan.calls
+partial fun natOldCalls(x: &Incr,s: U64,k: U64,at: &Buf<U64>,host: U64,out: &mut Buf<U64>) {
+  val r = x.rec[s]
+  val p = x.list(r,IR_HEAD,k)
+  for (q in 0u64 until x.rw(r,p).toU64()) {
+    val g = at[x.rw(r,p+1+q).toU64()]
+    if (g != 0) { out.push(2*(g-1)+host) }
+  }
+}
+// The digests and callees for folding. A valid record has those of its function.
+suspend fun natFoldIncr(x: &Incr,m: &FModule,names: &FlowIndex,sids: &Buf<U32>,jobs: U64): NatFolds {
+  val n = m.funcs.len
+  var at = Buf<U64>.zeros(x.rec.len)
+  for (j in 0u64 until n) { at[sids[j].toU64()] = j+1 }
+  var none = Buf<NatScan>.withCapacity(n)
+  for (j in 0u64 until n) { none.push(NatScan(0,0,Buf<U64>())) }
+  var r = natFolds(n,none)
+  var todo = Buf<U32>()
+  for (j in 0u64 until n) {
+    val s = sids[j].toU64()
+    var known = false
+    if (x.valid[s] != 0) {
+      val o = x.rec[s]
+      val c = x.list(o,IR_HEAD,3)
+      var cs = Buf<U64>()
+      natOldCalls(x,s,0,at,0,cs)
+      natOldCalls(x,s,1,at,1,cs)
+      if (x.rw(o,c) == 4 && cs.len == x.rw(o,x.list(o,IR_HEAD,0)).toU64()+x.rw(o,x.list(o,IR_HEAD,1)).toU64()) {
+        known = true
+        r.on[j] = 1
+        for (k in 0u64 until 4u64) { r.key[4*j+k] = x.rw(o,c+1+k) }
+        r.scan[j].calls = cs
+      }
+    }
+    if (!known) { todo.push(j.truncU32()) }
+  }
+  r.run(m,names,todo,todo.len*100,jobs)
+  r
+}
+// does record s call the functions that stand for its callees now?
+partial fun natSameCalls(x: &Incr,s: U64,at: &Buf<U64>,sids: &Buf<U32>,rep: &Buf<U64>): Bool {
+  val r = x.rec[s]
+  val a = x.list(r,IR_HEAD,0)
+  val b = x.list(r,IR_HEAD,4)
+  if (x.rw(r,a) != x.rw(r,b)) { return false }
+  for (q in 0u64 until x.rw(r,a).toU64()) {
+    val g = at[x.rw(r,a+1+q).toU64()]
+    if (g == 0) { return false }
+    if (sids[rep[g-1]] != x.rw(r,b+1+q)) { return false }
+  }
+  true
+}
+data NatIncr(val x: Incr,val pack: Bytes = Bytes(),val total: U64 = 0,val hits: U64 = 0,val tries: U64 = 0,val folded: U64 = 0,val places: Bytes = Bytes())
+partial fun natConfig(rt: &NatRuntime,m: &FModule,platform: &String,level: U64): Buf<U32> {
+  var w = Buf<U32>()
+  nkText(w,b"incr-v4")
+  nkText(w,natBuildId().utf8)
+  nkText(w,platform.utf8)
+  nkText(w,m.triple)
+  nkText(w,rt.sec.key().utf8)
+  nk64(w,level)
+  nk64(w,m.limits.stack)
+  nk64(w,m.limits.abstractStack)
+  // of the runtime's object: ABI hash, checksum
+  for (k in 0u64 until rt.view.h.len) { nk64(w,rt.view.h[k]) }
+  var d = Buf<U32>()
+  incrDigest(w,0,d)
+  d
+}
+// the digests of all functions, 4 words each
+suspend fun natDigests(input: &FModule,jobs: U64): Buf<U32> {
+  val digests = natDataDigests(input.datas)
+  var datas = flowIndex(input.datas.len)
+  for (j in 0u64 until input.datas.len) { datas.add(input.datas[j].name) }
+  val parts = nkRun(input,datas,digests,mfMin64(mfMin64(jobs,12),input.funcs.len/64+1))
+  var keys = Buf<U32>.zeros(4*input.funcs.len)
+  for (p in 0u64 until parts.len) {
+    var at = 0u64
+    while (at < parts[p].len) {
+      for (k in 0u64 until 4u64) { keys[4*parts[p][at].toU64()+k] = parts[p][at+1+k] }
+      at += 5
+    }
+  }
+  keys
+}
+// program: after lowering, with the digests of its functions; they may be packed. old: the pack of
+// the last build, if there is one. tidy: as for natExecutable.
+suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program: &FModule,keys: &Buf<U32>,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,
+    tidy: Bool,t: &mut NatStats,old: Bytes,inc: &mut NatIncr): Result<Bytes,String> {
+  val target = natTarget(platform)
+  // the places of the globals are behind the map; a damaged file is none
+  if (inc.x.dev.enabled && inc.x.dev.old.len != 0) {
+    val size = pagesSize(inc.x.dev.old)
+    val b = inc.x.dev.old.share()
+    var table = Buf<U64>()
+    if (size != 0) { for (j in 0u64 until (b.len-16-size)/12) { table.push(b.loadLe32(size+12*j).toU64()); table.push(b.loadLe64(size+12*j+4)) } }
+    inc.places = b.sub(size,if (size != 0) b.len-16-size else 0u64).toBuf()
+    inc.x.dev.old = b.sub(0,size).toBuf()
+    inc.x.dev.funcs = table
+  }
+  if (keys.len == 4*program.funcs.len+4) {
+    // Snap.input: a few functions. Behind the keys are the digests of the program, before and now.
+    val few = natFew(fs,c,rt,program,keys,target,level,jobs,tidy,t,old.share(),natConfig(rt,program,platform,level),inc)
+    if (few != null) { return Ok(few.share()) }
+    var all = Buf<U32>()
+    val whole = snapWhole(program,all) ?: return Err("nat: internal error: a snapshot without its program")
+    all.push(keys[keys.len-2]); all.push(keys[keys.len-1])
+    inc.x.dev.funcs = Buf<U64>()
+    return natAllIncr(fs,c,rt,whole,all,args,platform,level,jobs,tidy,t,old,inc)
+  }
+  inc.x.dev.funcs = Buf<U64>()
+  natAllIncr(fs,c,rt,program,keys,args,platform,level,jobs,tidy,t,old,inc)
+}
+suspend fun natAllIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program: &FModule,keys: &Buf<U32>,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,
+    tidy: Bool,t: &mut NatStats,old: Bytes,inc: &mut NatIncr): Result<Bytes,String> {
+  val target = natTarget(platform)
+  val t0 = c.now()
+  var x = incrOpen(old,natConfig(rt,program,platform,level),jobs)
+  t.opened = c.now()-t0
+  x.dev = inc.x.dev.share()
+  var sids = Buf<U32>()
+  var dirty = Buf<U32>()
+  var body = Buf<U32>()
+  val mainSym = x.sid(b"@main")
+  val startSym = x.sid(b"@__nat_start")
+  body.push(mainSym)
+  body.push(startSym)
+  for (j in 0u64 until program.funcs.len) {
+    val s = x.sid(program.funcs[j].name)
+    sids.push(s)
+    x.setKey(s,keys,4*j)
+  }
+  val names = mfNames(program)
+  val folds = natFoldIncr(x,program,names,sids,jobs)
+  val rep = folds.classes(program,names)
+  inc.folded = natFolded(rep)
+  inc.total = program.funcs.len-inc.folded
+  x.funcs = inc.total
+  x.folded = inc.folded
+  x.program = if (keys.len == 4*program.funcs.len+2) natGet64(keys,keys.len-2) else 0u64
+  x.folds = Buf<U64>.zeros(x.rec.len)
+  for (j in 0u64 until program.funcs.len) { if (folds.on[j] != 0) { x.folds[sids[j].toU64()] = icShort(folds.key,4*j) } }
+  var at = Buf<U64>.zeros(x.rec.len)
+  for (j in 0u64 until program.funcs.len) { at[sids[j].toU64()] = j+1 }
+  for (j in 0u64 until program.funcs.len) {
+    if (rep[j] != j) { continue }
+    val s = sids[j]
+    if (x.valid[s.toU64()] == 0) { dirty.push(s) }
+    else {
+      inc.hits += 1
+      if (!natSameCalls(x,s.toU64(),at,sids,rep)) { dirty.push(s) }
+    }
+  }
+  // the division function is always the same
+  val div = x.sid(mfDivName(64))
+  var one = Buf<U32>()
+  for (k in 0u64 until 4u64) { one.push(1) }
+  x.setKey(div,one,0)
+  x.expand(dirty,body)
+  t.keys += c.now()-t0
+  while (true) {
+    inc.tries += 1
+    val r = natTry(fs,c,rt,program,args,target,level,jobs,tidy,t,sids,names,folds,rep,x,inc)
+    if (r is Err) { return Err(r.error.share()) }
+    val image = r!!
+    if (image != null) { inc.x = x; return Ok(image.share()) }
+    val d = x.needDirty.share()
+    val b = x.needBody.share()
+    if (d.len == 0 && b.len == 0) { return Err("nat: internal error: an incremental build makes no progress") }
+    x.expand(d,b)
+  }
+  Err("nat: unreachable")
+}
+// attributes and borrow facts of function id: of an old one from its record, of a new one for its record
+partial fun natOldFacts(x: &Incr,g: &mut M,id: U64) {
+  val r = x.rec[x.fsid[id].toU64()]
+  val z = x.list(r,IR_HEAD,2)
+  g.fDefined[id] = 1
+  g.fFlags[id] = x.old.loadLe64(r+4*(z+1))
+  g.fParRO[id] = x.old.loadLe64(r+4*(z+3))
+  g.fParNA[id] = x.old.loadLe64(r+4*(z+5))
+  var ext = Buf<U32>()
+  for (k in 6u64 until x.rw(r,z).toU64()) { ext.push(x.rw(r,z+1+k)) }
+  val l = g.newList(ext)
+  g.fExt[id] = l
+}
+partial fun natNewFacts(x: &mut Incr,g: &M,id: U64) {
+  var a = Buf<U32>()
+  natPut64(a,g.fFlags[id]); natPut64(a,g.fParRO[id]); natPut64(a,g.fParNA[id])
+  val ext = g.fExt[id]
+  for (k in 0u64 until g.listLen(ext)) { a.push(g.listAt(ext,k)) }
+  x.head[id].push(a.len.truncU32())
+  x.head[id].append(a)
+}
+// An edit of a few functions (buildFew in lib/nat/src/incr.clvr): m has them, then the heads of those they call.
+// The plan of the program (natPlan) stays when they call the same functions, are not like another function
+// (nat_fold.clvr) and have the same properties. null: not so, or not known.
+suspend fun natFew(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,m: &FModule,keys: &Buf<U32>,target: U64,level: U64,jobs: U64,
+    tidy: Bool,t: &mut NatStats,old: Bytes,config: &Buf<U32>,inc: &mut NatIncr): Bytes? {
+  if (level >= 2 || target != 0 || !inc.x.dev.enabled || inc.x.dev.old.len == 0 || m.secretFns.len != 0) { return null }
+  val t0 = c.now()
+  val nf = m.funcs.len
+  val few = m.packed.len-2
+  var x = fewOpen(old,config,natGet64(keys,4*nf),jobs)
+  t.opened = c.now()-t0
+  if (!x.on) { return null }
+  // vectors that lib/nat cannot keep: whether a function has scalar code instead depends on others
+  val split = (x.flags.toU64() & (NS_SCALAR | NS_VECSIG)) != 0
+  var sids = Buf<U32>()
+  for (j in 0u64 until nf) {
+    val s = x.symbol(m.funcs[j].name)
+    if (s == NONE || s.toU64() >= x.count) { return null }
+    sids.push(s)
+  }
+  // what stands for the functions they call: it has their head
+  var own = m.share()
+  var rep = Buf<U64>()
+  for (j in 0u64 until nf) { rep.push(j) }
+  for (j in 0u64 until few) {
+    val r = x.rec[sids[j].toU64()]
+    if (r == 0 || (x.rw(r,IR_FLAGS) & (NI_SCALAR | NI_ENTRY)) != 0 || !natFoldable(m.funcs[j])) { return null }
+    val a = x.list(r,IR_HEAD,0)
+    val b = x.list(r,IR_HEAD,4)
+    if (x.rw(r,a) != x.rw(r,b)) { return null }
+    for (q in 0u64 until x.rw(r,a).toU64()) {
+      val callee = natPlaceOf(sids,x.rw(r,a+1+q))
+      if (callee == sids.len) { return null }
+      if (x.rw(r,b+1+q) == sids[callee]) { continue }
+      val by = natPlaceOf(sids,x.rw(r,b+1+q))
+      rep[callee] = by
+      if (by == sids.len) {
+        var g = own.funcs[callee].share()
+        g.name = x.symbolName(x.rw(r,b+1+q).toU64())
+        g.packed = 0
+        own.funcs.push(g)
+        sids.push(x.rw(r,b+1+q))
+        rep.push(by)
+      }
+    }
+  }
+  val names = mfNames(own)
+  if (names.keys.len != own.funcs.len) { return null }
+  var skip = Bytes.zeros(own.funcs.len)
+  for (j in few until own.funcs.len) { skip[j] = 1 }
+  var scan = natScanOf(own,names,skip,jobs)
+  var folds = natFolds(own.funcs.len,scan.share())
+  var todo = Buf<U32>()
+  for (j in 0u64 until few) { todo.push(j.truncU32()) }
+  folds.run(own,names,todo,few*100,jobs)
+  // the plan
+  var src = Buf<U64>()
+  var flags = Buf<U64>()
+  var all = 0u64
+  for (j in 0u64 until own.funcs.len) {
+    if (rep[j] != j) { if (j < few) { return null }; continue }
+    val r = x.rec[sids[j].toU64()]
+    if (r == 0) { return null }
+    val was = x.rw(r,IR_FLAGS).toU64()
+    if ((was & (NI_SCALAR | NI_ENTRY).toU64()) != 0) { return null }
+    var fl = was & NI_SCAN.toU64()
+    if (j < few) {
+      if (folds.on[j] == 0 || ((fl ^ scan[j].flags) & ~(NS_TRAPS | NS_PRIMS)) != 0) { return null }
+      fl = scan[j].flags
+    }
+    if (split && (fl & NS_VEC) != 0) { return null }
+    src.push(j)
+    flags.push(fl)
+    all = all | fl
+  }
+  val n = src.len
+  var heads = mfEmptyModule(Bytes())
+  heads.limits = m.limits
+  heads.imports = m.imports.share()
+  for (q in 0u64 until n) { heads.funcs.push(natHead(own.funcs[src[q]],false,false)) }
+  var legal = mfEmptyModule(Bytes())
+  if ((all & NS_WIDE) != 0) {
+    legal = heads.share()
+    // whom a function with 128-bit integers calls is seen as it sees it
+    for (q in 0u64 until n) {
+      legal.funcs[q] = natHead(own.funcs[src[q]],false,true)
+      if ((flags[q] & NS_WIDE) != 0) { val h = natSplitHead(heads.funcs[q]); heads.funcs[q] = h }
+    }
+    for (k in 0u64 until heads.imports.len) {
+      heads.imports[k].params = natFlat(heads.imports[k].params)
+      heads.imports[k].results = natFlat(heads.imports[k].results)
+    }
+    var st = mfLeg(natWideCfg(),Buf<Buf<FI>>())
+    val div = natHead(st.s.divHelper(),false,false)
+    heads.funcs.push(div.share())
+    legal.funcs.push(div)
+    if (mfLegalizeImports(legal,natWideCfg()).len != 0) { return null }
+    val s = x.symbol(mfDivName(64))
+    if (s == NONE) { return null }
+    sids.push(s)
+    if (x.rec[s.toU64()] == 0) { return null }
+  }
+  val count = heads.funcs.len
+  var mods = natNewModule(target,level)
+  var imports = Buf<U32>()
+  ncDeclareImports(mods,rt.blob,rt.view,imports)
+  mods.regs[R_IMPORTS] = imports.len
+  for (k in 0u64 until imports.len) {
+    val s = x.symbol(ll2(b"@",mods.symBytes(mods.fName[k])))
+    if (s == NONE) { return null }
+    x.fsid.push(s)
+    x.head.push(Buf<U32>())
+  }
+  var recursive = Bytes()
+  var moved = Bytes.zeros(n+1)
+  var secret = Buf<U64>.zeros(count)
+  for (q in 0u64 until count) {
+    val s = if (q < n) sids[src[q]] else sids[sids.len-1]
+    recursive.push(if ((x.rw(x.rec[s.toU64()],IR_FLAGS) & NI_REC) != 0) 1u8 else 0u8)
+    x.fsid.push(s)
+    x.head.push(Buf<U32>())
+    if (q < few) {
+      for (k in 0u64 until scan[src[q]].calls.len) { val y = scan[src[q]].calls[k]/2; if (rep[y] != y) { moved[q] = 1 } }
+      x.real[s.toU64()] = 1
+      for (k in 0u64 until 4u64) { x.key[4*s.toU64()+k] = keys[4*q+k] }
+    } else { x.valid[s.toU64()] = 1 }
+  }
+  var u = NatNames(mfNames(heads),flowIndex(m.datas.len),true,mods.fName.len,mods.gOff.len,natOps(),false)
+  val first = u.first
+  val declared = natDeclareAll(mods,u,heads,m.datas,recursive,true)
+  if (declared is Err) { return null }
+  val stack = declared!!
+  val at = natArgs(mods,m.datas.len,stack,Buf<Bytes>(),u)
+  if (at is Err) { return null }
+  val digests = natDataDigests(m.datas)
+  for (j in 0u64 until m.datas.len) { val s = x.symbol(natDataSym(m.datas[j],digests,4*j)); if (s == NONE) { return null }; x.gsid.push(s) }
+  if (stack) { val s = x.symbol(b"@stack"); if (s == NONE) { return null }; x.gsid.push(s) }
+  var p = NatPar(heads,legal,src,flags,names,u.share(),recursive,rep.share(),moved,secret,u.globals+m.datas.len,Bytes.zeros(n+1),tidy,false,Buf<FData>(),Buf<Bytes>())
+  for (q in 0u64 until n) { p.hits.push(Bytes()) }
+  t.keys += c.now()-t0
+  // SSA of the few
+  val t1 = c.now()
+  var queue = Buf<U64>()
+  var virt = Bytes()
+  for (q in 0u64 until count) { if (q < few) { queue.push(q); virt.push(0) } else { virt.push(1) } }
+  val parts = natBuildRun(own,p,mods,queue,natWidth(jobs,few*100,few))
+  var none = MfStats(0,0,0,0)
+  // an error is for the build that sees all
+  if (natJoin(fs,c,mods,p,parts,Buf<U64>(),"",virt,none) is Err) { return null }
+  var fns = Buf<U32>()
+  x.folds = Buf<U64>.zeros(mods.fName.len)
+  for (q in 0u64 until count) {
+    val id = first+q
+    if (q >= few) { natOldFacts(x,mods,id); continue }
+    fns.push(id.truncU32())
+    x.folds[id] = icShort(folds.key,4*q)
+    val r = x.rec[x.fsid[id].toU64()]
+    var lists = [Buf<U32>(),Buf<U32>()]
+    val cs = scan[q].calls.share()
+    var now = Buf<U32>()
+    for (k in 0u64 until cs.len) {
+      lists[cs[k]%2].push(sids[cs[k]/2])
+      if (cs[k]%2 == 0) { now.push(sids[rep[cs[k]/2]]) }
+    }
+    if (!x.sameSet(r,x.list(r,IR_HEAD,0),lists[0]) || !x.sameSet(r,x.list(r,IR_HEAD,1),lists[1])) { return null }
+    x.head[id].push(scan[q].flags.truncU32() | (x.rw(r,IR_FLAGS) & NI_REC))
+    for (k in 0u64 until 2u64) { x.head[id].push(lists[k].len.truncU32()); x.head[id].append(lists[k]) }
+    natNewFacts(x,mods,id)
+    x.head[id].push(4)
+    for (k in 0u64 until 4u64) { x.head[id].push(folds.key[4*q+k]) }
+    x.head[id].push(now.len.truncU32())
+    x.head[id].append(now)
+  }
+  if (mods.fName.len != x.fsid.len || mods.gOff.len != x.gsid.len) { return null }
+  t.build += c.now()-t1
+  var wall = Buf<U64>.zeros(SW_COUNT)
+  var pack = Bytes()
+  var dev = inc.x.dev.share()
+  inc.x.dev = DevMap(true)
+  val done = buildFew(mods,level,jobs,x,fns,natGet64(keys,4*nf+2),dev,c,wall,pack)
+  t.prep += wall[SW_PREP]; t.codegen += wall[SW_CODE]; t.join += wall[SW_JOIN]
+  if (!done) {
+    inc.x.dev = DevMap(true,dev.prev.share(),dev.old.share())
+    return null
+  }
+  dev.patchTime = wall[SW_JOIN]
+  dev.next.append(inc.places)
+  pagesSeal(dev.next,dev.old.len)
+  inc.total = x.funcs
+  inc.folded = x.folded
+  inc.hits = x.funcs-few
+  inc.tries = 1
+  inc.pack = pack
+  val image = dev.prev.share()
+  dev.prev = Bytes()
+  x.dev = dev
+  x.reused = inc.hits
+  x.built = few
+  inc.x = x
+  Some(image)
+}
+partial fun natPlaceOf(xs: &Buf<U32>,x: U32): U64 {
+  for (k in 0u64 until xs.len) { if (xs[k] == x) { return k } }
+  xs.len
+}
+// one attempt; null: x.needDirty and x.needBody name functions whose bodies it lacked
+suspend fun natTry(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,m: &FModule,args: &Buf<Bytes>,target: U64,level: U64,jobs: U64,
+    tidy: Bool,t: &mut NatStats,sids: &Buf<U32>,names: &FlowIndex,folds: &NatFolds,rep: &Buf<U64>,x: &mut Incr,inc: &mut NatIncr): Result<Bytes?,String> {
+  val t0 = c.now()
+  x.needDirty = Buf<U32>()
+  x.needBody = Buf<U32>()
+  val n = m.funcs.len
+  var at = Buf<U64>.zeros(x.rec.len)
+  var old = Bytes.zeros(n)
+  for (j in 0u64 until n) {
+    at[sids[j].toU64()] = j+1
+    if (x.real[sids[j].toU64()] == 0 || rep[j] != j) { old[j] = 1 }
+  }
+  var scan = natScanOf(m,names,old,jobs)
+  for (j in 0u64 until n) {
+    if (old[j] != 0 && rep[j] == j) {
+      val s = sids[j].toU64()
+      var cs = Buf<U64>()
+      if (x.rw(x.rec[s],x.list(x.rec[s],IR_HEAD,3)) == 4 && folds.on[j] != 0) {
+        cs = folds.scan[j].calls.share()
+      } else {
+        natOldCalls(x,s,0,at,0,cs)
+        natOldCalls(x,s,1,at,1,cs)
+      }
+      scan[j] = NatScan((x.rw(x.rec[s],IR_FLAGS) & NI_SCAN).toU64(),0,cs)
+    }
+  }
+  var mods = natNewModule(target,level)
+  var imports = Buf<U32>()
+  ncDeclareImports(mods,rt.blob,rt.view,imports)
+  mods.regs[R_IMPORTS] = imports.len
+  x.head = Buf<Buf<U32>>()
+  x.fsid = Buf<U32>()
+  for (k in 0u64 until imports.len) {
+    val s = x.sid(ll2(b"@",mods.symBytes(mods.fName[k])))
+    x.fsid.push(s)
+    x.head.push(Buf<U32>())
+  }
+  val plan = natPlan(mods,m,names.share(),scan,rep.share(),args,tidy,false,rt.sec)?
+  val p = plan.p.share()
+  val count = p.heads.funcs.len
+  x.flags = 0
+  for (q in 0u64 until p.flags.len) { x.flags = x.flags | p.flags[q].truncU32() }
+  val divSym = x.sid(mfDivName(64))
+  // virt, by function of the plan: 1 has a record and is only declared
+  var virt = Bytes()
+  for (q in 0u64 until count) {
+    val s = if (q < p.src.len) sids[p.src[q]] else divSym
+    val mode = (if (p.recursive[q] != 0) NI_REC else 0u32) | (if (p.scalar[q] != 0) NI_SCALAR else 0u32) | (if (natIsEntry(p.secret[q])) NI_ENTRY else 0u32)
+    x.fsid.push(s)
+    var h = Buf<U32>()
+    if (x.real[s.toU64()] == 0) {
+      virt.push(1)
+      if ((x.rw(x.rec[s.toU64()],IR_FLAGS) & NI_MODES) != mode) { x.needDirty.push(s) }
+    } else {
+      virt.push(0)
+      var lists = [Buf<U32>(),Buf<U32>()]
+      var fl = mode
+      if (q < p.src.len) {
+        val y = plan.scan[p.src[q]].share()
+        fl = fl | y.flags.truncU32()
+        for (k in 0u64 until y.calls.len) { lists[y.calls[k]%2].push(sids[y.calls[k]/2]) }
+      }
+      h.push(fl)
+      for (k in 0u64 until 2u64) { h.push(lists[k].len.truncU32()); h.append(lists[k]) }
+    }
+    x.head.push(h)
+  }
+  t.flow += c.now()-t0
+  if (x.needDirty.len != 0) { return Ok(null) }
+  for (k in 0u64 until 2u64) {
+    val s = x.sid(if (k == 0) b"@main" else b"@__nat_start")
+    x.fsid.push(s)
+    x.head.push(Buf<U32>.zeros(1+NI_LISTS))
+  }
+  // SSA of the others
+  val t1 = c.now()
+  var weight = 0u64
+  val queue = plan.queue(virt,weight)
+  val parts = natBuildRun(m,p,mods,queue,natWidth(jobs,weight,queue.len))
+  var none = MfStats(0,0,0,0)
+  natJoin(fs,c,mods,p,parts,Buf<U64>(),"",virt,none)?
+  for (q in 0u64 until count) {
+    val id = p.u.first+q
+    if (virt[q] == 0) {
+      natNewFacts(x,mods,id)
+      if (q == p.src.len) { x.head[id].push(0); x.head[id].push(0) }
+      else {
+        val j = p.src[q]
+        x.head[id].push(if (folds.on[j] != 0) 4u32 else 0u32)
+        if (folds.on[j] != 0) { for (k in 0u64 until 4u64) { x.head[id].push(folds.key[4*j+k]) } }
+        val cs = plan.scan[j].calls.share()
+        var now = Buf<U32>()
+        for (k in 0u64 until cs.len) { if (cs[k]%2 == 0) { now.push(sids[rep[cs[k]/2]]) } }
+        x.head[id].push(now.len.truncU32())
+        x.head[id].append(now)
+      }
+    } else {
+      natOldFacts(x,mods,id)
+    }
+  }
+  plan.finish(mods,args.len)?
+  var errs = Bytes()
+  if (!synthStart(mods,errs)) { return Err("nat: ${String(errs)}") }
+  if (mods.fName.len != x.fsid.len) { return Err("nat: internal error: functions without a symbol") }
+  val digests = natDataDigests(plan.datas)
+  x.gsid = Buf<U32>()
+  for (j in 0u64 until plan.datas.len) { val s = x.sid(natDataSym(plan.datas[j],digests,4*j)); x.gsid.push(s) }
+  if (x.gsid.len+args.len < mods.gOff.len) { val s = x.sid(b"@stack"); x.gsid.push(s) }
+  for (j in 0u64 until args.len) { val s = x.sid(ll2(b"@arg",lnum(j))); x.gsid.push(s) }
+  if (x.gsid.len != mods.gOff.len) { return Err("nat: internal error: globals without a symbol") }
+  val t2 = c.now()
+  t.build += t2-t1
+  var wall = Buf<U64>.zeros(SW_COUNT)
+  var o = newObj()
+  var pack = Bytes()
+  val done = buildModuleIncr(mods,target,level,o,errs,jobs,c,wall,x,pack)
+  t.prep += wall[SW_PREP]; t.opt += wall[SW_OPT]; t.inlined += wall[SW_INLINE]
+  t.codegen += wall[SW_CODE]; t.join += wall[SW_JOIN]
+  if (done == IB_FAILED) { return Err("nat: ${String(errs)}") }
+  if (done == IB_AGAIN) { return Ok(null) }
+  val t3 = c.now()
+  inc.pack = pack
+  if (x.dev.selective) { pagesPlaces(x,mods,o); return Ok(Some(o.text.share())) }
+  if (!ncMerge(mods,o,rt.blob,rt.view,imports,errs)) { return Err("nat: ${String(errs)}") }
+  val image = if (x.dev.enabled) machoLinked(mods,o,mods.findFn(b"__nat_start"),b"clever-nat",x.dev) else natImage(mods,o,target)
+  if (image.len == 0) { return Err("nat: image layout failed") }
+  if (!ncVerifyImage(mods,o,image,target,errs)) { return Err("nat: ${String(errs)}") }
+  if (x.dev.enabled) { pagesPlaces(x,mods,o) }
+  t.link += c.now()-t3
+  Ok(Some(image))
+}

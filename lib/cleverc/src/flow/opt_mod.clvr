@@ -1,0 +1,123 @@
+package cleverc
+
+// Optimize.reduceU128Mod: U128 % m by shifts, masks and a select for m near a power of two.
+
+fun mfW128(x: U128): FOp = FOp(128,x)
+data MfMod(val locals: Buf<FLocal>,val next: U64,val changed: Bool,val code: Buf<FI>)
+partial fun MfMod.bin(&mut this,op: U8,a: FOp,b: FOp,name: Bytes): FOp {
+  val d = this.next
+  this.next = d+1
+  this.locals.push(FLocal(d,name,mfBv(if (lcmp(op)) 1u64 else 128u64),false,0))
+  this.code.push(FI.Bin(d,op,128,a,b))
+  lloc(d)
+}
+partial fun MfMod.pick(&mut this,d: U64,c: FOp,a: FOp,b: FOp) { this.code.push(FI.Select(d,mfBv(128),c,a,b)) }
+partial fun MfMod.last(&mut this,d: U64,y: FOp,m: U128) {
+  val ge = this.bin(18,y,mfW128(m),b"um_ge")
+  val sub = this.bin(1,y,mfW128(m),b"um_sub")
+  this.pick(d,ge,sub,y)
+}
+fun mfBitLen(m: U128): U64 {
+  var k = 0u64
+  var v = m
+  for (j in 0u64 until 128u64) { if (v != 0) { v = v >> 1; k = k+1 } }
+  k
+}
+// False: % m stays.
+partial fun MfMod.reduce(&mut this,d: U64,x: FOp,m: U128): Bool {
+  if (m <= 1) { return false }
+  if ((m & (m-1)) == 0) { this.code.push(FI.Bin(d,6,128,x,mfW128(m-1))); return true }
+  val top = 1u128 << 127
+  if (m >= top) { this.last(d,x,m); return true }
+  val c127 = top-m
+  if (c127 <= 1u128 << 125) {
+    val lo = this.bin(6,x,mfW128(top-1),b"um_lo")
+    var hi = this.bin(10,x,mfW128(127),b"um_hi")
+    if (c127 != 1) { hi = this.bin(2,hi,mfW128(c127),b"um_hc") }
+    val y = this.bin(0,lo,hi,b"um_y")
+    this.last(d,y,m)
+    return true
+  }
+  val k = mfBitLen(m)
+  val kk = mfW128(k.toU128())
+  val mask = mfW128((1u128 << k.toU128())-1)
+  if ((m & (m+1)) == 0) {
+    if (k < 43 || k > 126) { return false }
+    val lo1 = this.bin(6,x,mask,b"um_lo1")
+    if (k >= 64) {
+      val hi1 = this.bin(10,x,kk,b"um_hi1")
+      val y1 = this.bin(0,lo1,hi1,b"um_y1")
+      val lo2 = this.bin(6,y1,mask,b"um_lo2")
+      val hi2 = this.bin(10,y1,kk,b"um_hi2")
+      val y2 = this.bin(0,lo2,hi2,b"um_y2")
+      val eq = this.bin(13,y2,mask,b"um_eq")
+      this.pick(d,eq,mfW128(0),y2)
+      return true
+    }
+    val s1 = this.bin(10,x,kk,b"um_s1")
+    val mid1 = this.bin(6,s1,mask,b"um_mid1")
+    val hi1 = this.bin(10,x,mfW128(2*k.toU128()),b"um_hi1")
+    val y0 = this.bin(0,lo1,mid1,b"um_y0")
+    val y1 = this.bin(0,y0,hi1,b"um_y1")
+    val lo2 = this.bin(6,y1,mask,b"um_lo2")
+    val hi2 = this.bin(10,y1,kk,b"um_hi2")
+    val y2 = this.bin(0,lo2,hi2,b"um_y2")
+    this.last(d,y2,m)
+    return true
+  }
+  if (k < 65 || k > 126) { return false }
+  val c = (1u128 << k.toU128())-m
+  // c * 2^(128-k) <= 2^(k-1)
+  if (c > lmask(k-1) >> (128-k).toU128() && c != (1u128 << (k-1).toU128()) >> (128-k).toU128()) { return false }
+  val lo1 = this.bin(6,x,mask,b"um_lo1")
+  val hi1 = this.bin(10,x,kk,b"um_hi1")
+  val hc1 = this.bin(2,hi1,mfW128(c),b"um_hc1")
+  val y1 = this.bin(0,lo1,hc1,b"um_y1")
+  val lo2 = this.bin(6,y1,mask,b"um_lo2")
+  val hi2 = this.bin(10,y1,kk,b"um_hi2")
+  val hc2 = this.bin(2,hi2,mfW128(c),b"um_hc2")
+  val y2 = this.bin(0,lo2,hc2,b"um_y2")
+  this.last(d,y2,m)
+  true
+}
+partial fun mfHasMod(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Bin) { if (i.op == 5 && i.w == 128 && i.b.w != 0) { return true } }
+    else if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { if (mfHasMod(bs,ids[k])) { return true } }
+    }
+  }
+  false
+}
+partial fun MfMod.go(&mut this,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (mfIsCompound(i)) {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { ids[k] = this.go(bs,ids[k]) }
+      out.push(mfRebuild(i,ids))
+      continue
+    }
+    if (i is FI.Bin) {
+      if (i.op == 5 && i.w == 128 && i.b.w != 0) {
+        this.code = Buf<FI>()
+        if (this.reduce(i.d,i.a,i.b.v)) { this.changed = true; out.append(this.code); continue }
+      }
+    }
+    out.push(i.share())
+  }
+  mfBody(bs,out)
+}
+partial fun mfReduceMod(bs: &mut Buf<Buf<FI>>,f: &mut FFunc): Bool {
+  if (!mfHasMod(bs,f.body)) { return false }
+  var s = MfMod(f.locals.share(),mfNext(f),false,Buf<FI>())
+  val b = s.go(bs,f.body)
+  if (!s.changed) { return false }
+  f.body = b
+  f.locals = s.locals.share()
+  true
+}

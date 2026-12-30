@@ -1,0 +1,74 @@
+package cleverc
+
+
+// Core.AtomicOp in constructor order.
+fun mfAtomicOp(k: U8): Bytes =
+  if (k == 0) b"load" else if (k == 1) b"swap" else if (k == 2) b"add" else if (k == 3) b"sub"
+  else if (k == 4) b"and" else if (k == 5) b"or" else b"cas"
+fun mfAtomicName(k: U8,w: U64): Bytes = ll4(b"clv$atomic$",mfAtomicOp(k),b"$",lnum(w))
+partial fun mfAtomicFunc(bs: &mut Buf<Buf<FI>>,k: U8,w: U64): FFunc {
+  var b = mfBuilder()
+  val p = b.param(b"p",0)
+  val v = if (k == 0) mfAbsent() else b.param(if (k == 6) b"expected" else b"v",w)
+  val next = if (k == 6) b.param(b"new",w) else mfAbsent()
+  val count = b.locals.len
+  val d = b.fresh(mfBv(w),b"old",false)
+  b.code.push(FI.Load(d,w,mfAddr(p,0)))
+  if (k == 6) {
+    val hit = b.bin(13,w,lloc(d),v)
+    b.guard(bs,hit,FI.Store(w,mfAddr(p,0),next))
+    b.ret(hit)
+  } else {
+    if (k != 0) {
+      val op = if (k < 4) k -% 2 else k+2
+      val r = if (k == 1) v else b.bin(op,w,lloc(d),v)
+      b.code.push(FI.Store(w,mfAddr(p,0),r))
+    }
+    b.ret(lloc(d))
+  }
+  b.finish(bs,mfAtomicName(k,w),count,if (k == 6) 1u64 else w)
+}
+partial fun mfCalledNames(m: &FModule): FlowIndex {
+  var ns = flowIndex(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) {
+    val xs = mfAll(m.bodies,m.funcs[j].body)
+    for (k in 0u64 until xs.len) {
+      val i = m.bodies[xs[k].id][xs[k].index].share()
+      if (i is FI.Direct) { ns.add(i.name) }
+      if (i is FI.Extern) { ns.add(i.name) }
+    }
+  }
+  ns
+}
+partial fun mfAtomics(m: &mut FModule,ns: &FlowIndex) {
+  for (j in 0u64 until 2u64) {
+    val w = if (j == 0) 32u64 else 64u64
+    for (idx in 0u64 until 7u64) {
+      val k = idx.truncU8()
+      if (ns.find(mfAtomicName(k,w)) != 0) {
+        val f = mfAtomicFunc(m.bodies,k,w)
+        m.funcs.push(f)
+      }
+    }
+  }
+}
+partial fun mfAtomicC(name: &Bytes,ps: &Buf<Bytes>): FOptStr {
+  for (j in 0u64 until 2u64) {
+    val ct = if (j == 0) b"uint32_t" else b"uint64_t"
+    for (idx in 0u64 until 7u64) {
+      val k = idx.truncU8()
+      if (feq(name,mfAtomicName(k,if (j == 0) 32u64 else 64u64)) &&
+          ps.len == (if (k == 0) 1u64 else if (k == 6) 3u64 else 2u64)) {
+        val decl = ll5(b"typedef ",ct,b" __attribute__((__may_alias__)) clv_a; clv_a *p = (clv_a *)(void *)",ps[0],b";")
+        if (k == 0) { return FOptStr(true,ll2(decl,b" return __atomic_load_n(p, __ATOMIC_SEQ_CST);")) }
+        if (k == 6) {
+          return FOptStr(true,ll9(decl,b" clv_a e = (",ct,b")",ps[1],
+            b"; return __atomic_compare_exchange_n(p, &e, (",ct,b")",ll2(ps[2],b", 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);")))
+        }
+        val op = if (k == 1) b"exchange_n" else ll2(b"fetch_",mfAtomicOp(k))
+        return FOptStr(true,ll8(decl,b" return __atomic_",op,b"(p, (",ct,b")",ps[1],b", __ATOMIC_SEQ_CST);"))
+      }
+    }
+  }
+  FOptStr(false,Bytes())
+}

@@ -1,0 +1,165 @@
+// `bv` over records, tuples, value classes and small arrays of scalars (SPEC-v3 §9.6). Every law
+// here is true. tests/kernel/aggregates_false.clvr has the planted bugs. tests/kernel/run.sh runs
+// `clever prove`, `clever laws --cex` and `clever kernel diff` on both.
+
+const ROUTES: U8 = 4u8
+const LIMITS: Array<U8, 4> = [10u8, 20u8, 30u8, 40u8]
+
+// ---- an app's state: records
+
+data AppState(val route: U8, val hasDraft: Bool, val saving: Bool)
+
+/// Reachable states: a known route, and nothing is saved unless there is a draft.
+fun valid(s: AppState): Bool = s.route < ROUTES && (!s.saving || s.hasDraft)
+
+/// Is the Save button live?
+fun canSave(s: AppState): Bool = s.hasDraft && !s.saving
+
+fun edit(s: AppState): AppState = s.copy(hasDraft = true)
+fun save(s: AppState): AppState = if (canSave(s)) s.copy(saving = true) else s
+fun saved(s: AppState): AppState =
+  if (s.saving) s.copy(hasDraft = false, saving = false) else s
+fun go(s: AppState, route: U8): AppState =
+  if (route < ROUTES && !s.saving) AppState(route, s.hasDraft, s.saving) else s
+
+fun step(s: AppState, event: U8, arg: U8): AppState {
+  var t = s
+  when (event) {
+    0u8 -> { t = edit(s) }
+    1u8 -> { t = save(s) }
+    2u8 -> { t = saved(s) }
+    else -> { t = go(s, arg) }
+  }
+  return t
+}
+
+law step_keeps_valid(s: AppState, event: U8, arg: U8): !valid(s) || valid(step(s, event, arg))
+proof by bv
+
+// The Save button is not dead: after an edit it either works or a save is already running.
+law save_works(s: AppState): s.saving || save(edit(s)).saving
+proof by bv
+
+law save_keeps_route(s: AppState): save(s).route == s.route
+proof by bv
+
+law save_twice(s: AppState): save(save(s)) == save(s)
+proof by bv
+
+law differs(s: AppState): s.copy(saving = !s.saving) != s
+proof by bv
+
+// ---- nested records
+
+data Cursor(val line: U32, val col: U32)
+data Editor(val app: AppState, val at: Cursor)
+
+fun newline(e: Editor): Editor =
+  if (e.at.line == 0xFFFF_FFFFu32) e
+  else e.copy(app = edit(e.app), at = Cursor(e.at.line + 1u32, 0u32))
+
+law newline_moves(e: Editor): e.at.line == 0xFFFF_FFFFu32 ||
+    newline(e) == Editor(AppState(e.app.route, true, e.app.saving), Cursor(e.at.line + 1u32, 0u32))
+proof by bv
+
+// ---- value classes
+
+value class Percent(val v: U8) requires v <= 100u8
+value class Id(val v: U32)
+data Progress(val done: Percent, val shown: Percent)
+
+// `requires` holds of every `Percent` there is: without it the sum could trap
+law percent_sum(a: Percent, b: Percent): a.v + b.v <= 200u8
+proof by bv
+
+// .. and of one inside a record or an array
+law progress_bound(p: Progress, xs: Array<Percent, 3>, i: U64):
+    p.done.v <= 100u8 && (i >= 3u64 || xs[i].v <= 100u8)
+proof by bv
+
+// the constructor's check is a trap: this one never fails
+fun half(p: Percent): Percent = Percent(p.v / 2u8)
+
+law half_bound(p: Percent): half(p).v <= 50u8
+proof by bv
+
+law id_eq(a: Id, b: Id): (a == b) == (a.v == b.v)
+proof by bv
+
+fun average(a: Percent, b: Percent): Percent
+  ensures result.v <= 100u8 proof by bv
+{ Percent((a.v + b.v) / 2u8) }
+
+// ---- tuples
+
+fun minmax(a: U32, b: U32): (U32, U32) = if (a <= b) (a, b) else (b, a)
+
+law minmax_sorted(a: U32, b: U32): {
+  val (lo, hi) = minmax(a, b)
+  lo <= hi && (lo == a || lo == b) && (lo ^ hi) == (a ^ b)
+}
+proof by bv
+
+fun divmod(a: U8, b: U8): (U8, U8)
+  requires b != 0u8
+  ensures result.1 < b && result.0 * b + result.1 == a proof by bv
+{ (a / b, a % b) }
+
+// ---- arrays
+
+fun store(a: Array<U8, 4>, i: U64, v: U8): Array<U8, 4> {
+  var b = a
+  b[i] = v
+  return b
+}
+
+law store_same(a: Array<U8, 4>, i: U64, v: U8): i >= a.len || store(a, i, v)[i] == v
+proof by bv
+
+law store_other(a: Array<U8, 4>, i: U64, j: U64, v: U8):
+    i >= a.len || j >= a.len || i == j || store(a, i, v)[j] == a[j]
+proof by bv
+
+law store_back(a: Array<U8, 4>, i: U64): i >= a.len || store(a, i, a[i.toU64()]) == a
+proof by bv
+
+fun total(a: &Array<U8, 4>): U32 {
+  var t = 0u32
+  for (i in 0u64 until 4u64) { t = t + a[i].toU32() }
+  return t
+}
+
+law total_bound(a: Array<U8, 4>): total(a) <= 1020u32 && total(LIMITS) == 100u32
+proof by bv
+
+// eight words, constant and dynamic indices
+fun swapped(a: Array<U32, 8>, i: U64, j: U64): Array<U32, 8> {
+  var b = a
+  val t = b[i]
+  b[i] = b[j]
+  b[j] = t
+  return b
+}
+
+law swap_twice(a: Array<U32, 8>, i: U64, j: U64):
+    i >= 8u64 || j >= 8u64 || swapped(swapped(a, i, j), i, j) == a
+proof by bv
+
+law const_index(a: Array<U32, 8>): swapped(a, 0u64, 7u64)[7] == a[0]
+proof by bv
+
+// an array in a record, assigned in place
+data Board(val cells: Array<U8, 4>, val moves: U8)
+
+fun play(b: Board, i: U64): Board {
+  var c = b
+  if (i < 4u64 && c.cells[i] == 0u8 && c.moves < 4u8) {
+    c.cells[i] = 1u8
+    c.moves = c.moves + 1u8
+  }
+  return c
+}
+
+law play_never_clears(b: Board, i: U64, j: U64):
+    j >= 4u64 || b.cells[j] == 0u8 || play(b, i).cells[j] == b.cells[j]
+proof by bv

@@ -1,0 +1,161 @@
+package cleverc
+
+// Elab.lean 2495–2562, 4330–4380 and 4557–4562.
+fun plainData(n: Bytes,fs: Buf<FieldDef>): DataDef =
+  DataDef(n,fs,false,Buf<VariantDef>(),null,Buf<Bytes>(),null,0u64)
+partial fun ElabContext.atomicData(&mut this,p: Pos,id: U64): Result<Bytes,Bytes> {
+  val info = this.a.types.ts[id].intType()
+  val msg = coreEnclose(b"`Atomic<",this.a.types.render(id),b">`: an atomic holds a U64, I64, U32 or I32 (SPEC-v3 §10.12)")
+  if (info == null) { return Err(p.errorAt(msg)) }
+  if (info.w != Width.W32 && info.w != Width.W64) { return Err(p.errorAt(msg)) }
+  val n = coreCat(b"Atomic$",this.a.types.render(id))
+  if (this.s.recordAt(n) == null) {
+    val t = this.a.types.intern(Ty.Buf(id))
+    this.s.addRecord(plainData(n.share(),payloadField(b"cell",t)))
+  }
+  Ok(n)
+}
+fun atomicElem(rn: &Bytes): Ty? {
+  if (coreEq(rn,b"Atomic$U64")) { return Some(tyU64()) }
+  if (coreEq(rn,b"Atomic$I64")) { return Some(Ty.Sint(Width.W64)) }
+  if (coreEq(rn,b"Atomic$U32")) { return Some(tyU32()) }
+  if (coreEq(rn,b"Atomic$I32")) { return Some(Ty.Sint(Width.W32)) }
+  null
+}
+fun concurrencyRecord(n: &Bytes): Bool =
+  corePrefix(n,b"Atomic$") || corePrefix(n,b"Locked$") || corePrefix(n,b"ActorRef$") ||
+    corePrefix(n,b"Task$") || corePrefix(n,b"Channel$")
+partial fun ElabContext.lockedStateOk(&this,id: U64): Bool {
+  val t = this.a.types.ts[id].share()
+  if (t.isScalar()) { return true }
+  if (t is Ty.Buf) { return this.a.types.ts[t.elem].isScalar() }
+  if (t is Ty.Array) { return this.lockedStateOk(t.elem) }
+  if (t is Ty.Record) {
+    if (concurrencyRecord(t.name)) { return false }
+    val i = this.s.recordAt(t.name)
+    if (i == null) { return false }
+    if (this.s.datas[i].isEnum) { return false }
+    for (j in 0u64 until this.s.datas[i].fields.len) {
+      if (!this.lockedStateOk(this.s.datas[i].fields[j].ty)) { return false }
+    }
+    return true
+  }
+  false
+}
+partial fun ElabContext.lockedData(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes): Result<Bytes,Bytes> {
+  val msg = coreEnclose(coreEnclose(b"`Locked<",n,b">`: `"),n,b"` is not a locked class")
+  val i = this.s.findDecl(n)
+  if (i == null) { return Err(p.errorAt(msg)) }
+  if (this.s.decls[i].kind != DeclKind.Data) { return Err(p.errorAt(msg)) }
+  if (!this.s.decls[i].isLocked) { return Err(p.errorAt(coreCat(coreEnclose(msg,b" (write `locked class ",n),b"(..)`)"))) }
+  val d = this.getData(h,p,n)?
+  for (j in 0u64 until d.fields.len) {
+    if (!this.lockedStateOk(d.fields[j].ty)) {
+      val ty = this.a.types.render(d.fields[j].ty)
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"the state of `locked class ",n,b"` holds scalars, `Bytes`, `Buf`s of scalars and records of those; `"),n,b"."),d.fields[j].name,b"` has type "),ty,b" (SPEC-v3 §10.12)")))
+    }
+  }
+  val rn = coreCat(b"Locked$",n)
+  if (this.s.recordAt(rn) == null) {
+    val t = this.a.types.intern(tyU64())
+    this.s.addRecord(plainData(rn.share(),corePrepend(publicField(b"lock",t),d.fields)))
+  }
+  Ok(rn)
+}
+partial fun TypePool.taskTag(&this,id: U64): Bytes? {
+  val t = this.ts[id].share()
+  if (t.isBool() || t.isUnit() || t.isInt()) { return Some(this.render(id)) }
+  if (t is Ty.Str) { return Some(b"Str") }
+  if (t is Ty.Buf) {
+    if (this.ts[t.elem].isBool() || this.ts[t.elem].isInt()) { return Some(coreCat(b"Buf",this.render(t.elem))) }
+  }
+  null
+}
+partial fun TypePool.taskInlineElement(&this,id: U64): Bool {
+  val t = this.ts[id].share()
+  if (t is Ty.Array) { return this.taskInlineElement(t.elem) }
+  t.isScalar() && !t.isUnit()
+}
+partial fun ElabContext.taskLoanOk(&this,id: U64): Bool {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Buf) { return this.a.types.taskInlineElement(t.elem) }
+  if (t is Ty.Str) { return true }
+  if (t is Ty.Record) {
+    if (concurrencyRecord(t.name)) { return false }
+    val i = this.s.recordAt(t.name)
+    if (i == null) { return false }
+    if (this.s.datas[i].isEnum) { return false }
+    for (j in 0u64 until this.s.datas[i].fields.len) {
+      if (!this.taskLoanOk(this.s.datas[i].fields[j].ty)) { return false }
+    }
+    return true
+  }
+  this.a.types.taskInlineElement(id) || t.isUnit()
+}
+fun concCarried(): Bytes = b"scalars, `Bytes`, `String` and `Buf`s of scalars"
+fun St.addConcExtern(&mut this,n: Bytes,ps: Buf<Param>,ret: U64,retLabels: U64 = 0u64) {
+  if (!this.t.funcNames.has(n)) {
+    var f = coreFunc(n.share(),ps,ret,null)
+    f.isExtern = true
+    f.isSuspend = true
+    f.retLabels = retLabels
+    this.t.funcs.push(f)
+    this.t.funcNames.add(n)
+  }
+}
+partial fun ElabContext.handleData(&mut this,n: &Bytes) {
+  if (this.s.recordAt(n) == null) {
+    val t = this.a.types.intern(tyU64())
+    this.s.addRecord(plainData(corePart(n,0u64,n.len),payloadField(b"id",t)))
+  }
+}
+partial fun ElabContext.taskData(&mut this,p: Pos,t: U64): Result<Bytes,Bytes> {
+  val tag = this.a.types.taskTag(t)
+  if (tag == null) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"not implemented yet: a task whose result has type ",this.a.types.render(t),b" (a task returns "),concCarried(),b" or Unit)")))
+  }
+  val n = coreCat(b"Task$",tag)
+  if (this.s.recordAt(n) == null) {
+    this.handleData(n)
+    this.s.taskTys.push(NamedTy(n.share(),t))
+  }
+  val u = this.a.types.intern(tyU64())
+  var ps = Buf<Param>()
+  ps.push(Param(Pos(0u64,0u64),b"id",u,BorrowMode.Own,0u64))
+  this.s.addConcExtern(coreCat(b"clv$await$",tag),ps,t)
+  Ok(n)
+}
+partial fun ElabContext.resolveConcTy(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,id: U64): Result<Labelled,Bytes> {
+  if (coreEq(n,b"ActorRef")) {
+    val arg = this.sx.types[id].share()
+    if (arg is SyntaxTypeExpr.Named) {
+      val msg = coreEnclose(coreEnclose(b"`ActorRef<",arg.name,b">`: `"),arg.name,b"` is not an actor class")
+      val i = this.s.findDecl(arg.name)
+      if (i == null) { return Err(p.errorAt(msg)) }
+      if (this.s.decls[i].kind != DeclKind.Data || !this.s.decls[i].isActor) { return Err(p.errorAt(msg)) }
+      val rn = coreCat(b"ActorRef$",arg.name)
+      this.handleData(rn)
+      var seen = false
+      for (j in 0u64 until this.s.actorRefs.len) { if (coreEq(this.s.actorRefs[j].first,rn)) { seen = true; break } }
+      if (!seen) { this.s.actorRefs.push(NamePair(rn.share(),arg.name.share())) }
+      return this.publicTy(Ty.Record(rn))
+    }
+    return Err(p.errorAt(b"`ActorRef<A>` takes an actor class"))
+  }
+  val t = this.resolveTy(h,id)?
+  if (coreEq(n,b"Task")) {
+    val name = this.taskData(p,t)?
+    return this.publicTy(Ty.Record(name))
+  }
+  val tag = this.a.types.taskTag(t)
+  if (tag == null) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"not implemented yet: a channel of ",this.a.types.render(t),b" (a channel carries "),concCarried(),b")")))
+  }
+  if (this.a.types.ts[t].isUnit()) { return Err(p.errorAt(b"a channel of Unit carries nothing; use a scalar")) }
+  val rn = coreCat(b"Channel$",tag)
+  this.handleData(rn)
+  var seen = false
+  for (j in 0u64 until this.s.chanTys.len) { if (coreEq(this.s.chanTys[j].name,rn)) { seen = true; break } }
+  if (!seen) { this.s.chanTys.push(NamedTy(rn.share(),t)) }
+  this.publicTy(Ty.Record(rn))
+}

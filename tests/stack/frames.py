@@ -2,7 +2,8 @@
 """The stack costs of `clever c --check-stack` against the code the compiler emits (SPEC-v3 §2.5).
 
 tests/stack/frames.clvr has exports that use large arrays through `inline fun`s, through small
-functions that call one, through calls made while such an array is in the frame, and as temporaries.
+functions that call one, through calls made while such an array is in the frame, as temporaries, and
+as new values assigned to a variable.
 Each runs natively on a thread whose stack is its reported chain and a fixed margin, and must give
 the interpreter's result; so must wasm and JS, whose stacks are 1 MiB. The frame of each export in
 the C and in the LLVM module must not be larger than its chain.
@@ -20,7 +21,7 @@ CC = os.environ.get("CC", "clang")
 OUT = os.path.join(ROOT, "out", "stack")
 SRC = os.path.join(ROOT, "tests", "stack", "frames.clvr")
 RT = os.path.join(ROOT, "runtime", "clever_rt.c")
-FUNCS = ["copies", "direct", "held", "lent", "tasks"]
+FUNCS = ["copies", "direct", "fields", "held", "ites", "lent", "literals", "straight", "tasks"]
 INPUT = [97, 1, 200, 98, 97, 3, 255]
 MARGIN = 48 << 10  # scalars, spills, the thread's own data and the runtime's `par for`
 bad = []

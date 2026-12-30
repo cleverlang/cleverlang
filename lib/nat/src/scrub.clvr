@@ -1,0 +1,254 @@
+package nat
+import isa.*
+
+// =============================================================================================
+// Secret entries: functions that handle secrets and are called by code that does not. The front
+// end marks them (FF_SCRUB, FF_DIT); they are never inlined and never end in a tail call.
+//
+// FF_SCRUB: on return the function zeroes the stack below the caller's frame, as deep as anything
+// it called can have written, and the caller-saved registers that hold no result (a later call
+// could otherwise store them on the stack). The depth is known only when the image is linked: the
+// code carries an FX_SCRUB fixup to its own function, and scrubSizes patches it from the frames
+// and calls of the final code. Nothing optimizes these stores: they exist only as machine code.
+//
+// FF_DIT (arm64): PSTATE.DIT is saved and set on entry, and put back on return, so a secret entry
+// called by another one leaves it set, and public code runs with what it had.
+// =============================================================================================
+
+// Where calls recurse or go through pointers the depth is not known: this much below that point.
+const SCRUB_CAP: U64 = 65536u64
+// the most of any: what one movz holds, in units of 16 bytes
+const SCRUB_MOST: U64 = 0xFFFF0u64
+// above the frames themselves: rounding, and nothing below 64 bytes
+const SCRUB_SLACK: U64 = 64u64
+// the runtime word that says whether the CPU has DIT (linux-arm64; Apple's always do)
+const RT_DIT: U64 = 133u64
+const DIT_SYSREG: U32 = 0x5A15u32           // S3_3_C4_C2_5, as encMrs takes it
+
+partial fun isSecretEntry(m: &M, f: U64): Bool = (m.fFlags[f] & (FF_SCRUB | FF_DIT)) != 0u64
+partial fun entryDit(m: &M, f: U64): Bool = (m.fFlags[f] & FF_DIT) != 0u64 && m.regs[R_TARGET] != 1u64
+
+// ---- arm64 ----
+
+// bytes the entry sequence keeps above the function's frame
+partial fun ditBytes(m: &M, f: U64): U64 = if (entryDit(m, f)) 16u64 else 0u64
+
+partial fun emitDitEnter(m: &M, o: &mut Obj) {
+  if (m.regs[R_TARGET] == 2u64) {
+    // Without the feature `mrs dit` is undefined. Then the saved word says "was set": nothing to undo.
+    o.fixOff.push(o.text.len)
+    o.fixKind.push(FX_ADRP)
+    o.fixTgt.push(0xFFFF0000u64 + RT_DIT)
+    o.w32(encAdrp(16u32, 0u32, 0u32))
+    o.w32(encAddImm(1u32, 16u32, 16u32, 0u32, 0u32))
+    o.w32(encLdrImm(3u32, 16u32, 16u32, 0u32))
+    o.w32(encCbz(1u32, 16u32, 4u32))
+    o.w32(encMrs(16u32, DIT_SYSREG))
+    o.w32(0xD503415Fu32)                      // msr dit, #1
+    o.w32(encB(2u32))
+    o.w32(encMovz(1u32, 16u32, 0x100u32, 1u32))
+  } else {
+    o.w32(encMrs(16u32, DIT_SYSREG))
+    o.w32(0xD503415Fu32)
+  }
+  o.w32(0xF81F0FF0u32)                        // str x16, [sp, #-16]!
+}
+
+// after the frame is gone: ng / nf are the results in x0.. / v0..
+partial fun emitEntryExit(m: &M, o: &mut Obj, f: U64, ng: U64, nf: U64) {
+  if ((m.fFlags[f] & FF_SCRUB) != 0u64) {
+    // x16 = sp - 16 * n; until x16 == sp: stp xzr, xzr, [x16], #16
+    o.fixOff.push(o.text.len)
+    o.fixKind.push(FX_SCRUB)
+    o.fixTgt.push(f)
+    o.w32(encMovz(1u32, 16u32, 0u32, 0u32))
+    o.w32(0xCB3073F0u32)                      // sub x16, sp, x16, uxtx #4
+    o.w32(0xA8817E1Fu32)                      // stp xzr, xzr, [x16], #16
+    o.w32(0xEB3063FFu32)                      // cmp sp, x16
+    o.w32(encBcond(0x7FFFEu32, 1u32))         // b.ne -8
+    for (r in ng until 18u64) { if (r != 16u64) { o.w32(encMovz(1u32, r.truncU32(), 0u32, 0u32)) } }
+    for (r in nf until 32u64) {
+      if (r < 8u64 || r >= 16u64) { o.w32(0x6F00E400u32 | r.truncU32()) }   // movi v.2d, #0
+    }
+  }
+  if (entryDit(m, f)) {
+    o.w32(0xF84107F0u32)                      // ldr x16, [sp], #16
+    if (m.regs[R_TARGET] == 2u64) {
+      o.w32(0x37C00050u32)                    // tbnz w16, #24, +8
+      o.w32(0xD503405Fu32)                    // msr dit, #0
+    } else {
+      o.w32(0xD51B42B0u32)                    // msr dit, x16
+    }
+  }
+}
+
+// ---- x86-64 ----
+
+// after the frame is gone (rsp at the return address): ng / nf are the results in tRetG / tRetF
+partial fun emitEntryExitX(m: &M, mf: &Mf, o: &mut Obj, f: U64, ng: U64, nf: U64) {
+  if ((m.fFlags[f] & FF_SCRUB) == 0u64) { return }
+  // One general register counts up from -n. When every one holds a result, rbx does, saved on top.
+  val lent = ng >= mf.tRetG.len
+  val r = if (lent) 3u32 else mf.tRetG[ng]
+  if (lent) { o.wb(0x53u64, 1u64) }                            // push rbx
+  o.wb(xSseRR(0x66u32, 0u32, 0xEFu32, 15u32, 15u32), 5u64)     // pxor xmm15, xmm15
+  o.wb(xRI32(1u32, 0xC7u32, 0u32, r, 0u32), 7u64)              // mov r, -n
+  o.fixOff.push(o.text.len - 4u64)
+  o.fixKind.push(FX_SCRUB)
+  o.fixTgt.push(f)
+  val at = o.text.len
+  xMemOp(o, 0u64, 0u32, 1u64, 0x11u64, 15u32, 4u32, r, 0u64, 0u64)   // movups [rsp + r], xmm15
+  o.wb(xRI8(1u32, 0x83u32, 0u32, r, 16u32).toU64(), 4u64)      // add r, 16
+  o.wb(0x75u64 | (((at -% (o.text.len +% 2u64)) & 0xFFu64) << 8u64), 2u64)   // jne
+  if (lent) { o.wb(0x5Bu64, 1u64) }                            // pop rbx
+  for (k in ng until mf.tRetG.len) {
+    if (mf.tRetG[k] != r) { o.wb(xRR(1u32, 0x31u32, mf.tRetG[k], mf.tRetG[k]).toU64(), 3u64) }
+  }
+  for (k in nf until 15u64) { o.wb(xSseRR(0x66u32, 0u32, 0xEFu32, k.truncU32(), k.truncU32()), 5u64) }
+}
+
+// ---- link time ----
+
+// the stack bytes of the code at [at, end), and whether it calls through a pointer
+partial fun frameBytes(o: &Obj, x64: Bool, at: U64, end: U64, indirect: &mut Bool): U64 {
+  var n = 0u64
+  if (x64) {
+    // push rbp; mov rbp, rsp; sub rsp, imm32 (emitX64)
+    n = 8u64
+    if (end >= at + 4u64 && get32(o.text, at) == 0xE5894855u64) {
+      n = 16u64
+      if (end >= at + 11u64 && (get32(o.text, at + 4u64) & 0xFFFFFFu64) == 0xEC8148u64) { n = n + get32(o.text, at + 7u64) }
+    }
+    // call r is FF D0..D7. Other bytes can look like it: that only makes the scrub longer.
+    for (k in at until end) {
+      if (o.text[k] == 0xFFu8 && k + 1u64 < end && (o.text[k + 1u64] & 0xF8u8) == 0xD0u8) { indirect = true }
+    }
+    return n
+  }
+  var k = at
+  while (k + 4u64 <= end) {
+    val w = get32(o.text, k)
+    if ((w & 0xFFC003E0u64) == 0xA98003E0u64 && ((w >> 21u64) & 1u64) == 1u64) {
+      n = n + 8u64 * (128u64 - ((w >> 15u64) & 127u64))      // stp a, b, [sp, #-n]!
+    } else if ((w & 0xFFC003FFu64) == 0xD10003FFu64) { n = n + ((w >> 10u64) & 0xFFFu64) }
+    else if ((w & 0xFFC003FFu64) == 0xD14003FFu64) { n = n + (((w >> 10u64) & 0xFFFu64) << 12u64) }
+    else if (w == 0xF81F0FF0u64) { n = n + 16u64 }
+    else if ((w & 0xFFFFFC1Fu64) == 0xD63F0000u64) { indirect = true }
+    k = k + 4u64
+  }
+  n
+}
+
+// Patch the scrub of every secret entry in o. Runs once all code is in o.text at its final place.
+partial fun scrubSizes(m: &M, o: &mut Obj): Bool {
+  var any = false
+  for (k in 0u64 until o.fixKind.len) { if (o.fixKind[k] == FX_SCRUB) { any = true; break } }
+  if (!any) { return true }
+  val x64 = m.regs[R_TARGET] == 1u64
+  // the functions with code, by offset (functions that share code count once)
+  var offs = Buf<U64>()
+  for (f in 0u64 until o.fnOff.len) { if (o.fnOff[f] != 0xFFFFFFFFFFFFFFFFu64) { offs.push(o.fnOff[f]) } }
+  scrubSort(offs)
+  val n = offs.len
+  // calls and addresses taken, grouped by the function they are in. A trap does not return.
+  val trap = m.findFn(b"__rt_trap")
+  val trapAt = if (trap == NONE) 0xFFFFFFFFFFFFFFFFu64 else o.fnOff[trap.toU64()]
+  var from = Buf<U32>()
+  var to = Buf<U32>()
+  for (k in 0u64 until o.fixOff.len) {
+    val kind = o.fixKind[k]
+    if (kind == FX_SCRUB || !ncFixIsFn(kind)) { continue }
+    val t = o.fnOff[o.fixTgt[k]]
+    if (t == 0xFFFFFFFFFFFFFFFFu64) { return false }
+    if (t == trapAt) { continue }
+    from.push(scrubFind(offs, o.fixOff[k]).truncU32())
+    to.push(scrubFind(offs, t).truncU32())
+  }
+  var start = Buf<U32>()
+  var list = Buf<U32>()
+  csrGroup(from, to, n, start, list)
+  // depth first: 0 not seen, 1 open, 2 done
+  var state = Buf<U8>.zeros(n)
+  var depth = Buf<U64>.zeros(n)
+  var own = Buf<U64>.zeros(n)
+  var stack = Buf<U64>()
+  var next = Buf<U64>()
+  for (k in 0u64 until o.fixOff.len) {
+    if (o.fixKind[k] != FX_SCRUB) { continue }
+    val root = scrubFind(offs, o.fnOff[o.fixTgt[k]])
+    if (state[root] == 0u8) { stack.push(root); next.push(0u64) }
+    while (stack.len > 0u64) {
+      val f = stack[stack.len - 1u64]
+      if (state[f] == 0u8) {
+        state[f] = 1u8
+        var indirect = false
+        own[f] = frameBytes(o, x64, offs[f], if (f + 1u64 < n) offs[f + 1u64] else o.text.len, indirect)
+        if (indirect && depth[f] < SCRUB_CAP) { depth[f] = SCRUB_CAP }
+        next[next.len - 1u64] = start[f].toU64()
+      }
+      val e = next[next.len - 1u64]
+      if (e < start[f + 1u64].toU64()) {
+        next[next.len - 1u64] = e + 1u64
+        val g = list[e].toU64()
+        if (state[g] == 0u8) { stack.push(g); next.push(0u64) }
+        else if (state[g] == 1u8) { if (depth[f] < SCRUB_CAP) { depth[f] = SCRUB_CAP } }
+        else if (depth[g] > depth[f]) { depth[f] = depth[g] }
+      } else {
+        // depth[f] was the deepest callee; now with its own frame
+        val d = depth[f] + own[f]
+        depth[f] = if (d > SCRUB_MOST) SCRUB_MOST else d
+        state[f] = 2u8
+        stack.pop()
+        next.pop()
+        if (stack.len > 0u64) {
+          val p = stack[stack.len - 1u64]
+          if (depth[f] > depth[p]) { depth[p] = depth[f] }
+        }
+      }
+    }
+    val sum = alignUp(depth[root] + SCRUB_SLACK, 16u64)
+    val bytes = if (sum > SCRUB_MOST) SCRUB_MOST else sum
+    val at = o.fixOff[k]
+    patch32(o.text, at, if (x64) (0u64 -% bytes) & 0xFFFFFFFFu64 else encMovz(1u32, 16u32, (bytes / 16u64).truncU32(), 0u32).toU64())
+  }
+  true
+}
+// the index of the last offset <= at
+partial fun scrubFind(offs: &Buf<U64>, at: U64): U64 {
+  var lo = 0u64
+  var hi = offs.len
+  while (lo + 1u64 < hi) {
+    val mid = (lo + hi) / 2u64
+    if (offs[mid] <= at) { lo = mid } else { hi = mid }
+  }
+  lo
+}
+// ascending, without duplicates; nearly sorted already (functions are laid out in order)
+partial fun scrubSort(xs: &mut Buf<U64>) {
+  var sorted = true
+  for (k in 1u64 until xs.len) { if (xs[k] < xs[k - 1u64]) { sorted = false; break } }
+  if (!sorted) {
+    var src = xs.share()
+    var w = 1u64
+    while (w < src.len) {
+      var out = Buf<U64>.withCapacity(src.len)
+      var lo = 0u64
+      while (lo < src.len) {
+        val mid = if (lo + w < src.len) lo + w else src.len
+        val hi = if (mid + w < src.len) mid + w else src.len
+        var a = lo
+        var b = mid
+        while (a < mid || b < hi) {
+          if (b >= hi || (a < mid && src[a] <= src[b])) { out.push(src[a]); a = a + 1u64 } else { out.push(src[b]); b = b + 1u64 }
+        }
+        lo = hi
+      }
+      src = out
+      w = w * 2u64
+    }
+    xs = src
+  }
+  var out = Buf<U64>.withCapacity(xs.len)
+  for (k in 0u64 until xs.len) { if (out.len == 0u64 || out[out.len - 1u64] != xs[k]) { out.push(xs[k]) } }
+  xs = out
+}

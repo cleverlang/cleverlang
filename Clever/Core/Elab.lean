@@ -12,6 +12,7 @@ import Clever.Core.Recursion
 import Clever.Core.Caps
 import Clever.Core.Mono
 import Clever.Core.Strings
+import Clever.Core.Tail
 import Clever.Core.MapGen
 import Clever.Core.Traits
 import Clever.Core.Derive
@@ -1015,10 +1016,13 @@ structure FState where
   tupleOk : Bool := false
   /-- Elaborating an `ensures` clause: `result`, `result.k` and `old(p)` exist. -/
   inEnsures : Bool := false
+  inLoopInv : Bool := false
   /-- Declared labels of annotated bindings (`Func.bindLabels`). -/
   bindLabels : List (String × Labels) := []
   /-- The loops around the current statement, innermost first (`break`, SPEC-v2 §5.1). -/
   loops : List LoopKind := []
+  /-- Temporary exit markers of the sequential loop being elaborated. -/
+  loopExits : List (Pos × Pos × Bool) := []
   /-- The `invariant` clauses of the function's loops as parsed, by loop position, and those
   elaborated so far (SPEC-v3 §9.7). -/
   invsAst : List (Pos × Syntax.LoopInv) := []
@@ -1029,6 +1033,8 @@ structure FState where
   narrow : List (String × Narrow) := []
   /-- Elaborating the body of a `partial fun` (SPEC-v3 §4.2): unmeasured `while` allowed. -/
   inPartial : Bool := false
+  /-- Try a checked termination measure when a no-abort function omits one. -/
+  inferTermination : Bool := false
   /-- Elaborating the body of a `comptime fun` (SPEC-v3 §7.3): may call comptime functions. -/
   inComptime : Bool := false
   /-- The function being elaborated (names the task functions lifted from it, §10.2). -/
@@ -1038,6 +1044,7 @@ structure FState where
   capMember : Option String := none
   /-- Elaborating unsafe code (SPEC-v3 §11.4): an `unsafe fun` or an `unsafe { }` block. -/
   inUnsafe : Bool := false
+  usesUnsafe : Bool := false
   /-- The declared secrecy labels of the function's parameters (for lambda captures). -/
   paramLabels : List (String × Labels) := []
   /-- Elaborating a `suspend fun` or a `spawn { }` body (SPEC-v3 §10.2). -/
@@ -1049,6 +1056,8 @@ structure FState where
   fnParams : List (String × FnBind) := []
   /-- Elaborating a lambda's body: no `return`, `break` out of it, or `?` (§3.5). -/
   inLambda : Bool := false
+  /-- Elaborating a prelude's function in a script (`Syntax.FunDecl.inPrelude`). -/
+  inPrelude : Bool := false
   /-- Names bound by a statement that had an error (SPEC-v3 §7.10): a use is `Diag.poison`,
   so the statement using it is skipped without a second message. -/
   poisoned : List String := []
@@ -1200,6 +1209,8 @@ structure St where
   capMemo : Std.HashMap String (Option String) := {}
   /-- `tyFacts` by type, once every record and enum the type reaches is resolved. -/
   tyMemo : Std.HashMap Ty TyFacts := {}
+  /-- `heapRecE` by type, once every record and enum the type reaches is resolved. -/
+  heapRecMemo : Std.HashMap Ty Bool := {}
   /-- The types `peekTy?` found in the statement being elaborated, newest first. An operator or
   method looks at the type of its operand and then elaborates it: without this, the work
   doubles with every level of nesting. -/
@@ -1323,30 +1334,31 @@ def capWorld (n : String) : ElabM Bool := do
 capability class. It is as affine as a capability: never constructed, copied, stored or returned. -/
 partial def holdsCap? (n : String) : ElabM (Option String) := do
   if let some r := (← get).capMemo.get? n then return r
-  let r ← go [] n
+  let (r, _) ← (go n).run {}
   modify fun s => { s with capMemo := s.capMemo.insert n r }
   return r
 where
-  inTy (seen : List String) : Syntax.TypeExpr → ElabM (Option String)
+  -- the state: the types looked at so far, each once (one that held a capability ended the walk)
+  inTy : Syntax.TypeExpr → StateT (Std.HashSet String) ElabM (Option String)
     | .named _ c => do
       if (← capModelOf? c).isSome then return some c
-      go seen c
-    | .array _ e _ | .optional _ e => inTy seen e
-    | .app _ _ as | .tuple _ as => as.findSomeM? (inTy seen)
+      go c
+    | .array _ e _ | .optional _ e => inTy e
+    | .app _ _ as | .tuple _ as => as.findSomeM? (inTy)
     | _ => pure none
-  go (seen : List String) (n : String) : ElabM (Option String) := do
-    if seen.contains n then return none
-    let seen := n :: seen
+  go (n : String) : StateT (Std.HashSet String) ElabM (Option String) := do
+    if (← get).contains n then return none
+    modify (·.insert n)
     match ← findDecl? n with
     | some (.data d) =>
       if d.capModel.isSome then return none
       for f in d.fields do
-        if let some c ← inTy seen f.ty then return some c
+        if let some c ← inTy f.ty then return some c
       return none
     | some (.enum ed) =>
       for v in ed.variants do
         for f in v.fields do
-          if let some c ← inTy seen f.ty then return some c
+          if let some c ← inTy f.ty then return some c
       return none
     | _ => pure none
 
@@ -1460,6 +1472,12 @@ partial def staticTarget? (e : Syntax.Expr) : ElabM (Option Bool) := do
 
 def modifyF (g : FState → FState) : ElabM Unit :=
   modify fun s => { s with f := g s.f }
+
+/-- Script mode (SPEC-v3 §7.1), where the script's own text is elaborated. A prelude's function
+is ordinary Clever, and its positions are not positions of the script. -/
+def scriptHere : ElabM (Option Script.Info) := do
+  let s ← get
+  pure (if s.f.inPrelude then none else s.script)
 
 /-! ### Help lines (SPEC-v3 §7.10) -/
 
@@ -1957,27 +1975,31 @@ partial def tyHasEnum (env : RecordEnv) (t : Ty) (seen : List String := []) : Bo
   | .tuple ts => ts.any fun x => tyHasEnum env x seen
   | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr => false
 
-/-- Does `t` contain a `Map` or `Set` anywhere? Exhaustive over `Core.Ty`. -/
-partial def tyHasMap (env : RecordEnv) (t : Ty) (seen : List String := []) : Bool :=
-  if (MapGen.info? t).isSome then true
-  else match t with
+/-- Does `t` contain a `Map` or `Set` anywhere? Exhaustive over `Core.Ty`. Each definition is
+opened once (its type arguments are looked at wherever it is used), so records that nest many
+times are not walked once per path. -/
+partial def tyHasMap (env : RecordEnv) (t : Ty) : Bool := Id.run do
+  let mut seen : Std.HashSet String := {}
+  let mut work := [t]
+  while let x :: xs := work do
+    work := xs
+    if (MapGen.info? x).isSome then return true
+    match x with
     | .record r =>
-      if seen.contains r then false
-      else match env.find? r with
-        | some d => d.fields.any fun f => tyHasMap env f.ty (r :: seen)
-        | none => false
+      unless seen.contains r do
+        seen := seen.insert r
+        if let some d := env.find? r then work := d.fields.map (·.ty) ++ work
     | .adt n as =>
-      if seen.contains n then false
-      else
-        let recHas := match RecordEnv.genericRecord? env t with
-          | some d => d.fields.any fun f => tyHasMap env f.ty (n :: seen)
-          | none => match RecordEnv.enumDef? env t with
-            | some d => d.variants.any fun v => v.fields.any fun f => tyHasMap env f.ty (n :: seen)
-            | none => false
-        recHas || as.any fun x => tyHasMap env x (n :: seen)
-    | .array e _ | .slice e | .buf e => tyHasMap env e seen
-    | .tuple ts => ts.any fun x => tyHasMap env x seen
-    | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr => false
+      work := as ++ work
+      unless seen.contains n do
+        seen := seen.insert n
+        match (RecordEnv.genericRecord? env x).orElse fun _ => RecordEnv.enumDef? env x with
+        | some d => work := d.fields.map (·.ty) ++ d.variants.flatMap (·.fields.map (·.ty)) ++ work
+        | none => pure ()
+    | .array e _ | .slice e | .buf e => work := e :: work
+    | .tuple ts => work := ts ++ work
+    | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr => pure ()
+  return false
 
 /-- The capability class a type is or contains (arrays, slices, tuples), if any. -/
 partial def capInTy? : Ty → ElabM (Option String)
@@ -2009,14 +2031,23 @@ partial def tyResolved (env : RecordEnv) (t : Ty) : Bool := Id.run do
         work := d.fields.map (·.ty) ++ d.variants.flatMap (·.fields.map (·.ty)) ++ work
   return true
 
-/-- The answers of `capInTy?`, `tyHasConc`, `tyHasFn` and `tyHasMap` for `t` (`St.tyMemo`). -/
-def tyFacts (t : Ty) : ElabM TyFacts := do
+/-- The answers of `capInTy?`, `tyHasConc`, `tyHasFn` and `tyHasMap` for `t` (`St.tyMemo`). A
+record's come from those of its fields, so each record is looked at once. -/
+partial def tyFacts (t : Ty) : ElabM TyFacts := do
   if t matches .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr then
     return {}
   if let some r := (← get).tyMemo.get? t then return r
   let cap ← capInTy? t
   let env : RecordEnv := (← get).datas
-  let r : TyFacts := { cap, conc := tyHasConc env 16 t, fn := tyHasFn env 16 t, map := tyHasMap env t }
+  let parts? : Option (List Ty) := match t with
+    | .record n => (env.find? n).map (·.fields.map (·.ty))
+    | .array e _ => some [e]
+    | _ => none
+  let r : TyFacts ← match parts? with
+    | some us =>
+      let fs ← us.mapM tyFacts
+      pure { cap, conc := tyHasConc env 1 t || fs.any (·.conc), fn := fs.any (·.fn), map := fs.any (·.map) }
+    | none => pure { cap, conc := tyHasConc env 16 t, fn := tyHasFn env 16 t, map := tyHasMap env t }
   if tyResolved env t then modify fun s => { s with tyMemo := s.tyMemo.insert t r }
   return r
 
@@ -2527,6 +2558,7 @@ partial def lanesForbidden (inLoop : Bool) (ss : List Syntax.Stmt) : Option (Pos
   match s with
   | .ret q _ => some (q, "`return`")
   | .brk q => if inLoop then none else some (q, "`break`")
+  | .cont q => if inLoop then none else some (q, "`continue`")
   | .forChunks q .cpu .. => some (q, "`par for`")
   | .forChunks q .gpu .. => some (q, "`par(gpu) for`")
   | .lanesFor q .. => some (q, "a nested `lanes for`")
@@ -2862,10 +2894,23 @@ partial def resolveTyAt (u : TyUse) (te : Syntax.TypeExpr) : ElabM (Ty × Labels
   pure (t, l)
 
 /-- A record holding a heap value, directly or in a nested record (SPEC-v3 §2.3): it moves
-like a heap value and dropping it drops each one. -/
+like a heap value and dropping it drops each one. The answer is kept per type
+(`St.heapRecMemo`): a record nested twice in each of n others would be walked 2^n times. -/
 partial def heapRecE (t : Ty) : ElabM Bool := do
+  unless t matches .record _ | .adt _ (_ :: _) | .array .. do return false
+  if let some r := (← get).heapRecMemo.get? t then return r
+  let r ← heapRecWalk t
+  let s ← get
+  -- (a type still being resolved is not in `datas`: its answer can change)
+  if tyResolved s.datas t then set { s with heapRecMemo := s.heapRecMemo.insert t r }
+  return r
+
+/-- `heapRecE`, without its memo. -/
+partial def heapRecWalk (t : Ty) : ElabM Bool := do
   match t with
   | .record n =>
+    -- a locked object moves whatever its state holds: a copy would be a second object
+    if n.startsWith "Locked$" then return true
     -- a record being resolved (a cycle) is reported by its own check, not here
     if (← get).dataBusy.contains n then return false
     match ← findDecl? n with
@@ -2873,8 +2918,8 @@ partial def heapRecE (t : Ty) : ElabM Bool := do
       let dd ← getData default n
       dd.fields.anyM fun f => heapTyE f.ty
     | _ =>
-      -- the built-in records of SPEC-v3 §10.12 (`Atomic<T>`, `Locked<A>`)
-      if n.startsWith "Atomic$" || n.startsWith "Locked$" then
+      -- a built-in record of SPEC-v3 §10.12 (`Atomic<T>`)
+      if n.startsWith "Atomic$" then
         match RecordEnv.find? (← get).datas n with
         | some dd => dd.fields.anyM fun f => heapTyE f.ty
         | none => pure false
@@ -2891,30 +2936,28 @@ partial def heapRecE (t : Ty) : ElabM Bool := do
 /-- An owned second reference to the value at the place `e`: a handle shared, a heap record
 (SPEC-v3 §2.3) rebuilt from second references to its fields, any other value copied. The
 place keeps its own references, dropped with it. -/
-partial def shareOwned (p : Pos) (pl : Place) (inHeap : Bool := false) : ElabM Expr := do
+partial def shareOwned (p : Pos) (pl : Place) : ElabM Expr := do
   let t := pl.ty
   if !(Ty.tvarsOf t).isEmpty then return .sliceOp t p .bufShare [pl] [] false
   if t.isHeap then return .sliceOp t p .bufShare [pl] [] false
   -- a heap enum is shared as a whole: its bytes, and each handle or cell of its variant
   -- (SPEC-v3 §1.7 D4; Lower calls its generated share function)
   if ← heapEnumE t then return .sliceOp t p .bufShare [pl] [] false
-  -- a part of an element of a fixed array of heap values is read through its place (the
-  -- array is never moved by reading one element)
+  unless ← heapRecE t do return placeExpr pl
+  -- As with fixed arrays, share an indexed record as a whole. Projecting each
+  -- field separately would re-evaluate the index. Lower retains nested handles
+  -- with shareSlots after copying from the single address.
   let rec viaIndex : Place → Bool
-    | .index _ _ b .. => (match b.ty with | .array .. => true | _ => false)
+    | .index .. => true
     | .field _ b .. | .variantField _ b .. => viaIndex b
     | _ => false
-  unless ← heapRecE t do
-    return if inHeap && viaIndex pl then .ofPlace pl.ty pl else placeExpr pl
-  -- a fixed array of heap values is shared as a whole, like a heap enum: its bytes, then a
-  -- second reference to each handle of each element (Lower's `shareSlots`)
-  if t matches .array .. then return .sliceOp t p .bufShare [pl] [] false
+  if (t matches .array ..) || viaIndex pl then return .sliceOp t p .bufShare [pl] [] false
   let (rn, dd) ← match t with
     | .record rn => pure (rn, ← getData p rn)
     | _ => match RecordEnv.genericRecord? (← get).datas t with
       | some dd => pure (dd.name, dd)
       | none => throwAt p s!"internal error: no record definition for {t}"
-  let fs ← dd.fields.zipIdx.mapM fun (f, k) => shareOwned p (.field f.ty pl rn f.name k) true
+  let fs ← dd.fields.zipIdx.mapM fun (f, k) => shareOwned p (.field f.ty pl rn f.name k)
   pure (.record t rn fs)
 
 /-- Pure heap-type predicate usable during elaboration (before monomorphization): like
@@ -2924,6 +2967,7 @@ private partial def isHeapTyElab (datas : RecordEnv) (t : Ty) (seen : List Strin
   if datas.isHeapTy t then true
   else match t with
     | .record n =>
+      if n.startsWith "Locked$" then true else
       if seen.contains n then false
       else match datas.find? n with
         | some d => !d.isEnum && d.fields.any fun f => isHeapTyElab datas f.ty (n :: seen)
@@ -2939,6 +2983,42 @@ private partial def isHeapTyElab (datas : RecordEnv) (t : Ty) (seen : List Strin
               f.boxed || isHeapTyElab datas f.ty (n :: seen)
           | none => false
     | _ => false
+
+/-- Does a value of type `t` hold a locked object or, with `atomics`, an atomic (SPEC-v3
+§10.12), directly or in a record, an enum, an array or a buffer? -/
+partial def holdsSharedE (atomics : Bool) (t : Ty) (seen : List Ty := []) : ElabM Bool := do
+  if seen.contains t || seen.length > 64 then return false
+  let go (u : Ty) : ElabM Bool := holdsSharedE atomics u (t :: seen)
+  let inDef (d : DataDef) : ElabM Bool := do
+    if ← d.fields.anyM (go ·.ty) then return true
+    d.variants.anyM (·.fields.anyM (go ·.ty))
+  match t with
+  | .record n =>
+    if n.startsWith "Locked$" then return true
+    if n.startsWith "Atomic$" then return atomics
+    if (← get).dataBusy.contains n then return false
+    if let some (.data _) ← findDecl? n then return ← inDef (← getData default n)
+    match RecordEnv.find? (← get).datas n with
+    | some d => inDef d
+    | none => pure false
+  | .adt n as =>
+    if n == "std$Map" || n == "std$Set" then return ← as.anyM go
+    if (← get).dataBusy.contains n then return false
+    if n != "Option" && n != "Result" then
+      if let some (.enum _) ← findDecl? n then let _ ← getEnum default n
+    let datas := (← get).datas
+    match (RecordEnv.genericRecord? datas t).orElse fun _ => RecordEnv.enumDef? datas t with
+    | some d => inDef d
+    | none => pure false
+  | .array e _ | .buf e | .slice e => go e
+  | .tuple ts => ts.anyM go
+  | _ => pure false
+
+/-- The error for a second reference to a value that holds a locked object: it would be a
+second object, with a lock and a state of its own (SPEC-v3 §10.12). -/
+partial def noLockedCopy (p : Pos) (what : String) (t : Ty) : ElabM Unit := do
+  if ← holdsSharedE false t then
+    throwAt p s!"cannot copy {what}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
 
 /-- A heap value of any kind: a handle (`Buf`, `Bytes`, `String`, `Map`, `Set`), a heap
 record or a heap enum. -/
@@ -2966,6 +3046,14 @@ partial def heapEnumE (t : Ty) : ElabM Bool := do
         heapTyE f.ty
     | none => pure false
   | _ => pure false
+
+/-- A native callback borrows back its own Clever environment. Its first
+field is the actual (affine) authority, not a host-supplied heap handle.
+This does not permit heap records by value, or ordinary aggregate FFI. -/
+partial def addonEnv (t : Ty) : ElabM Bool := do
+  let .record n := t | return false
+  let some d := RecordEnv.find? (← get).datas n | return false
+  return d.fields.head?.any (·.ty == .record "NativeAddon") && (← capWorld "NativeAddon")
 
 /-- Where a heap record may not be written yet (SPEC-v3 §2.12): constants, law parameters,
 the host boundary, arrays, tuples. -/
@@ -3004,6 +3092,7 @@ partial def checkHeapRecUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
       | _ => pure ()
   if (← heapRecE t) then
     let what := if t matches .array .. then "an array of heap values" else "a record holding heap values"
+    if u == .paramRef true && (← addonEnv t) then return
     match u with
     -- a fixed array of `Bytes` / `String` constants: each element an immortal `.rodata` block
     | .constTy => unless roConstTy t do throwAt p s!"not implemented yet: constants of {t}, {what}"
@@ -3231,7 +3320,8 @@ partial def checkTparams (tps : List (Pos × String)) (what : String) : ElabM Un
   for (tp, tn) in tps do
     if (tps.filter (·.2 == tn)).length > 1 then
       throwAt tp s!"type parameter `{tn}` of {what} is declared twice"
-    if (Ty.builtin? tn).isSome || (← findDecl? tn).isSome ||
+    let shadowed := ((← get).aliasSrc.get? (tp, tn)).getD tn
+    if (Ty.builtin? tn).isSome || (← findDecl? shadowed).isSome ||
         ["Array", "Slice", "Bytes", "Vec", "Secret", "Option", "Result", "Buf", "This"].contains tn then
       throwAt tp s!"type parameter `{tn}` of {what} has the name of a type"
 
@@ -3317,7 +3407,8 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
     if (Ty.builtin? tn).isSome || tn == "Array" || tn == "Slice" || tn == "Vec" || tn == "Secret" ||
         tn == "Bytes" then
       throwAt tp s!"type parameter `{tn}` of `{d.name}` would hide the built-in type `{tn}`"
-    if let some (.data _) ← findDecl? tn then
+    let shadowed := (st0.aliasSrc.get? (tp, tn)).getD tn
+    if let some (.data _) ← findDecl? shadowed then
       throwAt tp s!"type parameter `{tn}` of `{d.name}` would hide the record `{tn}`"
     if (d.tparams.filter (·.2 == tn)).length > 1 then
       throwAt tp s!"duplicate type parameter `{tn}` of `{d.name}`"
@@ -3436,10 +3527,12 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   if d.isExtern && d.isExport then
     throwAt d.pos s!"function `{d.name}` cannot be both `extern` and `export`"
   if d.isSuspend then checkSuspendDecl d
-  let (body, ret, calls, bindLabels, loopInvs) ← withFState
+  let (body, ret, calls, bindLabels, loopInvs, usesUnsafe) ← withFState
       { ctx := .func, ret := retAnn, inConstFun := d.isConst, inPartial := d.isPartial,
+        inferTermination := d.noabort && !d.isPartial && !d.isSuspend,
         inComptime := d.isComptime, fname := d.name, inSuspend := d.isSuspend,
         capMember := if d.isExtern then none else d.capOf, inUnsafe := d.isUnsafe,
+        inPrelude := d.inPrelude,
         paramLabels := params.map fun q => (q.name, q.labels),
         fnParams := (tpl.map (·.binds)).getD [], invsAst := d.loopInvs } do
     for q in params do
@@ -3474,7 +3567,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
       pure (some b, r, (← get).f.calls, (← get).f.bindLabels, (← get).f.invsOut))
     let (b, r, cs, bl, invs) := r
     let b ← b.mapM wrapRoLets
-    pure (wrap b, r, cs, bl, invs)
+    pure (wrap b, r, cs, bl, invs, d.isUnsafe || (← get).f.usesUnsafe)
   -- an inferred result type is subject to the same rules as a written one
   if retAnn.isNone then checkTyUse d.pos (.result host) ret
   -- contracts (v1 §6): clauses over the parameters, elaborated in a scope of their own
@@ -3535,7 +3628,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   if d.params.any (·.default.isSome) then
     checkDefaults s!"`{displayFn d.name}`" ((d.params.zip params).map fun (q, prm) =>
       (q.pos, q.name, q.default, prm))
-  let fn : Func := { pos := d.pos, name := d.name, params, ret, body, origin := d.origin,
+  let fn : Func := { pos := d.pos, name := d.name, params, ret, body, origin := d.origin, usesUnsafe,
                      isExport := d.isExport, isExtern := d.isExtern, isInline := d.isInline,
                      hw := d.hw, native := d.native.map (·.2), requires, ensures, loopInvs, bindLabels, decreases, tparams,
                      isPartial := d.isPartial, isKernel := d.isKernel, isSuspend := d.isSuspend,
@@ -3550,7 +3643,8 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
                      retLabels := (retAnnL.map (·.2)).getD .pub }
   if d.isSuspend then
     if let some b := body then
-      match Tasks.checkLending (← get).spawnTbl b (RecordEnv.isHeapTy (← get).datas) with
+      match Tasks.checkLending (← get).spawnTbl b
+          (RecordEnv.moves (← get).datas (RecordEnv.hasLocked (← get).datas)) with
       | .ok () => pure ()
       | .error e => throw e
   if tpl.any (·.checkOnly) then
@@ -3834,6 +3928,7 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
     -- a heap field is not moved out of its record (SPEC-v3 §2.3)
     let noMoveOut (ft : Ty) : ElabM Unit := do
       if !asRecv && !(← get).peeking && (← heapTyE ft) then
+        noLockedCopy p s!"field `{n}` out of its record" ft
         throwAt p s!"cannot move field {n} out of its record; borrow it (`&r.{n}`), share it (`r.{n}.share()`), or read through it (`r.{n}.len`)"
     if let some dd := RecordEnv.genericRecord? (← get).datas r'.ty then
       -- a field of a generic record (SPEC-v3 §3.2): `Expr.field` names the generic; Mono
@@ -3904,6 +3999,11 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
     | some m => elabBufStatic p et m args exp
   | .arrayRepeat p el cnt => do
     let n ← resolveLen cnt
+    -- a derived decoder's array of no elements (`Derive.noElem`): it has no element to repeat,
+    -- and runs only where the length is 0
+    if let (.ident _ x, some t@(.array _ m)) := (el, exp) then
+      if x == Derive.noElem && m == n then
+        return if n == 0 then .arrayLit t [] else .unreachable t
     let et ← match exp with
       | some (.array et m) =>
         if m == n then pure (some et)
@@ -3929,7 +4029,7 @@ partial def elabIntLit (p : Pos) (v : Nat) (suf : Option Syntax.IntSuffix) (exp 
       | some t => throwAt p s!"type mismatch: expected {t}, found an integer literal"
       | none =>
         -- script mode (SPEC-v3 §7.1): an unsuffixed literal with no expected type is a U64
-        if (← get).script.isSome then
+        if (← scriptHere).isSome then
           recordIx { pos := p, what := "litU64" }
           pure (.uint .w64)
         else
@@ -3959,7 +4059,9 @@ partial def elabFloatLit (p : Pos) (m : Nat) (e : Int) (bits : Option Nat) (exp 
       | some t => throwAt p s!"type mismatch: expected {t}, found a float literal"
       | none =>
         -- script mode (SPEC-v3 §7.1): an unsuffixed float literal is an F64
-        if (← get).script.isSome then pure (Ty.float .w64 false)
+        if (← scriptHere).isSome then
+          recordIx { pos := p, what := "litF64" }
+          pure (Ty.float .w64 false)
         else throwAt p "cannot infer the type of a float literal; add a suffix (`f32` or `f64`) or a type annotation"
   checkNoConsensus p "a float literal"
   let .float w fast := t | throwAt p "internal: float literal type"
@@ -4002,6 +4104,7 @@ partial def elabIdent (p : Pos) (n : String) (exp : Option Ty) : ElabM Expr := d
     if ← heapTyE l.ty then
       -- reading a heap variable as a value moves it (SPEC-v3 §2.3)
       if l.mode != .own then
+        noLockedCopy p s!"`{disp}` out of a borrowed parameter" l.ty
         throwAt p s!"cannot move `{disp}` out of a borrowed parameter; write `{disp}.share()` for a second reference"
       if (← get).f.ctx == .contract then
         throwAt p s!"a contract clause cannot move `{disp}`; read it (`{disp}.len`, `{disp}[i]`) instead"
@@ -4019,7 +4122,7 @@ partial def elabIdent (p : Pos) (n : String) (exp : Option Ty) : ElabM Expr := d
     expectTy p exp l.ty
     -- script mode (SPEC-v3 §7.1): a move that leaves the variable used later is a share
     if l.ty.isHeap && l.mode == .own then
-      if let some si := (← get).script then
+      if let some si ← scriptHere then
         if si.usedLater n l.pos p then
           recordIx { pos := p, what := "share", name := n }
           return .sliceOp l.ty p .bufShare [.var l.ty l.uname l.mode] [] false
@@ -4788,7 +4891,8 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
     | .ok (e, _) => pure e
     | .error e => throw e
   let params : List Param := caps.map fun c => { pos := p, name := c.name, ty := c.ty, mode := c.mode }
-  match Tasks.checkLending (← get).spawnTbl body' (RecordEnv.isHeapTy (← get).datas) with
+  match Tasks.checkLending (← get).spawnTbl body'
+      (RecordEnv.moves (← get).datas (RecordEnv.hasLocked (← get).datas)) with
   | .ok () => pure ()
   | .error e => throw e
   let tf : Func := { pos := p, name := name, params := params, ret := t, body := some body',
@@ -4881,8 +4985,7 @@ partial def elabLockedCall? (p : Pos) (recv : Syntax.Expr) (m : String) (args : 
   let sg ← getSig p md
   let ps := sg.params.drop d.fields.length
   for q in ps do
-    if let .record n := q.ty then
-      if n.startsWith "Locked$" || n.startsWith "Atomic$" then
+    if ← holdsSharedE true q.ty then
         throwAt p s!"a member of a locked class takes no locked object or atomic (no lock is taken inside a lock): parameter `{q.name}` of `{a}.{m}` (SPEC-v3 §10.12)"
   unless sg.ret.isScalar || sg.ret == .unit || (sg.ret matches .buf _) do
     throwAt p s!"not implemented yet: a member result of type {sg.ret} (`{a}.{m}`; a locked member returns a scalar, `Bytes` or a `Buf` of scalars)"
@@ -5071,7 +5174,7 @@ partial def elabUnsafeBuiltin? (p : Pos) (f : String) (tas : Option (List Syntax
     let [.mk _ none b@(.block ..) _] := args
       | throwAt p "`unsafe` takes a block: `unsafe { .. }`"
     let saved := (← get).f.inUnsafe
-    modifyF fun st => { st with inUnsafe := true }
+    modifyF fun st => { st with inUnsafe := true, usesUnsafe := true }
     let e ← elabExpr b exp
     modifyF fun st => { st with inUnsafe := saved }
     return some e
@@ -5198,6 +5301,32 @@ partial def elabCall (p : Pos) (f : String) (args : List Syntax.Arg) (exp : Opti
   if let some l := l? then
     if (← fnSig? l.ty).isSome then return ← elabStoredCall p (.ident p f) l.ty args exp
     throwAt p s!"`{displayName l.uname}` is a variable, not a function"
+  if (f == "rangeEq" || f == "disjoint") && (← findDecl? f).isNone then
+    let st := (← get).f
+    unless st.ctx == .law || st.inEnsures || st.inLoopInv do
+      throwAt p s!"`{f}` is only available in laws, ensures and loop invariants"
+    let [a, b, off, len] := args | throwAt p s!"`{f}` takes four positional arguments"
+    if args.any (·.name.isSome) then throwAt p s!"`{f}` takes positional arguments"
+    let sequence (e : Syntax.Expr) : ElabM Expr := do
+      if let .ident _ name := e then
+        if let some l ← lookupLocal? name then
+          return .ofPlace l.ty (.var l.ty l.uname l.mode)
+      elabExpr e none
+    let (op, a, b) ← if f == "rangeEq" then do
+      let a ← sequence a.value
+      let b ← sequence b.value
+      let elem : Ty → Option Ty
+        | .array e _ | .buf e | .slice e => some e
+        | _ => none
+      unless (elem a.ty).isSome && elem a.ty == elem b.ty do
+        throwAt p "`rangeEq` needs two sequences with the same element type"
+      pure (SliceOp.rangeEq, a, b)
+    else
+      pure (SliceOp.rangesDisjoint, ← elabExpr a.value (some .u64), ← elabExpr b.value (some .u64))
+    let es := [a, b, ← elabExpr off.value (some .u64), ← elabExpr len.value (some .u64)]
+    if es.any writesAnyE then throwAt p s!"`{f}` arguments cannot write"
+    expectTy p exp .bool
+    return .sliceOp .bool p op [] es false
   if f == "old" && (← findDecl? f).isNone then
     -- `old(p)`: the value a `&mut` parameter had at entry (only in `ensures`, v1 §6.1)
     unless (← get).f.inEnsures do throwAt p "`old(..)` is only available inside `ensures`"
@@ -7118,7 +7247,10 @@ partial def elabRecordCons (p : Pos) (rn : String) (args : List Syntax.Arg) (exp
     (tyArgs : Option (List Syntax.TypeExpr) := none) : ElabM Expr := do
   -- unsafe code mints permission tokens (SPEC-v3 §11.4)
   let minted := rn == "Perm" && (← get).f.inUnsafe
-  if ((← capModelOf? rn).isSome && (← get).f.capMember != some rn && !minted) || (← holdsCap? rn).isSome then
+  -- Moving a grant into a callback environment does not mint one. Moves
+  -- still checks the constructor arguments, and the holder stays affine.
+  if ((← capModelOf? rn).isSome && (← get).f.capMember != some rn && !minted) ||
+      ((← holdsCap? rn).isSome && !(← addonEnv (.record rn))) then
     throwAt p s!"cannot construct capability `{rn}`: a capability enters a program only as a parameter of `main` or of an `export` (SPEC-v3 §4.4)"
   let dd ← getData p rn
   checkPrivate p dd none
@@ -7327,6 +7459,13 @@ partial def elabCopy (p : Pos) (recv : Syntax.Expr) (args : List Syntax.Arg) (ex
       setRangeOf n e
       lets := lets ++ [.let a.pos n f.ty false e]
       given := given ++ [(k, .var f.ty n .own)]
+  -- the record is copied before the arguments run (SPEC-v3 §2.3): when one of them writes a
+  -- record read in place, the kept fields are read into temporaries first
+  let writes := match tmpE with
+    | .var _ n _ => given.any (fun (_, e) => Ownership.writesE n e) ||
+        lets.any fun | .let _ _ _ _ e => Ownership.writesE n e | _ => false
+    | _ => false
+  let mut kept : List Stmt := []
   -- an unchanged heap field is shared (SPEC-v3 §2.3): the copy and the original each hold a
   -- reference
   let basePl? : Option Place := match tmpE with
@@ -7339,10 +7478,20 @@ partial def elabCopy (p : Pos) (recv : Syntax.Expr) (args : List Syntax.Arg) (ex
     | none =>
       if f.ty.isHeap then
         let some bp := basePl? | throwAt p "internal error: copy without a base place"
-        fs := fs ++ [.sliceOp f.ty p .bufShare [.field f.ty bp rn f.name k] [] false]
+        let e : Expr := .sliceOp f.ty p .bufShare [.field f.ty bp rn f.name k] [] false
+        if writes then
+          let n ← freshTemp
+          kept := kept ++ [.let p n f.ty false e]
+          fs := fs ++ [.var f.ty n .own]
+        else fs := fs ++ [e]
       else if ← heapRecE f.ty then
         throwAt p s!"not implemented yet: `copy` that keeps the field `{f.name}` of type {f.ty}, a record holding heap values (give it a new value)"
+      else if writes then
+        let n ← freshTemp
+        kept := kept ++ [.let p n f.ty false (.field f.ty tmpE rn f.name k)]
+        fs := fs ++ [.var f.ty n .own]
       else fs := fs ++ [.field f.ty tmpE rn f.name k]
+  lets := kept ++ lets
   -- a value class's copy goes through its checked constructor (SPEC-v3 §1.2)
   let some (.data sd) ← findDecl? rn | throwAt p s!"internal error: no declaration of `{rn}`"
   if sd.isValue && !sd.requires.isEmpty then
@@ -7380,7 +7529,9 @@ partial def elabVariantCopy (p : Pos) (l : Local) (v : Nat) (args : List Syntax.
     | some e => fs := fs ++ [e]
     | none =>
       -- a kept heap field is a second reference (SPEC-v3 §2.3)
-      if ← heapTyE f.ty then fs := fs ++ [← shareOwned p (.variantField f.ty xP v k)]
+      if ← heapTyE f.ty then
+        noLockedCopy p s!"the kept field `{f.name}`" f.ty
+        fs := fs ++ [← shareOwned p (.variantField f.ty xP v k)]
       else fs := fs ++ [.variantField f.ty xE v k]
   pure (.block l.ty lets (.construct l.ty v fs))
 
@@ -7852,7 +8003,8 @@ partial def peekTy? (e : Syntax.Expr) : ElabM (Option Ty) := do
     | some ty => { pos, e, scopes := st.f.scopes, narrow := st.f.narrow, tsubst := st.tsubst,
                    tupleOk := st.f.tupleOk, ty } :: s.peekMemo
     | none => s.peekMemo
-  set { st with peekMemo := memo, capMemo := s.capMemo, tyMemo := s.tyMemo }
+  let st := { st with peekMemo := memo, capMemo := s.capMemo, tyMemo := s.tyMemo }
+  set { st with heapRecMemo := s.heapRecMemo }
   pure t
 
 /-- An element `e` (an index place of a `Buf` with elements of type `et`) read as a value:
@@ -7909,6 +8061,7 @@ partial def elabBufRead? (p : Pos) (recv : Syntax.Expr) (m : String) (args : Lis
   | "get" =>
     -- `{ val i = arg; if (i < b.len) Some(b[i]) else null }`
     let [i] := vals | throwAt p "`get` takes 1 argument: `b.get(i)`"
+    noLockedCopy p s!"an element of the buffer with `get(i)`" et
     let elt ← elemReadSyntax p et (.index p recv (I "get$i"))
     let body : Syntax.Expr := .block p [
       .valDecl p "get$i" (some (.named p "U64")) i,
@@ -8953,6 +9106,14 @@ partial def elabMethod (p : Pos) (recv : Syntax.Expr) (m : String) (args : List 
   if let some e ← elabViaTempRoot? p recv (fun x => .methodCall p x m args) exp then return e
   unless m.endsWith "$" do
     if let some e ← elabUserMethod? p recv m args exp then return e
+    -- `share()` as written by the program; code generated here uses `share$` where the first
+    -- reference goes away (`pop`)
+    if m == "share" && (RecordEnv.hasLocked (← get).datas) then
+      if ← isPlaceSyntax recv then
+        let st ← get
+        let (pl, _) ← elabPlaceExpr recv
+        set st
+        noLockedCopy p s!"`{Ownership.displayName pl.root}` with `share()`" pl.ty
   elabBuiltinMethod p recv (builtinCall m) args exp
 
 /-- `r.m(args)` where `m` is the program's: a stored function, a member of a lock, actor,
@@ -10029,16 +10190,68 @@ partial def elabValTuple (p : Pos) (pats : List (Option String)) (init : Syntax.
 locals in scope here (the loop variable bound), recorded for `Func.loopInvs`. -/
 partial def elabLoopInv (p : Pos) : ElabM Unit := do
   let some (_, li) := (← get).f.invsAst.find? (·.1 == p) | return
-  let savedCtx := (← get).f.ctx
-  modifyF fun f => { f with ctx := .contract }
+  let saved := (← get).f
+  modifyF fun f => { f with ctx := .contract, inLoopInv := true }
   let ce ← tryCatch (elabExpr li.claim (some .bool)) fun e => do
-    modifyF fun f => { f with ctx := savedCtx }
+    modifyF fun f => { f with ctx := saved.ctx, inLoopInv := saved.inLoopInv }
     throw e
-  modifyF fun f => { f with ctx := savedCtx }
+  modifyF fun f => { f with ctx := saved.ctx, inLoopInv := saved.inLoopInv }
   if writesAnyE ce then throwAt li.claim.pos "a loop invariant cannot assign or pass `&mut` arguments"
   let inv : LoopInv := { pos := p, claim := ce, text := exprText li.claim, start := li.start,
                          step := li.step, proofPos := li.proofPos }
   modifyF fun f => { f with invsOut := f.invsOut.filter (·.pos != p) ++ [inv] }
+
+/-- Only a loop that uses `continue` needs a single-iteration inner range. A continue
+breaks out of that range, whereas a source break also sets the outer exit flag. Both
+transfers use the existing scope cleanup and reach the ordinary loop latch as appropriate. -/
+partial def elabSequentialBody (body : List Syntax.Stmt) : ElabM (List Stmt) := do
+  let f := (← get).f
+  modifyF fun st => { st with loopExits := [], loops := .seq :: f.loops }
+  let (ss, errs) ← elabStmtListE body
+  let exits := (← get).f.loopExits
+  modifyF fun st => { st with loopExits := f.loopExits, loops := f.loops }
+  unless errs.isEmpty do throw (Diag.join errs)
+  if exits.isEmpty then return ss
+  let continuing := exits.any (·.2.2)
+  let breaking := continuing && exits.any (!·.2.2)
+  let flag ← if breaking then freshFrom "break$loop" else pure ""
+  let fix : Expr → Expr := fun
+    | .block t ss r => .block t (ss.flatMap fun s =>
+      match s with
+      | .brk tag => match exits.lookup tag with
+        | some (pos, isContinue) =>
+          let br := Stmt.brk pos
+          if breaking && !isContinue then
+            [.assign pos (.var .bool flag .own) (.boolLit .bool true), br]
+          else [br]
+        | none => [s]
+      | _ => [s]) r
+    | e => e
+  let .block _ ss _ := Core.Mono.mapExprX id id fix (.block .unit ss (.unit .unit)) | return ss
+  if !continuing then return ss
+  let once ← freshFrom "continue$pass"
+  let inner := Stmt.forRange {} once .w64 (.lit .u64 0) (.lit .u64 1) ss
+  if !breaking then return [inner]
+  return [.let {} flag .bool true (.boolLit .bool false), inner,
+          .expr {} (.ite .unit (.var .bool flag .own)
+            (.block .unit [.brk {}] (.unit .unit)) (.unit .unit))]
+
+partial def loopExit (p : Pos) (isContinue : Bool) : ElabM (List Stmt) := do
+  let f := (← get).f
+  let word := if isContinue then "continue" else "break"
+  match f.loops with
+  | [] =>
+    if f.inLambda then throwAt p s!"non-local exit from a lambda: `{word}` cannot leave a lambda's body (SPEC-v3 §3.5)"
+    throwAt p s!"`{word}` outside a loop"
+  | .par :: _ => throwAt p (if isContinue then "`continue` needs a sequential loop" else
+      "`break` cannot leave a `par for` body (its iterations may run in any order); put the loop that should stop inside the body, or use a sequential `for`")
+  | .lanes :: _ => throwAt p (if isContinue then "`continue` needs a sequential loop" else
+      "`break` cannot leave a `lanes for` body (all lanes run every iteration)")
+  | .seq :: _ =>
+    let _ ← freshFrom "exit$loop"
+    let tag : Pos := { col := (← get).f.counter }
+    modifyF fun st => { st with loopExits := (tag, p, isContinue) :: st.loopExits }
+    pure [.brk tag]
 
 partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false do
   match s with
@@ -10149,7 +10362,7 @@ partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false 
       let l ← bindLocal cp (if s.elems then hidden name else name) (.array et n) (.param mode)
       cbs := cbs ++ [.mk l.uname pl et n mode]
     pushScope
-    let body' ← inLoop (if par.isPar then .par else .seq) (elabStmtList body)
+    let body' ← if par.isPar then inLoop .par (elabStmtList body) else elabSequentialBody body
     popScope
     popScope
     pure [.forChunks p par il.uname cbs body']
@@ -10241,7 +10454,9 @@ partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false 
     let u64 : Syntax.TypeExpr := .named p "U64"
     -- a heap element is bound to a second reference, dropped after each iteration
     -- (SPEC-v3 §2.13; the loop cannot change `b`, so it reads the element in place)
-    let elt ← elemReadSyntax sp ((tyElem? l.ty).getD .unit) (.index sp src (.ident p idx))
+    let et := (tyElem? l.ty).getD .unit
+    noLockedCopy sp s!"the elements of `{n}` with `for ({x} in {n})`" et
+    let elt ← elemReadSyntax sp et (.index sp src (.ident p idx))
     let desugared : Syntax.Stmt := .forRange p idx (some u64) (.intLit p 0 (some .u64))
       (.field sp src "len") (.valDecl p x none elt :: body)
     let ss ← elabStmt desugared
@@ -10277,45 +10492,42 @@ partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false 
     setRange l.uname ⟨min rl.lo (rh.hi - 1), rh.hi - 1⟩
     elabLoopInv p
     pushScope
-    let body' ← inLoop .seq (elabStmtList body)
+    let body' ← elabSequentialBody body
     popScope
     popScope
     pure [.forRange p l.uname w lo' hi' body']
-  | .whileLoop p c none body =>
-    -- an unmeasured loop: only in the program fragment (SPEC-v3 §4.2)
-    unless (← get).f.inPartial || (← get).f.inSuspend do
-      throwAt p "a `while` loop needs a termination measure: `while (c) decreases (m) { ... }`, where `m` is an unsigned integer that every iteration makes smaller (or declare the function `partial fun`, which may diverge)"
+  | .whileLoop p c m body =>
+    let f := (← get).f
+    let needsMeasure := !f.inPartial && !f.inSuspend
+    let missing := "a `while` loop needs a termination measure: `while (c) decreases (m) { ... }`, where `m` is an unsigned integer that every iteration makes smaller (or declare the function `partial fun`, which may diverge)"
+    if m.isNone && needsMeasure && !f.inferTermination then throwAt p missing
     let c' ← elabExpr c (some .bool)
-    if (← get).f.invsAst.any (·.1 == p) then
+    let m' ← match m with
+      | none => pure none
+      | some m => do
+        let ms := match m with | .tuple _ ms => ms | _ => [m]
+        if ms.isEmpty || ms.length > 3 then
+          throwAt m.pos "a loop termination measure needs one to three components"
+        let ms' ← ms.mapM fun e => do
+          let v ← elabExpr e (if needsContext e then some .u64 else none)
+          let v := if untypedDiv v then retype v .u64 else v
+          match v.ty with
+          | .uint .w128 =>
+            throwAt e.pos "the `decreases` measure must be U8, U16, U32 or U64, found U128"
+          | .uint _ => pure v
+          | t => throwAt e.pos s!"the `decreases` measure must be an unsigned integer (U8, U16, U32 or U64), found {t}"
+        pure (Recursion.loopMeasure ms')
+    if m'.isNone && !needsMeasure && f.invsAst.any (·.1 == p) then
       throwAt p "an `invariant` needs a loop that ends: `while (c) invariant (e) decreases (m) { .. }`"
-    pushScope
-    let body' ← inLoop .seq (elabStmtList body)
-    popScope
-    pure [.while p c' none body']
-  | .whileLoop p c (some m) body =>
-    let c' ← elabExpr c (some .bool)
-    let m' ← elabExpr m (if needsContext m then some .u64 else none)
-    -- a measure that diverges untyped is never evaluated; any width will do
-    let m' := if untypedDiv m' then retype m' .u64 else m'
-    match m'.ty with
-    | .uint .w128 =>
-      throwAt m.pos "the `decreases` measure must be U8, U16, U32 or U64, found U128 (the Lean model bounds a loop by 2^w + 1 iterations)"
-    | .uint _ => pure ()
-    | t => throwAt m.pos s!"the `decreases` measure must be an unsigned integer (U8, U16, U32 or U64), found {t}"
     elabLoopInv p
     pushScope
-    let body' ← inLoop .seq (elabStmtList body)
+    let body' ← elabSequentialBody body
     popScope
-    pure [.while p c' (some m') body']
-  | .brk p =>
-    match (← get).f.loops with
-    | [] =>
-      if (← get).f.inLambda then throwAt p "non-local exit from a lambda: `break` cannot leave a lambda's body (SPEC-v3 §3.5)"
-      throwAt p "`break` outside a loop"
-    | .par :: _ =>
-      throwAt p "`break` cannot leave a `par for` body (its iterations may run in any order); put the loop that should stop inside the body, or use a sequential `for`"
-    | .lanes :: _ => throwAt p "`break` cannot leave a `lanes for` body (all lanes run every iteration)"
-    | .seq :: _ => pure [.brk p]
+    let m' := if m'.isNone && needsMeasure then Recursion.inferLoopMeasure c' body' else m'
+    if m'.isNone && needsMeasure then throwAt p missing
+    pure [.while p c' m' body']
+  | .brk p => loopExit p false
+  | .cont p => loopExit p true
   | .ret p v =>
     let f := (← get).f
     if f.inLambda then
@@ -10396,17 +10608,20 @@ partial def tyRecords : Ty → List String
 
 /-- Reject records that contain themselves (directly or through other records / arrays). -/
 partial def visitRecord (datas : List DataDef) (posOf : String → Pos) (path : List String)
-    (n : String) : ElabM Unit := do
+    (n : String) : StateT (Std.HashSet String) ElabM Unit := do
+  -- the state: the types known to reach no cycle
+  if (← get).contains n then return
   if path.contains n then
     let cyc := (path.reverse.dropWhile (· != n)) ++ [n]
     throwAt (posOf n) s!"record `{n}` contains itself ({" → ".intercalate cyc}); records must have finite size"
-  let some d := RecordEnv.find? datas n | pure ()
+  let some d := RecordEnv.find? datas n | return
   -- a boxed field (SPEC-v3 §1.7 D4) is a pointer to a cell: it does not hold its type inline
   for f in d.fields ++ d.variants.flatMap (·.fields.filter (!·.boxed)) do
     for r in tyRecords f.ty do visitRecord datas posOf (n :: path) r
+  modify (·.insert n)
 
 def checkRecordCycles (datas : List DataDef) (posOf : String → Pos) : ElabM Unit := do
-  for d in datas do visitRecord datas posOf [] d.name
+  discard <| (datas.forM fun d => visitRecord datas posOf [] d.name).run {}
 
 def reservedNames : List String :=
   ["Bool", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128", "Unit", "Array",
@@ -10477,7 +10692,39 @@ structure Snapshot where
   st : St
   /-- The functions whose bodies no other declaration's elaboration reads or follows from. -/
   apart : Std.HashSet String
+  /-- The program finished from that state, for `Tail.again`. -/
+  tail : Tail := default
   deriving Inhabited
+
+/-- A finished program with the functions and fields an edit adds, before the functions the edit
+changes are (`Tail.add`, `Tail.grow`). -/
+structure Extended where
+  tail : Tail := default
+  /-- The new functions, finished, a callee before its caller, each with the function it is after. -/
+  added : List (Func × Option String) := []
+  grown : Tail.Growth := []
+  /-- The records of `grown` and every type that holds one. -/
+  holders : Std.HashSet String := {}
+  deriving Inhabited
+
+/-- What the names of the source mean, for an edit that adds to them (`Snapshot.changed?`). -/
+structure Uses where
+  /-- The declarations that name this one, by their names after resolution. -/
+  users : String → List String
+  /-- Is no word of the source as it was this name? -/
+  fresh : String → Bool
+
+/-- What `elabProgramFrom` answers. -/
+structure Elabbed where
+  prog : Program
+  index : Array Index.Entry := #[]
+  /-- With `keep`: the state to start from next time (`fun _`: it is only made to be written). -/
+  snap : Option (Unit → Snapshot) := none
+  /-- Some: every step started from the snapshot it was given, and `prog` is that one's
+  finished program (`Snapshot.tail`) with these functions for the ones of their names. -/
+  changed : Option (List Changed) := none
+  /-- With `changed`: what the snapshot's finished program was made into first. -/
+  extended : Extended := {}
 
 private def Snapshot.strip (st : St) : St :=
   { st with decls := [], declIx := {}, extSfx := {}, opSfx := {}, hiddenErrs := {},
@@ -10512,25 +10759,179 @@ private def elabApart (f : Syntax.FunDecl) : ElabM Bool := do
     (f.ret.isSome || !(f.body matches .expr _)) && onlyOwn a b &&
     b.funcs.size == a.funcs.size + 1 && (b.funcs.back?.map (·.name)) == some f.name
 
-/-- The functions of `decls` to elaborate again in `snap.st`: `none` where `decls` differs
-from the snapshot's in more than the bodies of functions that stand apart. -/
+/-- What is to be elaborated in `snap.st` to make it the state of the edited program. -/
+private structure Edit where
+  /-- The functions to elaborate again: those edited, and those that depend on a grown record. -/
+  funcs : List Syntax.FunDecl := []
+  /-- The new functions, each with the one it is after. -/
+  added : List (Syntax.FunDecl × Option String) := []
+  /-- The records with more fields, and how many they had. -/
+  grown : List (Syntax.DataDecl × Nat) := []
+  holders : Std.HashSet String := {}
+
+/-- Does `t` name one of the types `ns`? -/
+private partial def tyNames (ns : Std.HashSet String) : Ty → Bool
+  | .record n => ns.contains n
+  | .adt n as => ns.contains n || as.any (tyNames ns)
+  | .array e _ | .slice e | .buf e => tyNames ns e
+  | .tuple ts => ts.any (tyNames ns)
+  | _ => false
+
+/-- Is `b` the record `a` was, but for fields at its end that any code which does not touch the
+record is right not to know of: public scalars and `Bytes`? A secret, a capability or a type of the program is
+not such a field, nor is any field of a type with rules of its own. -/
+private def grownFrom? (a b : Syntax.DataDecl) : Bool :=
+  let plain (f : Syntax.FieldDecl) : Bool := !f.mutable && !f.priv && f.gpuAttr == .plain &&
+    match f.ty with
+    | .named _ n => n == "Bytes" || n == "String" || (Ty.builtin? n).any (· != .unit)
+    | _ => false
+  let n := b.fields.length
+  a.name == b.name && n > 0 && a.fields.length > n && { a with fields := b.fields } == b &&
+    a.fields.take n == b.fields && (a.fields.drop n).all plain &&
+    a.capModel.isNone && !a.capWorld && a.capMembers.isEmpty && !a.isActor && !a.isLocked &&
+    a.actorMembers.isEmpty && a.tparams.isEmpty && a.derives.isEmpty && a.delegates.isEmpty &&
+    !a.isValue && a.requires.isEmpty && a.align == 0 && !a.gpu && !a.name.contains '$'
+
+/-- `e` with what depends on its grown records: `none` where that is more than functions that stand
+apart. A function depends on a record when its code has a value of the type, or of one that
+holds it (a place it reads is a path from such a value; `Mono.funcTys` has the types of all the values,
+variables and parameters), or when its source names it. -/
+private def Snapshot.dependents (snap : Snapshot) (decls : List Syntax.Decl) (uses : Uses)
+    (e : Edit) : Except String Edit := do
+  if e.grown.isEmpty then return e
+  let names := e.grown.map (·.1.name)
+  let datas := snap.tail.prog.datas ++ snap.tail.datas ++ snap.st.datas
+  let holders := Id.run do
+    let mut hs : Std.HashSet String := names.foldl (·.insert ·) {}
+    let mut more := true
+    while more do
+      more := false
+      for d in datas do
+        unless hs.contains d.name do
+          if (d.fields ++ d.variants.flatMap (·.fields)).any fun f => tyNames hs f.ty then
+            hs := hs.insert d.name
+            more := true
+    return hs
+  let has := tyNames holders
+  let inE (x : Expr) : Bool := foldExpr (fun b y => b || has y.ty) false x
+  let p := snap.tail.prog
+  -- what is made of types beside the functions
+  if p.consts.any (fun c => has c.ty || inE c.init) || snap.st.consts.any (has ·.ty) ||
+      snap.st.ctFuncs.any (fun (_, f) => (Mono.funcTys f).any has) then throw "a constant has the record"
+  if p.laws.any fun l => l.params.any (has ·.ty) || inE l.claim then throw "a law is about the record"
+  if p.impls.any (has ·.2) || p.genericImpls.any (fun (_, t, _) => has t) then throw "the record has an impl"
+  if snap.st.instances.any (·.2.2.any has) then throw "a generic is instantiated at the record"
+  if snap.st.fnTypes.any (fun (_, ps, t) => ps.any (has ·.2) || has t) || snap.st.fnArms.any (·.2.2.any has) then
+    throw "a stored function holds the record"
+  if snap.st.taskTys.any (has ·.2) || snap.st.chanTys.any (has ·.2) ||
+      snap.st.actorRefs.any (fun (r, a) => holders.contains r || holders.contains a) then
+    throw "a task has the record"
+  let mut on : Std.HashSet String := {}
+  for f in snap.st.funcs.toList ++ p.funcs do
+    if !on.contains f.name && (Mono.funcTys f).any has then on := on.insert f.name
+  let given : Std.HashSet String := (e.funcs.map (·.name) ++ e.added.map (·.1.name)).foldl (·.insert ·) {}
+  let used : Std.HashSet String := (names.flatMap uses.users).foldl (·.insert ·) {}
+  let mut more : List Syntax.FunDecl := []
+  let mut found := 0
+  for d in decls do
+    unless on.contains d.name || used.contains d.name do continue
+    found := found + (if on.contains d.name then 1 else 0)
+    if given.contains d.name then continue
+    match d with
+    | .func f =>
+      if snap.apart.contains f.name then more := f :: more
+      else throw s!"`{f.name}` uses the record and does not stand apart"
+    | .data d => unless holders.contains d.name do throw s!"`{d.name}` names the record"
+    | d => throw s!"`{d.name}` names the record"
+  -- (a function no declaration is: an instance, a lambda)
+  unless found == on.size do throw "a function made by the compiler uses the record"
+  unless more.length ≤ 256 do throw "too many functions use the record"
+  pure { e with funcs := e.funcs ++ more.reverse, holders }
+
+/-- What a resolution says beside the declarations (`rest`), but for the places in the functions
+`fs`, which are elaborated again: it is asked for by place. `decls` give the ends of those. -/
+private def said (decls : List Syntax.Decl) (fs : List Syntax.FunDecl)
+    (xs : List (Pos × String × String)) : List (Pos × String × String) :=
+  if xs.isEmpty || fs.isEmpty then xs else
+  let spans := fs.map fun f => (f.pos, decls.foldl (fun (m : Option Pos) d =>
+    if Pos.lt f.pos d.pos && m.all (Pos.lt d.pos) then some d.pos else m) none)
+  xs.filter fun (p, _, _) => !spans.any fun (a, b) => !Pos.lt p a && b.all (Pos.lt p)
+
+/-- What to elaborate again in `snap.st`: `none` where `decls` differs
+from the snapshot's in more than the bodies of functions that stand apart and, where `uses` says
+who would know, new functions and fields. -/
 private def Snapshot.changed? (snap : Snapshot) (decls : List Syntax.Decl)
     (rest : List Syntax.Decl × List (Pos × String × String) × List (Pos × String × String))
-    (platform : Platform) : Option (List Syntax.FunDecl) :=
-  if platform != snap.platform || rest != snap.rest then none else
-  let rec go : List Syntax.Decl → List Syntax.Decl → List Syntax.FunDecl →
-      Option (List Syntax.FunDecl)
-    | [], [], out => some out.reverse
-    | a :: as, b :: bs, out =>
-      if a == b then go as bs out else
-      match a, b with
-      | .func f, .func g =>
-        if snap.apart.contains f.name && { f with body := g.body } == g &&
-            !(snap.st.ctFuncs.any (·.1 == f.name)) then go as bs (f :: out)
-        else none
-      | _, _ => none
-    | _, _, _ => none
-  go decls snap.decls []
+    (platform : Platform) (uses : Option Uses) : Except String Edit :=
+  if platform != snap.platform then throw "another platform" else
+  if rest.1 != snap.rest.1 then throw "a trait or an impl changed" else
+  let had : Std.HashSet String := if uses.isNone then {} else
+    snap.decls.foldl (fun h d => h.insert d.name) {}
+  let rec go : List Syntax.Decl → List Syntax.Decl → Option String → Edit → Except String Edit
+    | [], [], _, out => pure { out with funcs := out.funcs.reverse, added := out.added.reverse
+                                        grown := out.grown.reverse }
+    | a :: as, bs, last, out =>
+      let here := match a with
+        | .func f => if f.tparams.isEmpty && snap.tail.index.contains f.name then some f.name else last
+        | _ => last
+      let new (_ : Unit) : Except String Edit :=
+        match a, uses with
+        | .func f, some u =>
+          if had.contains f.name || f.name.contains '$' || f.name.contains '.' then throw s!"`{f.name}` is new or moved" else
+          -- a name of the entry's package is the word itself, which could have meant
+          -- something else to a function that says it
+          if (f.name.splitOn "::").length > 1 || u.fresh f.name then
+            go as bs (some f.name) { out with added := (f, last) :: out.added }
+          else throw s!"the name of the new `{f.name}` was in use"
+        | _, _ => throw s!"`{a.name}` is new or moved"
+      match bs with
+      | [] => new ()
+      | b :: bs =>
+        if a == b then go as bs here out else
+        match a, b with
+        | .func f, .func g =>
+          if f.name != g.name then new () else
+          if snap.apart.contains f.name && { f with body := g.body } == g &&
+              !(snap.st.ctFuncs.any (·.1 == f.name)) then
+            go as bs here { out with funcs := f :: out.funcs }
+          else throw s!"more than the body of `{f.name}` changed, or it does not stand apart"
+        | .data d, .data e =>
+          if uses.isSome && grownFrom? d e then
+            go as bs here { out with grown := (d, e.fields.length) :: out.grown }
+          else throw s!"`{d.name}` changed in more than plain fields at its end"
+        | _, _ => new ()
+    | [], b :: _, _, _ => throw s!"`{b.name}` is gone or moved"
+  do
+    let e ← go decls snap.decls none {}
+    let e ← match uses with
+      | some u => snap.dependents decls u e
+      | none => pure e
+    let fs := e.funcs ++ e.added.map (·.1)
+    let was := snap.decls
+    unless said decls fs rest.2.1 == said was e.funcs snap.rest.2.1 &&
+      said decls fs rest.2.2 == said was e.funcs snap.rest.2.2 do throw "names resolve to other things"
+    pure e
+
+/-- The state `st` with the record `d` resolved again, which had `n` fields; also the new ones. -/
+private def growAgain (d : Syntax.DataDecl) (n : Nat) : ElabM (String × List FieldDef) := do
+  let s ← get
+  let some k := s.datas.findIdx? (·.name == d.name) | throw "stale"
+  let some old := s.datas[k]? | throw "stale"
+  -- (what is kept by type is of the types as they were)
+  set { s with datas := s.datas.eraseIdx k, tyMemo := {}, heapRecMemo := {}, capMemo := {} }
+  let new ← getData d.pos d.name
+  let s ← get
+  unless s.datas.length == k + 1 + (s.datas.length - k - 1) && (s.datas.getLast?.any (·.name == d.name)) &&
+    { new with fields := new.fields.take n } == old && new.fields.length == d.fields.length do throw "stale"
+  set { s with datas := s.datas.dropLast.insertIdx k new }
+  return (d.name, new.fields.drop n)
+
+/-- Elaborate `f`, a function the state does not have. Fails where it does not stand apart, or
+may not have its name. -/
+private def elabNew (f : Syntax.FunDecl) : ElabM Unit := do
+  if reservedNames.contains f.name || (Intrinsic.ofName? f.name).isSome || Prim.names.contains f.name ||
+    f.name == "copy" || (convTarget? f.name).isSome || (← get).funcNames.contains f.name then throw "stale"
+  unless (← elabApart f) do throw "stale"
 
 /-- Elaborate `f`, which stands apart, again in the state that holds its old self, in the old
 one's places. Fails where the new one does not stand apart. -/
@@ -10549,12 +10950,69 @@ private def elabAgain (f : Syntax.FunDecl) : ElabM Unit := do
                  callGraph := old.callGraph.map (fun (e : String × List (String × Pos)) =>
                    if e.1 == f.name then entry else e) }
 
+/-- What the steps after the bodies reject in one finished function: `Buf<T>.zeros` in generic
+code, at an instance whose element holds a class of `req` (the value classes with `requires`) or
+an enum with no discriminant 0. -/
+private def badZeros? (req : Std.HashSet String) (datas : RecordEnv) (e : Expr) :
+    Option (Pos × String) :=
+  foldExpr (fun acc x => acc <|> match x with
+    | .sliceOp bt@(.buf et) p .bufZeros _ _ _ =>
+      if tyHasClass req datas et then some (p, zerosMsg bt)
+      else (Ty.noZeroEnum? datas et).map fun en => (p, zerosEnumMsg bt en)
+    | _ => none) none e
+
+/-- `Tail.again` for the functions `fs`, elaborated again in this state (`elabAgain`; `old` is
+the snapshot's), with the checks of single functions that `elabProgramFrom` makes after the
+bodies. The laws are the snapshot's: they were elaborated from the same declarations. -/
+private def tailAgain (old : Snapshot) (decls : List Syntax.Decl) (fs : List Syntax.FunDecl)
+    (added : List (Syntax.FunDecl × Option String)) (grown : Tail.Growth) (holders : Std.HashSet String) :
+    ElabM (Option (Program × List Changed × Extended)) := do
+  let st ← get
+  let req := valueReqClasses decls
+  let clean (f : Func) : Bool := req.isEmpty ||
+    !(f.body.toList ++ f.requires.map (·.clause)).any fun e => (valueReqWrite? req f.pos e).isSome
+  -- the program with what is new in it, a callee before its caller
+  let mut ext : Extended := { tail := old.tail.grow grown, grown, holders }
+  let mut todo := added
+  let mut there : List String := []
+  while !todo.isEmpty do
+    let waiting := todo.map (·.1.name)
+    let mut left := []
+    for (f, first) in todo do
+      -- it goes after the last before it that is there; one between that is put in later goes
+      -- after the same one, and so before it
+      let after := added.foldl (fun after _ =>
+        if there.any (after == some ·) then after
+        else ((added.find? fun (g, _) => after == some g.name).map (·.2)).getD after) first
+      let some g := st.funcs.find? (·.name == f.name) | return none
+      if (Mono.funcCalls g).any waiting.contains then
+        left := left ++ [(f, first)]
+      else
+        unless clean g do return none
+        let some (tail, done, mono) := ext.tail.add g after | return none
+        if mono.body.any fun e => (badZeros? req tail.datas e).isSome then return none
+        ext := { ext with tail, added := ext.added ++ [(done, after)] }
+        there := f.name :: there
+    if left.length == todo.length then return none
+    todo := left
+  let names : Std.HashSet String := fs.foldl (·.insert ·.name) {}
+  let pick (xs : Array Func) := xs.filter (names.contains ·.name)
+  let (was, now) := (pick old.st.funcs, pick st.funcs)
+  unless was.size == names.size && now.size == names.size do return none
+  unless now.all clean do return none
+  let some (p, cs) := ext.tail.again (was.zip now).toList | return none
+  for c in cs do
+    if c.mono.body.any fun e => (badZeros? req ext.tail.datas e).isSome then return none
+  return some (p, cs, ext)
+
 /-- `elabProgramWith`, starting from `snap` where it serves (`Snapshot`), and the snapshot to
-keep: `none` where `snap` served and is near enough to keep using. `keep`: make one. -/
+keep: `none` where `snap` served and is near enough to keep using. `keep`: make one. `onlyAgain`: an error where `snap` does not
+serve every step (`Elabbed.changed`). `uses`: also try an edit that adds functions or fields. -/
 def elabProgramFrom (prog : Syntax.Program) (index : Bool)
     (script : Option Script.Info := none) (platform : Platform := Platform.host)
-    (snap : Option Snapshot := none) (keep : Bool := false) :
-    Except String (Program × Array Index.Entry × Option Snapshot) := do
+    (snap : Option Snapshot := none) (keep : Bool := false) (onlyAgain : Bool := false)
+    (uses : Option Uses := none) :
+    Except String Elabbed := do
   let (hiddenErrList, aliasList) := (prog.hiddenErrs, prog.aliasSrc)
   let hiddenErrs : Std.HashMap (Pos × String) String :=
     prog.hiddenErrs.foldl (fun m (p, k, msg) => m.insert (p, k) msg) {}
@@ -10568,15 +11026,39 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
   let rest := (prog.decls.filter (fun d => d matches .trait _ | .impl _), hiddenErrList, aliasList)
   let (prog, traitInfos, implInfos) ← Traits.desugar prog
   let prog := valueNews prog
-  let act (again : Option (List Syntax.FunDecl)) : ElabM (Program × Option Snapshot) := do
+  let act (again : Option Edit) : ElabM Elabbed := do
     let mut errs : List String := []
     let mut kept : Option Snapshot := none
-    if let some fs := again then
+    if let some edit := again then
+      let fs := edit.funcs
+      let grown ← edit.grown.mapM fun (d, n) => growAgain d n
+      -- (one that calls another new one after it)
+      let mut new := edit.added.map (·.1)
+      while !new.isEmpty do
+        let mut left := []
+        for f in new do
+          let st ← get
+          try elabNew f
+          catch _ =>
+            set st
+            left := left ++ [f]
+        if left.length == new.length then throw "stale"
+        new := left
       for f in fs do elabAgain f
       -- (a snapshot this far from the source is made anew)
-      if keep && fs.length > 16 then
-        let apart := (snap.map (·.apart)).getD {}
-        kept := some { decls := prog.decls, rest, platform, st := Snapshot.strip (← get), apart }
+      if let some old := snap then
+        if fs.length + edit.added.length ≤ 16 || !grown.isEmpty then
+          if let some (p, cs, extended) ← tailAgain old prog.decls fs edit.added grown edit.holders then
+            let st ← get
+            let next := if !keep then none else some fun _ =>
+              { decls := prog.decls, rest, platform, st := Snapshot.strip st, apart := old.apart
+                tail := extended.tail.update p cs }
+            return { prog := p, changed := some cs, snap := next, extended }
+        if onlyAgain then
+          throw "an error, or a function that does not stand apart"
+        if keep then
+          kept := some { decls := prog.decls, rest, platform, st := Snapshot.strip (← get),
+                         apart := old.apart }
     else
       -- `@consensus` (SPEC-v3 §5.7)
       if prog.decls.any (· matches .consensus _) then
@@ -10788,17 +11270,15 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
     if !reqClasses.isEmpty || p1.datas.any (fun d => d.isEnum && d.zeroVariant?.isNone) then
       for f in p1.funcs do
         for e in f.body.toList do
-          let bad := foldExpr (fun acc x => acc <|> match x with
-            | .sliceOp bt@(.buf et) p .bufZeros _ _ _ =>
-              if tyHasClass reqClasses p1.datas et then some (p, zerosMsg bt)
-              else (Ty.noZeroEnum? p1.datas et).map fun en => (p, zerosEnumMsg bt en)
-            | _ => none) none e
-          if let some (p, msg) := bad then throwAt p s!"{msg} (in `{f.name}`)"
+          if let some (p, msg) := badZeros? reqClasses p1.datas e then
+            throwAt p s!"{msg} (in `{f.name}`)"
     let funcs ← match Recursion.check p1.funcs id p1.datas with
       | .ok fs => pure fs
       | .error e => throw e
     -- `String` becomes `Bytes` for everything after elaboration (SPEC-v3 §2.2)
-    pure (Strings.erase { p1 with funcs }, kept)
+    let done := Strings.erase { p1 with funcs }
+    pure { prog := done
+           snap := kept.map fun k _ => { k with tail := Tail.of done p1.datas p0.instances } }
   let fresh : St := { initSt prog.decls with
     traits := traitInfos, impls := implInfos,
     index := if index || script.isSome then some #[] else none, script := script,
@@ -10806,15 +11286,17 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
   -- (the position index and scripts are not snapshotted)
   if !index && script.isNone then
     if let some c := snap then
-      if let some fs := c.changed? prog.decls rest platform then
+      match c.changed? prog.decls rest platform uses with
+      | .error why => if onlyAgain then throw why
+      | .ok edit =>
         let st := { c.st with
           decls := fresh.decls, declIx := fresh.declIx, extSfx := fresh.extSfx,
           opSfx := fresh.opSfx, hiddenErrs, aliasSrc, traits := traitInfos, impls := implInfos }
         -- (any failure: the whole elaboration says what is wrong, in its order)
-        if let .ok ((p, kept), s) := (act (some fs)).run st then
-          return (p, s.index.getD #[], kept)
-  let ((p, kept), s) ← (act none).run fresh
-  pure (p, s.index.getD #[], if !index && script.isNone then kept else none)
+        if let .ok (r, _) := (act (some edit)).run st then return r
+  if onlyAgain then throw "not to be elaborated alone"
+  let (r, s) ← (act none).run fresh
+  pure { r with index := s.index.getD #[], snap := if !index && script.isNone then r.snap else none }
 
 /-- Elaborate and type-check a parsed program.
 
@@ -10834,7 +11316,7 @@ Errors are `"line:col: message"`. -/
 def elabProgramWith (prog : Syntax.Program) (index : Bool)
     (script : Option Script.Info := none) (platform : Platform := Platform.host) :
     Except String (Program × Array Index.Entry) :=
-  (fun (p, ix, _) => (p, ix)) <$> elabProgramFrom prog index script platform
+  (fun r => (r.prog, r.index)) <$> elabProgramFrom prog index script platform
 
 def elabProgram (prog : Syntax.Program) : Except String Program :=
   (·.1) <$> elabProgramWith prog false

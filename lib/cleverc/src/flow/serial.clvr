@@ -1,0 +1,896 @@
+package cleverc
+
+// The first register is the byte cursor. Errors latch and stop list decoding.
+data FReader(val bytes: Bytes, val pos: Buf<U64>, val primitives: FlowIndex, val raw: Bool,
+  val bodies: Buf<Buf<FI>>)
+
+partial fun FReader.failed(&this): Bool = this.pos[1] != 0u64
+partial fun FReader.fail(&mut this) { this.pos[1] = 1u64 }
+
+partial fun FReader.byte(&mut this): U8 {
+  val p = this.pos[0]
+  if (p >= this.bytes.len) {
+    this.fail()
+    return 0u8
+  }
+  this.pos[0] = p + 1u64
+  this.bytes[p]
+}
+
+partial fun FReader.readWide(&mut this): U128 {
+  var x = 0u128
+  var shift = 0u128
+  while (shift <= 126u128) {
+    val c = this.byte()
+    if (shift == 126u128 && c > 3u8) { this.fail() }
+    x = x | ((c & 127u8).toU128() << shift)
+    if (c < 128u8) { return x }
+    shift = shift + 7u128
+  }
+  this.fail()
+  0u128
+}
+
+partial fun FReader.readNat(&mut this): U64 {
+  // most numbers are one byte
+  val p = this.pos[0]
+  if (p < this.bytes.len && this.bytes[p] < 128u8) {
+    this.pos[0] = p + 1u64
+    return this.bytes[p].toU64()
+  }
+  val x = this.readWide()
+  if (x > 0xffffffffffffffffu128) { this.fail() }
+  x.truncU64()
+}
+
+partial fun FReader.readCount(&mut this): U64 {
+  val n = this.readNat()
+  if (n > this.bytes.len - this.pos[0]) {
+    this.fail()
+    return 0u64
+  }
+  n
+}
+
+fun putWide(b: &mut Buf<U8>, x: U128) {
+  var n = x
+  for (group in 0u64 until 18u64) {
+    if (n < 128u128) { break }
+    b.push(n.truncU8() | 128u8)
+    n = n >> 7u128
+  }
+  b.push(n.truncU8())
+}
+
+fun putNat(b: &mut Buf<U8>, x: U64) {
+  var n = x
+  for (group in 0u64 until 9u64) {
+    if (n < 128u64) { break }
+    b.push(n.truncU8() | 128u8)
+    n = n >> 7u64
+  }
+  b.push(n.truncU8())
+}
+
+partial fun FReader.readBlob(&mut this): Bytes {
+  val n = this.readCount()
+  val p = this.pos[0]
+  this.pos[0] = p + n
+  var s = Buf<U8>.withCapacity(n)
+  s.append(this.bytes.sub(p,n))
+  s
+}
+partial fun FReader.readStr(&mut this): Bytes {
+  val s = this.readBlob()
+  if (!s.isUtf8()) { this.fail() }
+  s
+}
+
+partial fun putBlob(b: &mut Buf<U8>, s: &Bytes) {
+  putNat(b, s.len)
+  b.append(s)
+}
+
+partial fun FReader.readBool(&mut this): Bool = this.byte() != 0u8
+fun putBool(b: &mut Buf<U8>, v: Bool) { b.push(if (v) 1u8 else 0u8) }
+
+partial fun FReader.some(&mut this): Bool {
+  val k = this.byte()
+  if (k > 1u8) { this.fail() }
+  k == 1u8
+}
+partial fun FReader.readOptBool(&mut this): U8 =
+  if (!this.some()) 0u8 else if (this.readBool()) 2u8 else 1u8
+fun putOptBool(b: &mut Buf<U8>, v: U8) {
+  putBool(b, v != 0u8)
+  if (v != 0u8) { putBool(b, v == 2u8) }
+}
+partial fun FReader.readOptStr(&mut this): FOptStr =
+  if (this.some()) FOptStr(true, this.readStr()) else FOptStr(false, Bytes())
+partial fun putOptStr(b: &mut Buf<U8>, v: &FOptStr) {
+  putBool(b, v.present)
+  if (v.present) { putBlob(b, v.text) }
+}
+partial fun FReader.readOptNat(&mut this): U64 =
+  if (this.some()) this.readFixed() else 0u64
+partial fun FReader.readFixed(&mut this): U64 {
+  val n = this.readNat()
+  if (n == 0xffffffffffffffffu64) { this.fail(); return 0u64 }
+  n + 1u64
+}
+partial fun putOptNat(b: &mut Buf<U8>, v: U64) {
+  putBool(b, v != 0u64)
+  if (v != 0u64) { putNat(b, v - 1u64) }
+}
+
+partial fun FReader.readBin(&mut this): U8 {
+  val k = this.byte()
+  if (k > 26u8) { this.fail() }
+  k
+}
+partial fun FReader.readTrap(&mut this): U8 {
+  val k = this.byte()
+  if (k > 13u8) { this.fail() }
+  k
+}
+partial fun FReader.readW(&mut this): U64 {
+  val k = this.byte()
+  if (k > 5u8) { this.fail() }
+  if (k == 0u8 || k > 5u8) 1u64 else 4u64 << k.toU64()
+}
+fun flowWidthIndex(w: U64): U8 =
+  if (w == 1u64) 0u8 else if (w == 8u64) 1u8 else if (w == 16u64) 2u8
+  else if (w == 32u64) 3u8 else if (w == 64u64) 4u8 else 5u8
+fun putW(b: &mut Buf<U8>, w: U64) { b.push(flowWidthIndex(w)) }
+partial fun FReader.readTy(&mut this): FTy {
+  val k = this.byte()
+  if (k == 1u8) { return FTy(0u64, 0u64) }
+  val w = this.readW()
+  if (k == 0u8) { return FTy(w, 0u64) }
+  val n = this.readNat()
+  if (k != 2u8 || n == 0u64) { this.fail() }
+  FTy(w, n)
+}
+fun putTy(b: &mut Buf<U8>, t: FTy) {
+  if (t.w == 0u64) { b.push(1u8) }
+  else if (t.lanes == 0u64) { b.push(0u8); putW(b, t.w) }
+  else { b.push(2u8); putW(b, t.w); putNat(b, t.lanes) }
+}
+partial fun FReader.readOp(&mut this): FOp =
+  if (this.some()) FOp(this.readW(), this.readWide()) else FOp(0u64, this.readNat().toU128())
+fun putOp(b: &mut Buf<U8>, x: FOp) {
+  putBool(b, x.w != 0u64)
+  if (x.w != 0u64) { putW(b, x.w) }
+  putWide(b, x.v)
+}
+partial fun FReader.readOptOp(&mut this): FOp =
+  if (this.some()) this.readOp() else FOp(255u64, 0u128)
+fun putOptOp(b: &mut Buf<U8>, x: FOp) {
+  putBool(b, x.w != 255u64)
+  if (x.w != 255u64) { putOp(b, x) }
+}
+
+partial fun FReader.readPrim(&mut this): Bytes {
+  val p = this.readStr()
+  // A bare Serial function has no enclosing primitive table.
+  if (this.raw) { return p }
+  val idx = this.primitives.find(p)
+  if (idx != 0u64) { return this.primitives.keys[idx-1u64].share() }
+  this.fail()
+  p
+}
+
+partial fun FReader.readBody(&mut this, depth: U64): U64 {
+  if (depth == 0u64) { this.fail(); return 0u64 }
+  val n = this.readCount()
+  var xs = Buf<FI>.withCapacity(mfMin64(n, 1024u64))
+  for (j in 0u64 until n) {
+    if (this.failed()) { break }
+    xs.push(this.readInst(depth))
+  }
+  val id = this.bodies.len
+  this.bodies.push(xs)
+  id
+}
+
+partial fun putBody(b: &mut Buf<U8>, m: &FModule, id: U64) {
+  putNat(b, m.bodies[id].len)
+  for (j in 0u64 until m.bodies[id].len) { putInst(b, m, m.bodies[id][j]) }
+}
+
+fun feq(x: &Bytes, y: &Bytes): Bool {
+  if (x.len != y.len) { return false }
+  for (i in 0u64 until x.len) { if (x[i] != y[i]) { return false } }
+  true
+}
+
+partial fun decodeFlow(bytes: Bytes, ok: &mut Bool): FModule {
+  var r = FReader(bytes, Buf<U64>.zeros(2u64), flowIndex(16u64), false, Buf<Buf<FI>>())
+  if (r.byte() != 67u8 || r.byte() != 70u8 || r.byte() != 48u8 || r.byte() != 52u8) { r.fail() }
+  val triple = r.readStr()
+  val ps = r.readStrings()
+  for (j in 0u64 until ps.len) { r.primitives.add(ps[j]) }
+  val imports = r.readImports()
+  val datas = r.readDatas()
+  val sites = r.readSites()
+  val limits = r.readLimits()
+  val secrets = r.readStrings()
+  val funcs = r.readFuncs()
+  ok = !r.failed() && r.pos[0] == r.bytes.len
+  FModule(triple, ps, imports, datas, sites, limits, secrets, funcs, r.bodies.share())
+}
+
+partial fun encodeFlow(m: &FModule, capacity: U64): Bytes {
+  var b = Buf<U8>.withCapacity(capacity)
+  b.append(b"CF04")
+  putBlob(b, m.triple)
+  putStrings(b, m.primitives)
+  putImports(b, m.imports)
+  putDatas(b, m.datas)
+  putSites(b, m.sites)
+  putLimits(b, m.limits)
+  putStrings(b, m.secretFns)
+  putFuncs(b, m, m.funcs)
+  b
+}
+
+partial fun FReader.readIds(&mut this): Buf<U64> {
+  val count = this.readCount()
+  var xs = Buf<U64>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readNat())
+  }
+  xs
+}
+
+partial fun putIds(b: &mut Buf<U8>, xs: &Buf<U64>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putNat(b, xs[j]) }
+}
+
+partial fun FReader.readKeys(&mut this): Buf<U128> {
+  val count = this.readCount()
+  var xs = Buf<U128>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readWide())
+  }
+  xs
+}
+
+partial fun putKeys(b: &mut Buf<U8>, xs: &Buf<U128>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putWide(b, xs[j]) }
+}
+
+partial fun FReader.readOps(&mut this): Buf<FOp> {
+  val count = this.readCount()
+  var xs = Buf<FOp>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readOp())
+  }
+  xs
+}
+
+partial fun putOps(b: &mut Buf<U8>, xs: &Buf<FOp>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putOp(b, xs[j]) }
+}
+
+partial fun FReader.readTys(&mut this): Buf<FTy> {
+  val count = this.readCount()
+  var xs = Buf<FTy>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readTy())
+  }
+  xs
+}
+
+partial fun putTys(b: &mut Buf<U8>, xs: &Buf<FTy>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putTy(b, xs[j]) }
+}
+
+partial fun FReader.readLocals(&mut this): Buf<FLocal> {
+  val count = this.readCount()
+  var xs = Buf<FLocal>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readLocal())
+  }
+  xs
+}
+
+partial fun putLocals(b: &mut Buf<U8>, xs: &Buf<FLocal>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putLocal(b, xs[j]) }
+}
+
+partial fun FReader.readExtents(&mut this): Buf<FExtent> {
+  val count = this.readCount()
+  var xs = Buf<FExtent>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readExtent())
+  }
+  xs
+}
+
+partial fun putExtents(b: &mut Buf<U8>, xs: &Buf<FExtent>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putExtent(b, xs[j]) }
+}
+
+partial fun FReader.readBounds(&mut this): Buf<FBound> {
+  val count = this.readCount()
+  var xs = Buf<FBound>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readBound())
+  }
+  xs
+}
+
+partial fun putBounds(b: &mut Buf<U8>, xs: &Buf<FBound>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putBound(b, xs[j]) }
+}
+
+partial fun FReader.readArms(&mut this, depth: U64): Buf<FArm> {
+  val count = this.readCount()
+  var xs = Buf<FArm>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readArm(depth))
+  }
+  xs
+}
+
+partial fun putArms(b: &mut Buf<U8>, m: &FModule, xs: &Buf<FArm>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putArm(b, m, xs[j]) }
+}
+
+partial fun FReader.readStrings(&mut this): Buf<Bytes> {
+  val count = this.readCount()
+  var xs = Buf<Bytes>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readStr())
+  }
+  xs
+}
+
+partial fun putStrings(b: &mut Buf<U8>, xs: &Buf<Bytes>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putBlob(b, xs[j]) }
+}
+
+partial fun FReader.readBools(&mut this): Buf<Bool> {
+  val count = this.readCount()
+  var xs = Buf<Bool>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readBool())
+  }
+  xs
+}
+
+partial fun putBools(b: &mut Buf<U8>, xs: &Buf<Bool>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putBool(b, xs[j]) }
+}
+
+partial fun FReader.readImports(&mut this): Buf<FImport> {
+  val count = this.readCount()
+  var xs = Buf<FImport>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readImport())
+  }
+  xs
+}
+
+partial fun putImports(b: &mut Buf<U8>, xs: &Buf<FImport>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putImport(b, xs[j]) }
+}
+
+partial fun FReader.readDatas(&mut this): Buf<FData> {
+  val count = this.readCount()
+  var xs = Buf<FData>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readData())
+  }
+  xs
+}
+
+partial fun putDatas(b: &mut Buf<U8>, xs: &Buf<FData>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putData(b, xs[j]) }
+}
+
+partial fun FReader.readSites(&mut this): Buf<FSite> {
+  val count = this.readCount()
+  var xs = Buf<FSite>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readSite())
+  }
+  xs
+}
+
+partial fun putSites(b: &mut Buf<U8>, xs: &Buf<FSite>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) { putSite(b, xs[j]) }
+}
+
+partial fun FReader.readFuncs(&mut this): Buf<FFunc> {
+  val count = this.readCount()
+  var xs = Buf<FFunc>()
+  for (j in 0u64 until count) {
+    if (this.failed()) { break }
+    xs.push(this.readFunc(512u64))
+  }
+  xs
+}
+
+partial fun putFuncs(b: &mut Buf<U8>, m: &FModule, xs: &Buf<FFunc>) {
+  putNat(b, xs.len)
+  for (j in 0u64 until xs.len) {
+    putFunc(b, m, xs[j])
+  }
+}
+
+partial fun FReader.readAddr(&mut this): FAddr {
+  FAddr(this.readOp(),
+    this.readOptOp(),
+    this.readNat(),
+    this.readNat())
+}
+
+partial fun putAddr(b: &mut Buf<U8>, x: &FAddr) {
+  putOp(b, x.base)
+  putOptOp(b, x.index)
+  putNat(b, x.scale)
+  putNat(b, x.offset)
+}
+
+partial fun FReader.readArm(&mut this, depth: U64): FArm {
+  FArm(this.readKeys(),
+    this.readBody(depth - 1u64))
+}
+
+partial fun putArm(b: &mut Buf<U8>, m: &FModule, x: &FArm) {
+  putKeys(b, x.keys)
+  putBody(b, m, x.body)
+}
+
+partial fun FReader.readLocal(&mut this): FLocal {
+  FLocal(this.readNat(),
+    this.readStr(),
+    this.readTy(),
+    this.readBool(),
+    this.readOptBool())
+}
+
+partial fun putLocal(b: &mut Buf<U8>, x: &FLocal) {
+  putNat(b, x.id)
+  putBlob(b, x.name)
+  putTy(b, x.t)
+  putBool(b, x.mutable)
+  putOptBool(b, x.hint)
+}
+
+partial fun FReader.readExtent(&mut this): FExtent {
+  FExtent(this.readNat(),
+    this.readOp(),
+    this.readNat())
+}
+
+partial fun putExtent(b: &mut Buf<U8>, x: &FExtent) {
+  putNat(b, x.id)
+  putOp(b, x.length)
+  putNat(b, x.stride)
+}
+
+partial fun FReader.readBound(&mut this): FBound {
+  FBound(this.readNat(),
+    this.readWide())
+}
+
+partial fun putBound(b: &mut Buf<U8>, x: &FBound) {
+  putNat(b, x.id)
+  putWide(b, x.hi)
+}
+
+partial fun FReader.readFunc(&mut this, depth: U64): FFunc {
+  // in the order of Lean's Serial.func, which has secretParams behind aliased
+  val name = this.readStr()
+  val params = this.readIds()
+  val results = this.readTys()
+  val locals = this.readLocals()
+  val body = this.readBody(depth - 1u64)
+  val exported = this.readOptStr()
+  val sret = this.readBool()
+  val hw = this.readOptStr()
+  val readOnly = this.readIds()
+  val aliased = this.readIds()
+  val secret = this.readIds()
+  FFunc(name,
+    params,
+    results,
+    locals,
+    body,
+    exported,
+    sret,
+    hw,
+    readOnly,
+    aliased,
+    this.readExtents(),
+    this.readBounds(),
+    this.readBool(),
+    this.readBool(),
+    this.readBool(),
+    this.readBool(),
+    this.readBool(),
+    this.readBool(),
+    secret)
+}
+
+partial fun putFunc(b: &mut Buf<U8>, m: &FModule, x: &FFunc) {
+  putFuncAs(b, m, x, x.name, x.exportName)
+}
+partial fun putFuncAs(b: &mut Buf<U8>, m: &FModule, x: &FFunc, name: &Bytes, exported: &FOptStr) {
+  putBlob(b, name)
+  putIds(b, x.params)
+  putTys(b, x.results)
+  putLocals(b, x.locals)
+  putBody(b, m, x.body)
+  putOptStr(b, exported)
+  putBool(b, x.sret)
+  putOptStr(b, x.hw)
+  putIds(b, x.readOnly)
+  putIds(b, x.aliased)
+  putIds(b, x.secretParams)
+  putExtents(b, x.extents)
+  putBounds(b, x.loadBounds)
+  putBool(b, x.inlineHint)
+  putBool(b, x.noinlineHint)
+  putBool(b, x.cold)
+  putBool(b, x.alwaysInline)
+  putBool(b, x.musttail)
+  putBool(b, x.preserveNone)
+}
+
+partial fun FReader.readImport(&mut this): FImport {
+  FImport(this.readStr(),
+    this.readStr(),
+    this.readTys(),
+    this.readTys(),
+    this.readOptNat(),
+    this.readBools())
+}
+
+partial fun putImport(b: &mut Buf<U8>, x: &FImport) {
+  putBlob(b, x.name)
+  putBlob(b, x.modName)
+  putTys(b, x.params)
+  putTys(b, x.results)
+  putOptNat(b, x.fixed)
+  putBools(b, x.varSigned)
+}
+
+partial fun FReader.readData(&mut this): FData {
+  FData(this.readStr(),
+    this.readBlob(),
+    this.readNat())
+}
+
+partial fun putData(b: &mut Buf<U8>, x: &FData) {
+  putBlob(b, x.name)
+  putBlob(b, x.bytes)
+  putNat(b, x.align)
+}
+
+partial fun FReader.readSite(&mut this): FSite {
+  FSite(this.readNat(),
+    this.readNat(),
+    this.readStr(),
+    this.readTrap(),
+    this.readStrings())
+}
+
+partial fun putSite(b: &mut Buf<U8>, x: &FSite) {
+  putNat(b, x.line)
+  putNat(b, x.col)
+  putBlob(b, x.text)
+  b.push(x.reason)
+  putStrings(b, x.inlinedAt)
+}
+
+partial fun FReader.readLimits(&mut this): FLimits {
+  FLimits(this.readNat(),
+    this.readNat(),
+    this.readOptNat())
+}
+
+partial fun putLimits(b: &mut Buf<U8>, x: &FLimits) {
+  putNat(b, x.heap)
+  putNat(b, x.stack)
+  putOptNat(b, x.abstractStack)
+}
+
+partial fun FReader.readInst(&mut this, depth: U64): FI {
+  val tag = this.byte()
+  if (tag == 0u8) { return FI.Bin(this.readNat(), this.readBin(), this.readW(), this.readOp(), this.readOp()) }
+  if (tag == 1u8) { return FI.Not(this.readNat(), this.readW(), this.readOp()) }
+  if (tag == 2u8) { return FI.Zext(this.readNat(), this.readW(), this.readW(), this.readOp()) }
+  if (tag == 3u8) { return FI.Trunc(this.readNat(), this.readW(), this.readW(), this.readOp()) }
+  if (tag == 4u8) { return FI.Sext(this.readNat(), this.readW(), this.readW(), this.readOp()) }
+  if (tag == 5u8) { return FI.Select(this.readNat(), this.readTy(), this.readOp(), this.readOp(), this.readOp()) }
+  if (tag == 6u8) { return FI.Mov(this.readNat(), this.readOp()) }
+  if (tag == 7u8) { return FI.Alloca(this.readNat(), this.readNat(), this.readNat()) }
+  if (tag == 8u8) { return FI.DataAddr(this.readNat(), this.readStr()) }
+  if (tag == 9u8) { return FI.Addr(this.readNat(), this.readAddr()) }
+  if (tag == 10u8) { return FI.Load(this.readNat(), this.readW(), this.readAddr()) }
+  if (tag == 11u8) { return FI.Store(this.readW(), this.readAddr(), this.readOp()) }
+  if (tag == 12u8) { return FI.Memcpy(this.readAddr(), this.readAddr(), this.readNat()) }
+  if (tag == 13u8) { return FI.Memset(this.readAddr(), this.readNat(), this.readNat()) }
+  if (tag == 14u8) { return FI.Prim(this.readIds(), this.readPrim(), this.readOps()) }
+  if (tag == 15u8) { return FI.Vload(this.readNat(), this.readW(), this.readNat(), this.readAddr()) }
+  if (tag == 16u8) { return FI.Vstore(this.readW(), this.readNat(), this.readAddr(), this.readOp()) }
+  if (tag == 17u8) { return FI.Assume(this.readOp(), this.readStr()) }
+  if (tag == 18u8) { return FI.Par(this.readStr(), this.readOp(), this.readOp()) }
+  if (tag == 19u8) { return FI.CopyBytes(this.readAddr(), this.readAddr(), this.readOp()) }
+  if (tag == 20u8) { return FI.FillBytes(this.readAddr(), this.readOp(), this.readOp()) }
+  if (tag == 21u8) { return FI.Direct(this.readIds(), this.readStr(), this.readOps()) }
+  if (tag == 22u8) { return FI.Extern(this.readIds(), this.readStr(), this.readOps()) }
+  if (tag == 23u8) { return FI.Trap(this.readTrap(), this.readNat()) }
+  if (tag == 24u8) { return FI.Block(this.readStr(), this.readBody(depth - 1u64)) }
+  if (tag == 25u8) { return FI.Loop(this.readStr(), this.readBody(depth - 1u64)) }
+  if (tag == 26u8) { return FI.Ite(this.readOp(), this.readBody(depth - 1u64), this.readBody(depth - 1u64)) }
+  if (tag == 27u8) { return FI.Br(this.readStr()) }
+  if (tag == 28u8) { return FI.BrIf(this.readOp(), this.readStr()) }
+  if (tag == 29u8) { return FI.Ret(this.readOps()) }
+  if (tag == 30u8) { return FI.Halloc(this.readNat(), this.readOp(), this.readNat()) }
+  if (tag == 31u8) { return FI.Hfree(this.readOp()) }
+  if (tag == 32u8) { return FI.Hrealloc(this.readNat(), this.readOptOp(), this.readOp()) }
+  if (tag == 33u8) { return FI.ArenaEnter(this.readNat()) }
+  if (tag == 34u8) { return FI.ArenaExit(this.readOp()) }
+  if (tag == 35u8) { return FI.Switch(this.readOp(), this.readW(), this.readArms(depth), this.readBody(depth - 1u64)) }
+
+  this.fail()
+  FI.Ret(Buf<FOp>())
+}
+
+partial fun putInst(b: &mut Buf<U8>, m: &FModule, i: &FI) {
+  when (i) {
+    is FI.Bin -> {
+      b.push(0u8)
+      putNat(b, i.d)
+      b.push(i.op)
+      putW(b, i.w)
+      putOp(b, i.a)
+      putOp(b, i.b)
+    }
+    is FI.Not -> {
+      b.push(1u8)
+      putNat(b, i.d)
+      putW(b, i.w)
+      putOp(b, i.a)
+    }
+    is FI.Zext -> {
+      b.push(2u8)
+      putNat(b, i.d)
+      putW(b, i.w)
+      putW(b, i.to)
+      putOp(b, i.a)
+    }
+    is FI.Trunc -> {
+      b.push(3u8)
+      putNat(b, i.d)
+      putW(b, i.w)
+      putW(b, i.to)
+      putOp(b, i.a)
+    }
+    is FI.Sext -> {
+      b.push(4u8)
+      putNat(b, i.d)
+      putW(b, i.w)
+      putW(b, i.to)
+      putOp(b, i.a)
+    }
+    is FI.Select -> {
+      b.push(5u8)
+      putNat(b, i.d)
+      putTy(b, i.t)
+      putOp(b, i.cond)
+      putOp(b, i.a)
+      putOp(b, i.b)
+    }
+    is FI.Mov -> {
+      b.push(6u8)
+      putNat(b, i.d)
+      putOp(b, i.a)
+    }
+    is FI.Alloca -> {
+      b.push(7u8)
+      putNat(b, i.d)
+      putNat(b, i.size)
+      putNat(b, i.align)
+    }
+    is FI.DataAddr -> {
+      b.push(8u8)
+      putNat(b, i.d)
+      putBlob(b, i.name)
+    }
+    is FI.Addr -> {
+      b.push(9u8)
+      putNat(b, i.d)
+      putAddr(b, i.addr)
+    }
+    is FI.Load -> {
+      b.push(10u8)
+      putNat(b, i.d)
+      putW(b, i.w)
+      putAddr(b, i.addr)
+    }
+    is FI.Store -> {
+      b.push(11u8)
+      putW(b, i.w)
+      putAddr(b, i.addr)
+      putOp(b, i.v)
+    }
+    is FI.Memcpy -> {
+      b.push(12u8)
+      putAddr(b, i.dst)
+      putAddr(b, i.src)
+      putNat(b, i.size)
+    }
+    is FI.Memset -> {
+      b.push(13u8)
+      putAddr(b, i.dst)
+      putNat(b, i.byte)
+      putNat(b, i.size)
+    }
+    is FI.Prim -> {
+      b.push(14u8)
+      putIds(b, i.ds)
+      putBlob(b, i.prim)
+      putOps(b, i.args)
+    }
+    is FI.Vload -> {
+      b.push(15u8)
+      putNat(b, i.d)
+      putW(b, i.w)
+      putNat(b, i.n)
+      putAddr(b, i.addr)
+    }
+    is FI.Vstore -> {
+      b.push(16u8)
+      putW(b, i.w)
+      putNat(b, i.n)
+      putAddr(b, i.addr)
+      putOp(b, i.v)
+    }
+    is FI.Assume -> {
+      b.push(17u8)
+      putOp(b, i.cond)
+      putBlob(b, i.origin)
+    }
+    is FI.Par -> {
+      b.push(18u8)
+      putBlob(b, i.name)
+      putOp(b, i.ctx)
+      putOp(b, i.count)
+    }
+    is FI.CopyBytes -> {
+      b.push(19u8)
+      putAddr(b, i.dst)
+      putAddr(b, i.src)
+      putOp(b, i.size)
+    }
+    is FI.FillBytes -> {
+      b.push(20u8)
+      putAddr(b, i.dst)
+      putOp(b, i.byte)
+      putOp(b, i.size)
+    }
+    is FI.Direct -> {
+      b.push(21u8)
+      putIds(b, i.ds)
+      putBlob(b, i.name)
+      putOps(b, i.args)
+    }
+    is FI.Extern -> {
+      b.push(22u8)
+      putIds(b, i.ds)
+      putBlob(b, i.name)
+      putOps(b, i.args)
+    }
+    is FI.Trap -> {
+      b.push(23u8)
+      b.push(i.reason)
+      putNat(b, i.site)
+    }
+    is FI.Block -> {
+      b.push(24u8)
+      putBlob(b, i.label)
+      putBody(b, m, i.body)
+    }
+    is FI.Loop -> {
+      b.push(25u8)
+      putBlob(b, i.label)
+      putBody(b, m, i.body)
+    }
+    is FI.Ite -> {
+      b.push(26u8)
+      putOp(b, i.cond)
+      putBody(b, m, i.yes)
+      putBody(b, m, i.no)
+    }
+    is FI.Br -> {
+      b.push(27u8)
+      putBlob(b, i.label)
+    }
+    is FI.BrIf -> {
+      b.push(28u8)
+      putOp(b, i.cond)
+      putBlob(b, i.label)
+    }
+    is FI.Ret -> {
+      b.push(29u8)
+      putOps(b, i.args)
+    }
+    is FI.Halloc -> {
+      b.push(30u8)
+      putNat(b, i.d)
+      putOp(b, i.size)
+      putNat(b, i.align)
+    }
+    is FI.Hfree -> {
+      b.push(31u8)
+      putOp(b, i.p)
+    }
+    is FI.Hrealloc -> {
+      b.push(32u8)
+      putNat(b, i.d)
+      putOptOp(b, i.p)
+      putOp(b, i.size)
+    }
+    is FI.ArenaEnter -> {
+      b.push(33u8)
+      putNat(b, i.d)
+    }
+    is FI.ArenaExit -> {
+      b.push(34u8)
+      putOp(b, i.a)
+    }
+    is FI.Switch -> {
+      b.push(35u8)
+      putOp(b, i.cond)
+      putW(b, i.w)
+      putArms(b, m, i.arms)
+      putBody(b, m, i.fallback)
+    }
+  }
+}
+
+// A raw Func round trip uses identity trap-site numbering. Its primitive
+// spellings are opaque because Serial supplies the table out of band.
+partial fun roundtripFunc(bytes: Bytes,ok: &mut Bool): Bytes {
+  var r = FReader(bytes,Buf<U64>.zeros(2u64),flowIndex(0u64),true,Buf<Buf<FI>>())
+  val f = r.readFunc(512u64)
+  ok = !r.failed() && r.pos[0] == r.bytes.len
+  if (!ok) { return Bytes() }
+  val m = FModule(Bytes(),Buf<Bytes>(),Buf<FImport>(),Buf<FData>(),Buf<FSite>(),
+    FLimits(0u64,0u64,0u64),Buf<Bytes>(),Buf<FFunc>(),r.bodies.share())
+  var b = Buf<U8>.withCapacity(r.bytes.len)
+  putFunc(b,m,f)
+  b
+}

@@ -8,11 +8,11 @@ import re
 import sys
 
 CHECKS = ["noabort", "prove", "axioms", "c-traps", "c-heap", "wasm-imports", "wasm-unreachable",
-          "unsafe", "sorry", "axiom", "declassify"]
+          "unsafe", "sorry", "axiom", "declassify", "caps"]
 STATUS = {"pass", "fail", "not-applicable", "not-run"}
 SHA = re.compile(r"sha256:[0-9a-f]{64}$")
 KEYS = ["schema", "verdict", "relaxed", "entry", "sources", "core", "compiler", "proofs", "c", "wasm",
-        "checks", "laws", "declassify", "not_checked"]
+        "checks", "laws", "declassify", "caps", "not_checked"]
 
 
 def errors(r, stamped=False):
@@ -57,6 +57,7 @@ def errors(r, stamped=False):
     for l in r["laws"]:
         need(set(l) == {"name", "kind", "function", "status", "axioms", "message"}, f"law {l.get('name')}")
     need(all(isinstance(x, str) for x in r["declassify"]), "declassify")
+    need(all(isinstance(x, str) for x in r["caps"]), "caps")
     need(len(r["not_checked"]) > 0, "not_checked")
     if not stamped:
         def absolute(v):

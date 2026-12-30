@@ -124,15 +124,15 @@ static uint8_t *clv_wblock(uint64_t size, uint32_t align, int zero) {
     uintptr_t need = (uintptr_t)1 << k;
     if (clv_heap_end - clv_heap_top < need) {
       uintptr_t cur = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
-      if (cur != clv_heap_end) {
-        clv_heap_top = clv_heap_end = cur;
-      }
-      uintptr_t pages = (need - (clv_heap_end - clv_heap_top) + 65535u) / 65536u;
+      uintptr_t room = cur == clv_heap_end ? clv_heap_end - clv_heap_top : 0u;
+      uintptr_t pages = (need - room + 65535u) / 65536u;
       uintptr_t old = __builtin_wasm_memory_grow(0, pages);
       if (old == (uintptr_t)-1) clv_heap_abort();
       uintptr_t old_bytes = old * 65536u;
       if (old_bytes != clv_heap_end) {
-        clv_heap_top = old_bytes;
+        /* the host grew the memory: the pages from `clv_heap_end` on are its own. The heap goes
+         * on after them, and a reset restarts there (`clv_heap_start`), never below them. */
+        clv_heap_start = clv_heap_top = old_bytes;
         clv_heap_end = old_bytes + pages * 65536u;
       } else {
         clv_heap_end += pages * 65536u;

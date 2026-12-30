@@ -1,0 +1,136 @@
+package cleverc
+
+import self.syntax.*
+import self.core_passes.*
+import self.core.{TraitInfo,ImplInfo,ProgramHooks}
+
+partial fun surfacePos(p: Pos): MpPos = MpPos(p.line,p.col)
+partial fun sourcePos(p: MpPos): Pos = Pos(p.line,p.col)
+partial fun surfaceNames(xs: &Buf<Located>): Buf<MdName> {
+  var out = Buf<MdName>()
+  for (i in 0u64 until xs.len) { out.push(MdName(surfacePos(xs[i].pos),xs[i].name.share())) }
+  out
+}
+partial fun wireCaps(p: &mut Parsed): Result<Bool,String> {
+  var ds = Buf<McDecl>()
+  var fields = Buf<FieldDecl>()
+  // the members get numbers from here
+  val old = p.arena.decls.len
+  for (i in 0u64 until p.program.decls.len) {
+    val id = p.program.decls[i]
+    val x = p.arena.decls[id].share()
+    if (x is Decl.Data) {
+      var d = McDecl(id+1,"data",surfacePos(x.pos()),x.name(),null,Buf<U64>(),Buf<MdName>(),Buf<U64>())
+      val m = x.d.capModel.share()
+      if (m != null) { d.model = Some(MdName(surfacePos(m.pos),m.name.share())) }
+      for (j in 0u64 until x.d.fields.len) {
+        d.fields.push(fields.len)
+        fields.push(x.d.fields[j].share())
+      }
+      for (j in 0u64 until x.d.capMembers.len) {
+        val f = x.d.capMembers[j].share()
+        d.members.push(MdName(surfacePos(f.pos),f.name.share()))
+        d.memberIds.push(p.arena.addDecl(Decl.Func(f))+1)
+      }
+      ds.push(d)
+    }
+  }
+  val out = mpCapsDesugar(ds)?
+  // each data type with its members after it takes the place it had
+  var ids = Buf<U64>()
+  var at = 0u64
+  for (i in 0u64 until out.len) {
+    val d = out[i].share()
+    val id = d.source-1
+    val x = p.arena.decls[id].share()
+    if (id < old) {
+      while (at < p.program.decls.len && p.program.decls[at] != id) { ids.push(p.program.decls[at]); at += 1 }
+      at += 1
+    }
+    if (d.kind == "func" && x is Decl.Func) {
+      var f = x.d.share()
+      f.name = d.name.share()
+      p.arena.decls[id] = Decl.Func(f)
+    }
+    if (x is Decl.Data && d.model.share() != null) {
+      var a = x.d.share()
+      a.fields = Buf<FieldDecl>()
+      for (j in 0u64 until d.fields.len) { a.fields.push(fields[d.fields[j]].share()) }
+      a.capMembers = Buf<FunDecl>()
+      p.arena.decls[id] = Decl.Data(a)
+    }
+    ids.push(id)
+  }
+  for (i in at until p.program.decls.len) { ids.push(p.program.decls[i]) }
+  p.program.decls = ids
+  Ok(true)
+}
+partial fun trSourceFlags(f: &FunDecl): TrFlags =
+  TrFlags(f.traitReq,f.assocConst,f.isExport,f.isExtern,f.hw.share() != null,f.isConst,
+    f.native.share() != null,f.isSuspend,f.isPartial,f.isInline)
+partial fun trMode(b: BorrowKind): String =
+  if (b == BorrowKind.Ref) "ref" else if (b == BorrowKind.RefMut) "refMut" else "own"
+partial fun trBorrow(s: &String): BorrowKind =
+  if (s == "ref") BorrowKind.Ref else if (s == "refMut") BorrowKind.RefMut else BorrowKind.Own
+partial fun wireActors(p: &mut Parsed): Result<Bool,String> {
+  var ids = Buf<U64>()
+  for (i in 0u64 until p.program.decls.len) {
+    val id = p.program.decls[i]
+    val x = p.arena.decls[id].share()
+    ids.push(id)
+    if (x is Decl.Data && x.d.isActor) {
+      var d = x.d.share()
+      var fs = Buf<TrField>()
+      var ms = Buf<TrFun>()
+      for (j in 0u64 until d.fields.len) {
+        val f = d.fields[j].share()
+        fs.push(TrField(j+1,surfacePos(f.pos),f.name.share(),f.ty+1,f.mutable))
+      }
+      for (j in 0u64 until d.actorMembers.len) {
+        val f = d.actorMembers[j].share()
+        var ps = Buf<MiParam>()
+        for (k in 0u64 until f.params.len) {
+          val q = f.params[k].share()
+          ps.push(MiParam(surfacePos(q.pos),q.name.share(),trMode(q.mode),q.ty+1))
+        }
+        ms.push(TrFun(j+1,surfacePos(f.pos),f.name.share(),surfaceNames(f.tparams),Buf<MpNames>(),ps,0,0,trSourceFlags(f)))
+      }
+      var ds = Buf<TrDecl>()
+      ds.push(TrDecl(id+1,"data",surfacePos(d.pos),d.name.share(),Buf<MdName>(),Buf<MpNames>(),0,
+        ms,Buf<TrLaw>(),Buf<String>(),fs,Buf<TrDelegate>(),true))
+      val res = mpActorsDesugar(TrProgram(Buf<TrNode>(),ds))?
+      for (j in 0u64 until d.fields.len) { d.fields[j].mutable = res.decls[0].fields[j].mutable }
+      for (j in 1u64 until res.decls.len) {
+        val m = res.decls[j].methods[0].share()
+        var f = d.actorMembers[m.source-1].share()
+        f.name = m.name.share()
+        var ps = Buf<Param>()
+        for (k in 0u64 until d.fields.len) {
+          val q = m.params[k].share()
+          ps.push(Param(sourcePos(q.pos),q.name.share(),trBorrow(q.mode),q.ty-1,null))
+        }
+        ps.append(f.params)
+        f.params = ps
+        ids.push(p.arena.addDecl(Decl.Func(f)))
+      }
+      d.actorMembers = Buf<FunDecl>()
+      p.arena.decls[id] = Decl.Data(d)
+    }
+  }
+  p.program.decls = ids
+  Ok(true)
+}
+partial fun wireSurface(p: &mut Parsed): Result<ProgramHooks,String> {
+  for (i in 0u64 until p.program.decls.len) {
+    val x = p.arena.decls[p.program.decls[i]].share()
+    if (x is Decl.Module || x is Decl.Inst || x is Decl.TypeAlias) { wireModules(p)?; break }
+  }
+  wireCaps(p)?
+  wireActors(p)?
+  for (i in 0u64 until p.program.decls.len) {
+    val x = p.arena.decls[p.program.decls[i]].share()
+    if (x is Decl.Data && x.d.derives.len != 0) { wireDerive(p)?; break }
+    if (x is Decl.Enum && x.d.derives.len != 0) { wireDerive(p)?; break }
+  }
+  wireTraits(p)
+}

@@ -1,0 +1,62 @@
+package ssa
+
+// Reference NZCV semantics for instruction scheduling laws.
+
+@noabort(strict)
+inline fun hkFcmpFlags(rel: U64): U64 =
+  if (rel == 0u64) { 8u64 } else if (rel == 1u64) { 6u64 } else if (rel == 2u64) { 2u64 } else { 3u64 }
+
+@noabort(strict)
+inline fun hkWasmFpRel(k: U64, rel: U64): Bool =
+  if (k == 0u64) { rel == 1u64 } else if (k == 1u64) { rel != 1u64 } else if (k == 2u64) { rel == 0u64 }
+  else if (k == 3u64) { rel == 2u64 } else if (k == 4u64) { rel <= 1u64 } else { rel == 1u64 || rel == 2u64 }
+
+@noabort(strict)
+inline fun lmFlags(n: Bool, z: Bool, c: Bool, v: Bool): U64 =
+  (if (n) { 8u64 } else { 0u64 }) | (if (z) { 4u64 } else { 0u64 }) |
+    (if (c) { 2u64 } else { 0u64 }) | (if (v) { 1u64 } else { 0u64 })
+
+@noabort(strict)
+inline fun lmSubs64(a: U64, b: U64): U64 {
+  val r = a -% b
+  lmFlags((r >> 63u64) != 0u64, r == 0u64, a >= b, (((a ^ b) & (a ^ r)) >> 63u64) != 0u64)
+}
+
+@noabort(strict)
+inline fun lmSubs32(a: U32, b: U32): U64 {
+  val r = a -% b
+  lmFlags((r >> 31u32) != 0u32, r == 0u32, a >= b, (((a ^ b) & (a ^ r)) >> 31u32) != 0u32)
+}
+
+@noabort(strict)
+inline fun lmAdds64(a: U64, b: U64): U64 {
+  val r = a +% b
+  lmFlags((r >> 63u64) != 0u64, r == 0u64, r < a, (((a ^ r) & (b ^ r)) >> 63u64) != 0u64)
+}
+
+@noabort(strict)
+inline fun lmAdds32(a: U32, b: U32): U64 {
+  val r = a +% b
+  lmFlags((r >> 31u32) != 0u32, r == 0u32, r < a, (((a ^ r) & (b ^ r)) >> 31u32) != 0u32)
+}
+
+const LM_COND_TABLE: U128 = 0xFFFF_0A05_AA55_0C0C_AAAA_FF00_CCCC_F0F0u128
+
+@noabort(strict)
+inline fun lmCond(cond: U64, f: U64): Bool {
+  val bit = (((cond >> 1u64) & 7u64) << 4u64) | (f & 15u64)
+  val r = ((LM_COND_TABLE >> bit.toU128()) & 1u128) != 0u128
+  if ((cond & 1u64) == 1u64 && (cond & 15u64) != 15u64) { !r } else { r }
+}
+
+@noabort(strict)
+inline fun lmMovWide(w: U64, old: U64): U64 {
+  val sf = (w >> 31u64) & 1u64
+  val opc = (w >> 29u64) & 3u64
+  val pos = ((w >> 21u64) & 3u64) *% 16u64
+  val imm = ((w >> 5u64) & 0xFFFFu64) << pos
+  val r = if (opc == 2u64) { imm }
+    else if (opc == 0u64) { imm ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+    else { (old & ((0xFFFFu64 << pos) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | imm }
+  if (sf == 1u64) { r } else { r & 0xFFFF_FFFFu64 }
+}

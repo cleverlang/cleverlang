@@ -1,0 +1,205 @@
+package cleverc
+
+
+partial fun mfWaitWrapper(ctx: &MfCoroCtx,bs: &Buf<Buf<FI>>,f: &FFunc): Bool {
+  val n = bs[f.body].len
+  if (f.noinlineHint || f.cold || f.musttail || n > 16 || n == 0 || !(bs[f.body][n-1].share() is FI.Ret)) { return false }
+  var waits = 0u64
+  var bytes = 0u64
+  val copies = ctx.copies(f.name)
+  for (j in 0u64 until copies.len) { bytes += copies[j].size }
+  for (j in 0u64 until n-1) {
+    val i = bs[f.body][j].share()
+    if (mfChildren(i).len > 0 || (i is FI.Br) || (i is FI.BrIf) || (i is FI.Ret) || (i is FI.Trap)) { return false }
+    if (i is FI.Alloca) { bytes += i.size }
+    val op = ctx.classify(i)
+    if ((op is MfCoroOp.Child) || (op is MfCoroOp.IoWait) || (op is MfCoroOp.Await) ||
+        (op is MfCoroOp.Send) || (op is MfCoroOp.ChanSend) || (op is MfCoroOp.ChanRecv)) { waits += 1 }
+    else if (!(op is MfCoroOp.Plain)) { return false }
+  }
+  waits == 1 && bytes <= 128
+}
+data MfFusion(val next: U64,val locals: Buf<FLocal>,val budget: U64)
+partial fun MfFusion.fuse(&mut this,bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,wrappers: &Buf<FFunc>,path: &mut Buf<Bytes>,id: U64): Buf<FI> {
+  var out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Alloca) {
+      out.push(i.share())
+      if (path.len > 1) { out.push(FI.Memset(mfAddr(lloc(i.d),0),0,i.size)) }
+    } else if (i is FI.Direct) {
+      var hit = false
+      for (q in 0u64 until wrappers.len) {
+        if (feq(wrappers[q].name,i.name)) {
+          val f = wrappers[q].share()
+          val count = bs[f.body].len
+          val cost = count+f.params.len
+          if (mfNamed(path,i.name) || cost > this.budget) { break }
+          val base = this.next
+          this.next += mfNext(f)
+          this.budget -= cost
+          for (k in 0u64 until f.locals.len) {
+            var l = f.locals[k].share()
+            l.id += base
+            this.locals.push(l)
+          }
+          val copies = ctx.copies(i.name)
+          for (k in 0u64 until mfMin64(f.params.len,i.args.len)) {
+            val p = f.params[k]
+            var copy = false
+            for (u in 0u64 until copies.len) {
+              if (copies[u].off == p) {
+                out.push(FI.Alloca(base+p,copies[u].size,16))
+                out.push(FI.Memcpy(mfAddr(lloc(base+p),0),mfAddr(i.args[k],0),copies[u].size))
+                copy = true
+                break
+              }
+            }
+            if (!copy) { out.push(FI.Mov(base+p,i.args[k])) }
+          }
+          var ids = Buf<U64>()
+          for (k in 0u64 until mfNext(f)) { ids.push(base+k) }
+          val map = MfMap(Buf<FOp>(),ids,Bytes(),false)
+          val body = map.rename(bs,f.body)
+          val ret = bs[body][count-1].share()
+          bs[body].truncate(count-1)
+          path.push(i.name.share())
+          out.append(this.fuse(bs,ctx,wrappers,path,body))
+          path.truncate(path.len-1)
+          if (ret is FI.Ret) {
+            for (k in 0u64 until mfMin64(i.ds.len,ret.args.len)) { out.push(FI.Mov(i.ds[k],ret.args[k])) }
+          }
+          hit = true
+          break
+        }
+      }
+      if (!hit) { out.push(i) }
+    } else if (i is FI.Switch) { out.push(i) }
+    else {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) {
+        val child = this.fuse(bs,ctx,wrappers,path,ids[k])
+        ids[k] = mfBody(bs,child)
+      }
+      out.push(mfRebuild(i,ids))
+    }
+  }
+  out
+}
+partial fun mfCoroParams(f: &FFunc): Buf<FLocal> {
+  var ls = Buf<FLocal>()
+  for (j in 0u64 until f.params.len) {
+    val p = f.params[j]
+    var l = FLocal(p,b"p",mfPtr(),false,0)
+    for (q in 0u64 until f.locals.len) {
+      if (f.locals[q].id == p) { l = f.locals[q].share(); l.mutable = false; break }
+    }
+    ls.push(l)
+  }
+  ls
+}
+partial fun mfTwo(x: U64,y: U64): Buf<U64> { var ids = mfOne(x); ids.push(y); ids }
+partial fun mfCoroTransform(bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,src: &FFunc,wrappers: &Buf<FFunc>,out: &mut Buf<FFunc>): Bytes {
+  if (src.results.len > 1) { return ll3(b"Coro: `",src.name,b"` has several results") }
+  var f = src.share()
+  mfUnswitchFunc(bs,f,Buf<U64>())
+  if (wrappers.len > 0) {
+    var fu = MfFusion(mfNext(f),f.locals.share(),64)
+    var path = Buf<Bytes>()
+    path.push(f.name.share())
+    val code = fu.fuse(bs,ctx,wrappers,path,f.body)
+    f.body = mfBody(bs,code)
+    f.locals = fu.locals.share()
+  }
+  val name = ctx.bodyName(f.name)
+  val base = mfNext(f)
+  var st = MfTS(f.locals.share(),base,0,0,Buf<U64>(),0,0,0,0,Buf<U64>.zeros(base),mfDetached(ctx,bs,f.body,base),Bytes())
+  for (j in 0u64 until st.locals.len) { st.locals[j].mutable = true }
+  var off = 16u64+(if (f.results.len == 1) mfMsgSize(f.results[0]) else 16u64)
+  val copies = ctx.copies(f.name)
+  var own = Buf<U64>()
+  var restore = Buf<FI>()
+  var init = Buf<FI>()
+  for (j in 0u64 until copies.len) {
+    val p = copies[j].off
+    off = mfAlign(off,16)
+    own.push(p)
+    restore.push(FI.Addr(p,mfAddr(lloc(base),off)))
+    init.push(FI.Memcpy(mfAddr(lloc(base),off),mfAddr(lloc(p),0),copies[j].size))
+    off += copies[j].size
+  }
+  val xs = mfAll(bs,f.body)
+  for (j in 0u64 until xs.len) {
+    val i = bs[xs[j].id][xs[j].index].share()
+    if (i is FI.Alloca) {
+      off = mfAlign(off,if (i.align == 0) 1u64 else mfMin64(i.align,16))
+      st.allocs[i.d] = off
+      off += i.size
+    }
+  }
+  val fr = st.fresh(0,b"frame")
+  val s = st.fresh(0,b"sched")
+  val rs = st.fresh(64,b"state")
+  val mv = st.fresh(1,b"moved")
+  st.fr = fr
+  st.s = s
+  st.rs = rs
+  st.moved = mv
+  val stripped = mfPruneBody(bs,f.body,Bytes(),true)
+  val seg = st.trList(bs,ctx,stripped)
+  if (st.error.len != 0) { return st.error.share() }
+  val body = mfBody(bs,seg.code.share())
+  val nw = mfCoroCount(bs,body,st.next,true)
+  val nr = mfCoroCount(bs,body,st.next,false)
+  var unsaved = Buf<U64>()
+  mfStepLocals(bs,body,nw,nr,unsaved)
+  var ids = Buf<U64>()
+  var gone = Bytes.zeros(st.next)
+  for (j in 0u64 until unsaved.len) { gone[unsaved[j]] = 1 }
+  for (j in 0u64 until own.len) { gone[own[j]] = 1 }
+  for (j in 0u64 until f.locals.len) {
+    val d = f.locals[j].id
+    if (gone[d] == 0) { ids.push(d) }
+  }
+  ids.append(st.saved)
+  var where = Buf<U64>.zeros(st.next)
+  for (j in 0u64 until st.locals.len) { val d = st.locals[j].id; if (where[d] == 0) { where[d] = j+1 } }
+  var save = Buf<FI>()
+  for (j in 0u64 until ids.len) {
+    val d = ids[j]
+    if (where[d] == 0) { return ll2(b"Coro: unknown local ",lnum(d)) }
+    val ty = st.locals[where[d]-1].t
+    val sz = mfCoroSize(ty)
+    off = mfAlign(off,if (sz >= 16) 16u64 else 8u64)
+    save.push(mfSlotAccess(true,lloc(fr),ty,d,off))
+    restore.push(mfSlotAccess(false,lloc(fr),ty,d,off))
+    off += sz
+  }
+  var code = mfInst(FI.Load(rs,64,mfAddr(lloc(fr),0)))
+  code.push(FI.Bin(mv,13,64,lloc(rs),lword(0)))
+  code.append(restore)
+  code.append(mfReplaceSave(bs,body,save))
+  code.push(FI.Ret(mfArg(lword(0))))
+  var step = mfFunc(ll2(name,b"$step"))
+  step.params = mfTwo(fr,s)
+  step.aliased = mfTwo(fr,s)
+  step.results.push(mfBv(64))
+  step.locals = st.locals.share()
+  step.body = mfBody(bs,code)
+  var nf = mfFunc(ll2(name,b"$new"))
+  nf.params = f.params.share()
+  nf.results.push(mfPtr())
+  nf.locals = mfCoroParams(f)
+  nf.locals.push(FLocal(base,b"frame",mfPtr(),false,0))
+  nf.aliased = f.aliased.share()
+  var ctor = mfInst(FI.Halloc(base,lword(mfAlign(off,16).toU128()),16))
+  ctor.append(init)
+  for (j in 0u64 until f.params.len) {
+    for (q in 0u64 until ids.len) { if (ids[q] == f.params[j]) { ctor.push(save[q].share()); break } }
+  }
+  ctor.push(FI.Ret(mfArg(lloc(base))))
+  nf.body = mfBody(bs,ctor)
+  out.push(nf)
+  out.push(step)
+  Bytes()
+}

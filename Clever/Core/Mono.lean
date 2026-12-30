@@ -433,29 +433,36 @@ def wordTy : Ty → Bool
   | .uint w | .sint w => w != .w128
   | _ => false
 
+/-- Does `e` ask `isPlain<T>()` or `isWord<T>()`? -/
+def asksPlain (e : Expr) : Bool := foldExpr (fun acc x => acc || match x with
+  | .sliceOp _ _ (.plainTy _) .. => true
+  | .sliceOp _ _ (.wordTy _) .. => true
+  | _ => false) false e
+
+/-- The answer in place of the question, at one node. -/
+def answerPlain (env : RecordEnv) : Expr → Expr
+  | .sliceOp _ _ (.plainTy t) .. => .boolLit .bool (plainTy env t)
+  | .sliceOp _ _ (.wordTy t) .. => .boolLit .bool (wordTy t)
+  | .unary t .not (.boolLit _ b) => .boolLit t !b
+  | e => e
+
+/-- `resolvePlain` of one function. -/
+def plainFunc (env : RecordEnv) (f : Func) : Func :=
+  if (f.codeExprs ++ f.decreases).any asksPlain then mapFunc id id f (answerPlain env) else f
+
 /-- Replace every `isPlain<T>()` and `isWord<T>()` of the monomorphic code by its literal
 (see above). -/
 def resolvePlain (p : Program) : Program :=
   let env : RecordEnv := p.datas
-  let uses (e : Expr) : Bool := foldExpr (fun acc x => acc || match x with
-    | .sliceOp _ _ (.plainTy _) .. => true
-    | .sliceOp _ _ (.wordTy _) .. => true
-    | _ => false) false e
-  if !(p.funcs.any fun f => (f.codeExprs ++ f.decreases).any uses) &&
-     !(p.laws.any (uses ·.claim)) && !(p.consts.any (uses ·.init)) &&
-     !(p.ctFuncs.any fun (_, f) => f.codeExprs.any uses) then p else
-  let fx : Expr → Expr
-    | .sliceOp _ _ (.plainTy t) .. => .boolLit .bool (plainTy env t)
-    | .sliceOp _ _ (.wordTy t) .. => .boolLit .bool (wordTy t)
-    | .unary t .not (.boolLit _ b) => .boolLit t !b
-    | e => e
-  let fixF (f : Func) : Func :=
-    if (f.codeExprs ++ f.decreases).any uses then mapFunc id id f fx else f
+  if !(p.funcs.any fun f => (f.codeExprs ++ f.decreases).any asksPlain) &&
+     !(p.laws.any (asksPlain ·.claim)) && !(p.consts.any (asksPlain ·.init)) &&
+     !(p.ctFuncs.any fun (_, f) => f.codeExprs.any asksPlain) then p else
+  let fx := answerPlain env
   { p with
-    funcs := p.funcs.map fixF
+    funcs := p.funcs.map (plainFunc env)
     consts := p.consts.map fun c => { c with init := mapExprX id id fx c.init }
     laws := p.laws.map fun l => { l with claim := mapExprX id id fx l.claim }
-    ctFuncs := p.ctFuncs.map fun (n, f) => (n, fixF f) }
+    ctFuncs := p.ctFuncs.map fun (n, f) => (n, plainFunc env f) }
 
 /-! ## Borrowed heap values read by generic code (SPEC-v3 §2.13)
 
@@ -480,7 +487,8 @@ as they are. Monomorphic code never reaches here with such a read (Elab rejects 
 Elab's `shareOwned` builds it. -/
 partial def shareOfPlace (env : RecordEnv) (pos : Pos) (pl : Place) : Expr :=
   let t := pl.ty
-  if t.isHeap || env.isHeapEnum t then .sliceOp t pos .bufShare [pl] [] false
+  -- Keep indexed aggregate shares intact, including after generic substitution.
+  if t.isHeap || env.isHeapEnum t || (viaIndex pl && env.isHeapRecord t) then .sliceOp t pos .bufShare [pl] [] false
   else match t with
     | .record rn =>
       match env.find? rn with

@@ -1,0 +1,139 @@
+// Cross-backend differential program: AArch64 and x86-64 builds must print identical output.
+// Exercises: wide/narrow arithmetic, signed division and remainders, shifts and rotates by
+// variables and constants, carry chains, mulHi, bit counts, byte swaps, floats and conversions,
+// calls with eight arguments and pair results, register pressure (spills), buffers and arrays.
+
+fun mix8(a: U64, b: U64, c: U64, d: U64, e: U64, f: U64, g: U64, h: U64): U64 =
+  a *% 3 +% b *% 5 +% c *% 7 +% d *% 11 +% e *% 13 +% f *% 17 +% g *% 19 +% h *% 23
+
+fun pairSum(a: U64, b: U64): (U64, Bool) = addCarry(a, b, false)
+
+fun sdivs(a: I64, b: I64): I64 = a / b +% a % b
+
+fun narrowOps(x: U8, y: U8): U8 = (x +% y) ^ rotl(x, y) ^ rotr(y, 3u8) ^ (x *% y)
+
+fun i16ops(x: I16, y: I16): I16 = (x >> 3) +% (y / 7) +% (x % 5)
+
+fun fl(x: F64, y: F64): F64 = (x * y + x / (y + 1.5)).sqrt() - (x - y).abs()
+
+fun fl32(x: F32, y: F32): F32 = x * y - x / (y + 2.0f32)
+
+fun add4(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64): U64 {
+  val (s0, c0) = addCarry(a0, b0, false)
+  val (s1, c1) = addCarry(a1, b1, c0)
+  val (s2, c2) = addCarry(a2, b2, c1)
+  val (s3, c3) = addCarry(a3, b3, c2)
+  val cc = if (c3) 1u64 else 0u64
+  s0 ^ s1 ^ s2 ^ s3 ^ cc
+}
+
+fun sub4(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64): U64 {
+  val (s0, c0) = subBorrow(a0, b0, false)
+  val (s1, c1) = subBorrow(a1, b1, c0)
+  val (s2, c2) = subBorrow(a2, b2, c1)
+  val (s3, c3) = subBorrow(a3, b3, c2)
+  val cc = if (c3) 1u64 else 0u64
+  s0 +% s1 +% s2 +% s3 +% cc
+}
+
+// many simultaneously live values: forces spills
+fun pressure(n: U64): U64 {
+  var a = n
+  var b = n +% 1
+  var c = n +% 2
+  var d = n +% 3
+  var e = n +% 4
+  var f = n +% 5
+  var g = n +% 6
+  var h = n +% 7
+  var i = n +% 8
+  var j = n +% 9
+  var k = n +% 10
+  var l = n +% 11
+  var p = n +% 12
+  var q = n +% 13
+  var r = n +% 14
+  var s = n +% 15
+  var t = n +% 16
+  var u = n +% 17
+  for (it in 0u64 until 50u64) {
+    a = a *% 3 +% s
+    b = b ^ (a >> 3)
+    c = c +% b *% 7
+    d = rotl(d, 5u64) ^ c
+    e = e +% d
+    f = f ^ e *% 9
+    g = g +% f
+    h = h *% 5 ^ g
+    i = i +% h
+    j = rotr(j, 7u64) +% i
+    k = k ^ j
+    l = l +% k *% 3
+    p = p ^ l
+    q = q +% p
+    r = r ^ (q << 2)
+    s = s +% r
+    t = t ^ s
+    u = u +% t +% a
+  }
+  a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ p ^ q ^ r ^ s ^ t ^ u
+}
+
+fun varShifts(x: U64, k: U64): U64 = (x << (k % 64)) ^ (x >> ((k +% 7) % 64)) ^ rotl(x, k) ^ rotr(x, k +% 3)
+
+fun signedShift(x: I32, k: U32): I32 = (x >> (k % 32)) +% (x << (k % 7))
+
+fun bits(x: U64): U64 = clz(x).toU64() +% ctz(x | 1u64 << 40).toU64() *% 100 +% popcnt(x).toU64() *% 10000 +% byteSwap(x) % 1000
+
+fun bits16(x: U16): U32 = clz(x).toU32() + ctz(x).toU32() * 100 + popcnt(x).toU32() * 10000 + byteSwap(x).toU32()
+
+fun convs(x: U64): U64 {
+  val f = x.toF64()
+  val g = (x % 1000).toF32()
+  val i = (f / 3.0).toU64()
+  i +% (g * 2.5f32).toU64() +% f.toBits() % 99991
+}
+
+fun sum(b: &Buf<U32>): U64 {
+  var s = 0u64
+  for (i in 0u64 until b.len) { s = s +% b[i].toU64() }
+  s
+}
+
+fun main(io: Io) {
+  io.out.printU64(mix8(1, 2, 3, 4, 5, 6, 7, 8))
+  val (ps, pc) = pairSum(0xFFFFFFFFFFFFFFFFu64, 2)
+  val pcv = if (pc) 1000u64 else 0u64
+  io.out.printU64(ps +% pcv)
+  io.out.printU64(sdivs(-1000000007i64, 97i64).truncU64())
+  io.out.printU64(sdivs(-9223372036854775807i64, -1i64).truncU64())
+  io.out.printU64(narrowOps(200u8, 77u8).toU64())
+  io.out.printU64(i16ops(-30000i16, 1234i16).truncU16().toU64())
+  io.out.printU64(fl(3.25, 1.75).toBits())
+  io.out.printU64(fl32(7.5f32, 0.25f32).toBits().toU64())
+  io.out.printU64(add4(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 5, 0xFFFFFFFFFFFFFFFFu64, 1, 0, 7, 1))
+  io.out.printU64(sub4(0, 0, 9, 1, 1, 0, 3, 7))
+  io.out.printU64(pressure(12345))
+  io.out.printU64(varShifts(0x0123456789ABCDEFu64, 13))
+  io.out.printU64(signedShift(-123456789i32, 37u32).truncU32().toU64())
+  io.out.printU64(bits(0x00F0000000001000u64))
+  io.out.printU64(bits16(0x0F00u16).toU64())
+  io.out.printU64(convs(18446744073709551000u64))
+  io.out.printU64(convs(123456789))
+  io.out.printU64(mulHi(0xDEADBEEFCAFEBABEu64, 0x123456789ABCDEF0u64))
+  var b = Buf<U32>()
+  for (i in 0u64 until 1000u64) { b.push((i *% 2654435761u64).truncU32()) }
+  io.out.printU64(sum(b))
+  var arr = [0u64; 32]
+  for (i in 0u64 until 32u64) { arr[i] = i *% i }
+  var acc = 0u64
+  for (i in 0u64 until 32u64) { acc = acc +% arr[31u64 - i] *% (i +% 1) }
+  io.out.printU64(acc)
+  val fsel = if (acc > 5) 1.5 else 2.5
+  io.out.printU64(fsel.toBits())
+  val lt = 2.5 < 3.5
+  val eqq = 3.5 == 3.5
+  val l1 = if (lt) 1u64 else 0u64
+  val l2 = if (eqq) 10u64 else 0u64
+  io.out.printU64(l1 +% l2)
+}

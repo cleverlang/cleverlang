@@ -1,0 +1,372 @@
+package cleverc
+
+import self.core_passes.MpProgram
+import self.wire.wireFill
+
+// Lowering on several threads, for the native back end (nat_par.clvr). A worker lowers one
+// function at a time over its own copy of the environment (lower_own.clvr), with the code straight
+// from the arena of the front end (lower_take.clvr), and sends the functions in chunks of bytes. The
+// parent reads the chunks in the order of the program while the workers go on, so names, sites, the
+// order of the functions and the first error are those of mfLowerProgramWith. Then the coroutines are
+// rewritten in the same way (coro.clvr).
+//
+// The code of a function stays packed (FModule.packed) until the task that compiles it: the parent
+// needs the signature and the scan only.
+
+const LP_GRAIN: U64 = 20000u64
+const LP_SECRET: U64 = 1u64
+const LP_HEAP: U64 = 2u64
+const LP_ABI: U64 = 4u64
+const LP_GPU: U64 = 8u64
+
+const LP_CHUNK: U64 = 8u64
+
+// a packed function and what to add to the numbers of its trap sites. scanned: flags, weight and
+// calls are its NatScan (nat_par.clvr), with names from FModule.callees and without NS_VECSIG
+data FPacked(val code: Bytes,val base: U64,val offset: U64 = 0,val length: U64 = 0,
+  val scanned: Bool = false,val flags: U64 = 0,val weight: U64 = 0,val calls: Buf<U64> = Buf<U64>())
+// The code of a packed function with the module's site numbers, in a module of its own.
+partial fun mfUnpack(x: &FPacked): FModule {
+  var r = mfReader(if (x.offset == 0) lcopy(x.code) else x.code.sub(x.offset,x.length).toBuf())
+  val f = r.readFunc(512)
+  var own = mfEmptyModule(Bytes())
+  if (r.failed()) { return own }
+  own.funcs.push(f)
+  own.bodies = r.bodies.share()
+  if (x.base != 0) {
+    for (j in 0u64 until own.bodies.len) {
+      for (k in 0u64 until own.bodies[j].len) {
+        val i = own.bodies[j][k].share()
+        if (i is FI.Trap) { own.bodies[j][k] = FI.Trap(i.reason,x.base+i.site) }
+      }
+    }
+  }
+  own
+}
+// What the passes on the whole module read in every body.
+partial fun MfEnv.lowerAlone(&this): Bool {
+  if (!this.opts.raw || this.opts.proven.len != 0 || this.core.program.stackLimit.present) { return true }
+  for (j in 0u64 until this.core.program.funcs.len) {
+    if (this.core.program.funcs[j].isKernel) { return true }
+    if (this.core.program.funcs[j].isExtern) {
+      if (mfIsGlue(this.core.program.funcs[j].name) || lprefix(this.core.program.funcs[j].name,b"clv$start$")) { return true }
+    }
+  }
+  false
+}
+// the names that code calls and that `names` lacks
+partial fun lowerCalled(ns: &mut FlowIndex,names: &FlowIndex,bs: &Buf<Buf<FI>>,id: U64) {
+  for (k in 0u64 until bs[id].len) { lowerCalledBy(ns,names,bs,bs[id][k]) }
+}
+partial fun lowerCalledBy(ns: &mut FlowIndex,names: &FlowIndex,bs: &Buf<Buf<FI>>,i: &FI) {
+  when (i) {
+    is FI.Direct -> { if (names.find(i.name) == 0) { ns.add(i.name) } }
+    is FI.Extern -> { if (names.find(i.name) == 0) { ns.add(i.name) } }
+    is FI.Par -> { if (names.find(i.name) == 0) { ns.add(i.name) } }
+    is FI.Block -> lowerCalled(ns,names,bs,i.body)
+    is FI.Loop -> lowerCalled(ns,names,bs,i.body)
+    is FI.Ite -> { lowerCalled(ns,names,bs,i.yes); lowerCalled(ns,names,bs,i.no) }
+    is FI.Switch -> {
+      for (q in 0u64 until i.arms.len) { lowerCalled(ns,names,bs,i.arms[q].body) }
+      lowerCalled(ns,names,bs,i.fallback)
+    }
+    else -> {}
+  }
+}
+// The functions of m: head, secret parameters, scan, code. names: those of the program. more: what
+// the chunk has met besides; the parent gets each when it is new.
+partial fun lowerFuncs(b: &mut Buf<U8>,m: &FModule,names: &FlowIndex,more: &mut FlowIndex,code: &mut Buf<U8>) {
+  putNat(b,m.funcs.len)
+  var empty = mfEmptyModule(Bytes())
+  empty.bodies.push(Buf<FI>())
+  for (k in 0u64 until m.funcs.len) {
+    val head = natHead(m.funcs[k],false,false)
+    putFunc(b,empty,head)
+    val old = more.keys.len
+    lowerCalled(more,names,m.bodies,m.funcs[k].body)
+    var s = NatScan(0,0,Buf<U64>())
+    s.func(m,names,more,m.funcs[k])
+    if ((s.flags & NS_VEC) != 0 && !natNativeVec(m,m.funcs[k])) { s.flags = s.flags | NS_SCALAR }
+    putNat(b,s.flags)
+    putNat(b,s.weight)
+    putNat(b,more.keys.len-old)
+    for (q in old until more.keys.len) { putBlob(b,more.keys[q]) }
+    putIds(b,s.calls)
+    code.clear()
+    putFunc(code,m,m.funcs[k])
+    putBlob(b,code)
+  }
+}
+partial fun lowerPack(b: &mut Buf<U8>,m: &FModule,st: &MfLowered,gpu: Bool,err: &Bytes,names: &FlowIndex,more: &mut FlowIndex,code: &mut Buf<U8>) {
+  putBlob(b,err)
+  if (err.len != 0) { return }
+  putNat(b,(if (m.secretFns.len != 0) LP_SECRET else 0u64) | (if (st.heap) LP_HEAP else 0u64) |
+    (if (st.abi) LP_ABI else 0u64) | (if (gpu) LP_GPU else 0u64))
+  putImports(b,m.imports)
+  putSites(b,m.sites)
+  lowerFuncs(b,m,names,more,code)
+}
+suspend fun lowerWork(p: &MfEnv,next: &Atomic<U64>,done: &Channel<Bytes>) {
+  val n = p.core.program.funcs.len
+  var at = next.fetchAdd(1u64)
+  if (at*LP_CHUNK >= n) { return }
+  var c = ownEnv(p)
+  var code = Buf<U8>()
+  var w = SeedWalk(false,Buf<U64>(),flowIndex(0),Buf<U64>())
+  while (at*LP_CHUNK < n) {
+    var out = Bytes.withCapacity(16384u64)
+    putNat(out,at)
+    var more = flowIndex(8)
+    for (j in at*LP_CHUNK until mfMin64((at+1)*LP_CHUNK,n)) {
+      if (p.lazy) { c.ownNeeded(p,j,w) }
+      val exprs = c.core.exprs.len
+      val places = c.core.places.len
+      val stmts = c.core.stmts.len
+      if (p.core.program.funcs[j].body.present) {
+        val id = c.core.takeExpr(p.src,p.core.program.funcs[j].body.id)
+        c.core.program.funcs[j].body = MfOption(true,id)
+      }
+      val f = c.core.program.funcs[j].share()
+      var m = mfEmptyModule(Bytes())
+      var notes = mfNotes()
+      var st = MfLowered(false,false)
+      val err = mfLowerOne(m,notes,c,f,st)
+      lowerPack(out,m,st,notes.gpuLoops.len != 0,err,p.funcs,more,code)
+      c.core.program.funcs[j].body = MfOption(false,0)
+      c.core.exprs.truncate(exprs)
+      c.core.places.truncate(places)
+      c.core.stmts.truncate(stmts)
+    }
+    done.send(out)
+    at = next.fetchAdd(1u64)
+  }
+}
+// The module in the making. alone: each packed function has its bytes for itself (slice.clvr keeps them).
+data LowerJoin(val m: FModule,val st: MfLowered,val called: FlowIndex,val callees: FlowIndex,val gpu: Bool,val alone: Bool)
+// what lowerFuncs wrote. more: places of the names of the chunk in callees
+partial fun LowerJoin.funcs(&mut this,c: &MfEnv,r: &mut FReader,bytes: &Buf<U8>,base: U64,more: &mut Buf<U64>): Bool {
+  val known = c.funcs.keys.len
+  val count = r.readNat()
+  for (q in 0u64 until count) {
+    var f = r.readFunc(512)
+    val scan = r.readNat()
+    val weight = r.readNat()
+    val fresh = r.readCount()
+    for (k in 0u64 until fresh) {
+      val name = r.readBlob()
+      more.push(this.callees.add(name)-1)
+      if (lprefix(name,b"clv$atomic$")) { this.called.add(name) }
+    }
+    var calls = r.readIds()
+    for (k in 0u64 until calls.len) {
+      val z = calls[k]/2
+      if (z >= known) {
+        if (z-known >= more.len) { return false }
+        calls[k] = 2*more[z-known]+calls[k]%2
+      } else if (lprefix(c.funcs.keys[z],b"clv$atomic$")) { this.called.add(c.funcs.keys[z]) }
+    }
+    val size = r.readCount()
+    val start = r.pos[0]
+    r.pos[0] = start+size
+    if (r.failed()) { return false }
+    this.m.packed.push(if (this.alone) FPacked(bytes.sub(start,size).toBuf(),base,0,0,true,scan,weight,calls)
+      else FPacked(bytes.share(),base,start,size,true,scan,weight,calls))
+    f.body = 0
+    f.packed = this.m.packed.len
+    this.m.funcs.push(f)
+  }
+  true
+}
+partial fun LowerJoin.chunk(&mut this,c: &MfEnv,bytes: &Buf<U8>): Bytes {
+  val n = c.core.program.funcs.len
+  var r = mfReader(bytes.share())
+  val at = r.readNat()
+  var more = Buf<U64>()
+  for (j in at*LP_CHUNK until mfMin64((at+1)*LP_CHUNK,n)) {
+    val err = r.readBlob()
+    if (err.len != 0) { return err }
+    val flags = r.readNat()
+    if ((flags & LP_GPU) != 0) { this.gpu = true; return b"gpu" }
+    if ((flags & LP_SECRET) != 0) { this.m.secretFns.push(c.core.program.funcs[j].name.share()) }
+    this.st.heap = this.st.heap || (flags & LP_HEAP) != 0
+    this.st.abi = this.st.abi || (flags & LP_ABI) != 0
+    val base = this.m.sites.len
+    val imports = r.readImports()
+    this.m.imports.append(imports)
+    val sites = r.readSites()
+    this.m.sites.append(sites)
+    val old = this.m.funcs.len
+    if (!this.funcs(c,r,bytes,base,more)) { return b"Lower: a damaged record" }
+    if (this.alone && c.core.program.funcs[j].isSuspend) {
+      // a snapshot has the code of coroutines (slice.clvr)
+      for (k in old until this.m.funcs.len) {
+        val own = mfUnpack(this.m.packed[this.m.funcs[k].packed-1])
+        if (own.funcs.len == 0) { return b"Lower: a damaged record" }
+        var f = own.funcs[0].share()
+        f.body = mfCopyBody(own.bodies,f.body,this.m.bodies)
+        f.secretParams = this.m.funcs[k].secretParams.share()
+        this.m.funcs[k] = f
+      }
+      this.m.packed.truncate(this.m.packed.len-(this.m.funcs.len-old))
+    }
+  }
+  Bytes()
+}
+// mfLowerProgramWith on several threads where that is possible. late: to be freed (wirePasses)
+suspend fun mfLowerJobs(env: &mut MfEnv,triple: Bytes,out: &mut FModule,notes: &mut MfNotes,jobs: U64,late: &mut Buf<MpProgram>): Bytes {
+  val width = mfMin64(mfMin64(jobs,NP_MOST),1+env.src.exprs.len/LP_GRAIN)
+  if (width <= 1 || env.lowerAlone()) {
+    wireFill(env)
+    if (env.opts.assumes) { env.cowSummaries() }
+    if (env.opts.unroll) { env.expandCosts() }
+    return mfLowerProgramWith(env,triple,out,notes)
+  }
+  val alone = !env.lazy
+  if (env.opts.assumes || env.opts.unroll) { wireFill(env) }
+  var c = env.share()
+  if (c.lazy) { mfSeedJobs(c,width) }
+  if (c.opts.assumes) { c.cowSummaries() }
+  if (c.opts.unroll) { c.expandCosts() }
+  env.cowSums = c.cowSums.share()
+  env.callCost = c.callCost.share()
+  val n = c.core.program.funcs.len
+  var jn = LowerJoin(mfEmptyModule(triple.share()),MfLowered(false,false),flowIndex(0),c.funcs.share(),false,alone)
+  jn.m.bodies.push(Buf<FI>())
+  var err = Bytes()
+  val count = (n+LP_CHUNK-1)/LP_CHUNK
+  var chunks = Buf<Bytes>.withCapacity(count)
+  for (k in 0u64 until count) { chunks.push(Bytes()) }
+  var ready = 0u64
+  val next = Atomic<U64>(0u64)
+  scope {
+    val done = Channel<Bytes>(count+1)
+    for (w in 0u64 until width) { spawn { lowerWork(c,next,done) } }
+    late = Buf<MpProgram>()
+    for (k in 0u64 until count) {
+      val b = done.receive()
+      var r = mfReader(b.share())
+      chunks[r.readNat()] = b
+      while (ready < count && err.len == 0) {
+        if (chunks[ready].len == 0) { break }
+        err = jn.chunk(c,chunks[ready])
+        ready += 1
+      }
+    }
+  }
+  if (jn.gpu) {
+    wireFill(env)
+    return mfLowerProgramWith(env,triple,out,notes)
+  }
+  if (err.len != 0) { return err }
+  lowerRest(c,jn,width,out)
+}
+
+// ---- coroutines ----
+partial fun ownLeaves(xs: &Buf<MfLeaf>): Buf<MfLeaf> {
+  var r = Buf<MfLeaf>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(xs[j]) }
+  r
+}
+partial fun ownCoro(x: &MfCoroCtx): MfCoroCtx {
+  var actors = Buf<MfActor>()
+  for (j in 0u64 until x.actors.len) {
+    var ms = Buf<MfMsg>()
+    for (k in 0u64 until x.actors[j].layouts.len) { ms.push(MfMsg(x.actors[j].layouts[k].size,ownIds(x.actors[j].layouts[k].offsets))) }
+    actors.push(MfActor(lcopy(x.actors[j].name),x.actors[j].size,ownIds(x.actors[j].offsets),ownNames(x.actors[j].members),
+      ownIds(x.actors[j].resultEsz),ownLeaves(x.actors[j].heapFields),ms))
+  }
+  var own = Buf<MfOwnRec>()
+  for (j in 0u64 until x.ownRecs.len) { own.push(MfOwnRec(lcopy(x.ownRecs[j].name),ownLeaves(x.ownRecs[j].copies))) }
+  MfCoroCtx(ownNames(x.susp),ownNames(x.entries),ownNames(x.fnids),actors,own)
+}
+// Records: place in todo, error, functions as lowerFuncs writes them.
+suspend fun coroWork(m: &FModule,x: &MfCoroCtx,seed: U64,todo: &Buf<U64>,names: &FlowIndex,next: &Atomic<U64>,done: &Channel<Bytes>) {
+  var at = next.fetchAdd(1u64)
+  if (at >= todo.len) { return }
+  val ctx = ownCoro(x)
+  var code = Buf<U8>()
+  while (at < todo.len) {
+    var out = Bytes()
+    putNat(out,at)
+    var own = mfUnpack(m.packed[m.funcs[todo[at]].packed-1])
+    if (own.funcs.len == 0) { putBlob(out,b"Lower: a damaged record") }
+    else {
+      var f = own.funcs[0].share()
+      f.secretParams = ownIds(m.funcs[todo[at]].secretParams)
+      own.funcs = Buf<FFunc>()
+      var bs = own.bodies.share()
+      own.bodies = Buf<Buf<FI>>()
+      var fs = Buf<FFunc>()
+      val err = mfCoroOne(bs,ctx,f,Buf<FFunc>(),seed,fs)
+      own.bodies = bs
+      own.funcs = fs
+      putBlob(out,err)
+      if (err.len == 0) {
+        var more = flowIndex(8)
+        lowerFuncs(out,own,names,more,code)
+      }
+    }
+    done.send(out)
+    at = next.fetchAdd(1u64)
+  }
+}
+// mfLowerRest, with mfCoro on several threads. Nothing is fused: that needs `unroll`.
+suspend fun lowerRest(c: &MfEnv,jn: &mut LowerJoin,width: U64,out: &mut FModule): Bytes {
+  var m = jn.m.share()
+  jn.m = mfEmptyModule(Bytes())
+  if (jn.alone || c.opts.unroll) {
+    m.callees = jn.callees.keys.share()
+    return mfLowerRest(c,m,jn.st,jn.called,out)
+  }
+  val err = mfLowerData(c,m,jn.st,jn.called)
+  if (err.len != 0) { return err }
+  val plan = c.coroPlan(m)
+  if (plan.susp.len != 0) {
+    val ns = mfNames(m)
+    var ctx = MfCoroCtx(plan.susp.share(),Buf<Bytes>(),Buf<Bytes>(),plan.actors.share(),plan.own.share())
+    val bad = mfCoroBegin(m,ns,ctx,plan.tasks)
+    if (bad.len != 0) { return bad }
+    var susp = flowIndex(plan.susp.len)
+    for (j in 0u64 until plan.susp.len) { susp.add(plan.susp[j]) }
+    var todo = Buf<U64>()
+    for (j in 0u64 until m.funcs.len) { if (susp.find(m.funcs[j].name) != 0) { todo.push(j) } }
+    var parts = Buf<Bytes>()
+    for (j in 0u64 until todo.len) { parts.push(Bytes()) }
+    if (ctx.fnids.len != 0) {
+      val seed = c.core.program.concSeed
+      val next = Atomic<U64>(0u64)
+      scope {
+        val done = Channel<Bytes>(todo.len+1)
+        for (w in 0u64 until mfMin64(width,todo.len)) { spawn { coroWork(m,ctx,seed,todo,c.funcs,next,done) } }
+        for (j in 0u64 until todo.len) {
+          val b = done.receive()
+          var r = mfReader(b.share())
+          parts[r.readNat()] = b
+        }
+      }
+    }
+    jn.m.packed = m.packed.share()
+    m.packed = Buf<FPacked>()
+    var at = 0u64
+    for (j in 0u64 until m.funcs.len) {
+      if (at < todo.len && todo[at] == j) {
+        if (parts[at].len != 0) {
+          var r = mfReader(parts[at].share())
+          val place = r.readNat()
+          val e = r.readBlob()
+          if (e.len != 0) { return e }
+          var more = Buf<U64>()
+          if (!jn.funcs(c,r,parts[at],0,more)) { return b"Lower: a damaged record" }
+        }
+        at += 1
+      } else { val f = m.funcs[j].share(); jn.m.funcs.push(f) }
+    }
+    val fs = jn.m.funcs.share()
+    jn.m.funcs = Buf<FFunc>()
+    m.packed = jn.m.packed.share()
+    mfCoroEnd(m,ns,ctx,fs)
+  }
+  m.callees = jn.callees.keys.share()
+  out = m
+  Bytes()
+}

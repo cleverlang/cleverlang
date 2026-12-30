@@ -1,0 +1,341 @@
+package weave
+
+// =============================================================================================
+// Weave IR Stage 2 — lifted contracts: the producer side for code generators that emit no plan
+// (lib/ssa, lib/nat). From the final bytes, the unit's ABI and its call relocations (WE_CALL /
+// WE_EXIT effects) the lifter derives the contract the checker then verifies:
+//   1. one decode pass: steps, instruction boundaries, leaders (entry, branch targets, the
+//      instruction after a terminator), blocks and their successor edges (taken edge first);
+//   2. a forward dataflow over blocks whose transfer function is wrExec itself, joined by
+//      intersection, to a fixpoint: the depth, defined registers / flags / frame pieces and the
+//      exact (incoming, SP-relative) tokens every path into a block agrees on;
+//   3. blocks, bindings (ANYB for "defined", exact tokens otherwise), steps and edges whose
+//      actuals restate the successor's bindings; blocks no path reaches are marked dead.
+// The dataflow is producer work (the compiler's), not the check. The lifter is not trusted: a
+// claim it gets wrong is a claim wrCheck rejects, and a defect in the bytes surfaces at the
+// exact step where the checker's one pass meets it (the lifter never claims what no path gives).
+// =============================================================================================
+
+const WL_NONE: U32 = 0xFFFFFFFFu32
+
+// the call-kind effect declared at pc (WE_CALL / WE_EXIT / WE_ADVANCE), or 255
+fun wlCallKindAt(t: &WeaveTables, pc: U64): U8 {
+  for (e in 0u64 until wtNumEffects(t)) {
+    val kd = weKind(weTail(t, e))
+    if (wrIsCallKind(kd) && weSite(t, e).toU64() == pc) { return kd }
+  }
+  255u8
+}
+
+// per-block entry states, pooled: a block's registers + flags (68 words) and its frame pieces
+// (index, token, tag triples) are appended when a path first reaches it; later joins only narrow
+// them in place. Unreached blocks cost nothing.
+const WL_RW: U64 = 68u64
+data WlAState(val rOff: Buf<U32>, val cOff: Buf<U32>, val cN: Buf<U32>, val depth: Buf<U32>,
+              val seen: Buf<U8>, val dirty: Buf<U8>, val rs: Buf<U32>, val cs: Buf<U32>)
+
+fun wlNew(nb: U64): WlAState =
+  WlAState(Buf<U32>.zeros(nb), Buf<U32>.zeros(nb), Buf<U32>.zeros(nb), Buf<U32>.zeros(nb),
+           Buf<U8>.zeros(nb), Buf<U8>.zeros(nb), Buf<U32>(), Buf<U32>())
+
+@noabort(strict)
+fun wlNorm(t: U32): U32 = if (t == WT_UNDEF || wrExact(t)) { t } else { WT_ANYB }
+
+// the meet of two entry-state tokens
+@noabort(strict)
+fun wlMeet(a: U32, b: U32): U32 =
+  if (a == b) { a } else if (a == WT_UNDEF || b == WT_UNDEF) { WT_UNDEF } else { WT_ANYB }
+
+// install block b's entry state into r (the lifter's analogue of wrEnter)
+fun wlInstall(a: &WlAState, b: U64, r: &mut ReplayState) {
+  wrNextGen(r)
+  r.depth = a.depth[b]
+  r.ws.term = TERM_FALL
+  r.kTok = WT_UNDEF
+  val ro = a.rOff[b].toU64()
+  for (l in 0u64 until 64u64) {
+    val t = a.rs[ro + l]
+    if (t != WT_UNDEF && l != LOC_SP.toU64()) { wrSet(r, l.truncU32(), if (t == WT_ANYB) { WT_ENTRY | l.truncU32() } else { t }) }
+  }
+  for (f in 0u64 until 4u64) {
+    val t = a.rs[ro + 64u64 + f]
+    if (t != WT_UNDEF) { wrSetFlag(r, f.truncU32(), if (t == WT_ANYB) { WT_ENTRY | (64u32 + f.truncU32()) } else { t }) }
+  }
+  val co = a.cOff[b].toU64()
+  for (j in 0u64 until a.cN[b].toU64()) {
+    val i = a.cs[(co + j) * 3u64].toU64()
+    val t = a.cs[(co + j) * 3u64 + 1u64]
+    if (i < WR_PIECES) {
+      r.cTok[i] = if (t == WT_ANYB) { WT_ENTRY | (128u32 + j.truncU32()) } else { t }
+      r.cTag[i] = a.cs[(co + j) * 3u64 + 2u64]
+      r.cGen[i] = r.ws.gen
+    }
+  }
+}
+
+// join the state in r into block s's entry state; true if it changed
+fun wlJoin(a: &mut WlAState, s: U64, r: &ReplayState): Bool {
+  val lim = (wrPack(r, r.depth + wrRed(r)) / 4u32).toU64()
+  if (a.seen[s] == 0u8) {
+    a.seen[s] = 1u8
+    a.depth[s] = r.depth
+    a.rOff[s] = a.rs.len.truncU32()
+    for (l in 0u64 until 64u64) { a.rs.push(wlNorm(wsReg(r.ws, l.truncU32()))) }
+    for (f in 0u64 until 4u64) { a.rs.push(wlNorm(wsFlag(r.ws, f.truncU32()))) }
+    a.cOff[s] = (a.cs.len / 3u64).truncU32()
+    var n = 0u64
+    for (i in 0u64 until lim) {
+      if (i < WR_PIECES && r.cGen[i] == r.ws.gen && r.cTok[i] != WT_UNDEF) {
+        val t = wlNorm(r.cTok[i])
+        a.cs.push(i.truncU32())
+        a.cs.push(t)
+        a.cs.push(if (t == WT_ANYB) { 0u32 } else { r.cTag[i] })
+        n = n + 1u64
+      }
+    }
+    a.cN[s] = n.truncU32()
+    return true
+  }
+  var ch = false
+  val ro = a.rOff[s].toU64()
+  for (l in 0u64 until WL_RW) {
+    val o = a.rs[ro + l]
+    if (o != WT_UNDEF) {
+      val m = wlMeet(o, wlNorm(if (l < 64u64) { wsReg(r.ws, l.truncU32()) } else { wsFlag(r.ws, (l - 64u64).truncU32()) }))
+      if (m != o) { a.rs[ro + l] = m
+                    ch = true }
+    }
+  }
+  // frame pieces: keep those both sides define
+  val co = a.cOff[s].toU64()
+  var n = 0u64
+  for (j in 0u64 until a.cN[s].toU64()) {
+    val q = (co + j) * 3u64
+    val i = a.cs[q].toU64()
+    val o = a.cs[q + 1u64]
+    val defd = i < lim && i < WR_PIECES && r.cGen[i] == r.ws.gen && r.cTok[i] != WT_UNDEF
+    if (defd) {
+      var m = wlMeet(o, wlNorm(r.cTok[i]))
+      var tag = a.cs[q + 2u64]
+      if (m != WT_ANYB && tag != r.cTag[i]) { m = WT_ANYB }
+      if (m == WT_ANYB) { tag = 0u32 }
+      if (m != o || tag != a.cs[q + 2u64]) { ch = true }
+      val w = (co + n) * 3u64
+      a.cs[w] = i.truncU32()
+      a.cs[w + 1u64] = m
+      a.cs[w + 2u64] = tag
+      n = n + 1u64
+    } else { ch = true }
+  }
+  a.cN[s] = n.truncU32()
+  ch
+}
+
+// the instruction index starting at pc (sPc is increasing), or WL_NONE
+fun wlIndexAt(sPc: &Buf<U32>, pc: U64): U32 {
+  var lo = 0u64
+  var hi = sPc.len
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    val x = sPc[mid].toU64()
+    if (x == pc) { return mid.truncU32() }
+    if (x < pc) { lo = mid + 1u64 } else { hi = mid }
+  }
+  WL_NONE
+}
+
+// Build the lifted contract of `code` into k. Returns the number of blocks.
+fun wrLiftUnit(code: &Buf<U8>, abi: &WrAbi, t: &WeaveTables, k: &mut WeaveContract, r: &mut ReplayState): U64 {
+  wkClear(k)
+  val len = code.len
+  val arch = abi.arch
+  // 1. decode
+  var sPc = Buf<U32>()
+  var sCls = Buf<U32>()
+  var sLen = Buf<U32>()
+  var sTgt = Buf<U64>()
+  var u = uNew()
+  var pc = 0u64
+  while (pc < len) decreases (len - pc) {
+    rdUop(arch, code, pc, len, u)
+    var l = u.len.toU64()
+    var cls = u.cls
+    if (l == 0u64) {
+      cls = UC_BAD
+      l = if (arch == ARCH_A64) { 4u64 } else { 1u64 }
+      if (pc + l > len) { l = len - pc }
+    }
+    sPc.push(pc.truncU32())
+    sCls.push(cls)
+    sLen.push(l.truncU32())
+    sTgt.push(u.tgt)
+    pc = pc + l
+  }
+  val ns = sPc.len
+  if (ns == 0u64) { return 0u64 }
+  // 2. leaders
+  var lead = Buf<U8>.zeros(ns)
+  var ends = Buf<U8>.zeros(ns)
+  lead[0u64] = 1u8
+  for (i in 0u64 until ns) {
+    val cls = sCls[i]
+    val p = sPc[i].toU64()
+    val tail = cls == UC_B && wlCallKindAt(t, p) != 255u8
+    if ((cls == UC_B && !tail) || cls == UC_BCOND || cls == UC_CBZ) {
+      val ti = wlIndexAt(sPc, sTgt[i])
+      if (ti != WL_NONE) { lead[ti.toU64()] = 1u8 }
+    }
+    val e = cls == UC_B || cls == UC_BCOND || cls == UC_CBZ || cls == UC_RET || cls == UC_TRAP || cls == UC_JMPR || cls == UC_BAD ||
+            ((cls == UC_CALL || cls == UC_CALLR) && wlCallKindAt(t, p) == WE_EXIT)
+    if (e) {
+      ends[i] = 1u8
+      if (i + 1u64 < ns) { lead[i + 1u64] = 1u8 }
+    }
+  }
+  // 3. blocks
+  var bStart = Buf<U32>()
+  var blkOf = Buf<U32>.zeros(ns)
+  for (i in 0u64 until ns) {
+    if (lead[i] == 1u8) { bStart.push(i.truncU32()) }
+    blkOf[i] = (bStart.len - 1u64).truncU32()
+  }
+  val nb = bStart.len
+  // 4. successors: n, taken target (or WL_NONE), fall-through
+  var sN = Buf<U32>.zeros(nb)
+  var s0 = Buf<U32>.zeros(nb)
+  var s1 = Buf<U32>.zeros(nb)
+  for (b in 0u64 until nb) {
+    val last = if (b + 1u64 < nb) { bStart[b + 1u64].toU64() - 1u64 } else { ns - 1u64 }
+    val cls = sCls[last]
+    val p = sPc[last].toU64()
+    val ti = wlIndexAt(sPc, sTgt[last])
+    val tb = if (ti != WL_NONE) { blkOf[ti.toU64()] } else { WL_NONE }
+    val fall = if (b + 1u64 < nb) { (b + 1u64).truncU32() } else { WL_NONE }
+    val tail = cls == UC_B && wlCallKindAt(t, p) != 255u8
+    if (cls == UC_B && !tail) { sN[b] = 1u32
+                                s0[b] = tb }
+    else if (cls == UC_BCOND || cls == UC_CBZ) { sN[b] = 2u32
+                                                  s0[b] = tb
+                                                  s1[b] = fall }
+    else if (ends[last] == 1u8 || tail) { sN[b] = 0u32 }
+    else { sN[b] = 1u32
+           s0[b] = fall }
+  }
+  // 5. dataflow to a fixpoint
+  var a = wlNew(nb)
+  for (l in 0u64 until WL_RW) {
+    val x = l.truncU32()
+    // (an argument register the unit must leave as it was is known by its incoming value)
+    a.rs.push(if (l < 64u64 && wrMaskHas(abi.calleeMask, x)) { wIncoming(x) }
+              else if (l < 64u64 && wrMaskHas(abi.argMask, x)) { WT_ANYB } else { WT_UNDEF })
+  }
+  a.seen[0u64] = 1u8
+  a.dirty[0u64] = 1u8
+  var empty = Buf<U32>()
+  wsNextCheck(r.ws)
+  r.arch = arch
+  r.liftMode = true
+  r.objLo = abi.objLo
+  r.objHi = abi.objHi
+  r.stackArgs = abi.stackArgs
+  r.cutCur = 0u64
+  r.cutGen = 0u32
+  var again = true
+  var passes = 0u64
+  while (again && passes < 4u64 * nb + 8u64) decreases (4u64 * nb + 8u64 - passes) {
+    again = false
+    passes = passes + 1u64
+    for (b in 0u64 until nb) {
+      if (a.dirty[b] == 1u8) {
+        a.dirty[b] = 0u8
+        wlInstall(a, b, r)
+        val first = bStart[b].toU64()
+        val last = if (b + 1u64 < nb) { bStart[b + 1u64].toU64() } else { ns }
+        var ok = true
+        for (i in first until last) {
+          if (ok) {
+            rdUop(arch, code, sPc[i].toU64(), len, u)
+            if (wrExec(k, t, empty, abi, r, u, 0u64, 0u64, i, sPc[i].toU64()) != WE_OK) { ok = false }
+          }
+        }
+        if (ok) {
+          for (j in 0u64 until sN[b].toU64()) {
+            val s = if (j == 0u64) { s0[b] } else { s1[b] }
+            if (s != WL_NONE && s != 0u32 && wlJoin(a, s.toU64(), r)) {
+              a.dirty[s.toU64()] = 1u8
+              again = true
+            }
+          }
+        }
+      }
+    }
+  }
+  r.liftMode = false
+  // 6. the contract: blocks, bindings, steps
+  for (b in 0u64 until nb) {
+    val first = bStart[b].toU64()
+    val last = if (b + 1u64 < nb) { bStart[b + 1u64].toU64() } else { ns }
+    val bind0 = k.binds.len / WBI_WORDS
+    var nBind = 0u32
+    if (a.seen[b] == 1u8) {
+      val ro = a.rOff[b].toU64()
+      val co = a.cOff[b].toU64()
+      for (l in 0u32 until 64u32) {
+        val tk = a.rs[ro + l.toU64()]
+        if (tk != WT_UNDEF && l != LOC_SP) {
+          if (l < 32u32) { k.binds.push(wbiPack(l.truncU16(), BIND_GPR, 8u8)) }
+          else { k.binds.push(wbiPack((l - 32u32).truncU16(), BIND_VEC, 16u8)) }
+          k.binds.push(tk)
+          nBind = nBind + 1u32
+        }
+      }
+      for (f in 0u32 until 4u32) {
+        val tk = a.rs[ro + 64u64 + f.toU64()]
+        if (tk != WT_UNDEF) {
+          k.binds.push(wbiPack(f.truncU16(), BIND_FLAG, 0u8))
+          k.binds.push(tk)
+          nBind = nBind + 1u32
+        }
+      }
+      for (j in 0u64 until a.cN[b].toU64()) {
+        val q = (co + j) * 3u64
+        k.binds.push(wbiPack(a.cs[q].truncU16(), BIND_CELL, wrBindTag(a.cs[q + 2u64])))
+        k.binds.push(a.cs[q + 1u64])
+        nBind = nBind + 1u32
+      }
+    }
+    k.blocks.push(sPc[first])
+    k.blocks.push(sPc[last - 1u64] + sLen[last - 1u64])
+    k.blocks.push(first.truncU32())
+    k.blocks.push(bind0.truncU32())
+    k.blocks.push(wbPackCounts(nBind.truncU16(), sN[b].truncU16()))
+    k.blocks.push(if (a.seen[b] == 1u8) { a.depth[b] } else { BLK_DEAD })
+    for (i in first until last) {
+      k.steps.push(wstPack(sCls[i].truncU16(), sLen[i].truncU8(), 0u8))
+      k.steps.push(0u32)
+    }
+  }
+  // 7. edges: the actuals restate the successor's bindings
+  for (b in 0u64 until nb) {
+    val last = if (b + 1u64 < nb) { bStart[b + 1u64].toU64() - 1u64 } else { ns - 1u64 }
+    val br = sCls[last] == UC_B || sCls[last] == UC_BCOND || sCls[last] == UC_CBZ
+    for (j in 0u64 until sN[b].toU64()) {
+      val s = if (j == 0u64) { s0[b] } else { s1[b] }
+      val e = k.edges.len / WED_WORDS
+      k.edges.push(s)
+      k.edges.push(e.truncU32())
+      k.edges.push(k.actuals.len.truncU32())
+      var n = 0u32
+      if (s != WL_NONE && s.toU64() < nb) {
+        val sb = s.toU64()
+        val bind0 = k.blocks[sb * WB_WORDS + 3u64].toU64()
+        val nbd = wbNBind(k.blocks[sb * WB_WORDS + 4u64]).toU64()
+        for (q in 0u64 until nbd) { k.actuals.push(k.binds[(bind0 + q) * WBI_WORDS + 1u64]) }
+        n = nbd.truncU32()
+      }
+      val taken = j == 0u64 && br
+      k.edges.push(wedPack(n.truncU16(), if (taken) { EDGE_TAKEN } else { EDGE_FALL }))
+    }
+  }
+  nb
+}

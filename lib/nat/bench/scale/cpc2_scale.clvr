@@ -1,0 +1,294 @@
+package natscale
+
+import nat.*
+import weave.*
+import isa.*
+
+// =============================================================================================
+// CPC2 receipts for real clever-nat code: the synthetic module of weave_scale.clvr (loops, joins,
+// spills, calls; the runtime included) built for darwin-arm64 and linux-x86_64. Reports the
+// receipt size against .text (and against Stage 2's 8 B per instruction), the producer time, the
+// cold verification (a fresh work state, the first check of the receipt) and the warm one, then
+// rejects mutants of the real code and receipt.
+// =============================================================================================
+
+// the CPC2 ABI word of function f (as natWeaveAbi counts)
+partial fun natCp2Abi(m: &M, f: U64): U32 {
+  var nInt = 0u32
+  var nVec = 0u32
+  for (k in 0u64 until m.fNPar[f].toU64()) {
+    if (m.parTy(f.truncU32(), k) >= T_F32) { nVec = nVec + 1u32 } else { nInt = nInt + 1u32 }
+  }
+  if (nInt > 8u32) { nInt = 8u32 }
+  if (nVec > 8u32) { nVec = 8u32 }
+  val rt = m.fRet[f]
+  val ri = if (rt == T_VOID || rt >= T_F32) { 0u32 } else { 1u32 }
+  val rv = if (rt >= T_F32) { 1u32 } else { 0u32 }
+  cp2Abi(nInt, nVec, ri, rv).truncU32()
+}
+
+// the units (distinct function starts in text order) and the declared exits from the relocations:
+// tail-call branches (EXIT) and calls of __rt_trap (NORET)
+partial fun natCp2Inputs(m: &M, o: &Obj, tg: U64, starts: &mut Buf<U64>, abis: &mut Buf<U32>, decl: &mut Buf<U64>): Bool {
+  val ix = natWeaveIndex(m, o)
+  for (i in 0u64 until ix.order.len) {
+    val f = ix.order[i].toU64()
+    val s = o.fnOff[f]
+    if (starts.len == 0u64 || starts[starts.len - 1u64] != s) {
+      starts.push(s)
+      abis.push(natCp2Abi(m, f))
+    }
+  }
+  if (starts.len == 0u64 || starts[0] != 0u64) { return false }
+  for (i in 0u64 until ix.fix.len) {
+    val j = ix.fix[i].toU64()
+    val kd = o.fixKind[j]
+    val trap = o.fixTgt[j] == ix.trap
+    if (tg == 1u64) {
+      val pc = o.fixOff[j] - 1u64
+      if (o.text[pc] == 0xE9u8) { decl.push((pc << 2u64) | CP2_EXIT) }
+      else if (o.text[pc] == 0xE8u8 && trap) { decl.push((pc << 2u64) | CP2_NORET) }
+    } else {
+      if (kd == FX_B) { decl.push((o.fixOff[j] << 2u64) | CP2_EXIT) }
+      else if (kd == FX_BL && trap) { decl.push((o.fixOff[j] << 2u64) | CP2_NORET) }
+    }
+  }
+  true
+}
+
+partial fun putPct(out: &mut Out, num: U64, den: U64) {
+  val x = num * 10000u64 / (if (den == 0u64) { 1u64 } else { den })
+  putDec(out, x / 100u64)
+  out.print(b".")
+  if (x % 100u64 < 10u64) { out.print(b"0") }
+  putDec(out, x % 100u64)
+  out.print(b"%")
+}
+
+partial fun putUs(out: &mut Out, ns: U64) {
+  putDec(out, ns / 1000u64)
+  out.print(b".")
+  val f = (ns % 1000u64) / 10u64
+  if (f < 10u64) { out.print(b"0") }
+  putDec(out, f)
+  out.print(b" us")
+}
+
+partial fun putRes(out: &mut Out, r: U64) {
+  out.print(cp2ClassName(cp2ErrClass(r)))
+  if (r != 0u64) {
+    out.print(b" at pc ")
+    putDec(out, cp2ErrPc(r))
+  }
+}
+
+// one target: returns the number of failures
+partial fun cpc2Scale(out: &mut Out, clock: &mut Clock, n: U64, tg: U64, policy: U64): U64 {
+  var m = natNewModule(tg, 2u64)
+  m.regs[R_FORCELS] = policy
+  var o = newObj()
+  if (!natWeaveBuild(scaleSrc(n), tg, m, o)) {
+    out.println(b"  FAIL build")
+    return 1u64
+  }
+  var starts = Buf<U64>()
+  var abis = Buf<U32>()
+  var decl = Buf<U64>()
+  if (!natCp2Inputs(m, o, tg, starts, abis, decl)) {
+    out.println(b"  FAIL units")
+    return 1u64
+  }
+  val arch = if (tg == 1u64) { ARCH_X64 } else { ARCH_A64 }
+  var code = Buf<U8>()
+  for (i in 0u64 until o.text.len) { code.push(o.text[i]) }
+  out.print(if (tg == 0u64) { b"darwin-arm64: " } else { b"linux-x86_64: " })
+  putDec(out, starts.len)
+  out.print(b" units, ")
+  putDec(out, code.len)
+  out.print(b" B of .text, ")
+  putDec(out, decl.len)
+  out.println(b" declared exits (tail calls, trap calls)")
+  // producer
+  var wb = cp2WorkNew()
+  var rc = Buf<U8>()
+  val p0 = clock.now()
+  val pr = cp2Build(code, arch, tg == 0u64, starts, abis, decl, rc, wb)
+  val p1 = clock.now()
+  out.print(b"  producer: ")
+  putRes(out, pr)
+  out.print(b" in ")
+  putMs(out, p1 - p0)
+  if (pr != 0u64) {
+    out.println(b"")
+    return 1u64
+  }
+  var loops = 0u64
+  for (k in 0u64 until wb.cTag.len) { if (wb.cTag[k] == 0u8) { loops = loops + 1u64 } }
+  out.print(b"; ")
+  putDec(out, loops)
+  out.println(b" loop cuts")
+  out.print(b"  receipt: ")
+  putDec(out, rc.len)
+  out.print(b" B = ")
+  putPct(out, rc.len, code.len)
+  out.print(b" of .text (Stage 2 WeaveSteps alone: ")
+  putDec(out, (code.len / 4u64) * 8u64)
+  out.print(b" B = ")
+  putPct(out, (code.len / 4u64) * 8u64, code.len)
+  out.println(b" for 4-byte instructions)")
+  // cold: a fresh work state, the receipt's first check (the best of 9 fresh states: the machine
+  // may be shared, and the minimum is the verifier's own cost)
+  var cold = 0xFFFFFFFFFFFFFFFFu64
+  var cr = 0u64
+  for (it in 0u64 until 9u64) {
+    var wf = cp2WorkNew()
+    val c0 = clock.now()
+    cr = cr | cp2Verify(code, rc, wf)
+    val c1 = clock.now()
+    if (c1 - c0 < cold) { cold = c1 - c0 }
+  }
+  var wc = cp2WorkNew()
+  var best = 0xFFFFFFFFFFFFFFFFu64
+  var wr = 0u64
+  for (it in 0u64 until 10u64) {
+    val t0 = clock.now()
+    wr = wr | cp2Verify(code, rc, wc)
+    val t1 = clock.now()
+    if (t1 - t0 < best) { best = t1 - t0 }
+  }
+  // what the verifier costs over its two unavoidable linear passes (best of 9)
+  var tdg = 0xFFFFFFFFFFFFFFFFu64
+  var tdc = 0xFFFFFFFFFFFFFFFFu64
+  var twk = 0xFFFFFFFFFFFFFFFFu64
+  var dn = 0u64
+  for (it in 0u64 until 9u64) {
+    val d0 = clock.now()
+    dn = dn ^ cp2Digest(code)
+    val d1 = clock.now()
+    var du = uNew()
+    var dpc = 0u64
+    while (dpc < code.len) decreases (code.len - dpc) {
+      rdUop(arch, code, dpc, code.len, du)
+      dn = dn + du.cls.toU64()
+      dpc = dpc + (if (du.len == 0u32) { 1u64 } else { du.len.toU64() })
+    }
+    val d2 = clock.now()
+    // the walk alone (wc holds the parsed receipt)
+    dn = dn | cp2Walk(code, wc, true)
+    val d3 = clock.now()
+    if (d1 - d0 < tdg) { tdg = d1 - d0 }
+    if (d2 - d1 < tdc) { tdc = d2 - d1 }
+    if (d3 - d2 < twk) { twk = d3 - d2 }
+  }
+  out.print(b"  linear floor: digest ")
+  putMs(out, tdg)
+  out.print(b", rdUop decode-only pass ")
+  putMs(out, tdc)
+  out.print(b"; the verifier's walk alone ")
+  putMs(out, twk)
+  out.println(if (dn == 1u64) { b"." } else { b"" })
+  out.print(b"  verify: ")
+  putRes(out, cr)
+  out.print(b"; cold ")
+  putMs(out, cold)
+  out.print(b", warm ")
+  putMs(out, best)
+  out.print(b"; per 500 KB cold ")
+  putMs(out, cold * 512000u64 / code.len)
+  out.print(b" (")
+  putDec(out, cold / (code.len / 4u64))
+  out.println(b" ns per 4 B)")
+  var fails = if (cr == 0u64 && wr == 0u64) { 0u64 } else { 1u64 }
+  // mutants of the real receipt: each loop cut (the first 64) dropped, deepened by 16, or claiming a
+  // GPR x0..x18 / rax..r11 defined that the inferred invariant has not; of the real code: each RET
+  // (the first 64) replaced by NOP with the receipt re-bound (rejected, or the code now falls into
+  // a trap: safe); one byte flipped, not re-bound
+  var tried = 0u64
+  var rej = 0u64
+  var lk = 0u64
+  for (k in 0u64 until wb.cPc.len) {
+    if (wb.cTag[k] == 0u8 && lk < 64u64) {
+      lk = lk + 1u64
+      var extra = 0u64
+      for (b in 0u64 until 12u64) { if (extra == 0u64 && (wb.cMask[k] & (1u64 << b)) == 0u64) { extra = 1u64 << b } }
+      for (edit in 0u64 until (if (extra == 0u64) { 2u64 } else { 3u64 })) {
+        var w = cp2WorkNew()
+        for (i in 0u64 until 4u64) { w.regs[i] = wb.regs[i] }
+        for (i in 0u64 until wb.uStart.len) {
+          w.uStart.push(wb.uStart[i])
+          w.uAbi.push(wb.uAbi[i])
+        }
+        for (q in 0u64 until wb.cPc.len) {
+          if (!(edit == 0u64 && q == k)) {
+            w.cPc.push(wb.cPc[q])
+            w.cTag.push(wb.cTag[q])
+            w.cDepth.push(wb.cDepth[q] + (if (edit == 1u64 && q == k) { 16u32 } else { 0u32 }))
+            w.cFp.push(wb.cFp[q])
+            w.cMask.push(wb.cMask[q] | (if (edit == 2u64 && q == k) { extra } else { 0u64 }))
+          }
+        }
+        var r2 = Buf<U8>()
+        val e = cp2Emit(code, w, r2)
+        tried = tried + 1u64
+        if (cp2Verify(code, r2, wc) != 0u64) { rej = rej + 1u64 }
+      }
+    }
+  }
+  out.print(b"  mutants: loop cut dropped / depth + 16 / extra register claimed: ")
+  putDec(out, rej)
+  out.print(b" / ")
+  putDec(out, tried)
+  out.print(b" rejected")
+  if (rej != tried) { fails = fails + 1u64 }
+  // a dropped frame restore: before each RET (the first 64 with one), the closest instruction of its
+  // unit that moves SP up (add sp / ldp .., [sp], #n / pop / leave) becomes a NOP
+  var rt = 0u64
+  var rr = 0u64
+  var u = uNew()
+  var ux = 0u64
+  var lastUp = 0xFFFFFFFFFFFFFFFFu64
+  var lastLen = 0u64
+  var pc = 0u64
+  while (pc < code.len && rt < 64u64) decreases (code.len - pc) {
+    while (ux + 1u64 < starts.len && starts[ux + 1u64] <= pc) decreases (starts.len - ux) {
+      ux = ux + 1u64
+      lastUp = 0xFFFFFFFFFFFFFFFFu64
+    }
+    rdUop(arch, code, pc, code.len, u)
+    val l = if (u.len == 0u32) { 1u64 } else { u.len.toU64() }
+    val up = (u.cls == UC_SPADJ && u.imm < 0x8000000000000000u64) || u.cls == UC_POP || u.cls == UC_LEAVE || u.cls == UC_SPSET ||
+             (u.cls == UC_MEM && u.mb == LOC_SP && u.mwb == WB_POST)
+    if (up) {
+      lastUp = pc
+      lastLen = l
+    }
+    if (u.cls == UC_RET && lastUp != 0xFFFFFFFFFFFFFFFFu64) {
+      var c2 = Buf<U8>()
+      for (i in 0u64 until code.len) { c2.push(code[i]) }
+      if (arch == ARCH_A64) {
+        val nop = encNop()
+        for (i in 0u64 until 4u64) { c2[lastUp + i] = ((nop.toU64() >> (8u64 * i)) & 255u64).truncU8() }
+      } else {
+        for (i in 0u64 until lastLen) { c2[lastUp + i] = 0x90u8 }
+      }
+      rt = rt + 1u64
+      if (cp2Verify(c2, cp2Resign(rc, c2), wc) != 0u64) { rr = rr + 1u64 }
+      lastUp = 0xFFFFFFFFFFFFFFFFu64
+    }
+    pc = pc + l
+  }
+  out.print(b"; frame restore before RET dropped: ")
+  putDec(out, rr)
+  out.print(b" / ")
+  putDec(out, rt)
+  out.print(b" rejected")
+  if (rr != rt) { fails = fails + 1u64 }
+  code[code.len / 2u64] = code[code.len / 2u64] ^ 0x10u8
+  val fr = cp2Verify(code, rc, wc)
+  code[code.len / 2u64] = code[code.len / 2u64] ^ 0x10u8
+  out.print(b"; byte flip: ")
+  putRes(out, fr)
+  out.println(b"")
+  if (cp2ErrClass(fr) != CPX_DIGEST) { fails = fails + 1u64 }
+  fails
+}

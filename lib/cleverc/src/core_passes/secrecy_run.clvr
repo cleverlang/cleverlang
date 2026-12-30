@@ -1,0 +1,361 @@
+package cleverc
+
+partial fun msState(meta: &MsMeta, p: MpPos): MsState {
+  var pos = Buf<MpPos>()
+  pos.push(p)
+  MsState(
+    meta.labels.share(),
+    Buf<MpBinding>(),
+    Buf<String>(),
+    Buf<String>(),
+    pos,
+    Buf<MpPos>(),
+    mpThree(0, 0, 0),
+    Buf<String>()
+  )
+}
+partial fun msRunFunc(
+  ir: &mut MpIR,
+  p: &MpProgram,
+  funcIx: &MpNameMap,
+  dataIx: &MpNameMap,
+  meta: &MsMeta,
+  f: &MpFunc,
+  all: Bool,
+  used: &Buf<String>
+): Result<MsRun, String> {
+  var s = msState(meta, f.pos)
+  val retL = s.norm(ir, f.ret, f.retLabels)
+  val c = MsCtx(
+    p.funcs.share(),
+    p.datas.share(),
+    funcIx.share(),
+    dataIx.share(),
+    meta.share(),
+    f.name.share(),
+    f.ret,
+    retL,
+    f.bindLabels.share(),
+    all,
+    used.share()
+  )
+  val le = mpStarts(f.name, "clvtest__")
+  var secret = Buf<String>()
+  for (i in 0u64 until f.params.len) {
+    val q = f.params[i].share()
+    s.bind(ir, q.name, q.ty, q.labels)
+    if (s.sec(s.env[s.env.len - 1].ty)) { secret.push(mpDisplay(q.name)) }
+  }
+  var pres = Buf<MpRequires>()
+  var posts = Buf<MpEnsures>()
+  for (i in 0u64 until f.pres.len) {
+    val r = f.pres[i].share()
+    s.pos[0] = r.pos
+    s.counts[0] = 0
+    val e = msExpr(ir, s, c, true, r.clause)
+    if (s.errors.len > 0) { return Err(s.errors[0].share()) }
+    if (s.counts[0] != 0) {
+      s.pos[0] = r.pos
+      s.reject(
+        c,
+        false,
+        "no secret in `requires`",
+        "the clause `${r.text}` mentions a secret value"
+      )
+      return Err(s.errors[0].share())
+    }
+    pres.push(MpRequires(r.pos, e.id, r.text.share(), r.boundary))
+  }
+  for (i in 0u64 until f.posts.len) {
+    val r = f.posts[i].share()
+    val saved = s.env.len
+    val e = msExpr(ir, s, c, true, r.claim)
+    if (s.errors.len > 0) { return Err(s.errors[0].share()) }
+    s.env.truncate(saved)
+    posts.push(MpEnsures(r.pos, e.id, r.text.share(), r.proof.share(), r.proofPos))
+  }
+  var body = 0u64
+  if (f.body != 0) {
+    s.pos[0] = f.pos
+    var entry = Buf<U64>()
+    for (i in 0u64 until f.params.len) {
+      val q = f.params[i].share()
+      if (q.mode == "own" && ir.tys[q.ty - 1].kind == "bool" && s.sec(q.labels)) { msHoist(
+        ir,
+        s,
+        c,
+        le,
+        q.name,
+        entry
+      ) }
+    }
+    val r = msExpr(ir, s, c, le, f.body)
+    if (s.errors.len > 0) { return Err(s.errors[0].share()) }
+    s.pos[0] = f.pos
+    msReturn(ir, s, c, le, r.l)
+    if (s.errors.len > 0) { return Err(s.errors[0].share()) }
+    body = r.id
+    if (entry.len > 0) {
+      val x = ir.node(body)
+      if (x.form is MpForm.Block) { for (i in 0u64 until x.kids.len) { entry.push(x.kids[i]) } } else { entry.push(body) }
+      body = ir.add(x.ty, MpPos(0, 0), MpForm.Block, entry)
+    }
+  }
+  val fixed =
+    MpFunc(f.pos, f.name.share(), f.params.share(), f.ret, body, f.flags.share(), pres, posts, f.loopInvs.share(),
+      f.retLabels, f.bindLabels.share(), f.decreasesList.share(), f.recGroup.share(), f.eff, f.tparams.share(), f.instOf.share(), f.bounds.share(), f.hostSig.share())
+  val report =
+    MsReport(f.name.share(), secret, s.sec(retL), s.declass.share(), s.counts[1], s.counts[2])
+  var reverse = Buf<String>()
+  for (i in 0u64 until s.used.len) { reverse.push(s.used[s.used.len - 1 - i].share()) }
+  Ok(MsRun(fixed, reverse, report))
+}
+partial fun msCheckLaw(
+  ir: &mut MpIR,
+  p: &MpProgram,
+  funcIx: &MpNameMap,
+  dataIx: &MpNameMap,
+  meta: &MsMeta,
+  l: &MpLaw
+): Result<MpLaw, String> {
+  var s = msState(meta, MpPos(0, 0))
+  val unitTy = ir.basic("unit", "")
+  val c =
+    MsCtx(p.funcs.share(), p.datas.share(), funcIx.share(), dataIx.share(), meta.share(), l.name.share(), unitTy, 0, Buf<MpBinding>(), true, Buf<String>())
+  for (i in 0u64 until l.params.len) {
+    val q = l.params[i].share()
+    s.bind(ir, q.name, q.ty, q.labels)
+  }
+  val e = msExpr(ir, s, c, true, l.claim)
+  if (s.errors.len > 0) { return Err(s.errors[0].share()) }
+  Ok(MpLaw(
+    l.pos,
+    l.name.share(),
+    l.params.share(),
+    e.id,
+    l.proof.share(),
+    l.proofPos,
+    l.hostParams.share()
+  ))
+}
+partial fun msClosure(p: &MpProgram, funcIx: &MpNameMap): Buf<U64> {
+  var work = Buf<U64>()
+  var out = Buf<U64>()
+  var seen = Set<String>()
+  for (i in 0u64 until p.funcs.len) { if (msCpu(p.funcs[i])) { work.push(i) } }
+  var i = 0u64
+  while (i < work.len) {
+    val f = p.funcs[work[i]].share()
+    if (!seen.contains(f.name)) {
+      out.push(work[i])
+      seen.add(f.name.share())
+      if (f.body != 0) {
+        val cs = mpCallees(p.ir, mpOne(f.body))
+        for (j in 0u64 until cs.len) {
+          val k = funcIx.find(cs[j])
+          if (k != 0) { work.push(k - 1) }
+        }
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+partial fun msLabelled(ir: &MpIR, t: U64): Bool {
+  val ty = ir.ty(t)
+  val k = ty.kind.share()
+  if (k == "array" || k == "slice" || k == "tuple") {
+    for (i in 0u64 until ty.args.len) { if (!msLabelled(ir, ty.args[i])) { return false } }
+    return true
+  }
+  k == "bool" || k == "uint" || k == "sint" || k == "float" || k == "vec" || k == "unit"
+}
+partial fun msSecretCopy(f: &MpFunc): MpFunc {
+  var ps = Buf<MpParam>()
+  for (i in 0u64 until f.params.len) {
+    val q = f.params[i].share()
+    ps.push(MpParam(q.pos, q.name.share(), q.ty, q.mode.share(), 1))
+  }
+  var bind = Buf<MpBinding>()
+  for (i in 0u64 until f.bindLabels.len) { bind.push(MpBinding(f.bindLabels[i].name.share(), 1)) }
+  MpFunc(f.pos, f.name.share(), ps, f.ret, f.body, f.flags.share(), f.pres.share(), f.posts.share(), f.loopInvs.share(),
+    1, bind, f.decreasesList.share(), f.recGroup.share(), f.eff, f.tparams.share(), f.instOf.share(), f.bounds.share(), f.hostSig.share())
+}
+partial fun msConstantTime(p: &mut MpProgram, funcIx: &MpNameMap, dataIx: &MpNameMap, meta: &MsMeta): String {
+  val closure = msClosure(p, funcIx)
+  if (closure.len == 0) { return "" }
+  var fs = p.funcs.share()
+  for (i in 0u64 until closure.len) { fs[closure[i]] = msSecretCopy(p.funcs[closure[i]]) }
+  var ir = p.takeIR()
+  val prog =
+    MpProgram(p.ir.share(), p.datas.share(), fs, p.consts.share(), p.laws.share(), p.ctFuncs.share(), p.generics.share(), p.instances.share(),
+      p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share())
+  val nodeMark = ir.nodes.len
+  val tyMark = ir.tys.len
+  for (i in 0u64 until closure.len) {
+    val f = prog.funcs[closure[i]].share()
+    var ok = msLabelled(ir, f.ret)
+    for (j in 0u64 until f.params.len) { if (!msLabelled(ir, f.params[j].ty)) { ok = false } }
+    var msg = ""
+    if (!ok) { msg = "a parameter or result whose labels come from a declaration" }
+    else if (f.body == 0) { msg = "it has no body" }
+    else {
+      ir.nodes.truncate(nodeMark)
+      ir.tys.truncate(tyMark)
+      val r = msRunFunc(ir, prog, funcIx, dataIx, meta, f, false, Buf<String>())
+      when (r) {
+        is Err -> { msg = r.error.share() }
+        is Ok -> {
+          val rep = r.value.report.share()
+          if (rep.declassify.len > 0) { msg = "`declassify`" }
+          else if (rep.barriers != 0 || rep.ctSelects != 0) { msg = "a `Bool` becomes data" }
+        }
+      }
+    }
+    if (msg != "") { return mpError(
+      f.pos,
+      "`${f.name}` is (part of) a hardware intrinsic, which must be constant time (SPEC-v1 §8.3): ${msg}"
+    ) }
+  }
+  ir.nodes.truncate(nodeMark)
+  ir.tys.truncate(tyMark)
+  p.ir = ir
+  ""
+}
+// Where the declarations have a secret label: by function (parameters and result), in its local
+// bindings, and by data type. By primitive: is it `declassify`?
+data MsSecret(val funcs: Buf<Bool>, val binds: Buf<Bool>, val datas: Buf<Bool>, val declassify: Buf<Bool>)
+partial fun msSecrets(p: &MpProgram, meta: &MsMeta): MsSecret {
+  val s = msState(meta, MpPos(0, 0))
+  var out = MsSecret(Buf<Bool>(), Buf<Bool>(), Buf<Bool>(), Buf<Bool>())
+  for (i in 0u64 until p.funcs.len) {
+    var any = s.sec(p.funcs[i].retLabels)
+    for (j in 0u64 until p.funcs[i].params.len) { if (s.sec(p.funcs[i].params[j].labels)) { any = true } }
+    out.funcs.push(any)
+    var bind = false
+    for (j in 0u64 until p.funcs[i].bindLabels.len) { if (s.sec(p.funcs[i].bindLabels[j].ty)) { bind = true } }
+    out.binds.push(bind)
+  }
+  for (i in 0u64 until p.datas.len) {
+    var any = false
+    for (j in 0u64 until p.datas[i].fields.len) { if (s.sec(p.datas[i].fields[j].labels)) { any = true } }
+    out.datas.push(any)
+  }
+  for (i in 0u64 until meta.prims.len) { out.declassify.push(meta.prims[i].kind == "declassify") }
+  out
+}
+// Can a label below this node be secret, or a rule of this pass apply? All labels come from the
+// declarations, so if neither they nor what the node calls and reads has a secret, the check
+// passes and changes nothing. Runs in tasks: see mpSame in common.clvr.
+partial fun msTouches(ir: &MpIR, funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, id: U64): Bool {
+  if (id == 0) { return false }
+  if (msTouchesForm(funcIx, dataIx, m, ir.nodes[id - 1].form)) { return true }
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) {
+    if (msTouches(ir, funcIx, dataIx, m, ir.nodes[id - 1].kids[i])) { return true }
+  }
+  false
+}
+partial fun msTouchesForm(funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, f: &MpForm): Bool {
+  if (f is MpForm.Call) {
+    val j = funcIx.lookup(f.callee)
+    return j == 0 || m.funcs[j - 1]
+  }
+  if (f is MpForm.Field) { return msSecretData(dataIx, m, f.record) }
+  if (f is MpForm.PField) { return msSecretData(dataIx, m, f.record) }
+  if (f is MpForm.Record) { return msSecretData(dataIx, m, f.name) }
+  if (f is MpForm.Prim) { return m.declassify[f.prim - 1] }
+  false
+}
+partial fun msSecretData(dataIx: &MpNameMap, m: &MsSecret, n: &String): Bool {
+  val j = dataIx.lookup(n)
+  j != 0 && m.datas[j - 1]
+}
+partial fun msTouched(p: &MpProgram, funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, i: U64): Bool {
+  if (m.funcs[i] || m.binds[i]) { return true }
+  for (j in 0u64 until p.funcs[i].pres.len) {
+    if (msTouches(p.ir, funcIx, dataIx, m, p.funcs[i].pres[j].clause)) { return true }
+  }
+  for (j in 0u64 until p.funcs[i].posts.len) {
+    if (msTouches(p.ir, funcIx, dataIx, m, p.funcs[i].posts[j].claim)) { return true }
+  }
+  msTouches(p.ir, funcIx, dataIx, m, p.funcs[i].body)
+}
+partial fun msTouchedBlocks(p: &MpProgram, funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, next: &Atomic<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  val n = p.funcs.len
+  while (true) {
+    val lo = next.fetchAdd(CK_BLOCK)
+    if (lo >= n) { return out }
+    for (i in lo until ckMin(lo + CK_BLOCK, n)) { if (msTouched(p, funcIx, dataIx, m, i)) { out.push(i) } }
+  }
+  out
+}
+// by function: does it need the check? The functions are read on several threads.
+suspend fun msTouchedAll(p: &MpProgram, funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, jobs: U64): Buf<Bool> {
+  var out = Buf<Bool>()
+  for (i in 0u64 until p.funcs.len) { out.push(false) }
+  val width = ckMin(jobs, 1 + p.ir.nodes.len / CK_GRAIN)
+  val next = Atomic<U64>(0u64)
+  if (width <= 1) {
+    val xs = msTouchedBlocks(p, funcIx, dataIx, m, next)
+    for (k in 0u64 until xs.len) { out[xs[k]] = true }
+    return out
+  }
+  scope {
+    val done = Channel<Buf<U64>>(width)
+    for (j in 0u64 until width) {
+      spawn {
+        val r = msTouchedBlocks(p, funcIx, dataIx, m, next)
+        done.send(r)
+      }
+    }
+    for (j in 0u64 until width) {
+      val xs = done.receive()
+      for (k in 0u64 until xs.len) { out[xs[k]] = true }
+    }
+  }
+  out
+}
+suspend fun mpSecrecyCheckWithReport(input: MpProgram, meta: &MsMeta, jobs: U64): Result<MsResult, String> {
+  var p = input
+  val funcIx = mpFuncMap(p.funcs)
+  val dataIx = mpDataMap(p.datas)
+  val bad = msConstantTime(p, funcIx, dataIx, meta)
+  if (bad != "") { return Err(bad) }
+  val secrets = msSecrets(p, meta)
+  val touched = msTouchedAll(p, funcIx, dataIx, secrets, jobs)
+  var ir = p.takeIR()
+  var fs = Buf<MpFunc>.withCapacity(p.funcs.len)
+  var ls = Buf<MpLaw>.withCapacity(p.laws.len)
+  var reports = Buf<MsReport>.withCapacity(p.funcs.len)
+  for (i in 0u64 until p.funcs.len) {
+    if (!touched[i]) {
+      fs.push(p.funcs[i].share())
+      reports.push(MsReport(p.funcs[i].name.share(), Buf<String>(), false, Buf<MpPos>(), 0, 0))
+      continue
+    }
+    val nodeMark = ir.nodes.len
+    val tyMark = ir.tys.len
+    val first = msRunFunc(ir, p, funcIx, dataIx, meta, p.funcs[i], true, Buf<String>())?
+    if (first.report.barriers == 0) {
+      // Nothing was hoisted, so a run with fewer hoists returns the same result.
+      fs.push(first.f.share())
+      reports.push(first.report.share())
+    } else {
+      ir.nodes.truncate(nodeMark)
+      ir.tys.truncate(tyMark)
+      val r = msRunFunc(ir, p, funcIx, dataIx, meta, p.funcs[i], false, first.used)?
+      fs.push(r.f.share())
+      reports.push(r.report.share())
+    }
+  }
+  for (i in 0u64 until p.laws.len) { ls.push(msCheckLaw(ir, p, funcIx, dataIx, meta, p.laws[i])?) }
+  val prog =
+    MpProgram(ir, p.datas.share(), fs, p.consts.share(), ls, p.ctFuncs.share(), p.generics.share(), p.instances.share(),
+      p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share())
+  Ok(MsResult(prog, reports))
+}
+suspend fun mpSecrecyCheck(p: MpProgram, meta: &MsMeta, jobs: U64): Result<MpProgram, String> {
+  val r = mpSecrecyCheckWithReport(p, meta, jobs)?
+  Ok(r.prog.share())
+}

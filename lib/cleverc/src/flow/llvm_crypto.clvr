@@ -1,0 +1,174 @@
+package cleverc
+
+// The instruction group of a primitive, or 0. Members of a group come and go together:
+// 1 AES and carryless multiplication, 2 SHA-256, 3 SHA-512 (arm64 only).
+partial fun lgroup(arm: Bool,s: &Bytes): U8 {
+  if (s.len == 0u64) { return 0u8 }
+  if (feq(s,b"clmulLo") || feq(s,b"clmulHi") || feq(s,b"aesEncRound") || feq(s,b"aesEncLastRound") ||
+      feq(s,b"aesDecRound") || feq(s,b"aesDecLastRound") || feq(s,b"aesInvMixColumns") || feq(s,b"aesSubWord") ||
+      feq(s,b"aesEncRound4") || feq(s,b"aesEncLastRound4") || feq(s,b"aesHardware")) { return 1u8 }
+  if (feq(s,b"sha256Rounds4") || feq(s,b"sha256Sched4")) { return 2u8 }
+  if (arm && (feq(s,b"sha512Rounds2") || feq(s,b"sha512Sched2"))) { return 3u8 }
+  0u8
+}
+fun lfeatures(arm: Bool,g: U8): Bytes =
+  if (g == 1u8) (if (arm) b"+aes" else b"+aes,+pclmul")
+  else if (g == 2u8) (if (arm) b"+sha2" else b"+sha,+sse4.1,+ssse3")
+  // LLVM files FEAT_SHA512 under its sha3 feature
+  else b"+sha3"
+fun lflag(g: U8): Bytes = if (g == 1u8) b"@clv.crypto" else if (g == 2u8) b"@clv.sha256" else b"@clv.sha512"
+
+// Every Mac has the instructions. A Linux executable asks its CPU at start.
+partial fun LL.probe(&mut this,link: &Bytes) {
+  for (g in 1u64 until 4u64) { this.line(ll4(lflag(g.truncU8()), b" = ", link, b"global i1 false")) }
+  this.line(if (this.arm) ldetectArm() else ldetectX86())
+}
+
+partial fun LL.clmulOp(&mut this,hi: Bool,a: &Bytes,b: &Bytes): Bytes {
+  val t = b"<16 x i8>"
+  val w = b"<2 x i64>"
+  if (this.arm) {
+    val k = if (hi) b"1" else b"0"
+    val x = this.bind(ll6(b"extractelement ", w, b" ", a, b", i32 ", k))
+    val y = this.bind(ll6(b"extractelement ", w, b" ", b, b", i32 ", k))
+    val z = this.pair(b"aarch64.neon.pmull64",t,b"i64",x,y)
+    return this.cast(b"bitcast",t,w,z)
+  }
+  val lane = if (hi) b"17" else b"0"
+  this.intrinsic(b"x86.pclmulqdq",w,ll4(w, b", ", w, b", i8"),ll9(w, b" ", a, b", ", w, b" ", b, b", i8 ", lane),b"")
+}
+partial fun LL.aesOp(&mut this,op: &Bytes,a: &Bytes,b: &Bytes): Bytes {
+  val dec = lprefix(op,b"aesDec")
+  val last = lcontains(op,b"Last")
+  val inv = feq(op,b"aesInvMixColumns")
+  val t = b"<16 x i8>"
+  val w = b"<2 x i64>"
+  if (this.arm) {
+    if (inv) { return this.unary(b"aarch64.crypto.aesimc",t,t,a) }
+    val x = this.pair(if (dec) b"aarch64.crypto.aesd" else b"aarch64.crypto.aese",t,t,a,b"zeroinitializer")
+    val y = if (last) x.share() else this.unary(if (dec) b"aarch64.crypto.aesimc" else b"aarch64.crypto.aesmc",t,t,x)
+    return this.bind(ll6(b"xor ", t, b" ", y, b", ", b))
+  }
+  val fn = if (inv) b"aesimc" else ll2(if (dec) b"aesdec" else b"aesenc",if (last) b"last" else b"")
+  val x = this.cast(b"bitcast",t,w,a)
+  var r = Bytes()
+  if (inv) { r = this.unary(ll2(b"x86.aesni.", fn),w,w,x) }
+  else {
+    val y = this.cast(b"bitcast",t,w,b)
+    r = this.pair(ll2(b"x86.aesni.", fn),w,w,x,y)
+  }
+  this.cast(b"bitcast",w,t,r)
+}
+fun lpick(xs: &Bytes): Bytes {
+  var r = Bytes()
+  for (j in 0u64 until xs.len) { lcomma(r); r.append(ll2(b"i32 ", lnum(xs[j].toU64()-48u64))) }
+  r
+}
+partial fun LL.pick(&mut this,t: &Bytes,a: &Bytes,b: &Bytes,idx: &Bytes): Bytes =
+  this.bind(ll11(b"shufflevector ", t, b" ", a, b", ", t, b" ", b, ll3(b", <", lnum(idx.len), b" x i32> <"), lpick(idx), b">"))
+// Four rounds and one schedule step of SHA-256. x86 keeps the state as (a,b,e,f) and (c,d,g,h),
+// each from its last lane down, and does two rounds per instruction.
+partial fun LL.sha256(&mut this,sched: Bool,xs: &Buf<Bytes>,out: &mut Buf<Bytes>) {
+  val t = b"<4 x i32>"
+  if (sched) {
+    if (this.arm) {
+      val s = this.pair(b"aarch64.crypto.sha256su0",t,t,xs[0],xs[1])
+      out.push(this.trio(b"aarch64.crypto.sha256su1",t,s,xs[2],xs[3]))
+      return
+    }
+    val s = this.pair(b"x86.sha256msg1",t,t,xs[0],xs[1])
+    val w = this.pick(t,xs[2],xs[3],b"1234")
+    val x = this.bind(ll6(b"add ", t, b" ", s, b", ", w))
+    out.push(this.pair(b"x86.sha256msg2",t,t,x,xs[3]))
+    return
+  }
+  if (this.arm) {
+    out.push(this.trio(b"aarch64.crypto.sha256h",t,xs[0],xs[1],xs[2]))
+    out.push(this.trio(b"aarch64.crypto.sha256h2",t,xs[1],xs[0],xs[2]))
+    return
+  }
+  val abef = this.pick(t,xs[0],xs[1],b"5410")
+  val cdgh = this.pick(t,xs[0],xs[1],b"7632")
+  val high = this.pick(t,xs[2],b"poison",b"2323")
+  val mid = this.trio(b"x86.sha256rnds2",t,cdgh,abef,xs[2])
+  val last = this.trio(b"x86.sha256rnds2",t,abef,mid,high)
+  out.push(this.pick(t,last,mid,b"3276"))
+  out.push(this.pick(t,last,mid,b"1054"))
+}
+// Two rounds and one schedule step of SHA-512.
+partial fun LL.sha512(&mut this,sched: Bool,xs: &Buf<Bytes>,out: &mut Buf<Bytes>) {
+  val t = b"<2 x i64>"
+  if (sched) {
+    val s = this.pair(b"aarch64.crypto.sha512su0",t,t,xs[0],xs[1])
+    val w = this.pick(t,xs[2],xs[3],b"12")
+    out.push(this.trio(b"aarch64.crypto.sha512su1",t,s,xs[4],w))
+    return
+  }
+  val swapped = this.pick(t,xs[4],b"poison",b"10")
+  val s = this.bind(ll6(b"add ", t, b" ", swapped, b", ", xs[3]))
+  val cd = this.pick(t,xs[2],xs[3],b"12")
+  val bc = this.pick(t,xs[1],xs[2],b"12")
+  val h = this.trio(b"aarch64.crypto.sha512h",t,s,cd,bc)
+  out.push(this.trio(b"aarch64.crypto.sha512h2",t,h,xs[1],xs[0]))
+  out.push(xs[0].share())
+  out.push(this.bind(ll6(b"add ", t, b" ", xs[1], b", ", h)))
+  out.push(xs[2].share())
+}
+// The accelerated function under the symbol sym.
+partial fun LL.leaf(&mut this,group: U8,link: &Bytes,sym: &Bytes,params: &Bytes,attrs: &Bytes,f: &FFunc) {
+  val op = lcopy(f.hw.text)
+  val t = lresult(f.results)
+  this.line(ll13(b"define ", link, b"fastcc ", t, b" ", sym, b"(", params, b") ", attrs, b" \"target-features\"=\"", lfeatures(this.arm,group), b"\" {"))
+  this.reg[0] = 0u64
+  this.reg[2] = 0u64
+  var args = Buf<Bytes>()
+  for (j in 0u64 until f.params.len) { args.push(ll2(b"%a", lnum(f.params[j]))) }
+  var v = lcopy(b"poison")
+  if (group != 1u8) {
+    var xs = Buf<Bytes>()
+    if (group == 2u8) { this.sha256(feq(op,b"sha256Sched4"),args,xs) } else { this.sha512(feq(op,b"sha512Sched2"),args,xs) }
+    if (xs.len == 1u64) { v = xs[0].share() }
+    else {
+      for (j in 0u64 until xs.len) {
+        v = this.bind(ll10(b"insertvalue ", t, b" ", v, b", ", lty(f.results[j]), b" ", xs[j], b", ", lnum(j)))
+      }
+    }
+  } else if (feq(op,b"aesHardware")) { v = b"1" }
+  else if (lprefix(op,b"clmul")) { v = this.clmulOp(feq(op,b"clmulHi"),args[0],args[1]) }
+  else if (feq(op,b"aesSubWord")) {
+    val init = this.bind(ll3(b"insertelement <4 x i32> poison, i32 ", args[0], b", i32 0"))
+    val all = this.bind(ll3(b"shufflevector <4 x i32> ", init, b", <4 x i32> poison, <4 x i32> zeroinitializer"))
+    val a = this.cast(b"bitcast",b"<4 x i32>",b"<16 x i8>",all)
+    val z = this.aesOp(b"aesEncLastRound",a,b"zeroinitializer")
+    val x = this.cast(b"bitcast",b"<16 x i8>",b"<4 x i32>",z)
+    v = this.bind(ll3(b"extractelement <4 x i32> ", x, b", i32 0"))
+  } else if (op[op.len-1u64] == 52u8) {
+    for (j in 0u64 until 4u64) {
+      val x = this.aesOp(op,args[j],args[4])
+      v = this.bind(ll8(b"insertvalue ", t, b" ", v, b", <16 x i8> ", x, b", ", lnum(j)))
+    }
+  } else { val other = if (args.len > 1u64) args[1].share() else b""; v = this.aesOp(op,args[0],other) }
+  this.emit(ll4(b"ret ", t, b" ", v))
+  this.line(b"}")
+}
+// Enter the accelerated copy when the CPU has every group.
+partial fun LL.dispatch(&mut this,groups: &Bytes,sym: &Bytes,f: &FFunc,c: &LFunc) {
+  var params = Bytes()
+  for (j in 0u64 until f.params.len) {
+    lcomma(params)
+    val d = f.params[j]
+    params.append(ll3(lty(c.types[d]), b" %a", lnum(d)))
+  }
+  val t = lresult(f.results)
+  var ok = Bytes()
+  for (j in 0u64 until groups.len) {
+    val x = this.bind(ll2(b"load i1, ptr ", lflag(groups[j])))
+    ok = if (j == 0u64) x else this.bind(ll4(b"and i1 ", ok, b", ", x))
+  }
+  this.endBlock(ll3(b"br i1 ", ok, b", label %native, label %portable"))
+  this.label(b"native")
+  val call = ll7(b"tail call fastcc ", t, b" ", sym, b".hw(", params, b")")
+  if (f.results.len == 0u64) { this.emit(call); this.endBlock(b"ret void") }
+  else { val r = this.bind(call); this.endBlock(ll4(b"ret ", t, b" ", r)) }
+  this.label(b"portable")
+}

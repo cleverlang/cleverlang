@@ -1,0 +1,1241 @@
+package weave
+
+import isa.*
+
+// =============================================================================================
+// CPC2 — sparse cutpoint proof receipts for final ARM64 / x86-64 code.
+//
+// A Stage 2 WeaveContract carries one 8-byte WeaveStep per instruction (plus blocks, bindings and
+// edges): 2x the size of ARM64 code before any plan op. CPC2 keeps only the facts a checker cannot
+// recompute in one forward pass, and recomputes everything else:
+//
+//   cutpoint        who states it          what the checker does there
+//   unit entry      the receipt (ABI byte) starts from the ABI: arguments, callee-saved, SP, LR
+//   CFG join        nobody                 meets the states of every edge that reaches it
+//                                          (depths must agree, defined sets intersect)
+//   call return     nobody                 applies the call contract: caller-saved killed,
+//                                          result registers defined, the stack 16-byte aligned
+//   loop header     the receipt            the declared invariant: the incoming state must cover
+//                                          it, every back edge must cover it, the body starts from it
+//   tail-call exit  the receipt            the branch leaves the unit with the frame gone
+//   no-return call  the receipt            a call to the trap: no fall-through, no alignment need
+//
+// Joins and returns are cutpoints of the proof, not of the receipt: in address order every forward
+// edge is seen before its target, so their states are computed, never declared. Only a back edge
+// reaches a point already passed; its target is a declared loop cutpoint, and the declared state
+// is an inductive invariant checked at both ends (Floyd). One pass, no fixpoint: O(code + receipt).
+//
+// What an accepted unit satisfies, on every path the CFG allows:
+//   decoding   every reachable byte is an instruction the closed Stage 2 decoder knows
+//              (replay_decode.clvr); padding after a terminator is only BRK / UDF / INT3 / NOP;
+//              no indirect jump; every direct branch lands on an instruction of its unit
+//   stack      the SP depth below the entry SP is the same on every path into a point; 16-byte
+//              aligned at every call; zero at RET and tail calls; SP restores come from a register
+//              that holds an SP-relative value (the frame pointer across joins)
+//   defined    no register is read before every path to the read has written it (from the ABI's
+//              arguments and callee-saved registers); RET finds its result registers defined and
+//              (ARM64) LR restored after the last call
+//   canonical  the receipt names exactly the loop headers (back-edge targets) and the declared
+//              exits, in order, with the strongest invariants: one receipt per code
+//   bound      the receipt is bound to the bytes by a 64-bit word digest (integrity, not a MAC)
+// Trusted, not checked: that a declared exit's relocation names a function (tail call) or the
+// trap (no-return call); the loader binds them like any other relocation.
+//
+// Speed: on ARM64 the verifier classifies about 95% of real words with cp2A64Pack (one op0
+// dispatch, the registers only) instead of rdUop; cpc2_laws.clvr proves its dispatcher equal to
+// a64Group on all 2^32 words and its results on the encoders lib/nat emits, and the self-test
+// compares it with rdA64 on a million random words.
+//
+// Receipt (little endian; v = LEB128, canonical):
+//   "CPC2"  arch:u8  flags:u8 (bit 0 Darwin system calls)  v codeLen  digest:u64  v nUnits
+//   per unit, in address order (units tile the code):
+//     v len / g          g = 4 (ARM64) or 1 (x86-64)
+//     v abi              nInt | nVec << 4 | nRetInt << 8 | nRetVec << 12 (each <= 8)
+//     v nCut
+//     per cut, by pc:    v (dpc / g) << 2 | tag       dpc from the unit start, then the last cut
+//       tag 0 LOOP:      v (depth / 8) << 1 | fp      fp: the frame pointer holds the unit's frame base
+//                        v mask ^ previous mask       defined locations (0..30 GPR, 31 SP, 32..63 SIMD)
+//       tag 1 EXIT, 2 NORET: (nothing)
+// =============================================================================================
+
+const CP2_MAGIC: U32 = 0x32435043u32      // "CPC2"
+const CP2_PRIME: U64 = 0x100000001B3u64   // odd: the digest step is a bijection of the word
+const CP2_SEED: U64 = 0xCBF29CE484222325u64
+const CP2_MAXDEPTH: U32 = 0x00FFFFFFu32
+const CP2_NONE: U32 = 0xFFFFFFFFu32
+
+const CP2_LOOP: U64 = 0u64
+const CP2_EXIT: U64 = 1u64    // a tail call: a branch that leaves the unit
+const CP2_NORET: U64 = 2u64   // a call that never returns (the runtime's trap)
+
+// rejection classes: result = class | pc << 8 (0 = accepted)
+const CPX_OK: U64     = 0u64
+const CPX_HEADER: U64 = 1u64    // malformed / truncated / non-canonical receipt, wrong length
+const CPX_DIGEST: U64 = 2u64    // the receipt is not about these bytes
+const CPX_DECODE: U64 = 3u64    // an unknown instruction or an indirect jump
+const CPX_EDGE: U64   = 4u64    // a branch out of its unit, into an instruction, or back to no loop cut
+const CPX_DEPTH: U64  = 5u64    // two paths reach a point at different stack depths
+const CPX_ALIGN: U64  = 6u64    // a call with a misaligned stack
+const CPX_FRAME: U64  = 7u64    // RET / tail call with a frame, an SP restore from an unknown value
+const CPX_UNDEF: U64  = 8u64    // a register read before every path wrote it
+const CPX_RETVAL: U64 = 9u64    // RET without its result registers defined
+const CPX_INV: U64    = 10u64   // a loop invariant not established or not preserved
+const CPX_CUT: U64    = 11u64   // a cut inside an instruction, unused, or not a back-edge target
+const CPX_FALL: U64   = 12u64   // control falls off the end of a unit
+const CPX_DEAD: U64   = 13u64   // an unreachable instruction that is not padding
+const CPX_EXIT: U64   = 14u64   // a declared exit that is not a branch (tail call) or call (no-return)
+
+@noabort(strict)
+fun cp2Err(cls: U64, pc: U64): U64 = (cls & 255u64) | (pc << 8u64)
+@noabort(strict)
+fun cp2ErrClass(r: U64): U64 = r & 255u64
+@noabort(strict)
+fun cp2ErrPc(r: U64): U64 = r >> 8u64
+
+fun cp2ClassName(c: U64): Bytes =
+  if (c == CPX_OK) { b"accepted" } else if (c == CPX_HEADER) { b"HEADER" } else if (c == CPX_DIGEST) { b"DIGEST" }
+  else if (c == CPX_DECODE) { b"DECODE" } else if (c == CPX_EDGE) { b"EDGE" } else if (c == CPX_DEPTH) { b"DEPTH" }
+  else if (c == CPX_ALIGN) { b"ALIGN" } else if (c == CPX_FRAME) { b"FRAME" } else if (c == CPX_UNDEF) { b"UNDEF" }
+  else if (c == CPX_RETVAL) { b"RETVAL" } else if (c == CPX_INV) { b"INVARIANT" } else if (c == CPX_CUT) { b"CUT" }
+  else if (c == CPX_FALL) { b"FALL" } else if (c == CPX_DEAD) { b"DEAD" } else { b"EXIT" }
+
+// ---- the pure pieces (cpc2_laws.clvr proves them) ------------------------------------------------
+
+// a cut head: the pc delta (in granules) and the tag
+@noabort(strict)
+fun cp2Head(dpc: U64, tag: U64): U64 = (dpc << 2u64) | (tag & 3u64)
+@noabort(strict)
+fun cp2HeadTag(h: U64): U64 = h & 3u64
+@noabort(strict)
+fun cp2HeadDpc(h: U64): U64 = h >> 2u64
+
+// a loop state word: the depth in 8-byte units and the frame-pointer bit
+@noabort(strict)
+fun cp2StateWord(depth: U32, fp: Bool): U64 = ((depth.toU64() >> 3u64) << 1u64) | (if (fp) { 1u64 } else { 0u64 })
+@noabort(strict)
+fun cp2StateDepth(w: U64): U32 = ((w >> 1u64) << 3u64).truncU32()
+@noabort(strict)
+fun cp2StateFp(w: U64): Bool = (w & 1u64) == 1u64
+
+// one LEB128 byte: the low 7 bits and the continuation bit
+@noabort(strict)
+fun cp2VarByte(x: U64, more: Bool): U8 = ((x & 127u64) | (if (more) { 128u64 } else { 0u64 })).truncU8()
+
+// the ABI byte pair: argument and result register counts
+@noabort(strict)
+fun cp2Abi(nInt: U32, nVec: U32, nRetInt: U32, nRetVec: U32): U64 =
+  ((nInt & 15u32) | ((nVec & 15u32) << 4u32) | ((nRetInt & 15u32) << 8u32) | ((nRetVec & 15u32) << 12u32)).toU64()
+
+// defined-register sets: a join intersects, a requirement is covered when nothing it needs is missing
+@noabort(strict)
+fun cp2Meet(a: U64, b: U64): U64 = a & b
+@noabort(strict)
+fun cp2Covers(have: U64, need: U64): Bool = (need & ~have) == 0u64
+@noabort(strict)
+fun cp2Bit(loc: U32): U64 = if (loc < 64u32) { 1u64 << loc.toU64() } else { 0u64 }
+// a read of loc is fine when loc is a defined register or not a register (NOREG, RIP)
+@noabort(strict)
+fun cp2UseOk(m: U64, loc: U32): Bool = loc >= 64u32 || ((m >> loc.toU64()) & 1u64) == 1u64
+@noabort(strict)
+fun cp2Def(m: U64, loc: U32): U64 = m | cp2Bit(loc)
+// a call that returns: the caller-saved registers are gone, its results defined
+@noabort(strict)
+fun cp2AfterCall(m: U64, kill: U64, def: U64): U64 = (m & ~kill) | def
+
+// a full state covers a declared one: same depth, every declared register defined, the frame pointer
+// valid if declared valid
+@noabort(strict)
+fun cp2StateCovers(d: U32, m: U64, fp: Bool, cd: U32, cm: U64, cfp: Bool): Bool =
+  d == cd && cp2Covers(m, cm) && (fp || !cfp)
+
+// SP at a call: 16-byte aligned (x86-64: the call pushes 8 more, the entry SP is 8 mod 16)
+@noabort(strict)
+fun cp2CallAligned(arch: U32, depth: U32): Bool =
+  if (arch == ARCH_X64) { ((depth +% 8u32) & 15u32) == 0u32 } else { (depth & 15u32) == 0u32 }
+
+// sp <- sp + imm moves the depth below the entry SP the other way
+@noabort(strict)
+fun cp2SpAdd(depth: U32, imm: U64): U32 = depth -% imm.truncU32()
+
+// one digest step over a 32-bit code word. The digest has no key: it finds accidental damage, and
+// whoever changes the code can bind the receipt again (cp2Resign). It is not tamper protection.
+@noabort(strict)
+fun cp2DigStep(h: U64, w: U32): U64 = (h ^ w.toU64()) *% CP2_PRIME
+
+// a branch at pc to t is a back edge (to a point already passed) when t <= pc
+@noabort(strict)
+fun cp2IsBack(t: U64, pc: U64): Bool = t <= pc
+
+// pending-edge meta word: depth (30 bits), frame-pointer bit, present bit
+@noabort(strict)
+fun cp2Pend(depth: U32, fp: Bool): U32 = (depth & 0x3FFFFFFFu32) | (if (fp) { 0x40000000u32 } else { 0u32 }) | 0x80000000u32
+@noabort(strict)
+fun cp2PendHas(p: U32): Bool = (p & 0x80000000u32) != 0u32
+@noabort(strict)
+fun cp2PendFp(p: U32): Bool = (p & 0x40000000u32) != 0u32
+@noabort(strict)
+fun cp2PendDepth(p: U32): U32 = p & 0x3FFFFFFFu32
+
+// ---- the ARM64 pre-decoder ---------------------------------------------------------------------
+// rdA64 classifies a word by a64Group and derives its flags with three more group walks; CPC2 needs
+// neither flags nor most fields. For the groups without control flow or SP effects, cp2A64Pack
+// computes exactly the registers rdA64 reports (the same a64Group, a64G / a64S, a64LsKind and
+// rejection conditions; cpc2_laws.clvr ties it to the lib/isa encoders and to a64Group, the
+// self-test to rdA64 on real and random words). Every other word goes to rdUop.
+//   pack = kind | d0 << 8 | u0 << 16 | u1 << 24 | u2 << 32 | d1 << 40 (255: none) | group << 48 (CTRL)
+//   kind 0 use rdUop; 1 defines d0, d1 and reads u0..u2; 2 the same, an ADD / SUB immediate (SP-
+//   relative values propagate through it); 3 a pair with SP writeback (the frame moves by
+//   a64PairOff); 4 ADD / SUB SP, SP, #imm (the frame moves by a64AddImm); 5 a direct branch, call,
+//   compare-and-branch or RET: cp2A64Ctrl fills the decoded class, operand and target and the
+//   walk's control-flow rules apply as to rdUop's
+const CP2_PK_NONE: U64 = 0u64
+const CP2_PK_PLAIN: U64 = 1u64
+const CP2_PK_ADDI: U64 = 2u64
+const CP2_PK_PAIRSP: U64 = 3u64
+const CP2_PK_SPADJ: U64 = 4u64
+const CP2_PK_CTRL: U64 = 5u64
+
+@noabort(strict)
+fun cp2Pk2(kind: U64, d0: U32, d1: U32, u0: U32, u1: U32, u2: U32): U64 =
+  kind | ((d0 & 255u32).toU64() << 8u64) | ((u0 & 255u32).toU64() << 16u64) | ((u1 & 255u32).toU64() << 24u64) |
+  ((u2 & 255u32).toU64() << 32u64) | ((d1 & 255u32).toU64() << 40u64)
+// one destination (d1: none)
+@noabort(strict)
+fun cp2Pk(kind: U64, d0: U32, u0: U32, u1: U32, u2: U32): U64 = cp2Pk2(kind, d0, NOREG, u0, u1, u2)
+@noabort(strict)
+fun cp2PkKind(p: U64): U64 = p & 255u64
+@noabort(strict)
+fun cp2PkD1(p: U64): U32 = ((p >> 40u64) & 255u64).truncU32()
+@noabort(strict)
+fun cp2PkD0(p: U64): U32 = ((p >> 8u64) & 255u64).truncU32()
+@noabort(strict)
+fun cp2PkU0(p: U64): U32 = ((p >> 16u64) & 255u64).truncU32()
+@noabort(strict)
+fun cp2PkU1(p: U64): U32 = ((p >> 24u64) & 255u64).truncU32()
+@noabort(strict)
+fun cp2PkU2(p: U64): U32 = ((p >> 32u64) & 255u64).truncU32()
+
+// a64Group by the top-level op0 field (bits 28..25) first: one 16-way choice, then only the groups
+// that op0 admits, in a64Group's order (cp2_group_exact proves it equal to a64Group on every word)
+@noabort(strict)
+fun cp2Group(w: U32): U32 {
+  val op0 = (w >> 25u32) & 15u32
+  if (op0 == 8u32 || op0 == 9u32) {
+    // data processing, immediate
+    val k = (w >> 23u32) & 0x3Fu32          // bits 28..23
+    if ((w & 0x1F000000u32) == 0x10000000u32) { 1u32 }
+    else if ((w & 0x1F000000u32) == 0x11000000u32) { 2u32 }
+    else if (k == 0x24u32) { 3u32 }
+    else if (k == 0x25u32) { 4u32 }
+    else if (k == 0x26u32) { 5u32 }
+    else { 6u32 }
+  } else if (op0 == 5u32 || op0 == 13u32) {
+    // data processing, register
+    if ((w & 0x1F000000u32) == 0x0A000000u32) { 23u32 }
+    else if ((w & 0x1F200000u32) == 0x0B000000u32) { 24u32 }
+    else if ((w & 0x1F200000u32) == 0x0B200000u32) { 25u32 }
+    else if ((w & 0x1FE0FC00u32) == 0x1A000000u32) { 26u32 }
+    else if ((w & 0x1FE00410u32) == 0x1A400000u32) { 27u32 }
+    else if ((w & 0x1FE00800u32) == 0x1A800000u32) { 28u32 }
+    else if ((w & 0x5FE00000u32) == 0x5AC00000u32) { 29u32 }
+    else if ((w & 0x5FE00000u32) == 0x1AC00000u32) { 30u32 }
+    else if ((w & 0x1F000000u32) == 0x1B000000u32) { 31u32 }
+    else { 0u32 }
+  } else if ((op0 & 5u32) == 4u32) {
+    // loads and stores
+    if ((w & 0x3B000000u32) == 0x18000000u32) { 18u32 }
+    else if ((w & 0x3A000000u32) == 0x28000000u32) { 19u32 }
+    else if ((w & 0x3B000000u32) == 0x39000000u32) { 20u32 }
+    else if ((w & 0x3B200000u32) == 0x38000000u32) { 21u32 }
+    else if ((w & 0x3B200C00u32) == 0x38200800u32) { 22u32 }
+    else if ((w & 0xFFFFFC00u32) == 0x4D40CC00u32) { 33u32 }
+    else { 0u32 }
+  } else { a64Group(w) }
+}
+
+@noabort(strict)
+fun cp2A64Pack(w: U32): U64 {
+  val g = cp2Group(w)
+  val rd = w & 31u32
+  val rn = (w >> 5u32) & 31u32
+  val rm = (w >> 16u32) & 31u32
+  val sf = w >> 31u32
+  val opc = (w >> 29u32) & 3u32
+  if (g == 1u32) { cp2Pk(CP2_PK_PLAIN, a64G(rd), NOREG, NOREG, NOREG) }
+  else if (g == 2u32) {
+    if (((w >> 23u32) & 1u32) == 1u32) { CP2_PK_NONE }
+    else if (((w >> 29u32) & 1u32) == 1u32) { cp2Pk(CP2_PK_PLAIN, a64G(rd), a64S(rn), NOREG, NOREG) }
+    else if (rd == 31u32 && rn == 31u32 && sf == 1u32) { cp2Pk(CP2_PK_SPADJ, NOREG, NOREG, NOREG, NOREG) }
+    else if (rd == 31u32 || rn == 31u32) { CP2_PK_NONE }
+    else { cp2Pk(CP2_PK_ADDI, rd, rn, NOREG, NOREG) }
+  }
+  else if (g == 3u32) {
+    if ((sf == 0u32 && ((w >> 22u32) & 1u32) == 1u32) || (opc != 3u32 && rd == 31u32)) { CP2_PK_NONE }
+    else if (opc == 1u32 && rn == 31u32) { cp2Pk(CP2_PK_PLAIN, rd, NOREG, NOREG, NOREG) }
+    else { cp2Pk(CP2_PK_PLAIN, a64G(rd), a64G(rn), NOREG, NOREG) }
+  }
+  else if (g == 4u32) {
+    if (opc == 1u32 || (sf == 0u32 && ((w >> 21u32) & 3u32) >= 2u32)) { CP2_PK_NONE }
+    else if (opc == 3u32) { cp2Pk(CP2_PK_PLAIN, a64G(rd), a64G(rd), NOREG, NOREG) }
+    else { cp2Pk(CP2_PK_PLAIN, a64G(rd), NOREG, NOREG, NOREG) }
+  }
+  else if (g == 5u32) {
+    if (opc == 3u32 || ((w >> 22u32) & 1u32) != sf) { CP2_PK_NONE }
+    else { cp2Pk(CP2_PK_PLAIN, a64G(rd), a64G(rn), if (opc == 1u32) { a64G(rd) } else { NOREG }, NOREG) }
+  }
+  else if (g == 6u32 || g == 24u32 || g == 26u32 || g == 28u32 || g == 30u32 || g == 31u32) {
+    if (g == 24u32 && (((w >> 22u32) & 3u32) == 3u32 || (sf == 0u32 && ((w >> 15u32) & 1u32) == 1u32))) { CP2_PK_NONE }
+    else if (g == 28u32 && (((w >> 10u32) & 2u32) != 0u32 || ((w >> 29u32) & 1u32) == 1u32)) { CP2_PK_NONE }
+    else { cp2Pk(CP2_PK_PLAIN, a64G(rd), a64G(rn), a64G(rm), if (g == 31u32) { a64G((w >> 10u32) & 31u32) } else { NOREG }) }
+  }
+  else if (g == 29u32) { cp2Pk(CP2_PK_PLAIN, a64G(rd), a64G(rn), NOREG, NOREG) }
+  else if ((g == 7u32 && (w & 15u32) < 14u32) || (g == 12u32 && rn == 30u32) || g == 15u32 || g == 16u32 || g == 17u32) {
+    cp2Pk(CP2_PK_CTRL, NOREG, if (g == 12u32) { 30u32 } else if (g >= 16u32) { a64G(rd) } else { NOREG }, NOREG, NOREG) | (g.toU64() << 48u64)
+  }
+  else if (g == 19u32) {
+    // a pair: writeback only on SP (a frame push / pop); a writeback load may not load its base
+    val v = (w >> 26u32) & 1u32
+    val l = (w >> 22u32) & 1u32
+    val rt2 = (w >> 10u32) & 31u32
+    val wb = a64PairWb(w) != WB_NONE
+    val r1 = if (v == 1u32) { 32u32 + rd } else { a64G(rd) }
+    val r2 = if (v == 1u32) { 32u32 + rt2 } else { a64G(rt2) }
+    val base = if (rn == 31u32) { NOREG } else { rn }
+    if ((w >> 30u32) == 3u32 || (v == 0u32 && (w >> 30u32) == 1u32 && l == 0u32)) { CP2_PK_NONE }
+    else if (wb && (rn != 31u32 || (l == 1u32 && (rd == 31u32 || rt2 == 31u32)))) { CP2_PK_NONE }
+    else if (l == 1u32) { cp2Pk2(if (wb) { CP2_PK_PAIRSP } else { CP2_PK_PLAIN }, r1, r2, base, NOREG, NOREG) }
+    else { cp2Pk2(if (wb) { CP2_PK_PAIRSP } else { CP2_PK_PLAIN }, NOREG, NOREG, base, r1, r2) }
+  }
+  else if (g == 20u32) {
+    // unsigned offset: no writeback; SP as the base needs no check (the frame is not tracked)
+    val kind = a64LsKind(w)
+    val r = if (((w >> 26u32) & 1u32) == 1u32) { 32u32 + rd } else { a64G(rd) }
+    val base = if (rn == 31u32) { NOREG } else { rn }
+    if (kind == 0u32) { CP2_PK_NONE }
+    else if (kind == MK_LOAD) { cp2Pk(CP2_PK_PLAIN, r, base, NOREG, NOREG) }
+    else if (kind == MK_STORE) { cp2Pk(CP2_PK_PLAIN, NOREG, base, r, NOREG) }
+    else { cp2Pk(CP2_PK_PLAIN, NOREG, NOREG, NOREG, NOREG) }
+  }
+  else if (g == 23u32) {
+    val imm6 = (w >> 10u32) & 63u32
+    if (sf == 0u32 && imm6 >= 32u32) { CP2_PK_NONE }
+    else if (opc == 1u32 && ((w >> 21u32) & 1u32) == 0u32 && rn == 31u32 && imm6 == 0u32) {
+      cp2Pk(CP2_PK_PLAIN, a64G(rd), if (rm == 31u32) { NOREG } else { rm }, NOREG, NOREG)
+    }
+    else { cp2Pk(CP2_PK_PLAIN, a64G(rd), a64G(rn), a64G(rm), NOREG) }
+  }
+  else { CP2_PK_NONE }
+}
+
+// the target of a branch word of group g (cp2Group(w)): a64Target without its second dispatch
+@noabort(strict)
+fun cp2Target(w: U32, pc: U64, g: U32): U64 =
+  if (g == 15u32) { pc +% decodeB26(w) }
+  else if (g == 7u32 || g == 16u32) { pc +% decodeB19(w) }
+  else if (g == 17u32) { pc +% (wSext(((w >> 5u32) & 0x3FFFu32).toU64(), 14u64) << 2u64) }
+  else { pc }
+
+// the class of a CP2_PK_CTRL word of group g
+@noabort(strict)
+fun cp2CtrlClass(w: U32, g: U32): U32 =
+  if (g == 7u32) { UC_BCOND } else if (g == 12u32) { UC_RET } else if (g == 15u32) { if ((w >> 31u32) == 1u32) { UC_CALL } else { UC_B } }
+  else { UC_CBZ }
+
+// a CP2_PK_CTRL word as the walk reads it from rdUop: class, length, operand, target
+fun cp2A64Ctrl(w: U32, pc: U64, pk: U64, u: &mut Uop) {
+  val g = ((pk >> 48u64) & 255u64).truncU32()
+  u.cls = cp2CtrlClass(w, g)
+  u.len = 4u32
+  u.u0 = cp2PkU0(pk)
+  u.tgt = if (g == 12u32) { 0u64 } else { cp2Target(w, pc, g) }   // RET: rdA64 leaves no target
+}
+
+// the same pack from a word rdA64 decoded (the self-test's reference): CP2_PK_NONE when the
+// decoded class is not one cp2A64Pack covers
+fun cp2PackOfUop(u: &Uop, w: U32): U64 {
+  val g = a64Group(w)
+  if (u.cls == UC_BAD) { CP2_PK_NONE }
+  else if (u.cls == UC_ADDI) { cp2Pk(CP2_PK_ADDI, u.d0, u.u0, u.u1, u.u2) }
+  else if (u.cls == UC_BCOND || u.cls == UC_RET || u.cls == UC_B || u.cls == UC_CALL || u.cls == UC_CBZ) {
+    cp2Pk(CP2_PK_CTRL, NOREG, u.u0, NOREG, NOREG) | (g.toU64() << 48u64)
+  }
+  else if (u.cls == UC_SPADJ && g == 2u32) { cp2Pk(CP2_PK_SPADJ, NOREG, NOREG, NOREG, NOREG) }
+  else if (u.cls == UC_MEM && g == 19u32) {
+    if (u.mwb != WB_NONE && u.mb != LOC_SP) { CP2_PK_NONE }
+    else {
+      val kind = if (u.mwb != WB_NONE) { CP2_PK_PAIRSP } else { CP2_PK_PLAIN }
+      val base = if (u.mb == LOC_SP) { NOREG } else { u.mb }
+      if (u.mk == MK_LDP) { cp2Pk2(kind, u.d0, u.d1, base, NOREG, NOREG) } else { cp2Pk2(kind, NOREG, NOREG, base, u.u0, u.u1) }
+    }
+  }
+  else if (u.cls == UC_OP || u.cls == UC_MOV || u.cls == UC_CONST) { cp2Pk(CP2_PK_PLAIN, u.d0, u.u0, u.u1, u.u2) }
+  else if (u.cls == UC_MEM && g == 20u32) {
+    val base = if (u.mk == MK_PRFM || u.mb == LOC_SP) { NOREG } else { u.mb }
+    val st = if (u.mk == MK_STORE && u.sub != US_ZERO) { u.u0 } else { NOREG }
+    val ld = if (u.mk == MK_LOAD) { u.d0 } else { NOREG }
+    cp2Pk(CP2_PK_PLAIN, ld, base, st, NOREG)
+  }
+  else { CP2_PK_NONE }
+}
+
+// ---- digest and LEB128 ---------------------------------------------------------------------------
+
+partial fun cp2Digest(code: &Buf<U8>): U64 {
+  var h = CP2_SEED
+  var i = 0u64
+  while (i + 4u64 <= code.len) decreases (code.len - i) {
+    h = cp2DigStep(h, code[i].toU32() | (code[i + 1u64].toU32() << 8u32) | (code[i + 2u64].toU32() << 16u32) | (code[i + 3u64].toU32() << 24u32))
+    i = i + 4u64
+  }
+  var w = 0u32
+  var k = 0u32
+  while (i < code.len) decreases (code.len - i) {
+    w = w | (code[i].toU32() << (8u32 * k))
+    k = k + 1u32
+    i = i + 1u64
+  }
+  cp2DigStep(cp2DigStep(h, w), code.len.truncU32())
+}
+
+partial fun cp2PutVar(out: &mut Buf<U8>, x: U64) {
+  var v = x
+  while (v >= 128u64) decreases (v) {
+    out.push(cp2VarByte(v, true))
+    v = v >> 7u64
+  }
+  out.push(cp2VarByte(v, false))
+}
+
+// a canonical LEB128 value at rc[pos] (no redundant zero groups, at most 64 bits); ok = false otherwise
+partial fun cp2GetVar(rc: &Buf<U8>, pos: &mut U64, ok: &mut Bool): U64 {
+  var x = 0u64
+  var sh = 0u64
+  while (true) decreases (70u64 - sh) {
+    if (pos >= rc.len || sh > 63u64) {
+      ok = false
+      return 0u64
+    }
+    val b = rc[pos].toU64()
+    pos = pos + 1u64
+    if (sh == 63u64 && b > 1u64) {
+      ok = false
+      return 0u64
+    }
+    x = x | ((b & 127u64) << sh)
+    if (b < 128u64) {
+      if (b == 0u64 && sh > 0u64) { ok = false }
+      return x
+    }
+    sh = sh + 7u64
+  }
+  x
+}
+
+// ---- the work state (reused across calls; a cold check allocates it) ----------------------------
+
+data Cp2Work(
+  val pMeta: Buf<U32>,    // per granule of the unit being walked: the meet of the forward edges into it
+  val pMask: Buf<U64>,    //   (cp2Pend; the defined set)
+  val pTouch: Buf<U32>,   // the granules with a pending entry, cleared after each unit
+  val cPc: Buf<U64>,      // cuts, by pc
+  val cTag: Buf<U8>,
+  val cDepth: Buf<U32>,   // LOOP: the invariant (CP2_NONE: not yet known, while inferring)
+  val cFp: Buf<U8>,
+  val cMask: Buf<U64>,
+  val cSeen: Buf<U8>,     // bit 0 reached at an instruction boundary, bit 1 a back-edge target
+  val uStart: Buf<U64>,
+  val uAbi: Buf<U32>,
+  val sVal: Buf<U32>,     // per location: an SP-relative depth (valid while the walk's srel bit is set)
+  val regs: Buf<U64>      // 1 changed (inference), 2 arch, 3 darwin, 4 the cut cursor
+)
+
+fun cp2WorkNew(): Cp2Work =
+  Cp2Work(Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Buf<U8>(), Buf<U64>(), Buf<U8>(),
+          Buf<U64>(), Buf<U32>(), Buf<U32>.zeros(64u64), Buf<U64>.zeros(5u64))
+
+// forget every cut and unit (the pending tables are sized per unit and kept clean)
+partial fun cp2Reset(w: &mut Cp2Work) {
+  cp2Untouch(w)
+  w.cPc.clear()
+  w.cTag.clear()
+  w.cDepth.clear()
+  w.cFp.clear()
+  w.cMask.clear()
+  w.cSeen.clear()
+  w.uStart.clear()
+  w.uAbi.clear()
+}
+
+// clear the pending entries of the last unit: O(edges)
+partial fun cp2Untouch(w: &mut Cp2Work) {
+  for (i in 0u64 until w.pTouch.len) { w.pMeta[w.pTouch[i].toU64()] = 0u32 }
+  w.pTouch.clear()
+}
+
+// the WrAbi of a unit's ABI word on arch
+fun cp2WrAbi(arch: U32, darwin: Bool, a: U32): WrAbi =
+  if (arch == ARCH_X64) { wrAbiX64(X64_NAT_ARGS, a & 15u32, (a >> 4u32) & 15u32, (a >> 8u32) & 15u32, (a >> 12u32) & 15u32) }
+  else { wrAbiA64(a & 15u32, (a >> 4u32) & 15u32, (a >> 8u32) & 15u32, (a >> 12u32) & 15u32, darwin) }
+
+// the defined set at a unit's entry: arguments, callee-saved registers (with FP and LR), SP
+fun cp2EntryMask(abi: &WrAbi): U64 = abi.argMask | abi.calleeMask | cp2Bit(LOC_SP)
+
+fun cp2Fp(arch: U32): U32 = if (arch == ARCH_X64) { 5u32 } else { 29u32 }
+
+// ---- the walk -----------------------------------------------------------------------------------
+// One forward pass over every unit. check = true: the loop invariants are the declared ones (the
+// verifier). check = false: they are inferred (the producer): reaching a loop cut or taking a back
+// edge meets the state into the cut, and regs[1] says whether anything changed. The state is
+// (depth, defined set, frame-pointer bit) plus, within a segment, the registers holding an
+// SP-relative value (srel: a bit set and their depths in sVal).
+
+// the cut at pc t (binary search: only back edges ask), or 0xFFFFFFFFFFFFFFFF
+partial fun cp2FindCut(w: &Cp2Work, t: U64): U64 {
+  var lo = 0u64
+  var hi = w.cPc.len
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    if (w.cPc[mid] < t) { lo = mid + 1u64 } else { hi = mid }
+  }
+  if (lo < w.cPc.len && w.cPc[lo] == t) { lo } else { 0xFFFFFFFFFFFFFFFFu64 }
+}
+
+// an edge from pc to t in unit [s, e) with state (depth, mask, fp)
+partial fun cp2Edge(w: &mut Cp2Work, depth: U32, mask: U64, fp: Bool, g: U64, s: U64, e: U64, pc: U64, t: U64, check: Bool): U64 {
+  if (t < s || t >= e || (t & (g - 1u64)) != 0u64) { return cp2Err(CPX_EDGE, pc) }
+  if (!cp2IsBack(t, pc)) {
+    val ti = (t - s) >> (g >> 1u64)   // g is 4 or 1
+    val pm = w.pMeta[ti]
+    if (!cp2PendHas(pm)) {
+      w.pMeta[ti] = cp2Pend(depth, fp)
+      w.pMask[ti] = mask
+      w.pTouch.push(ti.truncU32())
+    } else {
+      if (cp2PendDepth(pm) != depth) { return cp2Err(CPX_DEPTH, pc) }
+      w.pMeta[ti] = cp2Pend(depth, cp2PendFp(pm) && fp)
+      w.pMask[ti] = cp2Meet(w.pMask[ti], mask)
+    }
+    return CPX_OK
+  }
+  val k = cp2FindCut(w, t)
+  if (k == 0xFFFFFFFFFFFFFFFFu64 || w.cTag[k] != CP2_LOOP.truncU8()) { return cp2Err(CPX_EDGE, pc) }
+  w.cSeen[k] = w.cSeen[k] | 2u8
+  if (check) {
+    if (!cp2StateCovers(depth, mask, fp, w.cDepth[k], w.cMask[k], w.cFp[k] == 1u8)) { return cp2Err(CPX_INV, pc) }
+  } else {
+    cp2Infer1(w, k, depth, mask, fp)
+    if (w.cDepth[k] != depth) { return cp2Err(CPX_DEPTH, pc) }
+  }
+  CPX_OK
+}
+
+// inference: meet a state into loop cut k (the first state sets it)
+partial fun cp2Infer1(w: &mut Cp2Work, k: U64, depth: U32, mask: U64, fp: Bool) {
+  if (w.cDepth[k] == CP2_NONE) {
+    w.cDepth[k] = depth
+    w.cMask[k] = mask
+    w.cFp[k] = if (fp) { 1u8 } else { 0u8 }
+    w.regs[1] = 1u64
+  } else if (w.cDepth[k] == depth) {
+    val nm = cp2Meet(w.cMask[k], mask)
+    val nf = if (fp) { w.cFp[k] } else { 0u8 }
+    if (nm != w.cMask[k] || nf != w.cFp[k]) {
+      w.cMask[k] = nm
+      w.cFp[k] = nf
+      w.regs[1] = 1u64
+    }
+  }
+}
+
+// one unit [s, e) of arch
+partial fun cp2Unit(code: &Buf<U8>, w: &mut Cp2Work, arch: U32, darwin: Bool, abiW: U32, s: U64, e: U64, check: Bool): U64 {
+  val g = if (arch == ARCH_A64) { 4u64 } else { 1u64 }
+  val abi = cp2WrAbi(arch, darwin, abiW)
+  val fpLoc = cp2Fp(arch)
+  val fpBit = cp2Bit(fpLoc)
+  val kill = abi.callKillMask
+  val cdef = abi.callDefMask
+  val gs = g >> 1u64                 // log2 g (g is 4 or 1)
+  val n = (e - s) >> gs
+  while (w.pMeta.len < n) decreases (n - w.pMeta.len) {
+    w.pMeta.push(0u32)
+    w.pMask.push(0u64)
+  }
+  var depth = 0u32
+  var mask = cp2EntryMask(abi)
+  var fp = false
+  var live = true
+  var unitFp = CP2_NONE
+  var srm = 0u64
+  var cc = w.regs[4]
+  val nc = w.cPc.len
+  var u = uNew()
+  var pc = s
+  while (pc < e) decreases (e - pc) {
+    // ---- arrival: the fall-through meets the forward edges; a loop cut installs its invariant
+    val pi = (pc - s) >> gs
+    val pm = w.pMeta[pi]
+    var joined = false
+    if (cp2PendHas(pm)) {
+      val pmask = w.pMask[pi]
+      if (!live) {
+        live = true
+        depth = cp2PendDepth(pm)
+        mask = pmask
+        fp = cp2PendFp(pm)
+      } else {
+        if (depth != cp2PendDepth(pm)) { return cp2Err(CPX_DEPTH, pc) }
+        mask = cp2Meet(mask, pmask)
+        fp = fp && cp2PendFp(pm)
+      }
+      joined = true
+    }
+    var decl = 0xFFu64
+    if (cc < nc && w.cPc[cc] == pc) {
+      val k = cc
+      cc = cc + 1u64
+      w.cSeen[k] = w.cSeen[k] | 1u8
+      decl = w.cTag[k].toU64()
+      if (decl == CP2_LOOP) {
+        if (check) {
+          if (live && !cp2StateCovers(depth, mask, fp, w.cDepth[k], w.cMask[k], w.cFp[k] == 1u8)) { return cp2Err(CPX_INV, pc) }
+        } else if (live) {
+          cp2Infer1(w, k, depth, mask, fp)
+          if (w.cDepth[k] != depth) { return cp2Err(CPX_DEPTH, pc) }
+        }
+        live = w.cDepth[k] != CP2_NONE
+        depth = w.cDepth[k]
+        mask = w.cMask[k]
+        fp = w.cFp[k] == 1u8 && unitFp != CP2_NONE
+        joined = true
+      }
+    }
+    if (joined) {
+      // a new segment: only the frame pointer stays SP-relative (when valid)
+      if (fp) {
+        w.sVal[fpLoc.toU64()] = unitFp
+        srm = fpBit
+      } else { srm = 0u64 }
+    }
+    // ---- the ARM64 fast path: a plain data-processing word or load / store (cp2A64Pack)
+    var l = 4u64
+    var pk = CP2_PK_NONE
+    if (g == 4u64 && pc + 4u64 <= e) {
+      pk = cp2A64Pack(code[pc].toU32() | (code[pc + 1u64].toU32() << 8u32) | (code[pc + 2u64].toU32() << 16u32) | (code[pc + 3u64].toU32() << 24u32))
+    }
+    if (pk != CP2_PK_NONE && cp2PkKind(pk) != CP2_PK_CTRL) {
+      if (cc < nc && w.cPc[cc] < pc + 4u64) { return cp2Err(CPX_CUT, w.cPc[cc]) }
+      if (decl == CP2_EXIT || decl == CP2_NORET) { return cp2Err(CPX_EXIT, pc) }
+      if (!live) {
+        if (check) { return cp2Err(CPX_DEAD, pc) }
+      } else {
+        if (!cp2UseOk(mask, cp2PkU0(pk)) || !cp2UseOk(mask, cp2PkU1(pk)) || !cp2UseOk(mask, cp2PkU2(pk))) { return cp2Err(CPX_UNDEF, pc) }
+        val d0 = cp2PkD0(pk)
+        val db = cp2Bit(d0) | cp2Bit(cp2PkD1(pk))
+        val kind = cp2PkKind(pk)
+        if (kind >= CP2_PK_PAIRSP) {
+          // the frame moves: a pair with SP writeback, or ADD / SUB SP, SP, #imm
+          val wd = code[pc].toU32() | (code[pc + 1u64].toU32() << 8u32) | (code[pc + 2u64].toU32() << 16u32) | (code[pc + 3u64].toU32() << 24u32)
+          depth = cp2SpAdd(depth, if (kind == CP2_PK_PAIRSP) { a64PairOff(wd) } else { a64AddImm(wd) })
+          if (depth > CP2_MAXDEPTH) { return cp2Err(CPX_FRAME, pc) }
+          mask = mask | db
+          srm = srm & ~db
+          if ((db & fpBit) != 0u64) { fp = false }
+        } else if (kind == CP2_PK_ADDI && (srm & cp2Bit(cp2PkU0(pk))) != 0u64) {
+          // an SP-relative value moves (ADD / SUB immediate, no SP operand: rd, rn < 31)
+          val wd = code[pc].toU32() | (code[pc + 1u64].toU32() << 8u32) | (code[pc + 2u64].toU32() << 16u32) | (code[pc + 3u64].toU32() << 24u32)
+          w.sVal[d0.toU64()] = cp2SpAdd(w.sVal[cp2PkU0(pk).toU64()], a64AddImm(wd))
+          mask = mask | db
+          srm = srm | db
+          if (db == fpBit) { fp = false }
+        } else {
+          mask = mask | db
+          srm = srm & ~db
+          if ((db & fpBit) != 0u64) { fp = false }
+        }
+      }
+    } else {
+      // ---- decode: the closed decoder; nothing may branch or cut into the instruction
+      if (pk != CP2_PK_NONE) {
+        cp2A64Ctrl(code[pc].toU32() | (code[pc + 1u64].toU32() << 8u32) | (code[pc + 2u64].toU32() << 16u32) | (code[pc + 3u64].toU32() << 24u32), pc, pk, u)
+      } else {
+        rdUop(arch, code, pc, e, u)
+      }
+      if (u.cls == UC_BAD || u.len == 0u32) { return cp2Err(CPX_DECODE, pc) }
+      l = u.len.toU64()
+      if (cc < nc && w.cPc[cc] < pc + l) { return cp2Err(CPX_CUT, w.cPc[cc]) }
+      if (g == 1u64) {
+        for (q in pc + 1u64 until pc + l) {
+          if (cp2PendHas(w.pMeta[q - s])) { return cp2Err(CPX_EDGE, q) }
+        }
+      }
+      val cls = u.cls
+      if ((decl == CP2_EXIT && cls != UC_B) || (decl == CP2_NORET && cls != UC_CALL && cls != UC_CALLR)) { return cp2Err(CPX_EXIT, pc) }
+      if (!live) {
+        // unreachable: only padding (while inferring, a header not yet reached is skipped)
+        if (check && cls != UC_TRAP && cls != UC_NOP) { return cp2Err(CPX_DEAD, pc) }
+      } else if (cls == UC_OP || cls == UC_MOV || cls == UC_CONST || cls == UC_ADDI) {
+        // ---- execute
+        if (!cp2UseOk(mask, u.u0) || !cp2UseOk(mask, u.u1) || !cp2UseOk(mask, u.u2)) { return cp2Err(CPX_UNDEF, pc) }
+        val srel = cls == UC_ADDI && (srm & cp2Bit(u.u0)) != 0u64
+        val sr = if (srel) { w.sVal[u.u0.toU64()] } else { 0u32 }
+        val db = cp2Bit(u.d0) | cp2Bit(u.d1)
+        mask = mask | db
+        srm = srm & ~db
+        if ((db & fpBit) != 0u64) { fp = false }
+        if (srel && u.d0 < 64u32) {
+          w.sVal[u.d0.toU64()] = cp2SpAdd(sr, u.imm)
+          srm = srm | cp2Bit(u.d0)
+        }
+      } else if (cls == UC_MEM) {
+        val mk = u.mk
+        if (mk != MK_PRFM) {
+          if (u.mb != LOC_SP && !cp2UseOk(mask, u.mb)) { return cp2Err(CPX_UNDEF, pc) }
+          if (!cp2UseOk(mask, u.mi)) { return cp2Err(CPX_UNDEF, pc) }
+          if ((mk == MK_STORE || mk == MK_STP) && u.sub != US_ZERO && !cp2UseOk(mask, u.u0)) { return cp2Err(CPX_UNDEF, pc) }
+          if (mk == MK_STP && !cp2UseOk(mask, u.u1)) { return cp2Err(CPX_UNDEF, pc) }
+          if ((mk == MK_LOADOP || mk == MK_RMW || mk == MK_ATOMIC) && !cp2UseOk(mask, u.u0)) { return cp2Err(CPX_UNDEF, pc) }
+          if (mk == MK_ATOMIC && !cp2UseOk(mask, u.u1)) { return cp2Err(CPX_UNDEF, pc) }
+          var db = 0u64
+          if (u.mb == LOC_SP && u.mwb != WB_NONE) {
+            depth = cp2SpAdd(depth, u.md)
+            if (depth > CP2_MAXDEPTH) { return cp2Err(CPX_FRAME, pc) }
+          } else if (u.mwb != WB_NONE) {
+            db = cp2Bit(u.mb)
+          }
+          if (mk == MK_LOAD || mk == MK_LDP || mk == MK_LOADOP || mk == MK_ATOMIC) { db = db | cp2Bit(u.d0) }
+          if (mk == MK_LDP) { db = db | cp2Bit(u.d1) }
+          mask = mask | db
+          srm = srm & ~db
+          if ((db & fpBit) != 0u64) { fp = false }
+        }
+      } else if (cls == UC_SPADJ) {
+        depth = cp2SpAdd(depth, u.imm)
+        if (depth > CP2_MAXDEPTH) { return cp2Err(CPX_FRAME, pc) }
+      } else if (cls == UC_SPSET) {
+        if ((srm & cp2Bit(u.u0)) == 0u64) { return cp2Err(CPX_FRAME, pc) }
+        depth = cp2SpAdd(w.sVal[u.u0.toU64()], u.imm)
+        if (depth > CP2_MAXDEPTH) { return cp2Err(CPX_FRAME, pc) }
+      } else if (cls == UC_SPGET) {
+        val d = cp2SpAdd(depth, u.imm)
+        mask = cp2Def(mask, u.d0)
+        if (u.d0 < 64u32) {
+          w.sVal[u.d0.toU64()] = d
+          srm = srm | cp2Bit(u.d0)
+        }
+        if (u.d0 == fpLoc) {
+          if (unitFp == CP2_NONE) { unitFp = d }
+          fp = d == unitFp
+        }
+      } else if (cls == UC_PUSH) {
+        if (!cp2UseOk(mask, u.u0)) { return cp2Err(CPX_UNDEF, pc) }
+        depth = depth + 8u32
+        if (depth > CP2_MAXDEPTH) { return cp2Err(CPX_FRAME, pc) }
+      } else if (cls == UC_POP || cls == UC_LEAVE) {
+        if (cls == UC_LEAVE) {
+          if ((srm & cp2Bit(5u32)) == 0u64) { return cp2Err(CPX_FRAME, pc) }
+          depth = w.sVal[5u64]
+        }
+        if (depth < 8u32) { return cp2Err(CPX_FRAME, pc) }
+        depth = depth - 8u32
+        val db = cp2Bit(if (cls == UC_LEAVE) { 5u32 } else { u.d0 })
+        mask = mask | db
+        srm = srm & ~db
+        if ((db & fpBit) != 0u64) { fp = false }
+      } else if (cls == UC_B) {
+        if (decl == CP2_EXIT) {
+          if (depth != 0u32) { return cp2Err(CPX_FRAME, pc) }
+        } else {
+          val r = cp2Edge(w, depth, mask, fp, g, s, e, pc, u.tgt, check)
+          if (r != CPX_OK) { return r }
+        }
+        live = false
+      } else if (cls == UC_BCOND || cls == UC_CBZ) {
+        if (!cp2UseOk(mask, u.u0)) { return cp2Err(CPX_UNDEF, pc) }
+        val r = cp2Edge(w, depth, mask, fp, g, s, e, pc, u.tgt, check)
+        if (r != CPX_OK) { return r }
+      } else if (cls == UC_CALL || cls == UC_CALLR) {
+        if (!cp2UseOk(mask, u.u0)) { return cp2Err(CPX_UNDEF, pc) }
+        if (decl == CP2_NORET) {
+          live = false
+        } else {
+          if (!cp2CallAligned(arch, depth)) { return cp2Err(CPX_ALIGN, pc) }
+          mask = cp2AfterCall(mask, kill, cdef)
+          srm = srm & fpBit
+        }
+      } else if (cls == UC_RET) {
+        if (depth != 0u32) { return cp2Err(CPX_FRAME, pc) }
+        if (!cp2UseOk(mask, u.u0)) { return cp2Err(CPX_UNDEF, pc) }
+        if (!cp2Covers(mask, abi.retMask)) { return cp2Err(CPX_RETVAL, pc) }
+        live = false
+      } else if (cls == UC_TRAP) {
+        live = false
+      } else if (cls == UC_SYS) {
+        if (!cp2Covers(mask, abi.sysUseMask)) { return cp2Err(CPX_UNDEF, pc) }
+        mask = (mask & ~abi.sysKillMask) | abi.sysDefMask
+        srm = srm & ~(abi.sysKillMask | abi.sysDefMask)
+      } else if (cls != UC_NOP) {
+        return cp2Err(CPX_DECODE, pc)
+      }
+    }
+    pc = pc + l
+  }
+  w.regs[4] = cc
+  if (live) { return cp2Err(CPX_FALL, e) }
+  CPX_OK
+}
+
+// every unit once; then (checking) every cut must have been reached, every loop cut be a back-edge
+// target
+partial fun cp2Walk(code: &Buf<U8>, w: &mut Cp2Work, check: Bool): U64 {
+  val arch = w.regs[2].truncU32()
+  val darwin = w.regs[3] == 1u64
+  w.regs[1] = 0u64
+  w.regs[4] = 0u64
+  for (k in 0u64 until w.cSeen.len) { w.cSeen[k] = 0u8 }
+  val nu = w.uStart.len
+  for (x in 0u64 until nu) {
+    val e = if (x + 1u64 < nu) { w.uStart[x + 1u64] } else { code.len }
+    val r = cp2Unit(code, w, arch, darwin, w.uAbi[x], w.uStart[x], e, check)
+    cp2Untouch(w)
+    if (r != CPX_OK) { return r }
+  }
+  if (check) {
+    for (k in 0u64 until w.cSeen.len) {
+      val want = if (w.cTag[k] == CP2_LOOP.truncU8()) { 3u8 } else { 1u8 }
+      if (w.cSeen[k] != want) { return cp2Err(CPX_CUT, w.cPc[k]) }
+    }
+  }
+  CPX_OK
+}
+
+// ---- the verifier ---------------------------------------------------------------------------------
+
+// check the receipt rc against code: CPX_OK or cp2Err(class, pc). O(code + receipt).
+partial fun cp2Verify(code: &Buf<U8>, rc: &Buf<U8>, w: &mut Cp2Work): U64 {
+  if (rc.len < 15u64) { return cp2Err(CPX_HEADER, 0u64) }
+  val magic = rc[0].toU32() | (rc[1].toU32() << 8u32) | (rc[2].toU32() << 16u32) | (rc[3].toU32() << 24u32)
+  val arch = rc[4].toU32()
+  val flags = rc[5]
+  if (magic != CP2_MAGIC || arch > ARCH_X64 || flags > 1u8) { return cp2Err(CPX_HEADER, 0u64) }
+  var pos = 6u64
+  var ok = true
+  val clen = cp2GetVar(rc, pos, ok)
+  if (!ok || clen != code.len || pos + 8u64 > rc.len) { return cp2Err(CPX_HEADER, 0u64) }
+  var dg = 0u64
+  for (i in 0u64 until 8u64) { dg = dg | (rc[pos + i].toU64() << (8u64 * i)) }
+  pos = pos + 8u64
+  if (dg != cp2Digest(code)) { return cp2Err(CPX_DIGEST, 0u64) }
+  val g = if (arch == ARCH_A64) { 4u64 } else { 1u64 }
+  if (code.len % g != 0u64) { return cp2Err(CPX_HEADER, 0u64) }
+  cp2Reset(w)
+  w.regs[2] = arch.toU64()
+  w.regs[3] = flags.toU64()
+  val nu = cp2GetVar(rc, pos, ok)
+  if (!ok || nu > code.len) { return cp2Err(CPX_HEADER, 0u64) }
+  var s = 0u64
+  for (x in 0u64 until nu) {
+    val len = cp2GetVar(rc, pos, ok) * g
+    val aw = cp2GetVar(rc, pos, ok)
+    val nc = cp2GetVar(rc, pos, ok)
+    if (!ok || len == 0u64 || len > code.len - s || aw > 0xFFFFu64 || (aw & 15u64) > 8u64 || ((aw >> 4u64) & 15u64) > 8u64 ||
+        ((aw >> 8u64) & 15u64) > 8u64 || (aw >> 12u64) > 8u64 || nc > len) { return cp2Err(CPX_HEADER, s) }
+    w.uStart.push(s)
+    w.uAbi.push(aw.truncU32())
+    val abi = cp2WrAbi(arch, flags == 1u8, aw.truncU32())
+    var prev = s
+    var mask = cp2EntryMask(abi)
+    for (j in 0u64 until nc) {
+      val h = cp2GetVar(rc, pos, ok)
+      val tag = cp2HeadTag(h)
+      val d = cp2HeadDpc(h)
+      if (!ok || tag > CP2_NORET || (j > 0u64 && d == 0u64) || d > len / g) { return cp2Err(CPX_HEADER, prev) }
+      val pc = prev + d * g
+      if (pc >= s + len) { return cp2Err(CPX_CUT, pc) }
+      w.cPc.push(pc)
+      w.cTag.push(tag.truncU8())
+      w.cSeen.push(0u8)
+      if (tag == CP2_LOOP) {
+        val sw = cp2GetVar(rc, pos, ok)
+        mask = mask ^ cp2GetVar(rc, pos, ok)
+        if (!ok || cp2StateDepth(sw).toU64() > CP2_MAXDEPTH.toU64() || (sw >> 1u64) > (CP2_MAXDEPTH.toU64() >> 3u64)) { return cp2Err(CPX_HEADER, pc) }
+        w.cDepth.push(cp2StateDepth(sw))
+        w.cFp.push(if (cp2StateFp(sw)) { 1u8 } else { 0u8 })
+        w.cMask.push(mask)
+      } else {
+        w.cDepth.push(0u32)
+        w.cFp.push(0u8)
+        w.cMask.push(0u64)
+      }
+      prev = pc
+    }
+    s = s + len
+  }
+  if (s != code.len || pos != rc.len) { return cp2Err(CPX_HEADER, s) }
+  cp2Walk(code, w, true)
+}
+
+// ---- the producer ---------------------------------------------------------------------------------
+
+// the receipt of code (units at `starts`, ascending, the first at 0; ABI words `abis`; declared
+// exits `decl`: pc << 2 | tag (CP2_EXIT / CP2_NORET), ascending): CPX_OK and the receipt in out, or
+// the rejection the code earns. The producer runs the verifier's own walk to a fixpoint, checks
+// the result as declared, and emits it.
+partial fun cp2Build(code: &Buf<U8>, arch: U32, darwin: Bool, starts: &Buf<U64>, abis: &Buf<U32>, decl: &Buf<U64>,
+                     out: &mut Buf<U8>, w: &mut Cp2Work): U64 {
+  out.clear()
+  val r = cp2Infer(code, arch, darwin, starts, abis, decl, w)
+  if (r != CPX_OK) { return r }
+  cp2Emit(code, w, out)
+}
+
+// the cuts and their invariants of code in w (see cp2Build)
+partial fun cp2Infer(code: &Buf<U8>, arch: U32, darwin: Bool, starts: &Buf<U64>, abis: &Buf<U32>, decl: &Buf<U64>,
+                     w: &mut Cp2Work): U64 {
+  val g = if (arch == ARCH_A64) { 4u64 } else { 1u64 }
+  if (code.len % g != 0u64 || starts.len == 0u64 || starts[0] != 0u64) { return cp2Err(CPX_HEADER, 0u64) }
+  cp2Reset(w)
+  w.regs[2] = arch.toU64()
+  w.regs[3] = if (darwin) { 1u64 } else { 0u64 }
+  // mark the back-edge targets and the declared exits (per granule: 1 loop, 4 | tag an exit)
+  var fl = Buf<U8>.zeros(code.len / g)
+  var u = uNew()
+  var xe = 0u64
+  for (x in 0u64 until starts.len) {
+    val s = starts[x]
+    val e = if (x + 1u64 < starts.len) { starts[x + 1u64] } else { code.len }
+    if (e <= s || (e - s) % g != 0u64) { return cp2Err(CPX_HEADER, s) }
+    w.uStart.push(s)
+    w.uAbi.push(abis[x])
+    var pc = s
+    while (pc < e) decreases (e - pc) {
+      rdUop(arch, code, pc, e, u)
+      if (u.cls == UC_BAD || u.len == 0u32) { return cp2Err(CPX_DECODE, pc) }
+      while (xe < decl.len && (decl[xe] >> 2u64) < pc) decreases (decl.len - xe) { xe = xe + 1u64 }
+      if (xe < decl.len && (decl[xe] >> 2u64) == pc) { fl[pc / g] = (4u64 | (decl[xe] & 3u64)).truncU8() }
+      else if ((u.cls == UC_B || u.cls == UC_BCOND || u.cls == UC_CBZ) && u.tgt >= s && u.tgt < e && (u.tgt % g) == 0u64 && cp2IsBack(u.tgt, pc)) {
+        fl[u.tgt / g] = fl[u.tgt / g] | 1u8
+      }
+      pc = pc + u.len.toU64()
+    }
+  }
+  for (i in 0u64 until fl.len) {
+    val f = fl[i].toU32()
+    if (f != 0u32) {
+      val ex = (f & 4u32) != 0u32
+      w.cPc.push(i * g)
+      w.cTag.push(if (ex) { (f & 3u32).truncU8() } else { CP2_LOOP.truncU8() })
+      w.cDepth.push(if (ex) { 0u32 } else { CP2_NONE })
+      w.cFp.push(if (ex) { 0u8 } else { 1u8 })
+      w.cMask.push(if (ex) { 0u64 } else { 0xFFFFFFFFFFFFFFFFu64 })
+      w.cSeen.push(0u8)
+    }
+  }
+  // infer the loop invariants: the meets only descend, so this stops (each pass is O(code))
+  var rounds = 0u64
+  var go = true
+  while (go) decreases (64u64 - rounds) {
+    val r = cp2Walk(code, w, false)
+    if (r != CPX_OK) { return r }
+    rounds = rounds + 1u64
+    go = w.regs[1] == 1u64 && rounds < 64u64
+    if (w.regs[1] == 1u64 && rounds >= 64u64) { return cp2Err(CPX_INV, 0u64) }
+  }
+  // the fixpoint must check as declared (dead code, unreached loops and canonicity included)
+  cp2Walk(code, w, true)
+}
+
+// the receipt of the units and cuts in w for code
+partial fun cp2Emit(code: &Buf<U8>, w: &Cp2Work, out: &mut Buf<U8>): U64 {
+  out.clear()
+  val arch = w.regs[2].truncU32()
+  val darwin = w.regs[3] == 1u64
+  val g = if (arch == ARCH_A64) { 4u64 } else { 1u64 }
+  out.push(0x43u8)
+  out.push(0x50u8)
+  out.push(0x43u8)
+  out.push(0x32u8)
+  out.push(arch.truncU8())
+  out.push(if (darwin) { 1u8 } else { 0u8 })
+  cp2PutVar(out, code.len)
+  val dg = cp2Digest(code)
+  for (i in 0u64 until 8u64) { out.push(((dg >> (8u64 * i)) & 255u64).truncU8()) }
+  val nu = w.uStart.len
+  cp2PutVar(out, nu)
+  var k = 0u64
+  for (x in 0u64 until nu) {
+    val s = w.uStart[x]
+    val e = if (x + 1u64 < nu) { w.uStart[x + 1u64] } else { code.len }
+    cp2PutVar(out, (e - s) / g)
+    cp2PutVar(out, w.uAbi[x].toU64())
+    var n = 0u64
+    while (k + n < w.cPc.len && w.cPc[k + n] < e) decreases (w.cPc.len - k - n) { n = n + 1u64 }
+    cp2PutVar(out, n)
+    var prev = s
+    var mask = cp2EntryMask(cp2WrAbi(arch, darwin, w.uAbi[x]))
+    for (j in 0u64 until n) {
+      val c = k + j
+      cp2PutVar(out, cp2Head((w.cPc[c] - prev) / g, w.cTag[c].toU64()))
+      if (w.cTag[c] == CP2_LOOP.truncU8()) {
+        if ((w.cDepth[c] & 7u32) != 0u32) { return cp2Err(CPX_DEPTH, w.cPc[c]) }
+        cp2PutVar(out, cp2StateWord(w.cDepth[c], w.cFp[c] == 1u8))
+        cp2PutVar(out, mask ^ w.cMask[c])
+        mask = w.cMask[c]
+      }
+      prev = w.cPc[c]
+    }
+    k = k + n
+  }
+  CPX_OK
+}
+
+// re-bind a receipt to (changed) code: rewrite its code length and digest; everything else is kept
+partial fun cp2Resign(rc: &Buf<U8>, code: &Buf<U8>): Buf<U8> {
+  var out = Buf<U8>()
+  for (i in 0u64 until 6u64) { out.push(rc[i]) }
+  var pos = 6u64
+  var ok = true
+  val old = cp2GetVar(rc, pos, ok)
+  cp2PutVar(out, code.len)
+  val dg = cp2Digest(code)
+  for (i in 0u64 until 8u64) { out.push(((dg >> (8u64 * i)) & 255u64).truncU8()) }
+  for (i in pos + 8u64 until rc.len) { out.push(rc[i]) }
+  out
+}
+
+// ---- self-test: one program per ISA, its receipt accepted, every planted bug rejected ------------
+// The mutated code keeps the original receipt, re-bound to the new bytes (cp2Resign): what an
+// adversary who can fix the digest gets. Each mutant must be rejected at an exact class and pc.
+
+partial fun cp2Put32(b: &mut Buf<U8>, w: U32) {
+  for (i in 0u32 until 4u32) { b.push(((w >> (8u32 * i)) & 255u32).truncU8()) }
+}
+
+partial fun cp2Set32(b: &mut Buf<U8>, at: U64, w: U32) {
+  for (i in 0u64 until 4u64) { b[at + i] = ((w.toU64() >> (8u64 * i)) & 255u64).truncU8() }
+}
+
+// ARM64: f(n) = sum over n calls of g(acc) (a loop around a call, frame pointer, callee-saved
+// x19 / x20 in the frame); g(x) = x + x
+partial fun cp2ProgA64(c: &mut Buf<U8>) {
+  c.clear()
+  cp2Put32(c, encStpPre(29u32, 30u32, 31u32, 126u32))   //  0 stp x29, x30, [sp, #-16]!
+  cp2Put32(c, encAddImm(1u32, 29u32, 31u32, 0u32, 0u32)) //  4 mov x29, sp
+  cp2Put32(c, encSubImm(1u32, 31u32, 31u32, 16u32, 0u32)) // 8 sub sp, sp, #16
+  cp2Put32(c, encStpOff(19u32, 20u32, 31u32, 0u32))      // 12 stp x19, x20, [sp]
+  cp2Put32(c, encMovReg(1u32, 19u32, 0u32))              // 16 mov x19, x0
+  cp2Put32(c, encMovz(1u32, 20u32, 0u32, 0u32))          // 20 mov x20, #0
+  cp2Put32(c, encCbz(1u32, 19u32, 6u32))                 // 24 L: cbz x19, D
+  cp2Put32(c, encMovReg(1u32, 0u32, 20u32))              // 28 mov x0, x20
+  cp2Put32(c, encBl(9u32))                               // 32 bl g
+  cp2Put32(c, encAddReg(1u32, 20u32, 20u32, 0u32))       // 36 add x20, x20, x0
+  cp2Put32(c, encSubImm(1u32, 19u32, 19u32, 1u32, 0u32)) // 40 sub x19, x19, #1
+  cp2Put32(c, encB(0u32 -% 5u32))                        // 44 b L
+  cp2Put32(c, encMovReg(1u32, 0u32, 20u32))              // 48 D: mov x0, x20
+  cp2Put32(c, encLdpOff(19u32, 20u32, 31u32, 0u32))      // 52 ldp x19, x20, [sp]
+  cp2Put32(c, encAddImm(1u32, 31u32, 29u32, 0u32, 0u32)) // 56 mov sp, x29
+  cp2Put32(c, encLdpPost(29u32, 30u32, 31u32, 2u32))     // 60 ldp x29, x30, [sp], #16
+  cp2Put32(c, encRet())                                  // 64 ret
+  cp2Put32(c, encAddReg(1u32, 0u32, 0u32, 0u32))         // 68 g: add x0, x0, x0
+  cp2Put32(c, encRet())                                  // 72 ret
+}
+
+// x86-64: f(x) = g(x) in a frame; g(x) = x
+partial fun cp2ProgX64(c: &mut Buf<U8>) {
+  c.clear()
+  c.push(0x55u8)                                          //  0 push rbp
+  cp2Put32(c, 0x00E58948u32)                              //  1 mov rbp, rsp (3 bytes + the next one's first)
+  c.pop()
+  cp2Put32(c, 0x10EC8348u32)                              //  4 sub rsp, 16
+  cp2Put32(c, 0x00F88948u32)                              //  8 mov rax, rdi
+  c.pop()
+  c.push(0xE8u8)                                          // 11 call g (rel32 0: unlinked)
+  cp2Put32(c, 0u32)
+  c.push(0xC9u8)                                          // 16 leave
+  c.push(0xC3u8)                                          // 17 ret
+  cp2Put32(c, 0x00F88948u32)                              // 18 g: mov rax, rdi
+  c.pop()
+  c.push(0xC3u8)                                          // 21 ret
+}
+
+// one expectation: the result must be class `cls` at `pc`
+partial fun cp2Expect(out: &mut Out, name: Bytes, res: U64, cls: U64, pc: U64): U64 {
+  val ok = cp2ErrClass(res) == cls && (cls == CPX_OK || cp2ErrPc(res) == pc)
+  out.print(if (ok) { b"  ok   " } else { b"  FAIL " })
+  out.print(name)
+  out.print(b": ")
+  out.print(cp2ClassName(cp2ErrClass(res)))
+  if (res != CPX_OK) {
+    var d = Buf<U8>()
+    cp2Dec(d, cp2ErrPc(res))
+    out.print(b" at pc ")
+    out.print(d)
+  }
+  out.println(b"")
+  if (ok) { 0u64 } else { 1u64 }
+}
+
+partial fun cp2Dec(b: &mut Buf<U8>, x: U64) {
+  var t = Buf<U8>()
+  var v = x
+  while (v >= 10u64) decreases (v) {
+    t.push((48u64 + v % 10u64).truncU8())
+    v = v / 10u64
+  }
+  t.push((48u64 + v).truncU8())
+  var i = t.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    b.push(t[i])
+  }
+}
+
+// a code mutant: word w at `at`, verified against the original receipt re-bound to it
+partial fun cp2CodeMut(out: &mut Out, name: Bytes, c0: &Buf<U8>, rc: &Buf<U8>, at: U64, w: U32, cls: U64, pc: U64, wv: &mut Cp2Work): U64 {
+  var c = Buf<U8>()
+  for (i in 0u64 until c0.len) { c.push(c0[i]) }
+  cp2Set32(c, at, w)
+  cp2Expect(out, name, cp2Verify(c, cp2Resign(rc, c), wv), cls, pc)
+}
+
+// a receipt mutant: the cuts of wb edited by `edit`, re-emitted
+partial fun cp2RcMut(out: &mut Out, name: Bytes, code: &Buf<U8>, wb: &Cp2Work, edit: U64, cls: U64, pc: U64, wv: &mut Cp2Work): U64 {
+  var w = cp2WorkNew()
+  for (i in 0u64 until 4u64) { w.regs[i] = wb.regs[i] }
+  for (i in 0u64 until wb.uStart.len) {
+    w.uStart.push(wb.uStart[i])
+    w.uAbi.push(wb.uAbi[i])
+  }
+  for (k in 0u64 until wb.cPc.len) {
+    val drop = edit == 0u64 && wb.cTag[k] == CP2_LOOP.truncU8()
+    if (!drop) {
+      w.cPc.push(wb.cPc[k])
+      w.cTag.push(wb.cTag[k])
+      w.cDepth.push(wb.cDepth[k] + (if (edit == 1u64) { 16u32 } else { 0u32 }))
+      w.cFp.push(wb.cFp[k])
+      // 2: claim x9 defined; 3: forget x20
+      w.cMask.push(if (edit == 2u64) { wb.cMask[k] | cp2Bit(9u32) } else if (edit == 3u64) { wb.cMask[k] & ~cp2Bit(20u32) } else { wb.cMask[k] })
+    }
+    // 4: a cut that is no back-edge target, one instruction after the loop header
+    if (edit == 4u64 && wb.cTag[k] == CP2_LOOP.truncU8()) {
+      w.cPc.push(wb.cPc[k] + 4u64)
+      w.cTag.push(wb.cTag[k])
+      w.cDepth.push(wb.cDepth[k])
+      w.cFp.push(wb.cFp[k])
+      w.cMask.push(wb.cMask[k])
+    }
+    // 5: declare the loop's back edge a tail-call exit
+    if (edit == 5u64 && wb.cTag[k] == CP2_LOOP.truncU8()) {
+      w.cPc.push(44u64)
+      w.cTag.push(CP2_EXIT.truncU8())
+      w.cDepth.push(0u32)
+      w.cFp.push(0u8)
+      w.cMask.push(0u64)
+    }
+  }
+  var rc = Buf<U8>()
+  val e = cp2Emit(code, w, rc)
+  cp2Expect(out, name, cp2Verify(code, rc, wv), cls, pc)
+}
+
+// the self-test: returns the number of failures
+// the fast path against rdA64: n pseudo-random words (and every word of c); the number that differ
+// << 32 | the number the fast path took
+partial fun cp2PackDiff(c: &Buf<U8>, n: U64): U64 {
+  var u = uNew()
+  var v = uNew()
+  var bad = 0u64
+  var took = 0u64
+  var x = 0x9E3779B97F4A7C15u64
+  for (i in 0u64 until n + c.len / 4u64) {
+    val w = if (i < n) {
+      x = x ^ (x << 13u64)
+      x = x ^ (x >> 7u64)
+      x = x ^ (x << 17u64)
+      (x >> 32u64).truncU32()
+    } else {
+      val o = (i - n) * 4u64
+      c[o].toU32() | (c[o + 1u64].toU32() << 8u32) | (c[o + 2u64].toU32() << 16u32) | (c[o + 3u64].toU32() << 24u32)
+    }
+    val pc = (x & 0xFFFFFFFCu64) << 8u64
+    rdA64(w, pc, u)
+    val p = cp2A64Pack(w)
+    if (p != CP2_PK_NONE) {
+      took = took + 1u64
+      if (p != cp2PackOfUop(u, w)) { bad = bad + 1u64 }
+      if (cp2PkKind(p) == CP2_PK_CTRL) {
+        cp2A64Ctrl(w, pc, p, v)
+        if (v.cls != u.cls || v.len != u.len || v.u0 != u.u0 || v.tgt != u.tgt) { bad = bad + 1u64 }
+      }
+    }
+  }
+  (bad << 32u64) | took
+}
+
+partial fun cp2SelfTest(out: &mut Out): U64 {
+  var fails = 0u64
+  var wb = cp2WorkNew()
+  var wv = cp2WorkNew()
+  var rc = Buf<U8>()
+  var starts = Buf<U64>()
+  var abis = Buf<U32>()
+  val none = Buf<U64>()
+  val abi1 = cp2Abi(1u32, 0u32, 1u32, 0u32).truncU32()
+  // ---- ARM64
+  out.println(b"cpc2 self-test: arm64 (loop around a call, frame pointer, callee-saved pair)")
+  var c = Buf<U8>()
+  cp2ProgA64(c)
+  starts.push(0u64)
+  starts.push(68u64)
+  abis.push(abi1)
+  abis.push(abi1)
+  fails = fails + cp2Expect(out, b"producer", cp2Build(c, ARCH_A64, true, starts, abis, none, rc, wb), CPX_OK, 0u64)
+  fails = fails + cp2Expect(out, b"receipt", cp2Verify(c, rc, wv), CPX_OK, 0u64)
+  // (about a third of random words take the fast path; fewer than 100000 would mean a vacuous test)
+  val pd = cp2PackDiff(c, 1000000u64)
+  val pdOk = (pd >> 32u64) == 0u64 && (pd & 0xFFFFFFFFu64) >= 100000u64
+  fails = fails + cp2Expect(out, b"fast path = rdA64 on 1000000 random words", if (pdOk) { CPX_OK } else { cp2Err(CPX_DECODE, pd >> 32u64) }, CPX_OK, 0u64)
+  fails = fails + cp2CodeMut(out, b"bigger frame (sub sp, #32)", c, rc, 8u64, encSubImm(1u32, 31u32, 31u32, 32u32, 0u32), CPX_INV, 24u64, wv)
+  fails = fails + cp2CodeMut(out, b"frame not restored (mov sp, x29 -> nop)", c, rc, 56u64, encNop(), CPX_FRAME, 64u64, wv)
+  fails = fails + cp2CodeMut(out, b"LR not restored after a call (ldp x29, x30 -> add sp)", c, rc, 60u64, encAddImm(1u32, 31u32, 31u32, 16u32, 0u32), CPX_UNDEF, 64u64, wv)
+  fails = fails + cp2CodeMut(out, b"read before write (mov x0, x9)", c, rc, 28u64, encMovReg(1u32, 0u32, 9u32), CPX_UNDEF, 28u64, wv)
+  fails = fails + cp2CodeMut(out, b"misaligned call (sub sp, #8 before bl)", c, rc, 28u64, encSubImm(1u32, 31u32, 31u32, 8u32, 0u32), CPX_ALIGN, 32u64, wv)
+  fails = fails + cp2CodeMut(out, b"back edge to no loop cut (b L+4)", c, rc, 44u64, encB(0u32 -% 4u32), CPX_EDGE, 44u64, wv)
+  fails = fails + cp2CodeMut(out, b"branch out of the unit (cbz +16)", c, rc, 24u64, encCbz(1u32, 19u32, 16u32), CPX_EDGE, 24u64, wv)
+  fails = fails + cp2CodeMut(out, b"falls off the unit (ret -> nop)", c, rc, 64u64, encNop(), CPX_FALL, 68u64, wv)
+  fails = fails + cp2CodeMut(out, b"unknown instruction", c, rc, 36u64, 0xFFFFFFFFu32, CPX_DECODE, 36u64, wv)
+  fails = fails + cp2RcMut(out, b"receipt: loop cut dropped", c, wb, 0u64, CPX_EDGE, 44u64, wv)
+  fails = fails + cp2RcMut(out, b"receipt: loop depth + 16", c, wb, 1u64, CPX_INV, 24u64, wv)
+  fails = fails + cp2RcMut(out, b"receipt: invariant claims x9 defined", c, wb, 2u64, CPX_INV, 24u64, wv)
+  fails = fails + cp2RcMut(out, b"receipt: invariant forgets x20", c, wb, 3u64, CPX_UNDEF, 28u64, wv)
+  fails = fails + cp2RcMut(out, b"receipt: spurious cut", c, wb, 4u64, CPX_CUT, 28u64, wv)
+  fails = fails + cp2RcMut(out, b"receipt: back edge declared a tail call", c, wb, 5u64, CPX_FRAME, 44u64, wv)
+  // the receipt bytes themselves
+  var r2 = Buf<U8>()
+  for (i in 0u64 until rc.len - 1u64) { r2.push(rc[i]) }
+  fails = fails + cp2Expect(out, b"receipt: truncated", cp2Verify(c, r2, wv), CPX_HEADER, 68u64)
+  r2.clear()
+  for (i in 0u64 until rc.len) { r2.push(rc[i]) }
+  r2[10u64] = r2[10u64] ^ 1u8
+  fails = fails + cp2Expect(out, b"receipt: digest bit", cp2Verify(c, r2, wv), CPX_DIGEST, 0u64)
+  r2.push(0u8)
+  r2[10u64] = r2[10u64] ^ 1u8
+  fails = fails + cp2Expect(out, b"receipt: trailing byte", cp2Verify(c, r2, wv), CPX_HEADER, 76u64)
+  var c2 = Buf<U8>()
+  for (i in 0u64 until c.len) { c2.push(c[i]) }
+  c2[37u64] = c2[37u64] ^ 4u8
+  fails = fails + cp2Expect(out, b"code bit flipped, receipt not re-bound", cp2Verify(c2, rc, wv), CPX_DIGEST, 0u64)
+  // ---- x86-64
+  out.println(b"cpc2 self-test: x86-64 (frame pointer, call, leave)")
+  cp2ProgX64(c)
+  starts.clear()
+  starts.push(0u64)
+  starts.push(18u64)
+  fails = fails + cp2Expect(out, b"producer", cp2Build(c, ARCH_X64, false, starts, abis, none, rc, wb), CPX_OK, 0u64)
+  fails = fails + cp2Expect(out, b"receipt", cp2Verify(c, rc, wv), CPX_OK, 0u64)
+  fails = fails + cp2CodeMut(out, b"misaligned call (sub rsp, 8)", c, rc, 4u64, 0x08EC8348u32, CPX_ALIGN, 11u64, wv)
+  fails = fails + cp2CodeMut(out, b"read before write (mov rax, rsi)", c, rc, 8u64, 0xE8F08948u32, CPX_UNDEF, 8u64, wv)
+  fails = fails + cp2CodeMut(out, b"frame not restored (leave -> pop rbp)", c, rc, 16u64, 0xF889C35Du32, CPX_FRAME, 17u64, wv)
+  fails = fails + cp2CodeMut(out, b"branch into an instruction (call -> jmp -3)", c, rc, 11u64, 0x0000FDEBu32, CPX_EDGE, 11u64, wv)
+  fails
+}

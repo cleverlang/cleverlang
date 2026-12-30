@@ -1,0 +1,126 @@
+package cleverc
+
+// Elab.lean 314–417. The predicates compare mathematical sums and
+// products before evaluating them, including at the U128 boundary.
+data Range(val lo: U128, val hi: U128)
+data NamedRange(val name: Bytes, val range: Range)
+data NamedValue(val name: Bytes, val value: U64)
+
+fun rangeFull(w: Width): Range = Range(0u128,w.maxVal())
+fun rangeExact(n: U128): Range = Range(n,n)
+fun natMin(a: U128, b: U128): U128 = if (a < b) a else b
+fun natMax(a: U128, b: U128): U128 = if (a > b) a else b
+fun natSub(a: U128, b: U128): U128 = if (a < b) 0u128 else a - b
+fun natShr(a: U128, b: U128): U128 = if (b >= 128u128) 0u128 else a >> b
+fun Range.union(this, b: Range): Range = Range(natMin(this.lo,b.lo),natMax(this.hi,b.hi))
+fun bitMask(n: U128): U128 {
+  var x = n
+  var k = 1u128
+  for (i in 0u64 until 7u64) {
+    x = x | (x >> k)
+    k = k * 2u128
+  }
+  x
+}
+fun sumFits(w: Width, x: U128, y: U128): Bool = y <= w.maxVal() && x <= w.maxVal() - y
+fun productFits(w: Width, x: U128, y: U128): Bool = y == 0u128 || x <= w.maxVal() / y
+fun binRange(w: Width, a: Range, b: Range, op: BinOp): Range {
+  if (op == BinOp.AddChecked || op == BinOp.AddWrap) {
+    return if (sumFits(w,a.hi,b.hi)) Range(a.lo+b.lo,a.hi+b.hi) else rangeFull(w)
+  }
+  if (op == BinOp.SubChecked) { return Range(natSub(a.lo,b.hi),natSub(a.hi,b.lo)) }
+  if (op == BinOp.SubWrap) {
+    return if (b.hi <= a.lo) Range(a.lo-b.hi,natSub(a.hi,b.lo)) else rangeFull(w)
+  }
+  if (op == BinOp.MulChecked || op == BinOp.MulWrap) {
+    return if (productFits(w,a.hi,b.hi)) Range(a.lo*b.lo,a.hi*b.hi) else rangeFull(w)
+  }
+  if (op == BinOp.UdivChecked || op == BinOp.UdivNZ) {
+    return if (b.lo > 0u128) Range(a.lo/b.hi,a.hi/b.lo) else Range(0u128,a.hi)
+  }
+  if (op == BinOp.UremChecked || op == BinOp.UremNZ) {
+    return Range(0u128,natMin(a.hi,natSub(b.hi,1u128)))
+  }
+  if (op == BinOp.Band) { return Range(0u128,natMin(a.hi,b.hi)) }
+  if (op == BinOp.Bor || op == BinOp.Bxor) { return Range(0u128,bitMask(natMax(a.hi,b.hi))) }
+  if (op == BinOp.ShlChecked || op == BinOp.ShlInRange) {
+    if (b.hi < w.bits().toU128() && a.hi <= (w.maxVal() >> b.hi)) {
+      return Range(a.lo << b.lo,a.hi << b.hi)
+    }
+    return rangeFull(w)
+  }
+  if (op == BinOp.LshrChecked || op == BinOp.LshrInRange) {
+    return Range(natShr(a.lo,b.hi),natShr(a.hi,b.lo))
+  }
+  rangeFull(w)
+}
+fun canElide(w: Width, op: BinOp, a: Range, b: Range): Bool = when (op) {
+  is BinOp.AddChecked -> sumFits(w,a.hi,b.hi)
+  is BinOp.SubChecked -> b.hi <= a.lo
+  is BinOp.MulChecked -> productFits(w,a.hi,b.hi)
+  is BinOp.UdivChecked -> b.lo > 0u128
+  is BinOp.UremChecked -> b.lo > 0u128
+  is BinOp.ShlChecked -> b.hi < w.bits().toU128()
+  is BinOp.LshrChecked -> b.hi < w.bits().toU128()
+  else -> false
+}
+
+// Both constant sources use first match. A rangeE query reads Const directly.
+data RangeEnv(val vr: Buf<NamedRange>, val cv: Buf<NamedValue>, val consts: Buf<Const>)
+fun RangeEnv.lookup(&this,n: &Bytes): U64? {
+  for (i in 0u64 until this.cv.len) {
+    if (coreEq(this.cv[i].name,n)) { return Some(this.cv[i].value) }
+  }
+  for (i in 0u64 until this.consts.len) {
+    if (coreEq(this.consts[i].name,n)) { return Some(this.consts[i].value) }
+  }
+  null
+}
+partial fun CoreArena.rangeOf(&this, vr: Buf<NamedRange>, cv: Buf<NamedValue>, id: U64): Range =
+  this.rangeOfL(RangeEnv(vr,cv,Buf<Const>()),id)
+partial fun CoreArena.rangeOfL(&this, env: &RangeEnv, id: U64): Range {
+  val e = this.exprs[id].share()
+  val w = this.types.ts[e.typeId()].width()
+  if (w == null) { return rangeExact(0u128) }
+  val r = when (e) {
+    is Expr.Lit -> rangeExact(e.value)
+    is Expr.Const -> {
+      val k = env.lookup(e.name)
+      var c = rangeFull(w)
+      if (k != null) {
+        val v = this.values[k].share()
+        if (v is Value.Uint) { c = rangeExact(v.n) }
+      }
+      c
+    }
+    is Expr.Var -> {
+      var x = rangeFull(w)
+      if (e.mode == BorrowMode.Own) {
+        for (i in 0u64 until env.vr.len) {
+          if (coreEq(env.vr[i].name,e.name)) { x = env.vr[i].range; break }
+        }
+      }
+      x
+    }
+    is Expr.Cast -> {
+      val a = this.exprs[e.arg].share()
+      if (e.kind == CastKind.Zext || e.kind == CastKind.Trunc) {
+        val x = if (this.types.ts[a.typeId()].isUInt()) this.rangeOfL(env,e.arg) else rangeFull(w)
+        if (e.kind == CastKind.Trunc && x.hi > w.maxVal()) rangeFull(w) else x
+      } else if (e.kind == CastKind.BoolToUInt) {
+        if (a is Expr.BoolLit) rangeExact(if (a.value) 1u128 else 0u128) else Range(0u128,1u128)
+      } else rangeFull(w)
+    }
+    is Expr.Unary -> {
+      if (e.op == UnOp.Bnot) {
+        val x = this.rangeOfL(env,e.arg)
+        Range(natSub(w.maxVal(),x.hi),natSub(w.maxVal(),x.lo))
+      } else rangeFull(w)
+    }
+    is Expr.Binary -> binRange(w,this.rangeOfL(env,e.lhs),this.rangeOfL(env,e.rhs),e.op)
+    is Expr.Ite -> this.rangeOfL(env,e.thenE).union(this.rangeOfL(env,e.elseE))
+    is Expr.Block -> this.rangeOfL(env,e.result)
+    else -> rangeFull(w)
+  }
+  if (r.lo <= r.hi && r.hi <= w.maxVal()) r else rangeFull(w)
+}

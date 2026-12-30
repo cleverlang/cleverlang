@@ -21,6 +21,7 @@
 # an Fs root reached through a symlink (/tmp, $TMPDIR, a link of our own) works;
 # fail-closed (an Fs root that does not exist: exit 70 before main); --print-sandbox;
 # `clever build --sandbox` and `sandbox = true` in a [[bin]]; the trust report's row.
+# unix.sh: Unix domain sockets, below the Fs root only and only in a build that names one.
 # macOS only (the Seatbelt run); tests/sandbox/linux.sh runs the Linux code in a container.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -29,6 +30,26 @@ OUT=out/sandbox
 rm -rf "$OUT"; mkdir -p "$OUT"
 if [[ $(uname -s) != Darwin ]]; then echo "tests/sandbox: the Seatbelt run needs macOS (skipped)"; exit 0; fi
 fail=0
+# Native code cannot be confined by the host-call policy. Check the grant
+# even when the optimizer removes all operations, and before either linker.
+for op in 'addon.open(b"not-loaded.node")' ''; do
+  echo "fun main(io: Io, addon: NativeAddon) { $op }" > "$OUT/native.clvr"
+  for backend in '' '--llvm --cleverlibc --platform darwin-arm64'; do
+    if "$CLEVER" c "$OUT/native.clvr" --exe --sandbox $backend -o "$OUT/native" 2>"$OUT/native.err" ||
+        ! grep -q -- '--sandbox: capability NativeAddon is forbidden' "$OUT/native.err"; then
+      echo "FAIL NativeAddon not rejected before link ($backend)"; fail=1
+    fi
+  done
+done
+echo 'fun main(io: Io, threads: Threads): U8 = 0u8' > "$OUT/unused-threads.clvr"
+for src in "$OUT/unused-threads.clvr" tests/domains/trap_recover.clvr; do
+  for backend in '' '--llvm --cleverlibc --platform darwin-arm64'; do
+    if "$CLEVER" c "$src" --exe --sandbox $backend -o "$OUT/domains" 2>"$OUT/domains.err" ||
+        ! grep -q -- '--sandbox: capability Threads is forbidden' "$OUT/domains.err"; then
+      echo "FAIL Threads not rejected before link ($src, $backend)"; fail=1
+    fi
+  done
+done
 want_pure="probe open_outside=EPERM create_root=EPERM socket=ok bind=EPERM connect=EPERM fork=EPERM exec=EPERM"
 want_fs="probe open_outside=EPERM create_root=ok socket=ok bind=EPERM connect=EPERM fork=EPERM exec=EPERM"
 want_net="probe open_outside=EPERM create_root=EPERM socket=ok bind=ok connect=ok(ECONNREFUSED) fork=EPERM exec=EPERM"
@@ -42,6 +63,9 @@ echo "== kernel enforcement (macOS $(sw_vers -productVersion) Seatbelt)"
 for p in pure fs net fsnet; do
   "$CLEVER" c tests/sandbox/$p.clvr --exe --sandbox --link tests/sandbox/probe.c -o "$OUT/$p"
   "$CLEVER" c tests/sandbox/$p.clvr --exe --link tests/sandbox/probe.c -o "$OUT/$p-open"
+  if nm -u "$OUT/$p-open" | grep -E '_(dlopen|dlsym|dlclose)$'; then
+    echo "FAIL $p: dynamic loader in a build without NativeAddon"; fail=1
+  fi
   caps=$("$CLEVER" c tests/sandbox/$p.clvr --exe --print-sandbox | head -1 | sed 's/.*: //')
   w="caps_$p"; [[ $caps == "${!w}" ]] || { echo "FAIL $p: capabilities $caps, want ${!w}"; fail=1; }
   mkdir -p "$OUT/root-$p" "$OUT/root-$p-open"
@@ -170,6 +194,7 @@ echo "ok   clever build: --sandbox and sandbox = true install the sandbox (sandb
 grep -q "kernel sandbox .*Fs, Out" "$OUT/trust.txt" \
   || { echo "FAIL clever trust --sandbox:"; grep -i sandbox "$OUT/trust.txt"; fail=1; }
 echo "ok   clever trust --sandbox: $(grep 'kernel sandbox' "$OUT/trust.txt" | sed 's/  */ /g' | cut -c1-110)..."
+tests/sandbox/unix.sh || fail=1
 if [[ "${SANDBOX_LINUX:-0}" == 1 ]]; then tests/sandbox/linux.sh 2> /dev/null || fail=1; fi
 [[ $fail == 0 ]] && echo "tests/sandbox: all checks passed"
 exit $fail

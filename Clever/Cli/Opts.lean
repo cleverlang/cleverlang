@@ -36,6 +36,8 @@ structure Opts where
   checkStack : Bool := false
   /-- `--opt-off P1,P2,...` (SPEC-v2 §7.2): optimizer phases to turn off. -/
   optOff : List String := []
+  /-- `clever c --opt-notes PATH`: JSON Lines optimization decisions. -/
+  optNotes : Option String := none
   /-- `--seed S` (SPEC-v3 §10.3): the seed of the deterministic task scheduler. -/
   seed : Nat := 0
   /-- `--caps=host`, `--trap=return`, `--heap=host` (SPEC-v3 §2.4, §4.6): a build for a
@@ -58,6 +60,8 @@ structure Opts where
   that is removed once `$CC` has run. `-g` keeps them too: its debug information names the C
   file. -/
   keepC : Bool := false
+  /-- `--natir`, `--nat`, `--backend natir`: through NatIR and `lib/nat` (`Cli.NatIR`): `clever c`
+  and `clever wasm`. -/
   natir : Bool := false
   keepNatir : Bool := false
   /-- `--link F` (with `--exe`): more C sources or objects for `$CC`, such as the host of a
@@ -79,9 +83,12 @@ structure Opts where
   /-- `--require-noabort` (SPEC-v3 §4.3, `clever c` and `clever wasm`): a failed `@noabort`
   obligation of the module the command emits fails the build. -/
   requireNoabort : Bool := false
-  /-- `--verify` (SPEC-v1 §11.4): with `--use-proofs M`, prove everything again without the
-  cache and fail unless `M` says exactly that, before the build uses it. -/
-  verify : Bool := false
+  /-- With `--use-proofs M` (SPEC-v1 §11.4): prove everything again without the cache and fail
+  unless `M` says exactly that, before the build uses it. The default: a manifest removes checks,
+  so an edited one must not be believed. `--no-verify` turns it off. -/
+  verify : Bool := true
+  /-- `--verify` was written (it is the default; it is an error without `--use-proofs`). -/
+  verifyGiven : Bool := false
   /-- `--split-units` (with `clever c F --exe`): the incremental build of `Pkg.Build`: split C
   units compiled in parallel, the Flow and object caches. -/
   splitUnits : Bool := false
@@ -132,7 +139,8 @@ where
     | "--use-proofs" :: m :: rest, pos, o => go rest pos { o with useProofs := some m }
     | "--check-elisions" :: rest, pos, o => go rest pos { o with checkElisions := true }
     | "--require-noabort" :: rest, pos, o => go rest pos { o with requireNoabort := true }
-    | "--verify" :: rest, pos, o => go rest pos { o with verify := true }
+    | "--verify" :: rest, pos, o => go rest pos { o with verify := true, verifyGiven := true }
+    | "--no-verify" :: rest, pos, o => go rest pos { o with verify := false }
     | "--count-checks" :: rest, pos, o => go rest pos { o with countChecks := true }
     | "--check-stack" :: rest, pos, o => go rest pos { o with checkStack := true }
     | "--caps=host" :: rest, pos, o => go rest pos { o with host := { o.host with caps := true } }
@@ -152,6 +160,7 @@ where
     | "--exe" :: rest, pos, o => go rest pos { o with exe := true }
     | "--backend" :: "natir" :: rest, pos, o
     | "--backend=natir" :: rest, pos, o
+    | "--nat" :: rest, pos, o
     | "--natir" :: rest, pos, o => go rest pos { o with natir := true }
     | "--keep-natir" :: rest, pos, o => go rest pos { o with keepNatir := true }
     | "--keep-c" :: rest, pos, o => go rest pos { o with keepC := true }
@@ -183,6 +192,7 @@ where
     | "--link" :: f :: rest, pos, o => go rest pos { o with links := o.links ++ [f] }
     | "--seed" :: s :: rest, pos, o =>
       go rest pos { o with seed := (Driver.parseNat? s).getD o.seed }
+    | "--opt-notes" :: file :: rest, pos, o => go rest pos { o with optNotes := some file }
     | "--opt-off" :: ps :: rest, pos, o =>
       go rest pos { o with optOff := o.optOff ++ (ps.splitOn ",").filter (· != "") }
     | a :: rest, pos, o =>
@@ -228,7 +238,7 @@ def Opts.tvMode (o : Opts) : IO String := do
 /-- The optimizer's options of a command line, with the validator's mode `tv`. -/
 def Opts.flow (o : Opts) (tv : String) : Flow.Optimize.Options :=
   { checkElisions := o.checkElisions, off := o.optOff, sched := !o.optOff.contains "sched",
-    seed := o.seed, debugLines := o.debug,
+    seed := o.seed, debugLines := o.debug, optNotes := o.optNotes.isSome,
     validate := tv != "off", tvStrict := tv == "strict", tvLog := tv == "log" }
 
 /-- Does the command line ask for the optimizer? `-g` (SPEC-v3 §6.6) is unoptimized Flow, so

@@ -1,0 +1,92 @@
+package cleverc
+
+// Native Flow, with 64-bit local and body indices. Widths are bit counts.
+// FTy(0,0) is ptr, a nonzero lane count denotes a vector.
+// FOp(0,id) denotes a local, width 255 denotes an absent optional operand.
+// Option Bool uses 0 for absent and 1/2 for false/true.
+data FOptStr(val present: Bool, val text: Bytes)
+data FTy(val w: U64, val lanes: U64)
+data FOp(val w: U64, val v: U128)
+data FAddr(val base: FOp, val index: FOp, val scale: U64, val offset: U64)
+data FArm(val keys: Buf<U128>, val body: U64)
+data FLocal(val id: U64, val name: Bytes, val t: FTy, val mutable: Bool, val hint: U8)
+data FExtent(val id: U64, val length: FOp, val stride: U64)
+data FBound(val id: U64, val hi: U128)
+// packed: the code is entry packed-1 of FModule.packed and body is empty (lower_par.clvr)
+data FFunc(val name: Bytes,
+  val params: Buf<U64>,
+  val results: Buf<FTy>,
+  val locals: Buf<FLocal>,
+  val body: U64,
+  val exportName: FOptStr,
+  val sret: Bool,
+  val hw: FOptStr,
+  val readOnly: Buf<U64>,
+  val aliased: Buf<U64>,
+  val extents: Buf<FExtent>,
+  val loadBounds: Buf<FBound>,
+  val inlineHint: Bool,
+  val noinlineHint: Bool,
+  val cold: Bool,
+  val alwaysInline: Bool,
+  val musttail: Bool,
+  val preserveNone: Bool,
+  val secretParams: Buf<U64>,
+  val packed: U64 = 0)
+data FImport(val name: Bytes,
+  val modName: Bytes,
+  val params: Buf<FTy>,
+  val results: Buf<FTy>,
+  val fixed: U64,
+  val varSigned: Buf<Bool>)
+data FData(val name: Bytes, val bytes: Bytes, val align: U64)
+data FSite(val line: U64, val col: U64, val text: Bytes, val reason: U8, val inlinedAt: Buf<Bytes>)
+data FLimits(val heap: U64, val stack: U64, val abstractStack: U64)
+
+// Constructor order follows Serial.pushInst, including the two call kinds.
+enum FI {
+  Bin(val d: U64, val op: U8, val w: U64, val a: FOp, val b: FOp),
+  Not(val d: U64, val w: U64, val a: FOp),
+  Zext(val d: U64, val w: U64, val to: U64, val a: FOp),
+  Trunc(val d: U64, val w: U64, val to: U64, val a: FOp),
+  Sext(val d: U64, val w: U64, val to: U64, val a: FOp),
+  Select(val d: U64, val t: FTy, val cond: FOp, val a: FOp, val b: FOp),
+  Mov(val d: U64, val a: FOp),
+  Alloca(val d: U64, val size: U64, val align: U64),
+  DataAddr(val d: U64, val name: Bytes),
+  Addr(val d: U64, val addr: FAddr),
+  Load(val d: U64, val w: U64, val addr: FAddr),
+  Store(val w: U64, val addr: FAddr, val v: FOp),
+  Memcpy(val dst: FAddr, val src: FAddr, val size: U64),
+  Memset(val dst: FAddr, val byte: U64, val size: U64),
+  Prim(val ds: Buf<U64>, val prim: Bytes, val args: Buf<FOp>),
+  Vload(val d: U64, val w: U64, val n: U64, val addr: FAddr),
+  Vstore(val w: U64, val n: U64, val addr: FAddr, val v: FOp),
+  Assume(val cond: FOp, val origin: Bytes),
+  Par(val name: Bytes, val ctx: FOp, val count: FOp),
+  CopyBytes(val dst: FAddr, val src: FAddr, val size: FOp),
+  FillBytes(val dst: FAddr, val byte: FOp, val size: FOp),
+  Direct(val ds: Buf<U64>, val name: Bytes, val args: Buf<FOp>),
+  Extern(val ds: Buf<U64>, val name: Bytes, val args: Buf<FOp>),
+  Trap(val reason: U8, val site: U64),
+  Block(val label: Bytes, val body: U64),
+  Loop(val label: Bytes, val body: U64),
+  Ite(val cond: FOp, val yes: U64, val no: U64),
+  Br(val label: Bytes),
+  BrIf(val cond: FOp, val label: Bytes),
+  Ret(val args: Buf<FOp>),
+  Halloc(val d: U64, val size: FOp, val align: U64),
+  Hfree(val p: FOp),
+  Hrealloc(val d: U64, val p: FOp, val size: FOp),
+  ArenaEnter(val d: U64),
+  ArenaExit(val a: FOp),
+  Switch(val cond: FOp, val w: U64, val arms: Buf<FArm>, val fallback: U64)
+}
+
+// callees: the names that the scans of packed code refer to (FScan in lower_par.clvr).
+// A body number indexes an immutable list in bodies. Nested bodies are
+// stored before their parents so the compiler never needs recursive boxes.
+data FModule(val triple: Bytes, val primitives: Buf<Bytes>, val imports: Buf<FImport>,
+  val datas: Buf<FData>, val sites: Buf<FSite>, val limits: FLimits,
+  val secretFns: Buf<Bytes>, val funcs: Buf<FFunc>, val bodies: Buf<Buf<FI>>,
+  val packed: Buf<FPacked> = Buf<FPacked>(), val callees: Buf<Bytes> = Buf<Bytes>())

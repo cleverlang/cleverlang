@@ -1,0 +1,141 @@
+package cleverc
+
+
+data MfLeaf(val off: U64,val size: U64)
+partial fun MfEnv.flatEsz(&this,ty: U64): U64 {
+  val t = this.core.types[ty].share()
+  if (t is MfTy.Buf && this.layout[t.elem].size != 0) { return this.layout[t.elem].size }
+  1u64
+}
+partial fun MfEnv.heapLeaves(&this,ty: U64,off: U64,out: &mut Buf<MfLeaf>) {
+  val t = this.core.types[ty].share()
+  if (mfIsHeap(t)) { out.push(MfLeaf(off,this.flatEsz(ty))) }
+  if (t is MfTy.Array) {
+    var leaves = Buf<MfLeaf>()
+    this.heapLeaves(t.elem,0,leaves)
+    if (leaves.len == 0) { return }
+    for (j in 0u64 until t.len) {
+      for (k in 0u64 until leaves.len) { out.push(MfLeaf(off+j*this.layout[t.elem].size+leaves[k].off,leaves[k].size)) }
+    }
+  }
+  if (t is MfTy.Record && this.layout[ty].tagWidth == 0) {
+    for (j in 0u64 until this.layout[ty].fields.len) {
+      this.heapLeaves(this.layout[ty].fields[j].ty,off+this.layout[ty].offsets[j],out)
+    }
+  }
+}
+partial fun MfLower.uniqueLeaves(&mut this,c: &MfEnv,ty: U64,a: FAddr,name: &Bytes) {
+  var leaves = Buf<MfLeaf>()
+  c.heapLeaves(ty,0,leaves)
+  for (j in 0u64 until leaves.len) {
+    val dst = mfOffset(a,leaves[j].off)
+    val h = this.cellHandle(dst)
+    val u = this.fresh(mfPtr(),lcopy(name),false)
+    this.emit(FI.Direct(mfOne(u),b"clv$buf$unique",mfArgs(h,lword(leaves[j].size.toU128()))))
+    this.emit(FI.Store(64,dst,lloc(u)))
+  }
+}
+partial fun mfIsGlue(n: &Bytes): Bool =
+  lprefix(n,b"clv$locked$") && !feq(n,b"clv$locked$lock") && !feq(n,b"clv$locked$unlock")
+partial fun mfGlue(c: &MfEnv,bs: &mut Buf<Buf<FI>>,fs: &Buf<FFunc>,imp: &FImport,out: &mut Buf<FFunc>): Bytes {
+  var member = Bytes()
+  var record = b"Locked$"
+  var dollars = 0u64
+  for (j in 11u64 until imp.name.len) {
+    member.push(imp.name[j])
+    if (imp.name[j] == 36) { dollars = dollars+1 }
+    if (dollars == 0) { record.push(imp.name[j]) }
+  }
+  if (dollars != 1) { return ll2(b"Locked: bad member extern ",imp.name) }
+  var k = 0u64
+  while (k < fs.len && !feq(fs[k].name,member)) { k = k+1 }
+  if (k == fs.len) { return ll2(b"Locked: no member function ",member) }
+  var ty = 0u64
+  while (ty < c.core.types.len) {
+    val t = c.core.types[ty].share()
+    if (t is MfTy.Record && feq(t.name,record)) { break }
+    ty = ty+1
+  }
+  if (ty == c.core.types.len) { return ll2(b"Locked: no record ",record) }
+  var b = mfBuilder()
+  var f = mfFunc(imp.name.share())
+  for (j in 0u64 until imp.params.len) { f.params.push(b.fresh(imp.params[j],b"a",false)) }
+  if (f.params.len != 0) { f.aliased.push(0) }
+  val lk = lloc(0)
+  b.call(b"clv$locked$lock",mfArg(lk))
+  var args = Buf<FOp>()
+  for (j in 1u64 until c.layout[ty].offsets.len) {
+    val d = b.fresh(mfPtr(),b"field",false)
+    b.code.push(FI.Addr(d,mfAddr(lk,c.layout[ty].offsets[j])))
+    args.push(lloc(d))
+  }
+  for (j in 1u64 until f.params.len) { args.push(lloc(f.params[j])) }
+  var ds = Buf<U64>()
+  f.results = fs[k].results.share()
+  for (j in 0u64 until f.results.len) { ds.push(b.fresh(f.results[j],b"r",false)) }
+  b.code.push(FI.Direct(ds.share(),member,args))
+  var leaves = Buf<MfLeaf>()
+  c.heapLeaves(ty,0,leaves)
+  for (j in 0u64 until leaves.len) {
+    val h = b.fresh(mfPtr(),b"h",false)
+    b.code.push(FI.Load(h,64,mfAddr(lk,leaves[j].off)))
+    val u = b.fresh(mfPtr(),b"u",false)
+    b.code.push(FI.Direct(mfOne(u),b"clv$buf$unique",mfArgs(lloc(h),lword(leaves[j].size.toU128()))))
+    b.st(lk,leaves[j].off,lloc(u))
+  }
+  b.call(b"clv$locked$unlock",mfArg(lk))
+  b.code.push(FI.Ret(mfLocals(ds)))
+  f.locals = b.locals.share()
+  f.body = mfBody(bs,b.code.share())
+  out.push(f)
+  Bytes()
+}
+partial fun mfLocked(c: &MfEnv,m: &mut FModule): Bytes {
+  var imports = Buf<FImport>()
+  var extra = Buf<FFunc>()
+  val fs = m.funcs.share()
+  for (j in 0u64 until m.imports.len) {
+    val imp = m.imports[j].share()
+    if (mfIsGlue(imp.name)) {
+      val err = mfGlue(c,m.bodies,fs,imp,extra)
+      if (err.len > 0) { return err }
+    } else { imports.push(imp) }
+  }
+  if (extra.len == 0) { return Bytes() }
+  val names = mfNames(m)
+  for (j in 0u64 until 2u64) {
+    val name = if (j == 0) b"clv$locked$lock" else b"clv$locked$unlock"
+    if (names.find(name) == 0) {
+      var b = mfBuilder()
+      b.param(b"lk",0)
+      b.code.push(FI.Ret(Buf<FOp>()))
+      extra.push(b.finish(m.bodies,name,1,255))
+    }
+  }
+  for (j in 0u64 until fs.len) {
+    val ps = mfAll(m.bodies,fs[j].body)
+    for (k in 0u64 until ps.len) {
+      val p = ps[k]
+      val i = m.bodies[p.id][p.index].share()
+      if (i is FI.Extern && mfIsGlue(i.name)) {
+        m.bodies[p.id][p.index] = FI.Direct(i.ds.share(),i.name.share(),i.args.share())
+      }
+    }
+  }
+  m.funcs.append(extra)
+  m.imports = imports
+  Bytes()
+}
+partial fun mfLockedC(name: &Bytes,ps: &Buf<Bytes>): FOptStr {
+  val p = if (ps.len == 0) b"0" else ps[0].share()
+  val decl = ll3(b"typedef uint64_t __attribute__((__may_alias__)) clv_lk; clv_lk *w = (clv_lk *)(void *)",p,
+    b";\n#if defined(__APPLE__) && defined(CLV_TASKS_RUNTIME)\n")
+  if (feq(name,b"clv$locked$lock")) {
+    return FOptStr(true,ll3(decl,b"os_unfair_lock_lock((os_unfair_lock *)(void *)w);\n#else\nunsigned spins = 0; extern int sched_yield(void); ",
+      b"for (;;) { if (!__atomic_exchange_n(w, 1, __ATOMIC_ACQUIRE)) return; while (__atomic_load_n(w, __ATOMIC_RELAXED)) { if (++spins > 256) { sched_yield(); spins = 0; } } }\n#endif"))
+  }
+  if (feq(name,b"clv$locked$unlock")) {
+    return FOptStr(true,ll2(decl,b"os_unfair_lock_unlock((os_unfair_lock *)(void *)w);\n#else\n__atomic_store_n(w, 0, __ATOMIC_RELEASE);\n#endif"))
+  }
+  FOptStr(false,Bytes())
+}

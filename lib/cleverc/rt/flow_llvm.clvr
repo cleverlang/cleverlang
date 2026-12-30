@@ -1,0 +1,277 @@
+// LLVM in this process, as `Proc` (src/flow/llvm_link.clvr asks for it; runtime/clever_llvm_ffi.c is
+// the same for the Lean compiler). The program /dev/null/libLLVM, which no system can have, is the
+// C API of a libLLVM that dlopen loads: nothing links it. Where it is not supported it is
+// what it looks like, a program that does not start, and the caller runs `opt` and `llc`. Its arguments:
+//   (none)                                                  is it supported? The status is 0
+//   LIBRARY                                                 load it, once for each process: the status
+//                                                           is its major version, or 0
+//   OUT TRIPLE CPU FEATURES PASSES LEVEL SECTIONS IR        the module IR becomes the object file OUT:
+//                                                           `opt` with PASSES unless empty, and `llc`
+//                                                           at LEVEL (a digit)
+// Every call has a context and a target machine of its own, so tasks compile at the same time.
+// Such a child has pid 0; its record holds {0, text, unread, .., status at 56}: the text is the error.
+const LL_TEXT: U64 = 1024u64
+const LL_MOST: U64 = 64u64
+// indexes into __llvm_names
+const LL_VERSION: U64 = 0u64
+const LL_CONTEXT: U64 = 1u64
+const LL_CONTEXT_FREE: U64 = 2u64
+const LL_HANDLER: U64 = 3u64
+const LL_DIAG_TEXT: U64 = 4u64
+const LL_DIAG_KIND: U64 = 5u64
+const LL_BUFFER: U64 = 6u64
+const LL_PARSE: U64 = 7u64
+const LL_MODULE_FREE: U64 = 8u64
+const LL_MESSAGE_FREE: U64 = 9u64
+const LL_TARGET: U64 = 10u64
+const LL_MACHINE: U64 = 11u64
+const LL_MACHINE_FREE: U64 = 12u64
+const LL_OPTIONS: U64 = 13u64
+const LL_OPTIONS_FREE: U64 = 14u64
+const LL_PASSES: U64 = 15u64
+const LL_ERROR_TEXT: U64 = 16u64
+const LL_ERROR_FREE: U64 = 17u64
+const LL_EMIT: U64 = 18u64
+const LL_FN_FIRST: U64 = 19u64
+const LL_FN_NEXT: U64 = 20u64
+const LL_VAR_FIRST: U64 = 21u64
+const LL_VAR_NEXT: U64 = 22u64
+const LL_DECLARED: U64 = 23u64
+const LL_THREAD: U64 = 24u64
+const LL_CONST: U64 = 25u64
+const LL_NULL: U64 = 26u64
+const LL_STRING: U64 = 27u64
+const LL_INIT: U64 = 28u64
+const LL_LINKAGE: U64 = 29u64
+const LL_SECTION: U64 = 30u64
+const LL_SECTION_SET: U64 = 31u64
+const LL_NAME: U64 = 32u64
+const LL_COUNT: U64 = 33u64
+fun __llvm_names(): U64 = __peek64(b"LLVMGetVersion LLVMContextCreate LLVMContextDispose LLVMContextSetDiagnosticHandler LLVMGetDiagInfoDescription LLVMGetDiagInfoSeverity LLVMCreateMemoryBufferWithMemoryRangeCopy LLVMParseIRInContext LLVMDisposeModule LLVMDisposeMessage LLVMGetTargetFromTriple LLVMCreateTargetMachine LLVMDisposeTargetMachine LLVMCreatePassBuilderOptions LLVMDisposePassBuilderOptions LLVMRunPasses LLVMGetErrorMessage LLVMDisposeErrorMessage LLVMTargetMachineEmitToFile LLVMGetFirstFunction LLVMGetNextFunction LLVMGetFirstGlobal LLVMGetNextGlobal LLVMIsDeclaration LLVMIsThreadLocal LLVMIsGlobalConstant LLVMIsNull LLVMIsConstantString LLVMGetInitializer LLVMGetLinkage LLVMGetSection LLVMSetSection LLVMGetValueName2 ")
+// what may be missing: a library has the targets it was built with
+fun __llvm_inits(): U64 = __peek64(b"LLVMInitializeAArch64TargetInfo LLVMInitializeAArch64Target LLVMInitializeAArch64TargetMC LLVMInitializeAArch64AsmPrinter LLVMInitializeAArch64AsmParser LLVMInitializeX86TargetInfo LLVMInitializeX86Target LLVMInitializeX86TargetMC LLVMInitializeX86AsmPrinter LLVMInitializeX86AsmParser LLVMInitializeWebAssemblyTargetInfo LLVMInitializeWebAssemblyTarget LLVMInitializeWebAssemblyTargetMC LLVMInitializeWebAssemblyAsmPrinter LLVMInitializeWebAssemblyAsmParser ")
+
+fun __llvm_is(path: U64): Bool {
+  if (TARGET_OS != 0) { return false }
+  val name = __peek64(b"/dev/null/libLLVM\x00")
+  for (i in 0u64 until 18u64) { if (__peek8(path + i) != __peek8(name + i)) { return false } }
+  true
+}
+fun __llvm_int(x: U64): U64 = x & 0xffffffffu64
+fun __llvm_fn(k: U64): U64 = __peek64(__peek64(__global(317)) + k * 8)
+// Append the text at s to the one of LL_TEXT bytes at p, and cut off what is too much.
+fun __llvm_say(p: U64, s: U64) {
+  if (s == 0) { return }
+  var n = __rt_cstrlen(p)
+  var i = 0u64
+  while (n + 1 < LL_TEXT && __peek8(s + i) != 0u8) {
+    __poke8(p + n, __peek8(s + i))
+    n = n + 1
+    i = i + 1
+  }
+  __poke8(p + n, 0u8)
+}
+// The symbols of the `count` names at `at`, each ended by a space: into `to`, or called if that is
+// 0. False when one that must be there is not.
+fun __llvm_symbols(lib: U64, at: U64, count: U64, to: U64): Bool {
+  val name = __rt_calloc(128)
+  var p = at
+  var ok = true
+  for (k in 0u64 until count) {
+    var n = 0u64
+    while (__peek8(p + n) != 32u8) { __poke8(name + n, __peek8(p + n)); n = n + 1 }
+    __poke8(name + n, 0u8)
+    p = p + n + 1
+    val f = __import(22, lib, name)
+    if (to != 0) { __poke64(to + k * 8, f); if (f == 0) { ok = false } }
+    else if (f != 0) { __callp(f) }
+  }
+  __rt_free(name, 128)
+  ok
+}
+// Word 317: 0 before the first call, then the table of the functions, whose last word is the
+// major version (0: the library is unusable). The caller holds the lock.
+fun __llvm_load(path: U64): U64 {
+  if (__peek64(__global(317)) == 0) {
+    val t = __rt_calloc(LL_MOST * 8)
+    // RTLD_NOW
+    val lib = __import(21, path, 2)
+    if (lib != 0 && __llvm_symbols(lib, __llvm_names(), LL_COUNT, t)) {
+      __llvm_symbols(lib, __llvm_inits(), 15, 0)
+      val v = __rt_calloc(16)
+      __callp(__peek64(t + LL_VERSION * 8), v, v + 4, v + 8)
+      __poke64(t + (LL_MOST - 1) * 8, __peek32(v).toU64())
+      __rt_free(v, 16)
+    }
+    __atst(__global(317), t)
+  }
+  __llvm_fn(LL_MOST - 1)
+}
+// The handler that a context has by itself ends the process on an error: keep the first instead.
+fun __llvm_diag(info: U64, text: U64): U64 {
+  if (__llvm_int(__callp(__llvm_fn(LL_DIAG_KIND), info)) != 0) { return 0 }
+  val s = __callp(__llvm_fn(LL_DIAG_TEXT), info)
+  if (__peek8(text) == 0u8) { __llvm_say(text, s) }
+  __callp(__llvm_fn(LL_MESSAGE_FREE), s)
+  0
+}
+// `-function-sections -data-sections` of `llc`, for which the C API has no option: on ELF a section
+// for each definition, so that the linker can leave out what nothing reaches. (The linker divides
+// Mach-O objects by symbol as they are.) What is not named here, such as a constant that holds
+// addresses, stays in the section LLVM chooses.
+fun __llvm_section(v: U64, prefix: U64) {
+  val old = __callp(__llvm_fn(LL_SECTION), v)
+  if (old != 0 && __peek8(old) != 0u8) { return }
+  var room = [0u8; 8]
+  val size = room + 0
+  __poke64(size, 0)
+  val name = __callp(__llvm_fn(LL_NAME), v, size)
+  val n = __peek64(size)
+  if (n == 0) { return }
+  // llvm.*
+  if (n > 5 && __peek32(name) == 0x6d766c6cu64 && __peek8(name + 4) == 46u8) { return }
+  val k = __rt_cstrlen(prefix)
+  val s = __rt_alloc(k + n + 1)
+  __rt_copy(s, prefix, k)
+  __rt_copy(s + k, name, n)
+  __poke8(s + k + n, 0u8)
+  __callp(__llvm_fn(LL_SECTION_SET), v, s)
+  __rt_free(s, k + n + 1)
+}
+// is v defined in this module? (Linkage 1: available_externally.)
+fun __llvm_defined(v: U64): Bool {
+  if (__llvm_int(__callp(__llvm_fn(LL_DECLARED), v)) != 0) { return false }
+  __llvm_int(__callp(__llvm_fn(LL_LINKAGE), v)) != 1
+}
+fun __llvm_sections(mod: U64) {
+  var f = __callp(__llvm_fn(LL_FN_FIRST), mod)
+  while (f != 0) {
+    if (__llvm_defined(f)) { __llvm_section(f, __peek64(b".text.\x00")) }
+    f = __callp(__llvm_fn(LL_FN_NEXT), f)
+  }
+  var g = __callp(__llvm_fn(LL_VAR_FIRST), mod)
+  while (g != 0) {
+    if (__llvm_defined(g)) {
+      val init = __callp(__llvm_fn(LL_INIT), g)
+      val zero = __llvm_int(__callp(__llvm_fn(LL_NULL), init)) != 0
+      if (__llvm_int(__callp(__llvm_fn(LL_CONST), g)) != 0) {
+        if (zero || __llvm_int(__callp(__llvm_fn(LL_STRING), init)) != 0) { __llvm_section(g, __peek64(b".rodata.\x00")) }
+      }
+      else if (zero) {
+        if (__llvm_int(__callp(__llvm_fn(LL_THREAD), g)) != 0) { __llvm_section(g, __peek64(b".tbss.\x00")) }
+        else { __llvm_section(g, __peek64(b".bss.\x00")) }
+      }
+    }
+    g = __callp(__llvm_fn(LL_VAR_NEXT), g)
+  }
+}
+// The error is the text that is left at `text`. at: 16 zero bytes for {module, message}.
+fun __llvm_compile(argv: U64, out: U64, n: U64, text: U64, at: U64) {
+  val triple = __peek64(argv + 16)
+  val passes = __peek64(argv + 40)
+  val ctx = __callp(__llvm_fn(LL_CONTEXT))
+  __callp(__llvm_fn(LL_HANDLER), ctx, __fn(__llvm_diag), text)
+  val buf = __callp(__llvm_fn(LL_BUFFER), __peek64(argv + 64), n, __peek64(b"module\x00"))
+  // (the parser takes ownership of the buffer)
+  var ok = __llvm_int(__callp(__llvm_fn(LL_PARSE), ctx, buf, at, at + 8)) == 0
+  var tm = 0u64
+  if (ok) {
+    val target = __rt_calloc(16)
+    ok = __llvm_int(__callp(__llvm_fn(LL_TARGET), triple, target, at + 8)) == 0
+    if (ok) {
+      // relocation model 2: PIC. Code model 0: the default
+      tm = __callp(__llvm_fn(LL_MACHINE), __peek64(target), triple, __peek64(argv + 24), __peek64(argv + 32), __peek8(__peek64(argv + 48)).toU64() - 48, 2, 0)
+      if (tm == 0) { __llvm_say(text, __peek64(b"no target machine for \x00")); __llvm_say(text, triple); ok = false }
+    }
+    __rt_free(target, 16)
+  }
+  if (ok && __peek8(passes) != 0u8) {
+    val opts = __callp(__llvm_fn(LL_OPTIONS))
+    val err = __callp(__llvm_fn(LL_PASSES), __peek64(at), passes, tm, opts)
+    __callp(__llvm_fn(LL_OPTIONS_FREE), opts)
+    if (err != 0) {
+      val s = __callp(__llvm_fn(LL_ERROR_TEXT), err)
+      if (__peek8(text) == 0u8) { __llvm_say(text, s) }
+      __callp(__llvm_fn(LL_ERROR_FREE), s)
+      ok = false
+    }
+  }
+  if (ok) {
+    if (__peek8(__peek64(argv + 56)) != 0u8) { __llvm_sections(__peek64(at)) }
+    // 1: an object file
+    ok = __llvm_int(__callp(__llvm_fn(LL_EMIT), tm, __peek64(at), out, 1, at + 8)) == 0
+  }
+  val message = __peek64(at + 8)
+  if (message != 0) {
+    if (__peek8(text) == 0u8) { __llvm_say(text, message) }
+    __callp(__llvm_fn(LL_MESSAGE_FREE), message)
+  }
+  if (!ok && __peek8(text) == 0u8) { __llvm_say(text, __peek64(b"no object file\x00")) }
+  if (tm != 0) { __callp(__llvm_fn(LL_MACHINE_FREE), tm) }
+  if (__peek64(at) != 0) { __callp(__llvm_fn(LL_MODULE_FREE), __peek64(at)) }
+  __callp(__llvm_fn(LL_CONTEXT_FREE), ctx)
+}
+// Proc.start of it. args: `count` texts, each with a zero byte after it, n bytes in all.
+fun __llvm_start(args: U64, n: U64, count: U64, cwd: U64, rec: U64): U64 {
+  __poke64(rec, 0)
+  __poke64(rec + 8, 0)
+  __poke64(rec + 16, 0)
+  __poke64(rec + 56, 0)
+  if (count == 1) { return 0 }
+  if (count != 2 && count != 9) { return 22 }
+  // the last one, the module, is as long as what is left
+  val argv = __rt_calloc(72)
+  var at = 0u64
+  for (i in 0u64 until count) {
+    __poke64(argv + i * 8, args + at)
+    if (i + 1 < count) { at = at + __rt_cstrlen(args + at) + 1 }
+  }
+  var why = 0u64
+  if (count == 2) {
+    __rt_guard(__global(184))
+    val major = __llvm_load(__peek64(argv + 8))
+    __rt_unguard(__global(184))
+    __poke64(rec + 56, if (major > 255) 255u64 else major)
+  }
+  else if (__atld(__global(317)) == 0 || __llvm_fn(LL_MOST - 1) == 0) { why = 2 }
+  else {
+    val text = __rt_calloc(LL_TEXT)
+    // OUT is relative to cwd, as it is for a child
+    val given = __peek64(argv + 8)
+    val c = __rt_cstrlen(cwd)
+    val m = __rt_cstrlen(given)
+    val size = c + m + 2
+    val out = __rt_calloc(size)
+    var skip = 0u64
+    if (c != 0 && __peek8(given) != 47u8) {
+      __rt_copy(out, cwd, c)
+      __poke8(out + c, 47u8)
+      skip = c + 1
+    }
+    __rt_copy(out + skip, given, m)
+    val pair = __rt_calloc(16)
+    __llvm_compile(argv, out, n - at - 1, text, pair)
+    __rt_free(pair, 16)
+    __rt_free(out, size)
+    val left = __rt_cstrlen(text)
+    __poke64(rec + 8, text)
+    __poke64(rec + 16, left)
+    __poke64(rec + 56, if (left != 0) 1u64 else 0u64)
+  }
+  __rt_free(argv, 72)
+  why
+}
+// Proc.next: the error is standard error, all at once
+fun __llvm_next(rec: U64, buf: U64, n: U64): U64 {
+  var k = __peek64(rec + 16)
+  if (k == 0) { return 0 }
+  if (k > n) { k = n }
+  __rt_copy(buf, __peek64(rec + 8), k)
+  __poke64(rec + 16, 0)
+  (2u64 << 32) | k
+}
+fun __llvm_finish(rec: U64): U64 {
+  if (__peek64(rec + 8) != 0) { __rt_free(__peek64(rec + 8), LL_TEXT) }
+  __poke64(rec + 8, 0)
+  __peek64(rec + 56)
+}

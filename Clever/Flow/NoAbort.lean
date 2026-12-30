@@ -26,9 +26,11 @@ where no check can trap.
 `check points` counts the `boundary` traps, the traps of the abstract stack limit
 (`@limits(stack = ..)`, `Flow.StackLimit`) and the reachable functions of recursive
 strongly connected components of the call graph (SPEC-v3 §2.5: each is a stack check point;
-`decreases` bounds termination, not depth, so a recursive function's stack is not bounded
-at compile time). The exception is a total cycle of `@musttail` functions on the C target
-(`tailExempt`): its calls are jumps, so it runs in one frame and has no stack check. The C printer puts its stack check at the entry of exactly these functions
+`decreases`, including an inferred lexicographic measure, proves descent and can still
+require an unbounded number of live frames). This includes every recursive group that
+survives self-tail conversion. The exception is a total cycle of `@musttail` functions on the
+C target (`tailExempt`): its calls are jumps, so it runs in one frame and has no stack check.
+The C printer puts its stack check at the entry of exactly these functions
 (`Backend.C`, "Stack checks"); they are no Flow instructions, so they are counted here from
 the call graph.
 
@@ -285,10 +287,12 @@ def verdicts (core : Core.Program) (m : Module) : List Verdict :=
       -- nothing to check is not a proof (a `suspend` function no task or entry point uses)
       mk false s!"noabort     {f.name}: FAILED (no code in this build to check)"
     else if !r.sites.isEmpty then
+      let remainingMeasure := r.sites.any fun s => s.reason == .measure || s.reason == .recMeasure
+      let termNote := if remainingMeasure then " (termination measure is not proven to decrease)" else ""
       let sites := r.sites.map fun s =>
         let whereAt := if s.info.pos.line == 0 then "" else s!" at {s.info.pos.line}:{s.info.pos.col}"
         s!"{s.func}: {s.reason}{whereAt}"
-      mk false s!"noabort     {f.name}: FAILED (sites {"; ".intercalate sites})"
+      mk false s!"noabort     {f.name}: FAILED (sites {"; ".intercalate sites}){termNote}"
     else if f.noabortStrict then
       let (stack, big) := rs.foldl (fun b n => match needs.get? n with
         | some x => if x.1 > b.1 then x else b

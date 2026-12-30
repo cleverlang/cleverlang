@@ -96,6 +96,18 @@ def keys (leanVersion : String) (m : ModelParts) : List Keyed :=
     let text := "\x00".intercalate (["", l.stmt, proof] ++ used.map (·.1.key))
     acc.push ({ law := l, key := "sha256:" ++ (start.updateStr text).hex }, isEqLawful l)) #[]).toList.map (·.1)
 
+/-- The value of a law's parameter at a counterexample. -/
+inductive WitnessValue where
+  | bool (b : Bool)
+  | word (width n : Nat)
+  deriving Repr, Inhabited, BEq
+
+/-- Inputs at which a refuted law is false or traps, found by evaluating its claim there. -/
+structure Witness where
+  traps  : Bool
+  inputs : List (String × WitnessValue)
+  deriving Repr, Inhabited, BEq
+
 /-- An entry of the manifest. -/
 structure Entry where
   name    : String
@@ -106,12 +118,32 @@ structure Entry where
   status  : String
   axioms  : List String := []
   message : String := ""
+  /-- A counterexample of a `failed` law: for the reader of a manifest. It licenses nothing, so
+  `entryOfJson` does not read it back and no comparison of manifests looks at it. -/
+  witness : Option Witness := none
   deriving Repr, Inhabited
 
 def jsonStr (s : String) : String :=
   "\"" ++ String.join (s.toList.map fun c =>
     if c == '"' then "\\\"" else if c == '\\' then "\\\\" else if c == '\n' then "\\n"
     else if c.toNat < 32 then " " else c.toString) ++ "\""
+
+/-- `vw = 383, b = true`. -/
+def Witness.inputsText (w : Witness) : String :=
+  ", ".intercalate (w.inputs.map fun (n, v) => match v with
+    | .bool b => s!"{n} = {b}"
+    | .word _ x => s!"{n} = {x}")
+
+/-- `false at vw = 383`, `traps at x = 0`. -/
+def Witness.text (w : Witness) : String :=
+  (if w.traps then "traps" else "false") ++
+    (if w.inputs.isEmpty then " (the law has no inputs)" else " at " ++ w.inputsText)
+
+/-- `{"vw": 383}`: words of at most 64 bits are numbers, wider ones decimal strings. -/
+def Witness.json (w : Witness) : String :=
+  "{" ++ ", ".intercalate (w.inputs.map fun (n, v) => s!"{jsonStr n}: " ++ match v with
+    | .bool b => toString b
+    | .word width x => if width ≤ 64 then toString x else jsonStr (toString x)) ++ "}"
 
 def Entry.json (e : Entry) : String :=
   let hasAxioms := e.status == "proven" || e.status == "proven-native" ||
@@ -122,7 +154,10 @@ def Entry.json (e : Entry) : String :=
     (if hasAxioms then
       [s!"\"axioms\": [{", ".intercalate (e.axioms.map jsonStr)}]",
        s!"\"native\": {if e.status == "proven-native" then "true" else "false"}"] else []) ++
-    (if e.message.isEmpty then [] else [s!"\"message\": {jsonStr e.message}"])
+    (if e.message.isEmpty then [] else [s!"\"message\": {jsonStr e.message}"]) ++
+    (match e.witness with
+      | some w => [s!"\"witness\": {w.json}", s!"\"witness_kind\": {jsonStr (if w.traps then "trap" else "false")}"]
+      | none => [])
   "{ " ++ ", ".intercalate fields ++ " }"
 
 /-- The manifest file: one law per line (valid JSON). -/
@@ -200,6 +235,62 @@ def acceptedOf (core : Core.Program) (ks : List Keyed) (kernelOk : Bool) (entrie
     | none => none
   return ens ++ invs
 
+/-- Deterministic key for an entry in a zero-Lean (kernel-only) run, bound to the exact
+source hash (`source_sha256`), Lean version, entry name/kind/function, and proof text. -/
+def kernelEntryKey (ver name kind : String) (fn : Option String) (proof : Option String)
+    (srcHash : String) : String :=
+  "sha256:" ++ Sha256.hexOfString ("\x00".intercalate
+    ["clever-kernel-key-v1", ver, name, kind, fn.getD "", proof.getD "", srcHash])
+
+/-- Lightweight `LawPart` stubs for `core` without building the Lean 4 model (`modelParts`).
+Used when no decided law in the run routes to Lean. -/
+def kernelLawParts (core : Core.Program) : List LawPart :=
+  let p := Backend.LeanModel.dropSuspend core
+  let eqParts : List LawPart := (Backend.LeanModel.eqLawfulHeads p).map fun h =>
+    { name := s!"Eq.lawful<{h}>", lean := s!"Eq.lawful<{h}>", kind := "law",
+      stmt := "", proof := [], unproved := false, kernel := false }
+  let lawParts : List LawPart := p.laws.map fun l =>
+    let unproved := Backend.LeanModel.lawUnproved l
+    let kernel := Backend.LeanModel.proofIsKernel l.proof
+    { name := l.name, lean := l.name, kind := "law",
+      stmt := "", proof := if unproved then [] else [l.proof.getD ""],
+      unproved, kernel }
+  let ensParts : List LawPart := (p.funcs.filter (!·.isExtern)).flatMap fun f =>
+    f.ensures.zipIdx.map fun (e, k) =>
+      let unproved := Backend.LeanModel.ensuresUnproved e
+      let kernel := Backend.LeanModel.proofIsKernel e.proof
+      let nm := s!"{f.name}.ensures.{k}"
+      { name := nm, lean := nm, kind := "ensures", function := some f.name, index := k,
+        stmt := "", proof := if unproved then [] else [e.proof.getD ""],
+        unproved, kernel }
+  eqParts ++ lawParts ++ ensParts
+
+/-- `Keyed` entries for a zero-Lean (kernel-only) run, bound to `ver` and `srcHash`. -/
+def kernelKeys (core : Core.Program) (ver srcHash : String) : List Keyed :=
+  let p := Backend.LeanModel.dropSuspend core
+  let eqParts : List Keyed := (Backend.LeanModel.eqLawfulHeads p).map fun h =>
+    let nm := s!"Eq.lawful<{h}>"
+    { law := { name := nm, lean := nm, kind := "law", stmt := "", proof := [],
+               unproved := false, kernel := false },
+      key := kernelEntryKey ver nm "law" none none srcHash }
+  let lawParts : List Keyed := p.laws.map fun l =>
+    let unproved := Backend.LeanModel.lawUnproved l
+    let kernel := Backend.LeanModel.proofIsKernel l.proof
+    { law := { name := l.name, lean := l.name, kind := "law", stmt := "",
+               proof := if unproved then [] else [l.proof.getD ""],
+               unproved, kernel },
+      key := kernelEntryKey ver l.name "law" none l.proof srcHash }
+  let ensParts : List Keyed := (p.funcs.filter (!·.isExtern)).flatMap fun f =>
+    f.ensures.zipIdx.map fun (e, k) =>
+      let unproved := Backend.LeanModel.ensuresUnproved e
+      let kernel := Backend.LeanModel.proofIsKernel e.proof
+      let nm := s!"{f.name}.ensures.{k}"
+      { law := { name := nm, lean := nm, kind := "ensures", function := some f.name, index := k,
+                 stmt := "", proof := if unproved then [] else [e.proof.getD ""],
+                 unproved, kernel },
+        key := kernelEntryKey ver nm "ensures" (some f.name) e.proof srcHash }
+  eqParts ++ lawParts ++ ensParts
+
 /-- The `ensures` clauses the manifest proves for **this** program: `(function, k, key)`
 for every entry with `status: proven` whose key equals the key recomputed from `core`
 under the manifest's Lean version. A stale, edited or foreign manifest matches nothing, and a
@@ -214,6 +305,17 @@ def accepted (core : Core.Program) (manifest : String) (src : String := "") :
     Except String (List (String × Nat × String)) := do
   let (lean, recorded, entries) := parseManifestFull manifest
   let kernelOk := !src.isEmpty && !recorded.isEmpty && recorded == sourceHash src
+  -- Fast path: if no manifest entry claims a Lean `proven` status for an `ensures` clause,
+  -- avoid building the full Lean 4 model when kernel-only keys match (or when `!kernelOk`,
+  -- in which case no kernel verdict or invariant can be accepted anyway).
+  if !entries.any (fun e => e.kind == "ensures" && e.status == "proven") then
+    if !kernelOk then return []
+    let kks := (kernelKeys core lean recorded).filter (·.law.kind == "ensures")
+    let needsModel := entries.any fun e =>
+      e.kind == "ensures" && isKernelStatus e.status &&
+        !kks.any (fun k => k.law.name == e.name && k.key == e.key)
+    if !needsModel then
+      return acceptedOf core kks true entries src
   let parts ← modelParts core modelName
   return acceptedOf core (keys lean parts) kernelOk entries src
 

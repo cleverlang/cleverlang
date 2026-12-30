@@ -92,8 +92,8 @@ def section_test():
     for text, name in want.items():
         check(name, text in out, out)
     # seeds are reproducible, and the rerun line reproduces the failure
-    a = sh([CLEVER, "test", fx, "--seed", "7"])
-    b = sh([CLEVER, "test", fx, "--seed", "7"])
+    a = sh([CLEVER, "test", fx, "--seed", "7", "--no-cache"])
+    b = sh([CLEVER, "test", fx, "--seed", "7", "--no-cache"])
     c = sh([CLEVER, "test", LAWS, "--seed", "7", "--json"])
     d = sh([CLEVER, "test", LAWS, "--seed", "8", "--json"])
     check("the same seed gives the same report", a == b)
@@ -392,6 +392,75 @@ def statuses(r):
     return {c["id"]: c["status"] for c in r["checks"]}
 
 
+def gate_caps():
+    """Custom capabilities: shown by `clever check --effects`, refused by the gate until reviewed."""
+    src = f"{CASES}/gate_caps.clvr"
+    code, out, err = sh([CLEVER, "check", "--effects", src])
+    both, wiper, waiver = "cap:DensityWaiver, cap:DestructiveCap", "cap:DestructiveCap", "cap:DensityWaiver"
+    check("--effects shows the custom capabilities of the functions that use them, and {} elsewhere",
+          code == 0 and dict(l.removeprefix("fun ").split(": ", 1) for l in out.splitlines()) ==
+          {"Waivers$waive": "{}", "Deletions$destroy": "{}", "DestructiveCap$twice": "{%s}" % wiper,
+           "wipe": "{%s}" % wiper, "idle": "{%s}" % wiper, "relax": "{%s}" % waiver, "mix": "{}",
+           "plain": "{}", "clean": "{%s}" % both}, out + err)
+    rows = ["gate_caps.clvr DestructiveCap$twice DestructiveCap", "gate_caps.clvr wipe DestructiveCap",
+            "gate_caps.clvr idle DestructiveCap", "gate_caps.clvr relax DensityWaiver",
+            "gate_caps.clvr clean DensityWaiver,DestructiveCap"]
+    # the expectation is found beside the program, in tests/: a directory of its own
+    d = os.path.join(OUT, "caps")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    mine, exp = os.path.join(d, "gate_caps.clvr"), os.path.join(d, "tests", "caps.expect")
+    text = open(os.path.join(ROOT, src)).read()
+    open(mine, "w").write(text)
+    code, r, out = gate(mine, name="caps_none")
+    by = {c["id"]: c for c in r["checks"]}
+    check("caps: without an expectation the gate fails, lists every use at its place and says what to do",
+          code == 4 and by["caps"]["status"] == "fail" and by["caps"]["count"] == 5 and
+          [p["what"] for p in by["caps"]["places"]] == ["not expected: " + x for x in rows] and
+          all(p["file"] == "gate_caps.clvr" and p["line"] > 0 for p in by["caps"]["places"]) and
+          "tests/caps.expect" in out and "--write-caps" in out and r["caps"] == rows, out)
+    code, r, out = gate(mine, "--allow", "caps", name="caps_allow")
+    check("caps: --allow relaxes it and the receipt says so",
+          code == 0 and r["verdict"] == "pass-relaxed" and r["relaxed"] == ["caps"], out)
+    code, r, out = gate(mine, "--write-caps", name="caps_write")
+    check("--write-caps writes the inventory", code == 0 and open(exp).read().splitlines() == rows, out)
+    code, r, out = gate(mine, name="caps_expected")
+    check("caps: the reviewed program passes and the receipt lists the uses",
+          code == 0 and r["verdict"] == "pass" and statuses(r)["caps"] == "pass" and r["caps"] == rows and
+          receipt_schema.errors(r) == [], out)
+    # a function that starts to use a capability, one that uses one more, one that is gone
+    for what, old, new, unexpected, missing in (
+            ("a new function that uses a capability", "fun mix(", "fun sneaky(d: &mut DestructiveCap): U64 = wipe(d, 1u64)\n\nfun mix(",
+             ["sneaky DestructiveCap"], []),
+            ("a function that uses one more capability", "relax(w: &mut DensityWaiver, n: U64)", "relax(w: &mut DensityWaiver, d: &DestructiveCap, n: U64)",
+             ["relax DensityWaiver,DestructiveCap"], ["relax DensityWaiver"]),
+            ("an expected use that is gone", "fun idle(d: &DestructiveCap): U64 = 1u64", "", [], ["idle DestructiveCap"])):
+        assert text.count(old) == 1, old
+        changed = text.replace(old, new)
+        if "relax" in old:
+            changed = changed.replace("relax(w, n)", "relax(w, d, n)")
+        if "idle" in old:
+            changed = changed.replace(" +% idle(d)", "")
+        open(mine, "w").write(changed)
+        code, r, out = gate(mine, name="caps_changed")
+        by = {c["id"]: c for c in r["checks"]}
+        check(f"caps: {what} fails, naming exactly that", code == 4 and by["caps"]["status"] == "fail" and
+              [p["what"] for p in by["caps"]["places"]] == [f"not expected: gate_caps.clvr {x}" for x in unexpected] +
+              [f"missing: gate_caps.clvr {x}" for x in missing], out)
+    # another file, named on the command line, with a comment
+    named = os.path.join(d, "reviewed")
+    open(named, "w").write("# reviewed\n\n" + "\n".join(rows) + "\n")
+    open(mine, "w").write(text)
+    os.remove(exp)
+    for flag in ("--caps", "--caps-expect"):
+        code, r, out = gate(mine, flag, named, name="caps_named")
+        check(f"caps: {flag} FILE names the expectation", code == 0 and statuses(r)["caps"] == "pass", out)
+    # a use in another package is named with its file, as in `clever check --effects`
+    code, r, out = gate("tests/packages/lockws/app/main.clvr", name="caps_pkg")
+    check("caps: the uses in a dependency are listed", r and
+          r["caps"] == ["main.clvr peek dep::Store", "dep/dep.clvr dep::readStore dep::Store"], str(r and r["caps"]) + out)
+
+
 def section_gate():
     print("== clever gate")
     clean = f"{CASES}/gate_clean.clvr"
@@ -399,7 +468,8 @@ def section_gate():
     check("clean program: exit 0, pass", code == 0 and r["verdict"] == "pass", out)
     st = statuses(r)
     check("clean program: every check that applies passes",
-          all(v == "pass" for k, v in st.items() if k != "declassify") and st["declassify"] == "not-applicable", str(st))
+          all(v == "pass" for k, v in st.items() if k not in ("declassify", "caps")) and
+          st["declassify"] == st["caps"] == "not-applicable" and r["caps"] == [], str(st))
     check("the receipt conforms to its schema", receipt_schema.errors(r) == [], str(receipt_schema.errors(r)))
     check("the receipt lists the laws", [(l["name"], l["status"]) for l in r["laws"]] ==
           [("satAdd_ge", "proven (clever kernel)"), ("satAdd_exact", "proven (clever kernel)")], str(r["laws"]))
@@ -439,7 +509,8 @@ def section_gate():
                       ("gate_import", {"wasm-imports"}),
                       ("gate_contract", {"axioms", "wasm-imports"}),
                       ("gate_words", {"unsafe", "sorry", "axiom", "prove"}),
-                      ("gate_secret", {"declassify"})):
+                      ("gate_secret", {"declassify"}),
+                      ("gate_caps", {"caps"})):
         code, r, out = gate(f"{CASES}/{src}.clvr")
         bad = {k for k, v in statuses(r).items() if v == "fail"}
         check(f"{src}: refused by {', '.join(sorted(want))}", code == 4 and r["verdict"] == "fail" and want <= bad, f"{bad}\n{out}")
@@ -485,6 +556,37 @@ def section_gate():
     open(exp, "w").write("# reviewed\ngate_secret.clvr isZero 2\n")
     code, r, out = gate(sec, "--declassify", exp, name="changed")
     check("another count fails", code == 4 and statuses(r)["declassify"] == "fail" and "missing: gate_secret.clvr isZero 2" in out, out)
+    # a method is named with its type: a declassify that moves to another type's method of the
+    # same name is a change, whatever the form of the declaration
+    def member(kind, body):
+        t = "A" if kind.endswith("A") else "B"
+        return {"data": f"data {t}(val k: Secret<U64>) {{\n  fun open(&this): U64 {{ {body} }}\n}}\n",
+                "generic": f"data {t}(val k: Secret<U64>) {{\n  fun <T> open(&this, x: T): U64 {{ {body} }}\n}}\n",
+                "impl": f"data {t}(val k: Secret<U64>)\nimpl {t} {{\n  fun open(&this): U64 {{ {body} }}\n}}\n",
+                "extension": f"data {t}(val k: Secret<U64>)\nfun {t}.open(&this): U64 {{ {body} }}\n",
+                "trait": f"data {t}(val k: Secret<U64>)\nimpl Op for {t} {{\n  fun open(&this): U64 {{ {body} }}\n}}\n",
+                }[kind[:-1]]
+    for kind, row in (("data", "A.open"), ("generic", "A.open"), ("impl", "A.open"), ("extension", "A.open"),
+                      ("trait", "Op.open<A>")):
+        src, mexp = os.path.join(OUT, f"gate_m_{kind}.clvr"), os.path.join(OUT, f"gate_m_{kind}.expect")
+        arg = "1u8" if kind == "generic" else ""
+        def program(a, b):
+            return (("trait Op { fun open(&this): U64 }\n" if kind == "trait" else "") + member(kind + "A", a) +
+                    member(kind + "B", b) + f"export fun e(t: Secret<U64>, k: Secret<U64>): U64 = A(t).open({arg}) ^ B(k).open({arg})\n"
+                    "law l(x: U64): x == x\n  proof by bv\n")
+        if os.path.exists(mexp):
+            os.remove(mexp)
+        open(src, "w").write(program("declassify(this.k)", "0u64"))
+        code, r, out = gate(src, "--declassify", mexp, "--write-declassify", name=f"m_{kind}")
+        check(f"{kind}: the inventory names the method with its type",
+              code == 0 and f"gate_m_{kind}.clvr {row} 1" in open(mexp).read().splitlines(), out)
+        code, r, out = gate(src, "--declassify", mexp, name=f"m_{kind}")
+        check(f"{kind}: the reviewed program passes", code == 0 and statuses(r)["declassify"] == "pass", out)
+        open(src, "w").write(program("0u64", "declassify(this.k)"))
+        code, r, out = gate(src, "--declassify", mexp, name=f"m_{kind}")
+        check(f"{kind}: a declassify moved to another type's method fails",
+              code == 4 and statuses(r)["declassify"] == "fail", out)
+    gate_caps()
     empty = os.path.join(OUT, "gate_nothing.clvr")
     open(empty, "w").write("fun id(x: U8): U8 = x\n")
     code, r, out = gate(empty, name="nothing")

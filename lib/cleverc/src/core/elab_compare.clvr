@@ -1,0 +1,232 @@
+package cleverc
+
+// Elab.lean 3985–4036, 9119–9243.
+partial fun CoreArena.andNext(&mut this,p: Pos,prior: U64?,c: U64): U64? {
+  if (prior == null) { return Some(c) }
+  val b = this.types.intern(Ty.Bool)
+  Some(this.addExpr(Expr.Binary(b,p,BinOp.And,prior,c)))
+}
+partial fun CoreArena.testEq(&mut this,op: SyntaxBinOp,e: U64): U64 {
+  if (op == SyntaxBinOp.Eq) { return e }
+  val b = this.types.intern(Ty.Bool)
+  this.addExpr(Expr.Unary(b,UnOp.Not,e))
+}
+fun CoreArena.unitVariant(&this,id: U64): U64? {
+  val e = this.exprs[id].share()
+  if (e is Expr.Construct) { if (e.args.len == 0u64) { return Some(e.variant) } }
+  null
+}
+partial fun ElabContext.elabAggregateCompare(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,l: U64,r: U64): Result<U64,Bytes> {
+  val id = this.a.exprs[l].typeId()
+  val ty = this.a.types.ts[id].share()
+  val env = this.s.datas.share()
+  val dd = this.a.types.genericRecord(env,id)
+  if (ty is Ty.Array) {
+    val ok = this.expect(p,Some(id),this.a.exprs[r].typeId())?
+    return this.elabArrayCompare(h,p,op,l,r)
+  }
+  if (!op.equality()) { return Err(p.errorAt(coreCat(coreEnclose(b"`",op.render(),b"` needs integers, found "),this.a.types.render(id)))) }
+  if (ty is Ty.Record) {
+    val cap = this.s.capModelOf(ty.name)
+    if (cap != null) { return Err(p.errorAt(coreEnclose(b"cannot compare capabilities with `",op.render(),b"`"))) }
+  }
+  if (dd != null || ty is Ty.Record) {
+    val ok = this.expect(p,Some(id),this.a.exprs[r].typeId())?
+  } else {
+    val right = this.a.unitVariant(r)
+    val v = if (right != null) Some(right) else this.a.unitVariant(l)
+    if (v != null) {
+      val x = if (right != null) l else r
+      val b = this.a.types.intern(Ty.Bool)
+      val yes = this.a.tt()
+      val no = this.a.ff()
+      var test = this.a.oneCase(b,x,v,yes,no)
+      val xt = this.a.exprs[x].typeId()
+      val d = this.enumDefOf(h,p,xt)?
+      if (d.variants.len == 1u64) {
+        val s = this.a.addStmt(Stmt.Expr(p,x))
+        test = this.a.addExpr(Expr.Block(b,coreOne(s),yes))
+      }
+      return Ok(this.a.testEq(op,test))
+    }
+  }
+  val a = this.bindTmpBefore(p,l,r)
+  val b = this.bindTmp(p,r)
+  val eq = if (dd != null) this.recordEqDef(h,p,dd,a.e,b.e)?
+    else if (ty is Ty.Record) this.recordEq(h,p,ty.name,a.e,b.e)?
+    else this.adtEq(h,p,id,a.e,b.e)?
+  val test = this.a.testEq(op,eq)
+  var lets = a.lets.share()
+  lets.append(b.lets)
+  Ok(this.a.withLets(lets,test))
+}
+partial fun ElabContext.fieldEq(&mut this,h: &ResolveHooks,p: Pos,t: U64,fa: U64,fb: U64): Result<U64?,Bytes> {
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Tvar) {
+    if (!this.implements(h,t,b"Eq")?) { return Ok(null) }
+    this.s.f.pushScope()
+    val la = this.bind(p,b"feq$a",t,LocalKind.Val)?
+    val lb = this.bind(p,b"feq$b",t,LocalKind.Val)?
+    val x = this.sx.addExpr(SyntaxExpr.Ident(p,b"feq$a"))
+    val y = this.sx.addExpr(SyntaxExpr.Ident(p,b"feq$b"))
+    val call = this.sx.valueCall(p,b"Eq.eq",corePair(x,y))
+    val b = this.a.types.intern(Ty.Bool)
+    val e = this.elabExpr(h,call,Some(b))?
+    this.s.f.popScope()
+    val s = this.a.addStmt(Stmt.Let(p,la.uname.share(),t,false,fa))
+    val u = this.a.addStmt(Stmt.Let(p,lb.uname.share(),t,false,fb))
+    return Ok(Some(this.a.addExpr(Expr.Block(b,corePair(s,u),e))))
+  }
+  if (ty.isBool() || ty.isInt()) { return Ok(Some(this.binary(p,BinOp.Eq,fa,fb))) }
+  if (ty.isUnit()) { return Ok(Some(this.a.tt())) }
+  if (ty is Ty.Adt || ty is Ty.Record) {
+    val env = this.s.datas.share()
+    val d = if (ty is Ty.Adt) this.a.types.genericRecord(env,t) else null
+    val a = this.bindTmp(p,fa)
+    val b = this.bindTmp(p,fb)
+    val eq = if (d != null) this.recordEqDef(h,p,d,a.e,b.e)?
+      else if (ty is Ty.Record) this.recordEq(h,p,ty.name,a.e,b.e)?
+      else this.adtEq(h,p,t,a.e,b.e)?
+    var lets = a.lets.share()
+    lets.append(b.lets)
+    return Ok(Some(this.a.withLets(lets,eq)))
+  }
+  if (ty is Ty.Array) {
+    var conj: U64? = null
+    for (i in 0u64 until ty.len) {
+      val k = this.a.u64(i.toU128())
+      val x = this.a.addExpr(Expr.Index(ty.elem,p,fa,k,false))
+      val y = this.a.addExpr(Expr.Index(ty.elem,p,fb,k,false))
+      val c = this.fieldEq(h,p,ty.elem,x,y)?
+      if (c == null) { return Ok(null) }
+      conj = this.a.andNext(p,conj,c)
+    }
+    return Ok(Some(conj ?: this.a.tt()))
+  }
+  Ok(null)
+}
+partial fun ElabContext.recordEq(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,a: U64,b: U64): Result<U64,Bytes> {
+  val d = this.getData(h,p,n)?
+  this.recordEqDef(h,p,d,a,b)
+}
+partial fun ElabContext.recordEqDef(&mut this,h: &ResolveHooks,p: Pos,d: &DataDef,a: U64,b: U64): Result<U64,Bytes> {
+  var conj: U64? = null
+  for (i in 0u64 until d.fields.len) {
+    val f = d.fields[i].share()
+    val fa = this.a.addExpr(Expr.Field(f.ty,a,d.name.share(),f.name.share(),i))
+    val fb = this.a.addExpr(Expr.Field(f.ty,b,d.name.share(),f.name.share(),i))
+    val c = this.fieldEq(h,p,f.ty,fa,fb)?
+    if (c == null) { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`==` on ",d.name,b" needs `==` on its field `"),f.name,b"` of type "),this.a.types.render(f.ty)))) }
+    conj = this.a.andNext(p,conj,c)
+  }
+  Ok(conj ?: this.a.tt())
+}
+partial fun ElabContext.adtEq(&mut this,h: &ResolveHooks,p: Pos,t: U64,a: U64,b: U64): Result<U64,Bytes> {
+  if (this.heapEnumE(h,t)?) {
+    return Err(p.errorAt(coreEnclose(b"`==` on ",this.a.types.render(t),b", an enum holding heap values (a recursive enum), compares through its `Eq` impl: add `@derive(Eq)` to its declaration")))
+  }
+  val d = this.enumDefOf(h,p,t)?
+  val bool = this.a.types.intern(Ty.Bool)
+  var arms = Buf<CaseArm>()
+  for (i in 0u64 until d.variants.len) {
+    val vd = d.variants[i].share()
+    var conj: U64? = null
+    for (k in 0u64 until vd.fields.len) {
+      val ft = vd.fields[k].ty
+      val fa = this.a.addExpr(Expr.VariantField(ft,a,i,k))
+      val fb = this.a.addExpr(Expr.VariantField(ft,b,i,k))
+      val ty = this.a.types.ts[ft].share()
+      val c = if (ty.isBool() || ty.isInt()) this.binary(p,BinOp.Eq,fa,fb)
+        else if (ty.isUnit()) this.a.tt()
+        else if (ty is Ty.Adt) {
+          val xa = this.bindTmp(p,fa)
+          val xb = this.bindTmp(p,fb)
+          var lets = xa.lets.share()
+          lets.append(xb.lets)
+          val eq = this.adtEq(h,p,ft,xa.e,xb.e)?
+          this.a.withLets(lets,eq)
+        } else if (ty is Ty.Record) {
+          val eq = this.fieldEq(h,p,ft,fa,fb)?
+          if (eq == null) { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`==` on ",this.a.types.render(t),b" needs `==` on the field of variant `"),vd.name,b"` of type "),this.a.types.render(ft)))) }
+          eq
+        } else { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"not implemented yet: `==` on ",this.a.types.render(t),b", whose variant `"),vd.name,b"` has a field of type "),this.a.types.render(ft)))) }
+      conj = this.a.andNext(p,conj,c)
+    }
+    val same = conj ?: this.a.tt()
+    val no = this.a.ff()
+    val body = if (d.variants.len == 1u64) same else this.a.oneCase(bool,b,i,same,no)
+    arms.push(CaseArm(coreOne(i),body))
+  }
+  Ok(this.a.addExpr(Expr.Cases(bool,a,arms,null)))
+}
+
+fun SyntaxArena.ident(&mut this,p: Pos,n: &Bytes): U64 = this.addExpr(SyntaxExpr.Ident(p,corePart(n,0u64,n.len)))
+fun SyntaxArena.natLit(&mut this,p: Pos,k: U64): U64 = this.addExpr(SyntaxExpr.IntLit(p,k.toU128(),Some(IntSuffix.U64)))
+fun SyntaxArena.int32(&mut this,p: Pos,k: U64): U64 = this.addExpr(SyntaxExpr.IntLit(p,k.toU128(),Some(IntSuffix.I32)))
+fun SyntaxArena.assignName(&mut this,p: Pos,n: &Bytes,e: U64): U64 {
+  val id = this.lvalues.len
+  this.lvalues.push(SyntaxLValue.Var(p,corePart(n,0u64,n.len)))
+  this.addStmt(SyntaxStmt.Assign(p,id,null,e))
+}
+fun SyntaxArena.setAndBreak(&mut this,p: Pos,n: &Bytes,cond: U64,v: U64): U64 {
+  val a = this.assignName(p,n,v)
+  val b = this.addStmt(SyntaxStmt.Brk(p))
+  val thenB = this.addExpr(SyntaxExpr.Block(p,corePair(a,b)))
+  val test = this.addExpr(SyntaxExpr.IfE(p,cond,thenB,null))
+  this.addStmt(SyntaxStmt.Expr(p,test))
+}
+fun SyntaxArena.countLoop(&mut this,p: Pos,idx: Bytes,end: U64,body: Buf<U64>): U64 {
+  val u = this.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  val zero = this.natLit(p,0u64)
+  this.addStmt(SyntaxStmt.ForRange(p,idx,Some(u),zero,end,body))
+}
+fun SyntaxArena.compareLoop(&mut this,p: Pos,n: Bytes,idx: Bytes,limit: U64,cond: U64,change: U64,eq: Bool): U64 {
+  val t = if (eq) null else Some(this.addType(SyntaxTypeExpr.Named(p,b"I32")))
+  val init = if (eq) this.addExpr(SyntaxExpr.BoolLit(p,true)) else this.int32(p,0u64)
+  val first = this.addStmt(SyntaxStmt.VarDecl(p,n.share(),t,init))
+  val body = this.setAndBreak(p,n,cond,change)
+  val loop = this.countLoop(p,idx,limit,coreOne(body))
+  val result = this.ident(p,n)
+  var ss = corePair(first,loop)
+  ss.push(this.addStmt(SyntaxStmt.Expr(p,result)))
+  this.addExpr(SyntaxExpr.Block(p,ss))
+}
+fun SyntaxArena.orderSign(&mut this,p: Pos,a: U64,b: U64): U64 {
+  val lt = this.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.Lt,a,b))
+  val one = this.int32(p,1u64)
+  val neg = this.addExpr(SyntaxExpr.Unary(p,SyntaxUnOp.Neg,one))
+  this.addExpr(SyntaxExpr.IfE(p,lt,neg,Some(one)))
+}
+fun SyntaxArena.arrayCompare(&mut this,p: Pos,op: SyntaxBinOp,n: U64): U64 {
+  val a = this.ident(p,b"acmp$a")
+  val b = this.ident(p,b"acmp$b")
+  val i = this.ident(p,b"acmp$i")
+  val x = this.addExpr(SyntaxExpr.Index(p,a,i))
+  val y = this.addExpr(SyntaxExpr.Index(p,b,i))
+  val cond = this.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.Ne,x,y))
+  val change = if (op.equality()) this.addExpr(SyntaxExpr.BoolLit(p,false)) else this.orderSign(p,x,y)
+  val end = this.natLit(p,n)
+  val e = this.compareLoop(p,b"acmp$r",b"acmp$i",end,cond,change,op.equality())
+  if (op == SyntaxBinOp.Eq) { return e }
+  if (op == SyntaxBinOp.Ne) { return this.addExpr(SyntaxExpr.Unary(p,SyntaxUnOp.Not,e)) }
+  val zero = this.int32(p,0u64)
+  this.addExpr(SyntaxExpr.Binary(p,op,e,zero))
+}
+partial fun ElabContext.elabArrayCompare(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,l: U64,r: U64): Result<U64,Bytes> {
+  val lt = this.a.exprs[l].typeId()
+  val rt = this.a.exprs[r].typeId()
+  val ty = this.a.types.ts[lt].share()
+  if (ty is Ty.Array) {
+    this.s.f.pushScope()
+    val la = this.bind(p,b"acmp$a",lt,LocalKind.Val)?
+    val lb = this.bind(p,b"acmp$b",rt,LocalKind.Val)?
+    val body = this.sx.arrayCompare(p,op,ty.len)
+    val b = this.a.types.intern(Ty.Bool)
+    val e = this.elabExpr(h,body,Some(b))?
+    this.s.f.popScope()
+    val s = this.a.addStmt(Stmt.Let(p,la.uname.share(),lt,false,l))
+    val u = this.a.addStmt(Stmt.Let(p,lb.uname.share(),rt,false,r))
+    return Ok(this.a.addExpr(Expr.Block(b,corePair(s,u),e)))
+  }
+  Err(p.errorAt(b"internal error: not an array"))
+}

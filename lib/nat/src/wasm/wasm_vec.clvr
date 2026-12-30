@@ -1,0 +1,154 @@
+package natwasm
+import nat.*
+
+// Vector constants and byte shuffles, after the scalar passes and before emission. NatIR builds
+// both from smaller operations: a constant from splat, insert and bitcast, a shuffle from table
+// lookups with constant indices. Wasm has one instruction for each. The rewritten instructions
+// keep their 16 bytes as four words in the list iX:
+//
+//   const   v128.const, when the two halves differ (else iImm holds both)
+//   vtbl1   i8x16.shuffle of iA and iB; without a list it is still i8x16.swizzle
+
+// 0 not known yet, 1 not a constant, 2 the bytes are in lo and hi
+data WVecs(val state: Bytes, val lo: Buf<U64>, val hi: Buf<U64>)
+
+partial fun wRepeat(x: U64, bits: U64): U64 {
+  var r = if (bits >= 64u64) x else x & ((1u64 << bits) - 1u64)
+  var n = bits
+  while (n < 64u64) { r = r | (r << n); n = n * 2u64 }
+  r
+}
+
+partial fun wVecOf(m: &M, k: &mut WVecs, i: U64): Bool {
+  if (k.state[i] != 0u8) { return k.state[i] == 2u8 }
+  // a cycle has no constant in it
+  k.state[i] = 1u8
+  val t = m.iTy[i]
+  if (!isVecTy(t)) { return false }
+  val op = m.iOp[i]
+  val bits = tyBits(laneTy(t))
+  if (op == O_CONST) { k.lo[i] = m.iImm[i]; k.hi[i] = m.iImm[i] }
+  else if (op == O_SPLAT) {
+    val a = m.iA[i]
+    if (m.iOp[a.toU64()] != O_CONST) { return false }
+    val x = wRepeat(m.iImm[a.toU64()], bits)
+    k.lo[i] = x
+    k.hi[i] = x
+  } else if (op == O_INSERT) {
+    val a = m.iA[i].toU64()
+    val b = m.iB[i].toU64()
+    if (m.iOp[b] != O_CONST || m.iImm[i] >= laneCount(t) || !wVecOf(m, k, a)) { return false }
+    val at = bits * m.iImm[i]
+    val mask = if (bits >= 64u64) 0xffffffffffffffffu64 else (1u64 << bits) - 1u64
+    val x = m.iImm[b] & mask
+    k.lo[i] = k.lo[a]
+    k.hi[i] = k.hi[a]
+    if (at < 64u64) { k.lo[i] = (k.lo[a] & ~(mask << at)) | (x << at) }
+    else { k.hi[i] = (k.hi[a] & ~(mask << (at - 64u64))) | (x << (at - 64u64)) }
+  } else if (op == O_BITCAST) {
+    val a = m.iA[i].toU64()
+    if (!wVecOf(m, k, a)) { return false }
+    k.lo[i] = k.lo[a]
+    k.hi[i] = k.hi[a]
+  } else { return false }
+  k.state[i] = 2u8
+  true
+}
+
+partial fun WVecs.byte(&this, i: U64, j: U64): U64 =
+  ((if (j < 8u64) this.lo[i] else this.hi[i]) >> (8u64 * (j % 8u64))) & 255u64
+
+partial fun wWords(m: &mut M, lo: U64, hi: U64): U32 {
+  var xs = Buf<U32>()
+  xs.push(lo.truncU32()); xs.push((lo >> 32u64).truncU32())
+  xs.push(hi.truncU32()); xs.push((hi >> 32u64).truncU32())
+  m.newList(xs)
+}
+
+partial fun wShuffle(m: &mut M, i: U64, a: U32, b: U32, mask: &Buf<U64>) {
+  var lo = 0u64
+  var hi = 0u64
+  for (j in 0u64 until 8u64) {
+    lo = lo | (mask[j] << (8u64 * j))
+    hi = hi | (mask[j + 8u64] << (8u64 * j))
+  }
+  val x = wWords(m, lo, hi)
+  m.iOp[i] = O_VTBL1
+  m.iA[i] = a
+  m.iB[i] = b
+  m.iC[i] = NONE
+  m.iImm[i] = 0u64
+  m.iX[i] = x
+}
+
+// A lookup whose indices are constants.
+partial fun wFixedTable(m: &M, k: &mut WVecs, v: U32): Bool {
+  val i = v.toU64()
+  m.iOp[i] == O_VTBL1 && m.iX[i] == 0u32 && wVecOf(m, k, m.iB[i].toU64())
+}
+
+partial fun wShuffles(m: &mut M, k: &mut WVecs, i: U64) {
+  val op = m.iOp[i]
+  var mask = Buf<U64>()
+  if (op == O_OR && m.iTy[i] == T_V8X16 && wFixedTable(
+    m,
+    k,
+    m.iA[i]
+  ) && wFixedTable(m, k, m.iB[i])) {
+    // each byte comes from one of the two tables, the other one gives zero
+    val a = m.iA[i].toU64()
+    val b = m.iB[i].toU64()
+    for (j in 0u64 until 16u64) {
+      val x = k.byte(m.iB[a].toU64(), j)
+      val y = k.byte(m.iB[b].toU64(), j)
+      if ((x < 16u64) == (y < 16u64)) { return }
+      mask.push(if (x < 16u64) x else y + 16u64)
+    }
+    wShuffle(m, i, m.iA[a], m.iA[b], mask)
+  } else if (op == O_VTBL1 && wFixedTable(m, k, i.truncU32())) {
+    for (j in 0u64 until 16u64) {
+      val x = k.byte(m.iB[i].toU64(), j)
+      if (x >= 16u64) { return }
+      mask.push(x)
+    }
+    wShuffle(m, i, m.iA[i], m.iA[i], mask)
+  } else if ((op == O_ROTL || op == O_ROTR) && isVecTy(m.iTy[i]) && m.isC(m.iB[i])) {
+    // Byte-aligned rotates need one shuffle instead of two packed shifts and OR.
+    val size = tySize(laneTy(m.iTy[i]))
+    val bits = m.cv(m.iB[i])
+    if (size < 2u64 || bits % 8u64 != 0u64) { return }
+    val bytes = (bits / 8u64) % size
+    val offset = if (op == O_ROTR) bytes else size - bytes
+    for (j in 0u64 until 16u64) { mask.push(j - j % size + (j + offset) % size) }
+    wShuffle(m, i, m.iA[i], m.iA[i], mask)
+  }
+}
+
+partial fun wasmVectors(m: &mut M) {
+  var any = false
+  for (i in 0u64 until m.iTy.len) { if (isVecTy(m.iTy[i])) { any = true; break } }
+  if (!any) { return }
+  val n = m.iOp.len
+  var k = WVecs(Bytes.zeros(n), Buf<U64>.zeros(n), Buf<U64>.zeros(n))
+  // a pair of lookups first: each of them alone may become a shuffle too
+  for (pass in 0u64 until 2u64) {
+    for (i in 0u64 until n) {
+      if (wLiveInst(m, i) && (m.iOp[i] == O_OR) == (pass == 0u64)) { wShuffles(m, k, i) }
+    }
+  }
+  for (i in 0u64 until n) {
+    if (wLiveInst(m, i) && m.iOp[i] != O_CONST && wVecOf(m, k, i)) {
+      val words = if (k.lo[i] == k.hi[i]) 0u32 else wWords(m, k.lo[i], k.hi[i])
+      m.iOp[i] = O_CONST
+      m.iA[i] = NONE
+      m.iB[i] = NONE
+      m.iImm[i] = k.lo[i]
+      m.iX[i] = words
+    }
+  }
+}
+
+// The 16 bytes of a rewritten instruction.
+partial fun wBytes(m: &M, o: &mut Buf<U8>, i: U64) {
+  for (j in 0u64 until 4u64) { put32(o, m.listAt(m.iX[i], j).toU64()) }
+}

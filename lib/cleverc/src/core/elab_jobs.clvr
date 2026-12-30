@@ -1,0 +1,284 @@
+package cleverc
+
+import self.wire.{wireResolve}
+
+// Function bodies on several threads. Everything they are elaborated against (records, constants,
+// the declarations) is ready by then, and a worker has its own copy of it (elab_own.clvr). It
+// elaborates one function at a time, always from that same start, and hands back what the
+// function added (elab_delta.clvr).
+//
+// The parent takes the results in the order of the program. A type, record or instance that is
+// new to the function may already be there from an earlier one; the others get their numbers in
+// the order the function met them. That is the numbering of a single pass, so everything after
+// elaboration sees the same tables for every number of jobs.
+//
+// A function that changes anything else (it is a template, has a lambda or a task, needs the result
+// type of an unannotated function, computes a constant) or has an error is elaborated by the parent
+// when its turn comes. So names with counters and all messages are those of a single pass too.
+
+// syntax nodes that are worth another thread
+const EJ_GRAIN: U64 = 24000u64
+// Each worker has a copy of the tables. With 12 of them instead of 8, elaboration of cleverc takes
+// 12 ms less and the passes after it 58 ms more (medians of 20 builds on an M5 Max).
+const EJ_MOST: U64 = 8u64
+const EJ_CHUNK: U64 = 16u64
+const EJ_AGAIN: U32 = 0u32
+const EJ_DONE: U32 = 1u32
+
+partial fun ownIndex(x: &NameIndex): NameIndex = NameIndex(ownBufBytes(x.names),ownWords(x.slots))
+partial fun ownOptIndex(x: &NameIndex?): NameIndex? {
+  when (x) {
+    is Some -> Some(ownIndex(x.value))
+    null -> null
+  }
+}
+partial fun ownExtra(x: &DeclExtra,ps: Buf<SyntaxParam>): DeclExtra {
+  when (x) {
+    is DeclExtra.Func -> DeclExtra.Func(ownHead(x.d,ps))
+    is DeclExtra.Const -> DeclExtra.Const(ConstDecl(x.d.pos,ownBytes(x.d.name),x.d.ty,0))
+    is DeclExtra.ValueClass -> {
+      var cs = Buf<PosExpr>()
+      for (j in 0u64 until x.clauses.len) { cs.push(PosExpr(x.clauses[j].pos,0)) }
+      DeclExtra.ValueClass(cs)
+    }
+    else -> DeclExtra.Plain
+  }
+}
+partial fun SyntaxArena.ownDecl(&mut this,s: &SyntaxArena,x: &SyntaxDecl): SyntaxDecl {
+  val ps = this.takeBufSyntaxParam(s,x.params)
+  val fs = this.takeBufSyntaxField(s,x.fields)
+  val vs = this.takeBufSyntaxVariant(s,x.variants)
+  SyntaxDecl(x.id,x.pos,ownBytes(x.name),x.kind,x.isOperator,ps.share(),ownOptBytes(x.capModel),x.capWorld,
+    ownBufPosName(x.tparams),fs,vs,x.repr,x.align,x.isLocked,x.isActor,ownExtra(x.extra,ps))
+}
+partial fun ownTables(t: &DeclTables): DeclTables = DeclTables(ownBufFunc(t.funcs),ownIndex(t.funcNames),ownBufNamedSig(t.sigs),
+  ownIndex(t.sigIx),Buf<SigUndo>(),ownBufCallEdges(t.callGraph),ownBufBytes(t.genFuncs),ownBufInstance(t.instances),
+  ownIndex(t.instIx),ownIndex(t.dataIx))
+partial fun ownContext(m: &ElabContext): ElabContext {
+  var sx = syntaxArena()
+  sx.types = ownBufSyntaxTypeExpr(m.sx.types)
+  sx.exprs.push(SyntaxExpr.UnitLit(Pos(0,0)))
+  var s = initSt(Buf<SyntaxDecl>(),Platform(ownBytes(m.s.platform.os),ownBytes(m.s.platform.arch)))
+  s.consensus = m.s.consensus
+  var ds = Buf<SyntaxDecl>.withCapacity(m.s.decls.len)
+  for (i in 0u64 until m.s.decls.len) { ds.push(sx.ownDecl(m.sx,m.s.decls[i])) }
+  var ix = Buf<DeclIndex>.withCapacity(m.s.declIx.len)
+  for (i in 0u64 until m.s.declIx.len) {
+    val k = m.s.declIx[i].id
+    ix.push(DeclIndex(if (k < ds.len) ds[k].name.share() else Bytes(),k))
+  }
+  s.decls = ds
+  s.declIx = ix
+  s.extSfx = ownIndex(m.s.extSfx)
+  s.opSfx = ownIndex(m.s.opSfx)
+  s.sfxIx = m.s.sfxIx
+  s.consts = ownBufConst(m.s.consts)
+  s.constIx = ownBufNamedConst(m.s.constIx)
+  s.cvals = ownBufNamedValue(m.s.cvals)
+  s.roNames = ownOptBufBytes(m.s.roNames)
+  s.datas = ownBufDataDef(m.s.datas)
+  s.t = ownTables(m.s.t)
+  s.capState = ownBufU8(m.s.capState)
+  s.capNames = ownBufBytes(m.s.capNames)
+  s.ctFuncs = ownBufNamedFunc(m.s.ctFuncs)
+  s.traits = ownBufTraitInfo(m.s.traits)
+  s.impls = ownBufImplInfo(m.s.impls)
+  s.taskNext = m.s.taskNext
+  s.tplNext = m.s.tplNext
+  s.taskTys = ownBufNamedTy(m.s.taskTys)
+  s.actorRefs = ownBufNamePair(m.s.actorRefs)
+  s.chanTys = ownBufNamedTy(m.s.chanTys)
+  s.arrayImpls = ownBufNamedTy(m.s.arrayImpls)
+  s.fnTypes = ownBufFnType(m.s.fnTypes)
+  s.fnArms = ownBufInstance(m.s.fnArms)
+  s.hiddenErrs = ownBufPosAlias(m.s.hiddenErrs)
+  s.aliasSrc = ownBufPosAlias(m.s.aliasSrc)
+  val a = CoreArena(TypePool(ownBufTy(m.a.types.ts),ownWords(m.a.types.slots)),ownBufLabels(m.a.labels),ownBufValue(m.a.values),
+    ownBufExpr(m.a.exprs),ownBufPlace(m.a.places),ownBufStmt(m.a.stmts))
+  ElabContext(s,a,sx,Buf<PeekEntry>(),ownOptIndex(m.fields))
+}
+
+// Has the function added only what a delta holds?
+partial fun ElabContext.plainDelta(&this,m: &ElabMark): Bool {
+  val b = m.state.state.share()
+  val t = m.state.tables
+  this.s.t.funcs.len == t.funcs+1 && this.s.t.genFuncs.len == t.genFuncs && this.s.t.callGraph.len == t.callGraph+1 &&
+    this.a.values.len == m.values && this.a.evaluated.len == 0 && this.s.consts.len == b.consts.len &&
+    this.s.constIx.len == b.constIx.len && this.s.cvals.len == b.cvals.len && this.s.ctFuncs.len == b.ctFuncs.len &&
+    this.s.reduces.len == 0 && this.s.taskNext == b.taskNext && this.s.spawnTbl.len == 0 &&
+    this.s.taskTys.len == b.taskTys.len && this.s.actorRefs.len == b.actorRefs.len && this.s.chanTys.len == b.chanTys.len &&
+    this.s.tplMemo.len == 0 && this.s.tplNext == b.tplNext && this.s.arrayImpls.len == b.arrayImpls.len &&
+    this.s.fnTypes.len == b.fnTypes.len && this.s.fnArms.len == b.fnArms.len && this.s.extraLoopHints.len == 0
+}
+partial fun ElabContext.putDelta(&this,o: &mut DeltaOut,m: &ElabMark) {
+  val t = m.state.tables
+  o.w.push((this.a.types.ts.len-m.types).truncU32())
+  for (j in m.types until this.a.types.ts.len) { putTy(o,this.a.types.ts[j]) }
+  o.w.push((this.a.labels.len-m.labels).truncU32())
+  for (j in m.labels until this.a.labels.len) { putLabels(o,this.a.labels[j]) }
+  o.w.push((this.s.datas.len-t.datas).truncU32())
+  for (j in t.datas until this.s.datas.len) { putDataDef(o,this.s.datas[j]) }
+  o.w.push((this.s.t.instances.len-t.instances).truncU32())
+  for (j in t.instances until this.s.t.instances.len) { putInstance(o,this.s.t.instances[j]) }
+  // the worker's own list starts empty
+  o.w.push(this.s.warnings.len.truncU32())
+  for (j in 0u64 until this.s.warnings.len) { o.name(this.s.warnings[j]) }
+  o.w.push((this.a.exprs.len-m.exprs).truncU32())
+  for (j in m.exprs until this.a.exprs.len) { putExpr(o,this.a.exprs[j]) }
+  o.w.push((this.a.places.len-m.places).truncU32())
+  for (j in m.places until this.a.places.len) { putPlace(o,this.a.places[j]) }
+  o.w.push((this.a.stmts.len-m.stmts).truncU32())
+  for (j in m.stmts until this.a.stmts.len) { putStmt(o,this.a.stmts[j]) }
+  putFunc(o,this.s.t.funcs[t.funcs])
+  putBufNamePos(o,this.s.t.callGraph[t.callGraph].edges)
+}
+partial fun ElabContext.takeDelta(&mut this,r: &mut DeltaIn) {
+  r.types = Buf<U64>()
+  for (j in 0u64 until r.next()) { val t = r.getTy(); r.types.push(this.a.types.intern(t)) }
+  r.ls = this.a.labels.len-r.lb
+  for (j in 0u64 until r.next()) { this.a.labels.push(r.getLabels()) }
+  for (j in 0u64 until r.next()) {
+    val d = r.getDataDef()
+    if (this.s.recordAt(d.name) == null) { this.s.addRecord(d) }
+  }
+  for (j in 0u64 until r.next()) {
+    val x = r.getInstance()
+    val ts = x.args.share()
+    this.s.addInstance(x.name,x.base,ts)
+  }
+  for (j in 0u64 until r.next()) { val w = r.name(); coreAddNew(this.s.warnings,w) }
+  // nodes name nodes of the other kinds that come later
+  r.es = this.a.exprs.len-r.eb
+  r.ps = this.a.places.len-r.pb
+  r.ss = this.a.stmts.len-r.sb
+  for (j in 0u64 until r.next()) { this.a.exprs.push(r.getExpr()) }
+  for (j in 0u64 until r.next()) { this.a.places.push(r.getPlace()) }
+  for (j in 0u64 until r.next()) { this.a.stmts.push(r.getStmt()) }
+  val f = r.getFunc()
+  val edges = r.getBufNamePos()
+  val sig = FunSig(f.params.share(),f.ret,f.tparams.share(),f.retLabels)
+  this.s.setSig(f.name,sig)
+  this.s.t.funcNames.addNew(f.name)
+  this.s.t.callGraph.push(CallEdges(f.name.share(),edges))
+  this.s.t.funcs.push(f)
+}
+
+// The chunk's number, its names, then for each function EJ_AGAIN, or EJ_DONE, the length and the delta.
+partial fun ElabContext.chunkDeltas(&mut this,h: &ResolveHooks,m: &ElabContext,mark: &ElabMark,work: &Buf<U64>,c: U64): Buf<U32> {
+  var o = DeltaOut(Buf<U32>(),nameIndex())
+  for (k in c*EJ_CHUNK until coreMin((c+1)*EJ_CHUNK,work.len)) {
+    if (this.elabOwn(h,m.sx,m.s.decls[work[k]].extra) && this.plainDelta(mark)) {
+      o.w.push(EJ_DONE)
+      val at = o.w.len
+      o.w.push(0)
+      this.putDelta(o,mark)
+      o.w[at] = (o.w.len-at-1).truncU32()
+    } else { o.w.push(EJ_AGAIN) }
+    this.rollback(mark)
+    this.a.evaluated.truncate(0)
+  }
+  var out = Buf<U32>.withCapacity(o.w.len+o.names.names.len*12+2)
+  out.push(c.truncU32())
+  out.push(o.names.names.len.truncU32())
+  for (j in 0u64 until o.names.names.len) { packName(out,o.names.names[j]) }
+  out.append(o.w)
+  out
+}
+partial fun ElabContext.elabOwn(&mut this,h: &ResolveHooks,sx: &SyntaxArena,x: &DeclExtra): Bool {
+  if (x is DeclExtra.Func) {
+    val d = this.sx.takeFunDecl(sx,x.d)
+    val r = this.elabFunc(h,d)
+    return r is Ok
+  }
+  false
+}
+fun coreMin(a: U64,b: U64): U64 = if (a < b) a else b
+partial fun packName(out: &mut Buf<U32>,n: &Bytes) {
+  out.push(n.len.truncU32())
+  var i = 0u64
+  while (i+4 <= n.len) { out.push(n.loadLe32(i)); i += 4 }
+  if (i < n.len) {
+    var x = 0u32
+    for (j in i until n.len) { x = x | (n[j].toU32() << (8*(j-i)).truncU32()) }
+    out.push(x)
+  }
+}
+partial fun DeltaIn.unpackName(&mut this): Bytes {
+  val n = this.next()
+  var b = Bytes.withCapacity(n+3)
+  for (j in 0u64 until (n+3)/4) { b.pushLe32(this.w[this.at]); this.at = this.at+1 }
+  b.truncate(n)
+  b
+}
+suspend fun elabWork(m: &ElabContext,work: &Buf<U64>,next: &Atomic<U64>,done: &Channel<Buf<U32>>) {
+  val chunks = (work.len+EJ_CHUNK-1)/EJ_CHUNK
+  var c = next.fetchAdd(1u64)
+  if (c >= chunks) { return }
+  var own = ownContext(m)
+  val h = wireResolve()
+  val mark = own.mark()
+  while (c < chunks) {
+    done.send(own.chunkDeltas(h,m,mark,work,c))
+    c = next.fetchAdd(1u64)
+  }
+}
+partial fun ElabContext.elabSerial(&mut this,h: &ProgramHooks,d: &FunDecl,errs: &mut Buf<Bytes>) {
+  val saved = this.mark()
+  val r = this.elabFunc(h.resolve,d)
+  if (r is Err) { this.rollback(saved); collectReal(errs,r.error) }
+}
+partial fun ElabContext.takeChunk(&mut this,h: &ProgramHooks,m: &ElabContext,work: &Buf<U64>,b: Buf<U32>,errs: &mut Buf<Bytes>) {
+  var r = DeltaIn(b,2,Buf<Bytes>(),Buf<U64>(),m.a.types.ts.len,m.a.exprs.len,0,m.a.places.len,0,m.a.stmts.len,0,m.a.labels.len,0)
+  val c = r.w[0].toU64()
+  for (j in 0u64 until r.w[1].toU64()) { val n = r.unpackName(); r.names.push(n) }
+  for (k in c*EJ_CHUNK until coreMin((c+1)*EJ_CHUNK,work.len)) {
+    val x = this.s.decls[work[k]].extra.share()
+    if (r.next() == EJ_DONE.toU64()) {
+      val n = r.next()
+      val end = r.at+n
+      // an earlier function may have needed its result type
+      if (!this.s.t.funcNames.has(this.s.decls[work[k]].name)) { this.takeDelta(r) }
+      r.at = end
+    } else if (x is DeclExtra.Func) { this.elabSerial(h,x.d,errs) }
+  }
+}
+// All functions of the program, with the errors of a single pass in its order.
+suspend fun ElabContext.elabFuncs(&mut this,h: &ProgramHooks,jobs: U64,errs: &mut Buf<Bytes>) {
+  val work = this.funcDecls()
+  val width = coreMin(coreMin(coreMin(jobs,EJ_MOST),1+this.sx.exprs.len/EJ_GRAIN),work.len)
+  val plain = errs.len == 0 && this.s.tplMemo.len == 0 && this.s.spawnTbl.len == 0 && this.s.index.share() == null &&
+    this.s.script.share() == null && this.s.reduces.len == 0 && this.s.extraLoopHints.len == 0
+  if (width <= 1 || !plain) { this.elabFuncsHere(h,work,errs); return }
+  // the same for every function, so it is found once
+  this.findRoNames()
+  val start = this.share()
+  val chunks = (work.len+EJ_CHUNK-1)/EJ_CHUNK
+  val next = Atomic<U64>(0u64)
+  var got = Buf<Buf<U32>>()
+  for (i in 0u64 until chunks) { got.push(Buf<U32>()) }
+  scope {
+    val done = Channel<Buf<U32>>(chunks)
+    for (j in 0u64 until width) { spawn { elabWork(start,work,next,done) } }
+    var at = 0u64
+    for (k in 0u64 until chunks) {
+      val b = done.receive()
+      got[b[0].toU64()] = b
+      while (at < chunks && got[at].len != 0) {
+        this.takeChunk(h,start,work,got[at].share(),errs)
+        got[at] = Buf<U32>()
+        at += 1
+      }
+    }
+  }
+}
+fun ElabContext.funcDecls(&this): Buf<U64> {
+  var work = Buf<U64>()
+  for (i in 0u64 until this.s.decls.len) { if (this.s.decls[i].kind == DeclKind.Func) { work.push(i) } }
+  work
+}
+partial fun ElabContext.elabFuncsHere(&mut this,h: &ProgramHooks,work: &Buf<U64>,errs: &mut Buf<Bytes>) {
+  for (k in 0u64 until work.len) {
+    val x = this.s.decls[work[k]].extra.share()
+    if (x is DeclExtra.Func) { this.elabSerial(h,x.d,errs) }
+  }
+}

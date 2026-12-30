@@ -37,8 +37,8 @@ def assumes(cfile):
     return len(re.findall(r"CLV_ASSUME\(v", open(cfile).read()))
 
 
-def compile_c(src, out, manifest=None):
-    code, so, se = sh([CLEVER, "c", src, "-o", out] + (["--use-proofs", manifest] if manifest else []))
+def compile_c(src, out, manifest=None, flags=()):
+    code, so, se = sh([CLEVER, "c", src, "-o", out] + (["--use-proofs", manifest, *flags] if manifest else []))
     if code != 0:
         sys.exit(f"clever c failed: {se}")
     return out
@@ -95,7 +95,7 @@ def main():
     # (b) the trust report lists the discharged preconditions with their justification
     code, rep, _ = sh([CLEVER, "trust", SRC, "--use-proofs", manifest])
     check("(b) trust report: preconditions discharged by a proven ensures",
-          "by ensures add.ensures.0 [sha256:" in rep and "not re-verified" in rep)
+          "by ensures add.ensures.0 [sha256:" in rep and "(re-verified)" in rep)
     code, rep0, _ = sh([CLEVER, "trust", SRC])
     check("(b) without the manifest no ensures is used", "by ensures" not in rep0)
     # (c) the number of trap sites drops
@@ -109,26 +109,29 @@ def main():
     assert "if (s < a || s >= P) { s -% P } else { s }" in text
     open(edited, "w").write(text.replace("if (s < a || s >= P) { s -% P } else { s }",
                                          "if (s < a || s >= P) { s -% P } else { s +% 0 }"))
-    ed = compile_c(edited, os.path.join(OUT, "edited.c"), manifest)
+    ed = compile_c(edited, os.path.join(OUT, "edited.c"), manifest, ["--no-verify"])
     ed_plain = compile_c(edited, os.path.join(OUT, "edited_plain.c"))
     check("(d) an edited function invalidates the manifest: no ensures is assumed",
           traps(ed) == traps(ed_plain) and assumes(ed) == assumes(ed_plain),
           f"{traps(ed)} trap sites with the stale manifest, {traps(ed_plain)} without")
+    code, _, se = sh([CLEVER, "c", edited, "-o", os.path.join(OUT, "edited_v.c"), "--use-proofs", manifest])
+    check("(d) and without --no-verify it is an error", code == 1 and "does not match" in se, se.strip())
     # (e) a forged `proven` under another key is ignored
     forged = os.path.join(OUT, "forged.json")
     open(forged, "w").write(re.sub(r"sha256:[0-9a-f]{8}", "sha256:00000000", open(manifest).read()))
-    fz = compile_c(SRC, os.path.join(OUT, "forged.c"), forged)
+    fz = compile_c(SRC, os.path.join(OUT, "forged.c"), forged, ["--no-verify"])
     check("(e) a manifest with the wrong keys is ignored", traps(fz) == traps(plain) and assumes(fz) == assumes(plain))
     # (g) a `proven-native` entry licenses no assumption
     native = os.path.join(OUT, "native.json")
     open(native, "w").write(open(manifest).read().replace('"status": "proven"', '"status": "proven-native"'))
-    nz = compile_c(SRC, os.path.join(OUT, "native.c"), native)
+    nz = compile_c(SRC, os.path.join(OUT, "native.c"), native, ["--no-verify"])
     check("(g) proven-native entries emit no assumption", traps(nz) == traps(plain) and assumes(nz) == assumes(plain))
     # the interpreter checks every assumption of the optimized Flow (a wrong one is an error)
     calls = difftest.parse_expect(os.path.splitext(SRC)[0] + ".expect")[::7]
     bad = 0
     for fn, args, want in calls:
-        code, so, se = sh([CLEVER, "run", SRC, fn, *args, "--target", "c", "--use-proofs", manifest])
+        code, so, se = sh([CLEVER, "run", SRC, fn, *args, "--target", "c", "--use-proofs", manifest,
+                           "--no-verify"])
         bad += so.rstrip("\n") != want
     check(f"`clever run --target c --use-proofs`: {len(calls)} calls, no assumption violated", bad == 0)
     # --verify reruns Lean and compares

@@ -1,0 +1,414 @@
+package cleverc
+
+
+// Port of Clever/Flow/SmallAgg.lean: small records of internal functions go in registers. A
+// `sret` record of up to 16 bytes (at most 4 scalar slots, written on every path that returns)
+// becomes results; a record parameter that is only read becomes scalar parameters.
+
+data MfSlot(val off: U64,val w: U64)
+data MfAggParam(val id: U64,val index: U64,val slots: Buf<MfSlot>,val size: U64,val ok: Bool,val ask: Bool)
+data MfAggPlan(val sret: Bool,val slots: Buf<MfSlot>,val params: Buf<MfAggParam>)
+partial fun MfAggPlan.any(&this): Bool = this.sret || this.params.len != 0
+partial fun MfAggPlan.param(&this,id: U64): U64 {
+  for (k in 0u64 until this.params.len) { if (this.params[k].id == id) { return k+1 } }
+  0
+}
+
+// Slots in order, of one width for each offset, without overlap. False: they do not fit.
+partial fun mfAddSlot(slots: &mut Buf<MfSlot>,off: U64,w: U64): Bool {
+  if (w > 64 || off > 16 || off+mfBytes(w) > 16) { return false }
+  var at = 0u64
+  while (at < slots.len && slots[at].off < off) { at += 1 }
+  if (at < slots.len && slots[at].off == off) { return slots[at].w == w }
+  slots.push(MfSlot(off,w))
+  var j = slots.len-1
+  while (j > at) {
+    val t = slots[j-1]
+    slots[j-1] = slots[j]
+    slots[j] = t
+    j -= 1
+  }
+  true
+}
+partial fun mfSlotsOk(slots: &Buf<MfSlot>): Bool {
+  if (slots.len == 0 || slots.len > 4) { return false }
+  var end = 0u64
+  for (k in 0u64 until slots.len) {
+    if (slots[k].off < end) { return false }
+    end = slots[k].off+mfBytes(slots[k].w)
+  }
+  true
+}
+
+// Is local p only the base of stores (write) or loads of scalars at fixed offsets?
+partial fun mfAggUses(bs: &Buf<Buf<FI>>,f: &FFunc,p: U64,write: Bool,id: U64,slots: &mut Buf<MfSlot>,ids: &mut Buf<U64>): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (write && i is FI.Store && !lis(i.v,p) && !lis(i.addr.index,p)) {
+      if (lis(i.addr.base,p)) {
+        if (i.addr.index.w != 255 || i.addr.scale != 0) { return false }
+        if (if (i.v.w == 0) !mfSame(mfType(f,i.v.v.truncU64()),mfBv(i.w)) else i.v.w != i.w) { return false }
+        if (!mfAddSlot(slots,i.addr.offset,i.w)) { return false }
+      }
+    } else if (!write && i is FI.Load && !lis(i.addr.index,p) && i.d != p) {
+      if (lis(i.addr.base,p)) {
+        if (i.addr.index.w != 255 || i.addr.scale != 0 || !mfSame(mfType(f,i.d),mfBv(i.w))) { return false }
+        if (!mfAddSlot(slots,i.addr.offset,i.w)) { return false }
+      }
+    } else {
+      if ((i is FI.Ite && lis(i.cond,p)) || (i is FI.Switch && lis(i.cond,p))) { return false }
+      if (mfIsCompound(i)) {
+        val inner = mfChildren(i)
+        for (k in 0u64 until inner.len) { if (!mfAggUses(bs,f,p,write,inner[k],slots,ids)) { return false } }
+      } else {
+        ids.clear()
+        mfReadsI(i,ids)
+        mfWritesI(i,ids)
+        if (mfHas(ids,p)) { return false }
+      }
+    }
+  }
+  true
+}
+
+// ok: every return so far found all slots written; w: the offsets written, as bits, when `ft`,
+// the code can go on behind.
+data MfWritten(val ok: Bool,val w: U64,val ft: Bool)
+partial fun mfWrites(bs: &Buf<Buf<FI>>,p: U64,all: U64,start: U64,id: U64): MfWritten {
+  var w = start
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Store) {
+      if (lis(i.addr.base,p) && i.addr.index.w == 255) { w = w | (1u64 << i.addr.offset) }
+    } else if (i is FI.Ret) { return MfWritten((w & all) == all,w,false) }
+    else if (i is FI.Trap || i is FI.Br) { return MfWritten(true,w,false) }
+    else if (i is FI.Block) {
+      val r = mfWrites(bs,p,all,w,i.body)
+      if (!r.ok) { return MfWritten(false,w,true) }
+      if (mfBranchesTo(bs,i.label,i.body) == 0) {
+        if (!r.ft) { return MfWritten(true,r.w,false) }
+        w = r.w
+      }
+    } else if (i is FI.Loop) {
+      if (!mfWrites(bs,p,all,w,i.body).ok) { return MfWritten(false,w,true) }
+    } else if (i is FI.Ite || i is FI.Switch) {
+      val inner = mfChildren(i)
+      var ft = false
+      var join = w
+      for (k in 0u64 until inner.len) {
+        val r = mfWrites(bs,p,all,w,inner[k])
+        if (!r.ok) { return MfWritten(false,w,true) }
+        if (r.ft) { join = if (ft) join & r.w else r.w; ft = true }
+      }
+      if (!ft) { return MfWritten(true,w,false) }
+      w = join
+    }
+  }
+  MfWritten(true,w,true)
+}
+
+// The bytes behind parameter p that its extents promise + 1.
+partial fun mfAggExtent(f: &FFunc,p: U64): U64 {
+  for (k in 0u64 until f.extents.len) {
+    val e = f.extents[k]
+    if (e.id == p && e.length.w != 0) { return e.length.v.truncU64()*e.stride+1 }
+  }
+  0
+}
+
+// What a plan needs from the module around a function: calls to it, and that none of them is
+// `par` or a tail call.
+data MfAgg(val ix: FlowIndex,val barred: Bytes,val called: Bytes,val plans: Buf<MfAggPlan>,val sizes: Buf<U64>)
+partial fun MfAgg.scan(&mut this,bs: &Buf<Buf<FI>>,id: U64,tail: Bool) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Direct || i is FI.Par) {
+      val z = this.ix.find(if (i is FI.Direct) i.name.share() else if (i is FI.Par) i.name.share() else Bytes())
+      if (z != 0) {
+        if (i is FI.Direct) { this.called[z-1] = 1 }
+        if (tail || i is FI.Par) { this.barred[z-1] = 1 }
+      }
+    } else if (mfIsCompound(i)) {
+      val inner = mfChildren(i)
+      for (k in 0u64 until inner.len) { this.scan(bs,inner[k],tail) }
+    }
+  }
+}
+partial fun mfAggPlan(bs: &Buf<Buf<FI>>,f: &FFunc): MfAggPlan {
+  var plan = MfAggPlan(false,Buf<MfSlot>(),Buf<MfAggParam>())
+  var ids = Buf<U64>()
+  if (f.sret && f.results.len == 0 && f.params.len != 0 && !mfHas(f.aliased,f.params[0])) {
+    var slots = Buf<MfSlot>()
+    if (mfAggUses(bs,f,f.params[0],true,f.body,slots,ids) && mfSlotsOk(slots)) {
+      var all = 0u64
+      for (k in 0u64 until slots.len) { all = all | (1u64 << slots[k].off) }
+      val r = mfWrites(bs,f.params[0],all,0,f.body)
+      if (r.ok && (!r.ft || (r.w & all) == all)) { plan.sret = true; plan.slots = slots }
+    }
+  }
+  for (k in 0u64 until f.params.len) {
+    val p = f.params[k]
+    if ((f.sret && k == 0) || !mfSame(mfType(f,p),mfPtr()) || mfHas(f.aliased,p)) { continue }
+    var slots = Buf<MfSlot>()
+    if (mfAggUses(bs,f,p,false,f.body,slots,ids) && mfSlotsOk(slots)) {
+      val last = slots[slots.len-1]
+      val size = last.off+mfBytes(last.w)
+      plan.params.push(MfAggParam(p,k,slots,size,true,mfAggExtent(f,p) < size+1))
+    }
+  }
+  plan
+}
+// The sizes of the stack slots of a function + 1, by local.
+partial fun MfAgg.measure(&mut this,bs: &Buf<Buf<FI>>,id: U64) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Alloca) { this.sizes[i.d] = i.size+1 }
+    else if (mfIsCompound(i)) {
+      val inner = mfChildren(i)
+      for (k in 0u64 until inner.len) { this.measure(bs,inner[k]) }
+    }
+  }
+}
+partial fun MfAgg.calls(&mut this,bs: &Buf<Buf<FI>>,f: &FFunc,id: U64) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Direct) {
+      val z = this.ix.find(i.name)
+      if (z != 0 && this.plans[z-1].any()) { this.call(f,z-1,i.args) }
+    } else if (mfIsCompound(i)) {
+      val inner = mfChildren(i)
+      for (k in 0u64 until inner.len) { this.calls(bs,f,inner[k]) }
+    }
+  }
+}
+partial fun MfAgg.call(&mut this,f: &FFunc,at: U64,args: &Buf<FOp>) {
+  if (this.plans[at].sret) {
+    // the results go to a slot of the caller, or on to its own caller, and to no other argument
+    var ok = args.len != 0 && args[0].w == 0
+    if (ok) {
+      val d = args[0].v.truncU64()
+      ok = this.sizes[d] != 0 || (f.sret && f.params.len != 0 && f.params[0] == d)
+      for (k in 1u64 until args.len) { if (leq(args[k],args[0])) { ok = false } }
+    }
+    if (!ok) { this.plans[at].sret = false }
+  }
+  for (k in 0u64 until this.plans[at].params.len) {
+    if (!this.plans[at].params[k].ask) { continue }
+    val n = this.plans[at].params[k].index
+    var size = 0u64
+    if (n < args.len && args[n].w == 0) {
+      val d = args[n].v.truncU64()
+      size = if (this.sizes[d] != 0) this.sizes[d] else mfAggExtent(f,d)
+    }
+    if (size < this.plans[at].params[k].size+1) { this.plans[at].params[k].ok = false }
+  }
+}
+
+data MfAggCode(val plans: Buf<MfAggPlan>,val ix: FlowIndex,val params: Buf<Buf<U64>>,val locals: Buf<FLocal>,val next: U64)
+partial fun MfAggCode.fresh(&mut this,w: U64,name: Bytes,mutable: Bool): U64 {
+  val d = this.next
+  this.next = d+1
+  this.locals.push(FLocal(d,name,mfBv(w),mutable,0))
+  d
+}
+// The body of a planned function: regs has the result local of each sret slot, scalars the
+// parameters of each planned one. dropped: loads that are moves now.
+partial fun mfAggBody(bs: &mut Buf<Buf<FI>>,sret: U64,plan: &MfAggPlan,regs: &Buf<U64>,scalars: &Buf<Buf<U64>>,id: U64,dropped: &mut Buf<U64>): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Store && plan.sret && lis(i.addr.base,sret)) {
+      out.push(FI.Mov(regs[mfSlotAt(plan.slots,i.addr.offset)],i.v))
+    } else if (i is FI.Load && i.addr.base.w == 0 && plan.param(i.addr.base.v.truncU64()) != 0) {
+      val k = plan.param(i.addr.base.v.truncU64())-1
+      out.push(FI.Mov(i.d,lloc(scalars[k][mfSlotAt(plan.params[k].slots,i.addr.offset)])))
+      dropped.push(i.d)
+    } else if (i is FI.Ret && plan.sret) {
+      out.push(mfAggRet(regs))
+    } else if (mfIsCompound(i)) {
+      var inner = mfChildren(i)
+      for (k in 0u64 until inner.len) { inner[k] = mfAggBody(bs,sret,plan,regs,scalars,inner[k],dropped) }
+      out.push(mfRebuild(i,inner))
+    } else { out.push(i) }
+  }
+  mfBody(bs,out)
+}
+partial fun mfSlotAt(slots: &Buf<MfSlot>,off: U64): U64 {
+  for (k in 0u64 until slots.len) { if (slots[k].off == off) { return k } }
+  0
+}
+partial fun mfAggRet(regs: &Buf<U64>): FI {
+  var vs = Buf<FOp>()
+  for (k in 0u64 until regs.len) { vs.push(lloc(regs[k])) }
+  FI.Ret(vs)
+}
+partial fun MfAggCode.callee(&mut this,bs: &mut Buf<Buf<FI>>,f: &mut FFunc,plan: &MfAggPlan) {
+  this.locals = f.locals.share()
+  this.next = mfNext(f)
+  var regs = Buf<U64>()
+  var head = Buf<FI>()
+  var results = Buf<FTy>()
+  var gone = Buf<U64>()
+  for (k in 0u64 until plan.slots.len) {
+    if (!plan.sret) { break }
+    val w = plan.slots[k].w
+    val r = this.fresh(w,ll2(b"sret_",lnum(k)),true)
+    regs.push(r)
+    results.push(mfBv(w))
+    head.push(FI.Mov(r,FOp(w,0)))
+  }
+  var scalars = Buf<Buf<U64>>()
+  for (k in 0u64 until plan.params.len) { scalars.push(Buf<U64>()) }
+  var params = Buf<U64>()
+  for (j in 0u64 until f.params.len) {
+    val p = f.params[j]
+    val z = plan.param(p)
+    if (plan.sret && j == 0) { gone.push(p) }
+    else if (z != 0) {
+      gone.push(p)
+      for (k in 0u64 until plan.params[z-1].slots.len) {
+        val sp = this.fresh(plan.params[z-1].slots[k].w,ll4(b"sp_",lnum(p),b"_",lnum(k)),false)
+        scalars[z-1].push(sp)
+        params.push(sp)
+      }
+    } else { params.push(p) }
+  }
+  var dropped = Buf<U64>()
+  val sret = if (plan.sret) f.params[0] else 0
+  val body = mfAggBody(bs,sret,plan,regs,scalars,f.body,dropped)
+  f.body = body
+  if (plan.sret) {
+    head.append(bs[body])
+    val n = bs[body].len
+    var ends = false
+    if (n != 0) { val i = bs[body][n-1].share(); ends = i is FI.Ret || i is FI.Trap }
+    if (!ends) { head.push(mfAggRet(regs)) }
+    f.body = mfBody(bs,head)
+    f.results = results
+    f.sret = false
+  }
+  f.params = params
+  f.locals = this.locals.share()
+  f.readOnly = mfWithout(f.readOnly,gone)
+  f.aliased = mfWithout(f.aliased,gone)
+  var extents = Buf<FExtent>()
+  for (k in 0u64 until f.extents.len) { if (!mfHas(gone,f.extents[k].id)) { extents.push(f.extents[k]) } }
+  f.extents = extents
+  var bounds = Buf<FBound>()
+  for (k in 0u64 until f.loadBounds.len) { if (!mfHas(dropped,f.loadBounds[k].id)) { bounds.push(f.loadBounds[k]) } }
+  f.loadBounds = bounds
+}
+partial fun mfWithout(ids: &Buf<U64>,gone: &Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  for (k in 0u64 until ids.len) { if (!mfHas(gone,ids[k])) { out.push(ids[k]) } }
+  out
+}
+partial fun MfAggCode.asks(&this,bs: &Buf<Buf<FI>>,id: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Direct) { val z = this.ix.find(i.name); if (z != 0 && this.plans[z-1].any()) { return true } }
+    else if (mfIsCompound(i)) {
+      val inner = mfChildren(i)
+      for (k in 0u64 until inner.len) { if (this.asks(bs,inner[k])) { return true } }
+    }
+  }
+  false
+}
+partial fun MfAggCode.caller(&mut this,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Direct) {
+      val z = this.ix.find(i.name)
+      if (z == 0 || !this.plans[z-1].any()) { out.push(i.share()); continue }
+      val plan = this.plans[z-1].share()
+      var args = Buf<FOp>()
+      for (a in 0u64 until mfMin64(i.args.len,this.params[z-1].len)) {
+        if (plan.sret && a == 0) { continue }
+        val k = plan.param(this.params[z-1][a])
+        if (k == 0) { args.push(i.args[a]); continue }
+        for (s in 0u64 until plan.params[k-1].slots.len) {
+          val slot = plan.params[k-1].slots[s]
+          val tmp = this.fresh(slot.w,ll2(b"carg_",lnum(s)),false)
+          out.push(FI.Load(tmp,slot.w,mfAddr(i.args[a],slot.off)))
+          args.push(lloc(tmp))
+        }
+      }
+      if (!plan.sret) { out.push(FI.Direct(i.ds.share(),i.name.share(),args)); continue }
+      var ds = Buf<U64>()
+      var stores = Buf<FI>()
+      for (s in 0u64 until plan.slots.len) {
+        val slot = plan.slots[s]
+        val r = this.fresh(slot.w,ll2(b"cret_",lnum(s)),false)
+        ds.push(r)
+        stores.push(FI.Store(slot.w,mfAddr(i.args[0],slot.off),lloc(r)))
+      }
+      out.push(FI.Direct(ds,i.name.share(),args))
+      out.append(stores)
+    } else if (mfIsCompound(i)) {
+      var inner = mfChildren(i)
+      for (k in 0u64 until inner.len) { inner[k] = this.caller(bs,inner[k]) }
+      out.push(mfRebuild(i,inner))
+    } else { out.push(i) }
+  }
+  mfBody(bs,out)
+}
+
+// Which functions changed; they are folded and pruned again.
+partial fun mfSmallAgg(m: &mut FModule): Bytes {
+  val n = m.funcs.len
+  var changed = Bytes.zeros(n)
+  var a = MfAgg(mfNames(m),Bytes.zeros(n),Bytes.zeros(n),Buf<MfAggPlan>.withCapacity(n),Buf<U64>())
+  for (j in 0u64 until n) { a.scan(m.bodies,m.funcs[j].body,m.funcs[j].musttail) }
+  var found = false
+  for (j in 0u64 until n) {
+    val f = m.funcs[j].share()
+    val out = f.exportName.present || f.hw.present || f.musttail || lprefix(f.name,b"clv$") || lprefix(f.name,b"gpu$") ||
+      mfSecretFunc(m.secretFns,f.name) || f.secretParams.len != 0 || a.barred[j] != 0 || a.called[j] == 0
+    val plan = if (out) MfAggPlan(false,Buf<MfSlot>(),Buf<MfAggParam>()) else mfAggPlan(m.bodies,f)
+    if (plan.any()) { found = true }
+    a.plans.push(plan)
+  }
+  if (!found) { return changed }
+  for (j in 0u64 until n) {
+    val f = m.funcs[j].share()
+    a.sizes = Buf<U64>.zeros(mfNext(f))
+    a.measure(m.bodies,f.body)
+    a.calls(m.bodies,f,f.body)
+  }
+  var code = MfAggCode(Buf<MfAggPlan>.withCapacity(n),a.ix.share(),Buf<Buf<U64>>(),Buf<FLocal>(),0)
+  for (j in 0u64 until n) {
+    var plan = a.plans[j].share()
+    // at most 10 parameters
+    var count = m.funcs[j].params.len
+    if (plan.sret) { count -= 1 }
+    var params = Buf<MfAggParam>()
+    for (k in 0u64 until plan.params.len) {
+      val more = plan.params[k].slots.len-1
+      if (plan.params[k].ok && count+more <= 10) { count += more; params.push(plan.params[k].share()) }
+    }
+    plan.params = params
+    code.plans.push(plan)
+    code.params.push(m.funcs[j].params.share())
+  }
+  for (j in 0u64 until n) {
+    var f = m.funcs[j].share()
+    val plan = code.plans[j].share()
+    if (plan.any()) {
+      code.callee(m.bodies,f,plan)
+      changed[j] = 1
+    }
+    if (code.asks(m.bodies,f.body)) {
+      code.locals = f.locals.share()
+      code.next = mfNext(f)
+      val body = code.caller(m.bodies,f.body)
+      f.body = body
+      f.locals = code.locals.share()
+      changed[j] = 1
+    }
+    if (changed[j] != 0) { mfRefold(m.bodies,f); m.funcs[j] = f }
+  }
+  changed
+}

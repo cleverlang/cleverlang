@@ -1,0 +1,2275 @@
+package cleverc
+
+import std.strings.*
+
+// The lock hashes use reprStr at width 120, including its layout. Groups
+// flatten together, except lists of atoms which fill one line at a time.
+fun hexChar(n: U32): U32 = if (n < 10) 48u32+n else 87u32+n
+partial fun quoteString(s: &String): String {
+  var b = stringBuilder()
+  b.add("\"")
+  for (c in s.codepoints()) {
+    if (c == 10) { b.add("\\n") }
+    else if (c == 9) { b.add("\\t") }
+    else if (c == 92) { b.add("\\\\") }
+    else if (c == 34) { b.add("\\\"") }
+    else if (c <= 31 || c == 127) { b.add("\\x"); b.addChar(hexChar(c/16)); b.addChar(hexChar(c%16)) }
+    else { b.addChar(c) }
+  }
+  b.add("\"")
+  b.build()
+}
+
+enum FormatPart {
+  Text(val s: String, val width: U64),
+  Group(val indent: U64, val fill: Bool, val stop: U64, val width: U64),
+  Line, End
+}
+data Repr(val parts: Buf<FormatPart>, val stack: Buf<U64>, val width: U64)
+fun reprBuilder(): Repr = Repr(Buf<FormatPart>(),Buf<U64>(),0)
+partial fun Repr.text(&mut this, s: &String) {
+  val w = s.charCount()
+  this.parts.push(FormatPart.Text(s.share(),w))
+  this.width += w
+}
+partial fun Repr.line(&mut this) {
+  this.parts.push(FormatPart.Line)
+  this.width += 1
+}
+partial fun Repr.group(&mut this, indent: U64, fill: Bool) {
+  val n = this.parts.len
+  val w = this.width
+  this.stack.push(n)
+  this.parts.push(FormatPart.Group(indent,fill,0,w))
+}
+partial fun Repr.end(&mut this) {
+  val i = this.stack[this.stack.len-1]
+  val n = this.stack.len-1
+  this.stack.truncate(n)
+  val g = this.parts[i].share()
+  if (g is FormatPart.Group) {
+    val stop = this.parts.len+1
+    val w = this.width-g.width
+    this.parts[i] = FormatPart.Group(g.indent,g.fill,stop,w)
+  }
+  this.parts.push(FormatPart.End)
+}
+partial fun Repr.begin(&mut this, left: &String, fill: Bool) {
+  this.group(left.len,fill)
+  this.text(left)
+}
+partial fun Repr.close(&mut this, right: &String) { this.text(right); this.end() }
+partial fun Repr.sep(&mut this, i: U64) {
+  if (i > 0) { this.text(","); this.line() }
+}
+partial fun Repr.field(&mut this, name: &String, first: Bool) {
+  if (!first) { this.end(); this.sep(1) }
+  this.text("$name := ")
+  this.group(name.len+4,false)
+}
+partial fun Repr.ctor(&mut this, name: &String, arg: Bool) {
+  this.group(2,false)
+  if (arg) { this.text("(") }
+  this.text(name)
+}
+partial fun Repr.done(&mut this, arg: Bool) {
+  if (arg) { this.text(")") }
+  this.end()
+}
+partial fun Repr.some(&mut this, arg: Bool) {
+  if (arg) { this.begin("(",false) }
+  this.text("some ")
+}
+partial fun Repr.afterSome(&mut this, arg: Bool) {
+  if (arg) { this.close(")") }
+}
+partial fun Repr.fits(&this, i: U64, col: U64): Bool {
+  var k = i
+  var w = col
+  while (k < this.parts.len && w <= 120) {
+    val p = this.parts[k].share()
+    k += 1
+    when (p) {
+      is FormatPart.Text -> { w += p.width }
+      is FormatPart.Group -> { w += p.width; k = p.stop }
+      FormatPart.Line -> break
+      FormatPart.End -> {}
+    }
+  }
+  w <= 120
+}
+data ReprLayout(val indent: U64, val flat: Bool, val fill: Bool)
+partial fun Repr.render(&this): String {
+  var frames = Buf<ReprLayout>()
+  var state = ReprLayout(0,false,false)
+  var col = 0u64
+  var b = stringBuilder()
+  for (i in 0u64 until this.parts.len) {
+    val p = this.parts[i].share()
+    when (p) {
+      is FormatPart.Text -> { b.add(p.s); col += p.width }
+      is FormatPart.Group -> {
+        frames.push(state)
+        val flat = state.flat || (!p.fill && this.fits(i,col))
+        state = ReprLayout(state.indent+p.indent,flat,p.fill && !state.flat)
+      }
+      FormatPart.End -> {
+        state = frames[frames.len-1]
+        frames.truncate(frames.len-1)
+      }
+      FormatPart.Line -> {
+        if (state.flat || (state.fill && this.fits(i+1,col+1))) { b.add(" "); col += 1 }
+        else {
+          b.add("\n")
+          col = state.indent
+          for (j in 0u64 until col) { b.add(" ") }
+        }
+      }
+    }
+  }
+  b.build()
+}
+
+// Syntax values.
+partial fun Repr.putModuleOrigin(&mut this, a: &SyntaxArena, x: &ModuleOrigin, arg: Bool) {
+  when (x) {
+    ModuleOrigin.User -> { this.ctor("Clever.ModuleOrigin.user",arg); this.done(arg) }
+    ModuleOrigin.IoPrelude -> { this.ctor("Clever.ModuleOrigin.ioPrelude",arg); this.done(arg) }
+    is ModuleOrigin.System -> {
+      this.ctor("Clever.ModuleOrigin.system",arg)
+      this.line()
+      this.text(quoteString(x.file))
+      this.done(arg)
+    }
+  }
+}
+partial fun Repr.putPos(&mut this, a: &SyntaxArena, x: Pos, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("line",true)
+  this.text("${x.line}")
+  this.field("col",false)
+  this.text("${x.col}")
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putParMode(&mut this, a: &SyntaxArena, x: ParMode, arg: Bool) {
+  when (x) {
+    ParMode.Seq -> { this.ctor("Clever.ParMode.seq",arg); this.done(arg) }
+    ParMode.Cpu -> { this.ctor("Clever.ParMode.cpu",arg); this.done(arg) }
+    ParMode.Gpu -> { this.ctor("Clever.ParMode.gpu",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putIntSuffix(&mut this, a: &SyntaxArena, x: IntSuffix, arg: Bool) {
+  when (x) {
+    IntSuffix.U8 -> { this.ctor("Clever.Syntax.IntSuffix.u8",arg); this.done(arg) }
+    IntSuffix.U16 -> { this.ctor("Clever.Syntax.IntSuffix.u16",arg); this.done(arg) }
+    IntSuffix.U32 -> { this.ctor("Clever.Syntax.IntSuffix.u32",arg); this.done(arg) }
+    IntSuffix.U64 -> { this.ctor("Clever.Syntax.IntSuffix.u64",arg); this.done(arg) }
+    IntSuffix.U128 -> { this.ctor("Clever.Syntax.IntSuffix.u128",arg); this.done(arg) }
+    IntSuffix.I8 -> { this.ctor("Clever.Syntax.IntSuffix.i8",arg); this.done(arg) }
+    IntSuffix.I16 -> { this.ctor("Clever.Syntax.IntSuffix.i16",arg); this.done(arg) }
+    IntSuffix.I32 -> { this.ctor("Clever.Syntax.IntSuffix.i32",arg); this.done(arg) }
+    IntSuffix.I64 -> { this.ctor("Clever.Syntax.IntSuffix.i64",arg); this.done(arg) }
+    IntSuffix.I128 -> { this.ctor("Clever.Syntax.IntSuffix.i128",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putKeyword(&mut this, a: &SyntaxArena, x: Keyword, arg: Bool) {
+  when (x) {
+    Keyword.Const -> { this.ctor("Clever.Syntax.Keyword.const",arg); this.done(arg) }
+    Keyword.Data -> { this.ctor("Clever.Syntax.Keyword.data",arg); this.done(arg) }
+    Keyword.Fun -> { this.ctor("Clever.Syntax.Keyword.fun",arg); this.done(arg) }
+    Keyword.Export -> { this.ctor("Clever.Syntax.Keyword.export",arg); this.done(arg) }
+    Keyword.Extern -> { this.ctor("Clever.Syntax.Keyword.extern",arg); this.done(arg) }
+    Keyword.Law -> { this.ctor("Clever.Syntax.Keyword.law",arg); this.done(arg) }
+    Keyword.Val -> { this.ctor("Clever.Syntax.Keyword.val",arg); this.done(arg) }
+    Keyword.Var -> { this.ctor("Clever.Syntax.Keyword.var",arg); this.done(arg) }
+    Keyword.If -> { this.ctor("Clever.Syntax.Keyword.if",arg); this.done(arg) }
+    Keyword.Else -> { this.ctor("Clever.Syntax.Keyword.else",arg); this.done(arg) }
+    Keyword.When -> { this.ctor("Clever.Syntax.Keyword.when",arg); this.done(arg) }
+    Keyword.For -> { this.ctor("Clever.Syntax.Keyword.for",arg); this.done(arg) }
+    Keyword.In -> { this.ctor("Clever.Syntax.Keyword.in",arg); this.done(arg) }
+    Keyword.Until -> { this.ctor("Clever.Syntax.Keyword.until",arg); this.done(arg) }
+    Keyword.Return -> { this.ctor("Clever.Syntax.Keyword.return",arg); this.done(arg) }
+    Keyword.True -> { this.ctor("Clever.Syntax.Keyword.true",arg); this.done(arg) }
+    Keyword.False -> { this.ctor("Clever.Syntax.Keyword.false",arg); this.done(arg) }
+    Keyword.Mut -> { this.ctor("Clever.Syntax.Keyword.mut",arg); this.done(arg) }
+    Keyword.While -> { this.ctor("Clever.Syntax.Keyword.while",arg); this.done(arg) }
+    Keyword.Break -> { this.ctor("Clever.Syntax.Keyword.break",arg); this.done(arg) }
+    Keyword.Enum -> { this.ctor("Clever.Syntax.Keyword.enum",arg); this.done(arg) }
+    Keyword.Null -> { this.ctor("Clever.Syntax.Keyword.null",arg); this.done(arg) }
+    Keyword.Is -> { this.ctor("Clever.Syntax.Keyword.is",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putTok(&mut this, a: &SyntaxArena, x: &Tok, arg: Bool) {
+  when (x) {
+    is Tok.Ident -> {
+      this.ctor("Clever.Syntax.Tok.ident",arg)
+      this.line()
+      this.text(quoteString(x.name))
+      this.done(arg)
+    }
+    is Tok.IntLit -> {
+      this.ctor("Clever.Syntax.Tok.intLit",arg)
+      this.line()
+      this.text("${x.value}")
+      this.line()
+      val o1 = x.suffix
+      if (o1 == null) { this.text("none") } else {
+        this.some(true)
+        this.putIntSuffix(a,o1,true)
+        this.afterSome(true)
+      }
+      this.line()
+      this.text(quoteString(x.text))
+      this.done(arg)
+    }
+    is Tok.FloatLit -> {
+      this.ctor("Clever.Syntax.Tok.floatLit",arg)
+      this.line()
+      this.text("${x.mant}")
+      this.line()
+      if (x.exp10.startsWith("-")) { this.text("(${x.exp10})") } else { this.text(x.exp10) }
+      this.line()
+      val o2 = x.bits
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        val bits: U64 = o2
+        this.text("${bits}")
+        this.afterSome(true)
+      }
+      this.line()
+      this.text(quoteString(x.text))
+      this.done(arg)
+    }
+    is Tok.Kw -> {
+      this.ctor("Clever.Syntax.Tok.kw",arg)
+      this.line()
+      this.putKeyword(a,x.k,true)
+      this.done(arg)
+    }
+    is Tok.ProofText -> {
+      this.ctor("Clever.Syntax.Tok.proofText",arg)
+      this.line()
+      this.text(quoteString(x.text))
+      this.done(arg)
+    }
+    is Tok.Attr -> {
+      this.ctor("Clever.Syntax.Tok.attr",arg)
+      this.line()
+      this.text(quoteString(x.name))
+      this.line()
+      val o1 = x.arg.share()
+      if (o1 == null) { this.text("none") } else {
+        this.some(true)
+        this.text(quoteString(o1))
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Tok.BytesLit -> {
+      this.ctor("Clever.Syntax.Tok.bytesLit",arg)
+      this.line()
+      this.begin("[",true)
+      for (i0 in 0u64 until x.bytes.len) {
+        this.sep(i0)
+        this.text("${x.bytes[i0]}")
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Tok.StrLit -> {
+      this.ctor("Clever.Syntax.Tok.strLit",arg)
+      this.line()
+      this.begin("[",false)
+      for (i0 in 0u64 until x.texts.len) {
+        this.sep(i0)
+        this.begin("[",true)
+        for (i1 in 0u64 until x.texts[i0].len) {
+          this.sep(i1)
+          this.text("${x.texts[i0][i1]}")
+        }
+        this.close("]")
+      }
+      this.close("]")
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.codes.len) {
+        this.sep(i1)
+        val pair = x.codes[i1].share()
+        this.begin("(",false)
+        this.text(quoteString(pair.text))
+        this.sep(1)
+        this.text("${pair.line}")
+        this.sep(2)
+        this.text("${pair.col}")
+        this.close(")")
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    Tok.Lparen -> { this.ctor("Clever.Syntax.Tok.lparen",arg); this.done(arg) }
+    Tok.Rparen -> { this.ctor("Clever.Syntax.Tok.rparen",arg); this.done(arg) }
+    Tok.Lbrace -> { this.ctor("Clever.Syntax.Tok.lbrace",arg); this.done(arg) }
+    Tok.Rbrace -> { this.ctor("Clever.Syntax.Tok.rbrace",arg); this.done(arg) }
+    Tok.Lbracket -> { this.ctor("Clever.Syntax.Tok.lbracket",arg); this.done(arg) }
+    Tok.Rbracket -> { this.ctor("Clever.Syntax.Tok.rbracket",arg); this.done(arg) }
+    Tok.Comma -> { this.ctor("Clever.Syntax.Tok.comma",arg); this.done(arg) }
+    Tok.Colon -> { this.ctor("Clever.Syntax.Tok.colon",arg); this.done(arg) }
+    Tok.Semi -> { this.ctor("Clever.Syntax.Tok.semi",arg); this.done(arg) }
+    Tok.Dot -> { this.ctor("Clever.Syntax.Tok.dot",arg); this.done(arg) }
+    Tok.Arrow -> { this.ctor("Clever.Syntax.Tok.arrow",arg); this.done(arg) }
+    Tok.Assign -> { this.ctor("Clever.Syntax.Tok.assign",arg); this.done(arg) }
+    Tok.Plus -> { this.ctor("Clever.Syntax.Tok.plus",arg); this.done(arg) }
+    Tok.Minus -> { this.ctor("Clever.Syntax.Tok.minus",arg); this.done(arg) }
+    Tok.Star -> { this.ctor("Clever.Syntax.Tok.star",arg); this.done(arg) }
+    Tok.Slash -> { this.ctor("Clever.Syntax.Tok.slash",arg); this.done(arg) }
+    Tok.Percent -> { this.ctor("Clever.Syntax.Tok.percent",arg); this.done(arg) }
+    Tok.PlusWrap -> { this.ctor("Clever.Syntax.Tok.plusWrap",arg); this.done(arg) }
+    Tok.MinusWrap -> { this.ctor("Clever.Syntax.Tok.minusWrap",arg); this.done(arg) }
+    Tok.StarWrap -> { this.ctor("Clever.Syntax.Tok.starWrap",arg); this.done(arg) }
+    Tok.Amp -> { this.ctor("Clever.Syntax.Tok.amp",arg); this.done(arg) }
+    Tok.Pipe -> { this.ctor("Clever.Syntax.Tok.pipe",arg); this.done(arg) }
+    Tok.Caret -> { this.ctor("Clever.Syntax.Tok.caret",arg); this.done(arg) }
+    Tok.Tilde -> { this.ctor("Clever.Syntax.Tok.tilde",arg); this.done(arg) }
+    Tok.Shl -> { this.ctor("Clever.Syntax.Tok.shl",arg); this.done(arg) }
+    Tok.Shr -> { this.ctor("Clever.Syntax.Tok.shr",arg); this.done(arg) }
+    Tok.EqEq -> { this.ctor("Clever.Syntax.Tok.eqEq",arg); this.done(arg) }
+    Tok.BangEq -> { this.ctor("Clever.Syntax.Tok.bangEq",arg); this.done(arg) }
+    Tok.Lt -> { this.ctor("Clever.Syntax.Tok.lt",arg); this.done(arg) }
+    Tok.Le -> { this.ctor("Clever.Syntax.Tok.le",arg); this.done(arg) }
+    Tok.Gt -> { this.ctor("Clever.Syntax.Tok.gt",arg); this.done(arg) }
+    Tok.Ge -> { this.ctor("Clever.Syntax.Tok.ge",arg); this.done(arg) }
+    Tok.AndAnd -> { this.ctor("Clever.Syntax.Tok.andAnd",arg); this.done(arg) }
+    Tok.OrOr -> { this.ctor("Clever.Syntax.Tok.orOr",arg); this.done(arg) }
+    Tok.Bang -> { this.ctor("Clever.Syntax.Tok.bang",arg); this.done(arg) }
+    Tok.Question -> { this.ctor("Clever.Syntax.Tok.question",arg); this.done(arg) }
+    Tok.QuestionDot -> { this.ctor("Clever.Syntax.Tok.questionDot",arg); this.done(arg) }
+    Tok.Elvis -> { this.ctor("Clever.Syntax.Tok.elvis",arg); this.done(arg) }
+    Tok.PlusEq -> { this.ctor("Clever.Syntax.Tok.plusEq",arg); this.done(arg) }
+    Tok.MinusEq -> { this.ctor("Clever.Syntax.Tok.minusEq",arg); this.done(arg) }
+    Tok.StarEq -> { this.ctor("Clever.Syntax.Tok.starEq",arg); this.done(arg) }
+    Tok.SlashEq -> { this.ctor("Clever.Syntax.Tok.slashEq",arg); this.done(arg) }
+    Tok.PercentEq -> { this.ctor("Clever.Syntax.Tok.percentEq",arg); this.done(arg) }
+    Tok.PlusWrapEq -> { this.ctor("Clever.Syntax.Tok.plusWrapEq",arg); this.done(arg) }
+    Tok.MinusWrapEq -> { this.ctor("Clever.Syntax.Tok.minusWrapEq",arg); this.done(arg) }
+    Tok.StarWrapEq -> { this.ctor("Clever.Syntax.Tok.starWrapEq",arg); this.done(arg) }
+    Tok.AmpEq -> { this.ctor("Clever.Syntax.Tok.ampEq",arg); this.done(arg) }
+    Tok.PipeEq -> { this.ctor("Clever.Syntax.Tok.pipeEq",arg); this.done(arg) }
+    Tok.CaretEq -> { this.ctor("Clever.Syntax.Tok.caretEq",arg); this.done(arg) }
+    Tok.ShlEq -> { this.ctor("Clever.Syntax.Tok.shlEq",arg); this.done(arg) }
+    Tok.ShrEq -> { this.ctor("Clever.Syntax.Tok.shrEq",arg); this.done(arg) }
+    Tok.Newline -> { this.ctor("Clever.Syntax.Tok.newline",arg); this.done(arg) }
+    Tok.Eof -> { this.ctor("Clever.Syntax.Tok.eof",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putToken(&mut this, a: &SyntaxArena, x: &Token, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("tok",true)
+  this.putTok(a,x.tok,false)
+  this.field("pos",false)
+  this.putPos(a,x.pos,false)
+  this.field("stop",false)
+  this.putPos(a,x.stop,false)
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putBorrowKind(&mut this, a: &SyntaxArena, x: BorrowKind, arg: Bool) {
+  when (x) {
+    BorrowKind.Own -> { this.ctor("Clever.Syntax.BorrowKind.own",arg); this.done(arg) }
+    BorrowKind.Ref -> { this.ctor("Clever.Syntax.BorrowKind.ref",arg); this.done(arg) }
+    BorrowKind.RefMut -> { this.ctor("Clever.Syntax.BorrowKind.refMut",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putArrayLen(&mut this, a: &SyntaxArena, x: &ArrayLen, arg: Bool) {
+  when (x) {
+    is ArrayLen.Lit -> {
+      this.ctor("Clever.Syntax.ArrayLen.lit",arg)
+      this.line()
+      this.text("${x.n}")
+      this.done(arg)
+    }
+    is ArrayLen.Name -> {
+      this.ctor("Clever.Syntax.ArrayLen.name",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.n))
+      this.done(arg)
+    }
+  }
+}
+partial fun Repr.putTypeExpr(&mut this, a: &SyntaxArena, x: &TypeExpr, arg: Bool) {
+  when (x) {
+    is TypeExpr.Named -> {
+      this.ctor("Clever.Syntax.TypeExpr.named",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.done(arg)
+    }
+    is TypeExpr.Array -> {
+      this.ctor("Clever.Syntax.TypeExpr.array",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putTypeExpr(a,a.types[x.elem],true)
+      this.line()
+      this.putArrayLen(a,x.len,true)
+      this.done(arg)
+    }
+    is TypeExpr.App -> {
+      this.ctor("Clever.Syntax.TypeExpr.app",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.line()
+      this.begin("[",false)
+      for (i2 in 0u64 until x.args.len) {
+        this.sep(i2)
+        this.putTypeExpr(a,a.types[x.args[i2]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is TypeExpr.IntArg -> {
+      this.ctor("Clever.Syntax.TypeExpr.intArg",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text("${x.value}")
+      this.done(arg)
+    }
+    is TypeExpr.Tuple -> {
+      this.ctor("Clever.Syntax.TypeExpr.tuple",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.elems.len) {
+        this.sep(i1)
+        this.putTypeExpr(a,a.types[x.elems[i1]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is TypeExpr.Optional -> {
+      this.ctor("Clever.Syntax.TypeExpr.optional",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putTypeExpr(a,a.types[x.inner],true)
+      this.done(arg)
+    }
+    is TypeExpr.Fn -> {
+      this.ctor("Clever.Syntax.TypeExpr.fn",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.params.len) {
+        this.sep(i1)
+        val pair = x.params[i1].share()
+        this.begin("(",false)
+        this.putBorrowKind(a,pair.mode,false)
+        this.sep(1)
+        this.putTypeExpr(a,a.types[pair.ty],false)
+        this.close(")")
+      }
+      this.close("]")
+      this.line()
+      this.putTypeExpr(a,a.types[x.ret],true)
+      this.line()
+      this.text("${x.once}")
+      this.line()
+      this.text("${x.hasRecv}")
+      this.done(arg)
+    }
+  }
+}
+partial fun Repr.putUnOp(&mut this, a: &SyntaxArena, x: UnOp, arg: Bool) {
+  when (x) {
+    UnOp.Neg -> { this.ctor("Clever.Syntax.UnOp.neg",arg); this.done(arg) }
+    UnOp.Not -> { this.ctor("Clever.Syntax.UnOp.not",arg); this.done(arg) }
+    UnOp.Bnot -> { this.ctor("Clever.Syntax.UnOp.bnot",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putBinOp(&mut this, a: &SyntaxArena, x: BinOp, arg: Bool) {
+  when (x) {
+    BinOp.Add -> { this.ctor("Clever.Syntax.BinOp.add",arg); this.done(arg) }
+    BinOp.Sub -> { this.ctor("Clever.Syntax.BinOp.sub",arg); this.done(arg) }
+    BinOp.Mul -> { this.ctor("Clever.Syntax.BinOp.mul",arg); this.done(arg) }
+    BinOp.AddWrap -> { this.ctor("Clever.Syntax.BinOp.addWrap",arg); this.done(arg) }
+    BinOp.SubWrap -> { this.ctor("Clever.Syntax.BinOp.subWrap",arg); this.done(arg) }
+    BinOp.MulWrap -> { this.ctor("Clever.Syntax.BinOp.mulWrap",arg); this.done(arg) }
+    BinOp.Div -> { this.ctor("Clever.Syntax.BinOp.div",arg); this.done(arg) }
+    BinOp.Rem -> { this.ctor("Clever.Syntax.BinOp.rem",arg); this.done(arg) }
+    BinOp.Band -> { this.ctor("Clever.Syntax.BinOp.band",arg); this.done(arg) }
+    BinOp.Bor -> { this.ctor("Clever.Syntax.BinOp.bor",arg); this.done(arg) }
+    BinOp.Bxor -> { this.ctor("Clever.Syntax.BinOp.bxor",arg); this.done(arg) }
+    BinOp.Shl -> { this.ctor("Clever.Syntax.BinOp.shl",arg); this.done(arg) }
+    BinOp.Shr -> { this.ctor("Clever.Syntax.BinOp.shr",arg); this.done(arg) }
+    BinOp.Eq -> { this.ctor("Clever.Syntax.BinOp.eq",arg); this.done(arg) }
+    BinOp.Ne -> { this.ctor("Clever.Syntax.BinOp.ne",arg); this.done(arg) }
+    BinOp.Lt -> { this.ctor("Clever.Syntax.BinOp.lt",arg); this.done(arg) }
+    BinOp.Le -> { this.ctor("Clever.Syntax.BinOp.le",arg); this.done(arg) }
+    BinOp.Gt -> { this.ctor("Clever.Syntax.BinOp.gt",arg); this.done(arg) }
+    BinOp.Ge -> { this.ctor("Clever.Syntax.BinOp.ge",arg); this.done(arg) }
+    BinOp.And -> { this.ctor("Clever.Syntax.BinOp.and",arg); this.done(arg) }
+    BinOp.Or -> { this.ctor("Clever.Syntax.BinOp.or",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putExpr(&mut this, a: &SyntaxArena, x: &Expr, arg: Bool) {
+  when (x) {
+    is Expr.IntLit -> {
+      this.ctor("Clever.Syntax.Expr.intLit",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text("${x.value}")
+      this.line()
+      val o2 = x.suffix
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.putIntSuffix(a,o2,true)
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Expr.FloatLit -> {
+      this.ctor("Clever.Syntax.Expr.floatLit",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text("${x.mant}")
+      this.line()
+      if (x.exp10.startsWith("-")) { this.text("(${x.exp10})") } else { this.text(x.exp10) }
+      this.line()
+      val o3 = x.bits
+      if (o3 == null) { this.text("none") } else {
+        this.some(true)
+        val bits: U64 = o3
+        this.text("${bits}")
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Expr.BoolLit -> {
+      this.ctor("Clever.Syntax.Expr.boolLit",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text("${x.value}")
+      this.done(arg)
+    }
+    is Expr.UnitLit -> {
+      this.ctor("Clever.Syntax.Expr.unitLit",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.done(arg)
+    }
+    is Expr.Ident -> {
+      this.ctor("Clever.Syntax.Expr.ident",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.done(arg)
+    }
+    is Expr.Unary -> {
+      this.ctor("Clever.Syntax.Expr.unary",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putUnOp(a,x.op,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.arg],true)
+      this.done(arg)
+    }
+    is Expr.Binary -> {
+      this.ctor("Clever.Syntax.Expr.binary",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putBinOp(a,x.op,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.lhs],true)
+      this.line()
+      this.putExpr(a,a.exprs[x.rhs],true)
+      this.done(arg)
+    }
+    is Expr.Call -> {
+      this.ctor("Clever.Syntax.Expr.call",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.callee))
+      this.line()
+      this.begin("[",false)
+      for (i2 in 0u64 until x.args.len) {
+        this.sep(i2)
+        this.putArg(a,x.args[i2],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.TyCall -> {
+      this.ctor("Clever.Syntax.Expr.tyCall",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.callee))
+      this.line()
+      this.begin("[",false)
+      for (i2 in 0u64 until x.tyArgs.len) {
+        this.sep(i2)
+        this.putTypeExpr(a,a.types[x.tyArgs[i2]],false)
+      }
+      this.close("]")
+      this.line()
+      this.begin("[",false)
+      for (i3 in 0u64 until x.args.len) {
+        this.sep(i3)
+        this.putArg(a,x.args[i3],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.MethodCall -> {
+      this.ctor("Clever.Syntax.Expr.methodCall",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.recv],true)
+      this.line()
+      this.text(quoteString(x.method))
+      this.line()
+      this.begin("[",false)
+      for (i3 in 0u64 until x.args.len) {
+        this.sep(i3)
+        this.putArg(a,x.args[i3],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.Field -> {
+      this.ctor("Clever.Syntax.Expr.field",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.recv],true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.done(arg)
+    }
+    is Expr.Index -> {
+      this.ctor("Clever.Syntax.Expr.index",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.arr],true)
+      this.line()
+      this.putExpr(a,a.exprs[x.idx],true)
+      this.done(arg)
+    }
+    is Expr.IfE -> {
+      this.ctor("Clever.Syntax.Expr.ifE",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.cond],true)
+      this.line()
+      this.putExpr(a,a.exprs[x.thenB],true)
+      this.line()
+      val o3 = x.elseB
+      if (o3 == null) { this.text("none") } else {
+        this.some(true)
+        this.putExpr(a,a.exprs[o3],true)
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Expr.WhenE -> {
+      this.ctor("Clever.Syntax.Expr.whenE",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.arms.len) {
+        this.sep(i1)
+        this.putWhenArm(a,x.arms[i1],false)
+      }
+      this.close("]")
+      this.line()
+      val o2 = x.elseB
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.putExpr(a,a.exprs[o2],true)
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Expr.Block -> {
+      this.ctor("Clever.Syntax.Expr.block",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.stmts.len) {
+        this.sep(i1)
+        this.putStmt(a,a.stmts[x.stmts[i1]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.ArrayLit -> {
+      this.ctor("Clever.Syntax.Expr.arrayLit",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.elems.len) {
+        this.sep(i1)
+        this.putExpr(a,a.exprs[x.elems[i1]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.ArrayRepeat -> {
+      this.ctor("Clever.Syntax.Expr.arrayRepeat",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.elem],true)
+      this.line()
+      this.putArrayLen(a,x.count,true)
+      this.done(arg)
+    }
+    is Expr.Tuple -> {
+      this.ctor("Clever.Syntax.Expr.tuple",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.elems.len) {
+        this.sep(i1)
+        this.putExpr(a,a.exprs[x.elems[i1]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.TupleField -> {
+      this.ctor("Clever.Syntax.Expr.tupleField",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.recv],true)
+      this.line()
+      this.text("${x.index}")
+      this.done(arg)
+    }
+    is Expr.VecCons -> {
+      this.ctor("Clever.Syntax.Expr.vecCons",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putTypeExpr(a,a.types[x.lane],true)
+      this.line()
+      this.putTypeExpr(a,a.types[x.lanes],true)
+      this.line()
+      val o3 = x.method.share()
+      if (o3 == null) { this.text("none") } else {
+        this.some(true)
+        this.text(quoteString(o3))
+        this.afterSome(true)
+      }
+      this.line()
+      this.begin("[",false)
+      for (i4 in 0u64 until x.args.len) {
+        this.sep(i4)
+        this.putArg(a,x.args[i4],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.BytesLit -> {
+      this.ctor("Clever.Syntax.Expr.bytesLit",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",true)
+      for (i1 in 0u64 until x.bytes.len) {
+        this.sep(i1)
+        this.text("${x.bytes[i1]}")
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.StrLit -> {
+      this.ctor("Clever.Syntax.Expr.strLit",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.texts.len) {
+        this.sep(i1)
+        this.begin("[",true)
+        for (i2 in 0u64 until x.texts[i1].len) {
+          this.sep(i2)
+          this.text("${x.texts[i1][i2]}")
+        }
+        this.close("]")
+      }
+      this.close("]")
+      this.line()
+      this.begin("[",false)
+      for (i2 in 0u64 until x.exprs.len) {
+        this.sep(i2)
+        this.putExpr(a,a.exprs[x.exprs[i2]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.BufCons -> {
+      this.ctor("Clever.Syntax.Expr.bufCons",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putTypeExpr(a,a.types[x.elem],true)
+      this.line()
+      val o2 = x.method.share()
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.text(quoteString(o2))
+        this.afterSome(true)
+      }
+      this.line()
+      this.begin("[",false)
+      for (i3 in 0u64 until x.args.len) {
+        this.sep(i3)
+        this.putArg(a,x.args[i3],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.Null -> {
+      this.ctor("Clever.Syntax.Expr.null",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.done(arg)
+    }
+    is Expr.SafeMember -> {
+      this.ctor("Clever.Syntax.Expr.safeMember",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.recv],true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.line()
+      val o3 = x.args.share()
+      if (o3 == null) { this.text("none") } else {
+        this.some(true)
+        this.begin("[",false)
+        for (i4 in 0u64 until o3.len) {
+          this.sep(i4)
+          this.putArg(a,o3[i4],false)
+        }
+        this.close("]")
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Expr.Elvis -> {
+      this.ctor("Clever.Syntax.Expr.elvis",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.lhs],true)
+      this.line()
+      this.putExpr(a,a.exprs[x.rhs],true)
+      this.done(arg)
+    }
+    is Expr.TryE -> {
+      this.ctor("Clever.Syntax.Expr.tryE",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.e],true)
+      this.done(arg)
+    }
+    is Expr.Unwrap -> {
+      this.ctor("Clever.Syntax.Expr.unwrap",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.e],true)
+      this.done(arg)
+    }
+    is Expr.IsE -> {
+      this.ctor("Clever.Syntax.Expr.isE",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.e],true)
+      this.line()
+      this.text("${x.negated}")
+      this.line()
+      this.text(quoteString(x.qual))
+      this.done(arg)
+    }
+    is Expr.WhenS -> {
+      this.ctor("Clever.Syntax.Expr.whenS",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.subj],true)
+      this.line()
+      this.begin("[",false)
+      for (i2 in 0u64 until x.arms.len) {
+        this.sep(i2)
+        this.putWhenSArm(a,x.arms[i2],false)
+      }
+      this.close("]")
+      this.line()
+      val o3 = x.elseB
+      if (o3 == null) { this.text("none") } else {
+        this.some(true)
+        this.putExpr(a,a.exprs[o3],true)
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Expr.ParReduce -> {
+      this.ctor("Clever.Syntax.Expr.parReduce",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text("${x.gpu}")
+      this.line()
+      val o2 = x.grain
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.putExpr(a,a.exprs[o2],true)
+        this.afterSome(true)
+      }
+      this.line()
+      this.text(quoteString(x.idx))
+      this.line()
+      this.begin("[",false)
+      for (i4 in 0u64 until x.srcs.len) {
+        this.sep(i4)
+        this.putChunkSrc(a,x.srcs[i4],false)
+      }
+      this.close("]")
+      this.line()
+      this.putExpr(a,a.exprs[x.body],true)
+      this.done(arg)
+    }
+    is Expr.Lambda -> {
+      this.ctor("Clever.Syntax.Expr.lambda",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      val o1 = x.params.share()
+      if (o1 == null) { this.text("none") } else {
+        this.some(true)
+        this.begin("[",false)
+        for (i2 in 0u64 until o1.len) {
+          this.sep(i2)
+          val pair = o1[i2].share()
+          this.begin("(",false)
+          this.putPos(a,pair.pos,false)
+          this.sep(1)
+          this.text(quoteString(pair.name))
+          this.close(")")
+        }
+        this.close("]")
+        this.afterSome(true)
+      }
+      this.line()
+      this.begin("[",false)
+      for (i2 in 0u64 until x.body.len) {
+        this.sep(i2)
+        this.putStmt(a,a.stmts[x.body[i2]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Expr.Arena -> {
+      this.ctor("Clever.Syntax.Expr.arena",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.body],true)
+      this.done(arg)
+    }
+  }
+}
+partial fun Repr.putWhenPat(&mut this, a: &SyntaxArena, x: &WhenPat, arg: Bool) {
+  when (x) {
+    is WhenPat.Name -> {
+      this.ctor("Clever.Syntax.WhenPat.name",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.qual))
+      this.done(arg)
+    }
+    is WhenPat.IsV -> {
+      this.ctor("Clever.Syntax.WhenPat.isV",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.qual))
+      this.done(arg)
+    }
+    is WhenPat.Lit -> {
+      this.ctor("Clever.Syntax.WhenPat.lit",arg)
+      this.line()
+      this.putExpr(a,a.exprs[x.e],true)
+      this.done(arg)
+    }
+  }
+}
+partial fun Repr.putWhenSArm(&mut this, a: &SyntaxArena, x: &WhenSArm, arg: Bool) {
+  this.ctor("Clever.Syntax.WhenSArm.mk",arg)
+  this.line()
+  this.putPos(a,x.pos,true)
+  this.line()
+  this.begin("[",false)
+  for (i1 in 0u64 until x.pats.len) {
+    this.sep(i1)
+    this.putWhenPat(a,x.pats[i1],false)
+  }
+  this.close("]")
+  this.line()
+  this.putExpr(a,a.exprs[x.body],true)
+  this.done(arg)
+}
+partial fun Repr.putArg(&mut this, a: &SyntaxArena, x: &Arg, arg: Bool) {
+  this.ctor("Clever.Syntax.Arg.mk",arg)
+  this.line()
+  this.putPos(a,x.pos,true)
+  this.line()
+  val o1 = x.name.share()
+  if (o1 == null) { this.text("none") } else {
+    this.some(true)
+    this.text(quoteString(o1))
+    this.afterSome(true)
+  }
+  this.line()
+  this.putExpr(a,a.exprs[x.value],true)
+  this.line()
+  this.text("${x.trailing}")
+  this.done(arg)
+}
+partial fun Repr.putWhenArm(&mut this, a: &SyntaxArena, x: &WhenArm, arg: Bool) {
+  this.ctor("Clever.Syntax.WhenArm.mk",arg)
+  this.line()
+  this.putPos(a,x.pos,true)
+  this.line()
+  this.putExpr(a,a.exprs[x.cond],true)
+  this.line()
+  this.putExpr(a,a.exprs[x.body],true)
+  this.done(arg)
+}
+partial fun Repr.putChunkSrc(&mut this, a: &SyntaxArena, x: &ChunkSrc, arg: Bool) {
+  this.ctor("Clever.Syntax.ChunkSrc.mk",arg)
+  this.line()
+  this.putPos(a,x.pos,true)
+  this.line()
+  this.text(quoteString(x.name))
+  this.line()
+  this.putExpr(a,a.exprs[x.src],true)
+  this.line()
+  this.putExpr(a,a.exprs[x.size],true)
+  this.line()
+  this.text("${x.exact}")
+  this.line()
+  this.text("${x.elems}")
+  this.done(arg)
+}
+partial fun Repr.putLValue(&mut this, a: &SyntaxArena, x: &LValue, arg: Bool) {
+  when (x) {
+    is LValue.Var -> {
+      this.ctor("Clever.Syntax.LValue.var",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.done(arg)
+    }
+    is LValue.Index -> {
+      this.ctor("Clever.Syntax.LValue.index",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putLValue(a,a.lvalues[x.base],true)
+      this.line()
+      this.putExpr(a,a.exprs[x.idx],true)
+      this.done(arg)
+    }
+    is LValue.Field -> {
+      this.ctor("Clever.Syntax.LValue.field",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putLValue(a,a.lvalues[x.base],true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.done(arg)
+    }
+  }
+}
+partial fun Repr.putStmt(&mut this, a: &SyntaxArena, x: &Stmt, arg: Bool) {
+  when (x) {
+    is Stmt.ValDecl -> {
+      this.ctor("Clever.Syntax.Stmt.valDecl",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.line()
+      val o2 = x.ty
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.putTypeExpr(a,a.types[o2],true)
+        this.afterSome(true)
+      }
+      this.line()
+      this.putExpr(a,a.exprs[x.init],true)
+      this.done(arg)
+    }
+    is Stmt.VarDecl -> {
+      this.ctor("Clever.Syntax.Stmt.varDecl",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.line()
+      val o2 = x.ty
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.putTypeExpr(a,a.types[o2],true)
+        this.afterSome(true)
+      }
+      this.line()
+      this.putExpr(a,a.exprs[x.init],true)
+      this.done(arg)
+    }
+    is Stmt.Assign -> {
+      this.ctor("Clever.Syntax.Stmt.assign",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putLValue(a,a.lvalues[x.target],true)
+      this.line()
+      val o2 = x.op
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.putBinOp(a,o2,true)
+        this.afterSome(true)
+      }
+      this.line()
+      this.putExpr(a,a.exprs[x.value],true)
+      this.done(arg)
+    }
+    is Stmt.ForRange -> {
+      this.ctor("Clever.Syntax.Stmt.forRange",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.variable))
+      this.line()
+      val o2 = x.ty
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.putTypeExpr(a,a.types[o2],true)
+        this.afterSome(true)
+      }
+      this.line()
+      this.putExpr(a,a.exprs[x.lo],true)
+      this.line()
+      this.putExpr(a,a.exprs[x.hi],true)
+      this.line()
+      this.begin("[",false)
+      for (i5 in 0u64 until x.body.len) {
+        this.sep(i5)
+        this.putStmt(a,a.stmts[x.body[i5]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Stmt.Ret -> {
+      this.ctor("Clever.Syntax.Stmt.ret",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      val o1 = x.value
+      if (o1 == null) { this.text("none") } else {
+        this.some(true)
+        this.putExpr(a,a.exprs[o1],true)
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Stmt.Expr -> {
+      this.ctor("Clever.Syntax.Stmt.expr",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.e],true)
+      this.done(arg)
+    }
+    is Stmt.ValTuple -> {
+      this.ctor("Clever.Syntax.Stmt.valTuple",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.pats.len) {
+        this.sep(i1)
+        val o2 = x.pats[i1].share()
+        if (o2 == null) { this.text("none") } else {
+          this.some(false)
+          this.text(quoteString(o2))
+          this.afterSome(false)
+        }
+      }
+      this.close("]")
+      this.line()
+      this.putExpr(a,a.exprs[x.init],true)
+      this.done(arg)
+    }
+    is Stmt.ForChunks -> {
+      this.ctor("Clever.Syntax.Stmt.forChunks",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putParMode(a,x.par,true)
+      this.line()
+      this.text(quoteString(x.idx))
+      this.line()
+      this.begin("[",false)
+      for (i3 in 0u64 until x.srcs.len) {
+        this.sep(i3)
+        this.putChunkSrc(a,x.srcs[i3],false)
+      }
+      this.close("]")
+      this.line()
+      this.begin("[",false)
+      for (i4 in 0u64 until x.body.len) {
+        this.sep(i4)
+        this.putStmt(a,a.stmts[x.body[i4]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Stmt.WhileLoop -> {
+      this.ctor("Clever.Syntax.Stmt.whileLoop",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putExpr(a,a.exprs[x.cond],true)
+      this.line()
+      val o2 = x.measure
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.putExpr(a,a.exprs[o2],true)
+        this.afterSome(true)
+      }
+      this.line()
+      this.begin("[",false)
+      for (i3 in 0u64 until x.body.len) {
+        this.sep(i3)
+        this.putStmt(a,a.stmts[x.body[i3]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Stmt.Brk -> {
+      this.ctor("Clever.Syntax.Stmt.brk",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.done(arg)
+    }
+    is Stmt.Cont -> {
+      this.ctor("Clever.Syntax.Stmt.cont",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.done(arg)
+    }
+    is Stmt.LanesFor -> {
+      this.ctor("Clever.Syntax.Stmt.lanesFor",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.putPos(a,x.forPos,true)
+      this.line()
+      this.text(quoteString(x.variable))
+      this.line()
+      val o3 = x.ty
+      if (o3 == null) { this.text("none") } else {
+        this.some(true)
+        this.putTypeExpr(a,a.types[o3],true)
+        this.afterSome(true)
+      }
+      this.line()
+      this.putExpr(a,a.exprs[x.lo],true)
+      this.line()
+      this.putExpr(a,a.exprs[x.hi],true)
+      this.line()
+      this.begin("[",false)
+      for (i6 in 0u64 until x.body.len) {
+        this.sep(i6)
+        this.putStmt(a,a.stmts[x.body[i6]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Stmt.ForIn -> {
+      this.ctor("Clever.Syntax.Stmt.forIn",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",true)
+      for (i1 in 0u64 until x.vars.len) {
+        this.sep(i1)
+        this.text(quoteString(x.vars[i1]))
+      }
+      this.close("]")
+      this.line()
+      this.putExpr(a,a.exprs[x.src],true)
+      this.line()
+      this.begin("[",false)
+      for (i3 in 0u64 until x.body.len) {
+        this.sep(i3)
+        this.putStmt(a,a.stmts[x.body[i3]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+  }
+}
+partial fun Repr.putParam(&mut this, a: &SyntaxArena, x: &Param, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("mode",false)
+  this.putBorrowKind(a,x.mode,false)
+  this.field("ty",false)
+  this.putTypeExpr(a,a.types[x.ty],false)
+  this.field("default",false)
+  val o4 = x.default
+  if (o4 == null) { this.text("none") } else {
+    this.some(false)
+    this.putExpr(a,a.exprs[o4],true)
+    this.afterSome(false)
+  }
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putFieldDecl(&mut this, a: &SyntaxArena, x: &FieldDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("ty",false)
+  this.putTypeExpr(a,a.types[x.ty],false)
+  this.field("mutable",false)
+  this.text("${x.mutable}")
+  this.field("default",false)
+  val o4 = x.default
+  if (o4 == null) { this.text("none") } else {
+    this.some(false)
+    this.putExpr(a,a.exprs[o4],true)
+    this.afterSome(false)
+  }
+  this.field("priv",false)
+  this.text("${x.priv}")
+  this.field("privLines",false)
+  val o6 = x.privLines.share()
+  if (o6 == null) { this.text("none") } else {
+    this.some(false)
+    this.begin("(",false)
+    this.text("${o6.first}")
+    this.sep(1)
+    this.text("${o6.last}")
+    this.close(")")
+    this.afterSome(false)
+  }
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putFunBody(&mut this, a: &SyntaxArena, x: &FunBody, arg: Bool) {
+  when (x) {
+    is FunBody.Expr -> {
+      this.ctor("Clever.Syntax.FunBody.expr",arg)
+      this.line()
+      this.putExpr(a,a.exprs[x.e],true)
+      this.done(arg)
+    }
+    is FunBody.Block -> {
+      this.ctor("Clever.Syntax.FunBody.block",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",false)
+      for (i1 in 0u64 until x.stmts.len) {
+        this.sep(i1)
+        this.putStmt(a,a.stmts[x.stmts[i1]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    FunBody.None -> { this.ctor("Clever.Syntax.FunBody.none",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putEnsuresDecl(&mut this, a: &SyntaxArena, x: &EnsuresDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("claim",false)
+  this.putExpr(a,a.exprs[x.claim],false)
+  this.field("proof",false)
+  val o2 = x.proof.share()
+  if (o2 == null) { this.text("none") } else {
+    this.some(false)
+    this.text(quoteString(o2))
+    this.afterSome(false)
+  }
+  this.field("proofPos",false)
+  this.putPos(a,x.proofPos,false)
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putLoopInv(&mut this, a: &SyntaxArena, x: &LoopInv, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("claim",false)
+  this.putExpr(a,a.exprs[x.claim],false)
+  this.field("start",false)
+  val o2 = x.start.share()
+  if (o2 == null) { this.text("none") } else {
+    this.some(false)
+    this.text(quoteString(o2))
+    this.afterSome(false)
+  }
+  this.field("step",false)
+  val o3 = x.step.share()
+  if (o3 == null) { this.text("none") } else {
+    this.some(false)
+    this.text(quoteString(o3))
+    this.afterSome(false)
+  }
+  this.field("proofPos",false)
+  this.putPos(a,x.proofPos,false)
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putFunDecl(&mut this, a: &SyntaxArena, x: &FunDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("origin",true)
+  this.putModuleOrigin(a,x.origin,false)
+  this.field("pos",false)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("params",false)
+  this.begin("[",false)
+  for (i3 in 0u64 until x.params.len) {
+    this.sep(i3)
+    this.putParam(a,x.params[i3],false)
+  }
+  this.close("]")
+  this.field("ret",false)
+  val o4 = x.ret
+  if (o4 == null) { this.text("none") } else {
+    this.some(false)
+    this.putTypeExpr(a,a.types[o4],true)
+    this.afterSome(false)
+  }
+  this.field("body",false)
+  this.putFunBody(a,x.body,false)
+  this.field("isExport",false)
+  this.text("${x.isExport}")
+  this.field("isExtern",false)
+  this.text("${x.isExtern}")
+  this.field("isInline",false)
+  this.text("${x.isInline}")
+  this.field("requires",false)
+  this.begin("[",false)
+  for (i9 in 0u64 until x.requires.len) {
+    this.sep(i9)
+    val pair = x.requires[i9].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.putExpr(a,a.exprs[pair.expr],false)
+    this.close(")")
+  }
+  this.close("]")
+  this.field("ensures",false)
+  this.begin("[",false)
+  for (i10 in 0u64 until x.ensures.len) {
+    this.sep(i10)
+    this.putEnsuresDecl(a,x.ensures[i10],false)
+  }
+  this.close("]")
+  this.field("hw",false)
+  val o11 = x.hw.share()
+  if (o11 == null) { this.text("none") } else {
+    this.some(false)
+    this.text(quoteString(o11))
+    this.afterSome(false)
+  }
+  this.field("native",false)
+  val o12 = x.native.share()
+  if (o12 == null) { this.text("none") } else {
+    this.some(false)
+    this.begin("(",false)
+    this.putPos(a,o12.pos,false)
+    this.sep(1)
+    this.text(quoteString(o12.name))
+    this.close(")")
+    this.afterSome(false)
+  }
+  this.field("isConst",false)
+  this.text("${x.isConst}")
+  this.field("decreases",false)
+  this.begin("[",false)
+  for (i14 in 0u64 until x.decreases.len) {
+    this.sep(i14)
+    this.putExpr(a,a.exprs[x.decreases[i14]],false)
+  }
+  this.close("]")
+  this.field("decreasesPos",false)
+  this.putPos(a,x.decreasesPos,false)
+  this.field("loopInvs",false)
+  this.begin("[",false)
+  for (i16 in 0u64 until x.loopInvs.len) {
+    this.sep(i16)
+    val pair = x.loopInvs[i16].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.putLoopInv(a,pair.inv,false)
+    this.close(")")
+  }
+  this.close("]")
+  this.field("isPartial",false)
+  this.text("${x.isPartial}")
+  this.field("isUnsafe",false)
+  this.text("${x.isUnsafe}")
+  this.field("isSuspend",false)
+  this.text("${x.isSuspend}")
+  this.field("isKernel",false)
+  this.text("${x.isKernel}")
+  this.field("isComptime",false)
+  this.text("${x.isComptime}")
+  this.field("isMacro",false)
+  this.text("${x.isMacro}")
+  this.field("noabort",false)
+  this.text("${x.noabort}")
+  this.field("noabortStrict",false)
+  this.text("${x.noabortStrict}")
+  this.field("cold",false)
+  this.text("${x.cold}")
+  this.field("inlineAlways",false)
+  this.text("${x.inlineAlways}")
+  this.field("musttail",false)
+  this.text("${x.musttail}")
+  this.field("preserveNone",false)
+  this.text("${x.preserveNone}")
+  this.field("isPure",false)
+  this.text("${x.isPure}")
+  this.field("models",false)
+  val o30 = x.models.share()
+  if (o30 == null) { this.text("none") } else {
+    this.some(false)
+    this.begin("(",false)
+    this.putPos(a,o30.pos,false)
+    this.sep(1)
+    this.text(quoteString(o30.name))
+    this.close(")")
+    this.afterSome(false)
+  }
+  this.field("existsProof",false)
+  val o31 = x.existsProof.share()
+  if (o31 == null) { this.text("none") } else {
+    this.some(false)
+    this.begin("(",false)
+    this.putPos(a,o31.pos,false)
+    this.sep(1)
+    this.text(quoteString(o31.name))
+    this.close(")")
+    this.afterSome(false)
+  }
+  this.field("hostSymbol",false)
+  val o32 = x.hostSymbol.share()
+  if (o32 == null) { this.text("none") } else {
+    this.some(false)
+    this.text(quoteString(o32))
+    this.afterSome(false)
+  }
+  this.field("variadic",false)
+  val o33 = x.variadic.share()
+  if (o33 == null) { this.text("none") } else {
+    this.some(false)
+    this.begin("(",false)
+    this.putPos(a,o33.pos,false)
+    this.sep(1)
+    this.text("${o33.name}")
+    this.close(")")
+    this.afterSome(false)
+  }
+  this.field("capOf",false)
+  val o34 = x.capOf.share()
+  if (o34 == null) { this.text("none") } else {
+    this.some(false)
+    this.text(quoteString(o34))
+    this.afterSome(false)
+  }
+  this.field("capPrivate",false)
+  this.text("${x.capPrivate}")
+  this.field("tparams",false)
+  this.begin("[",false)
+  for (i36 in 0u64 until x.tparams.len) {
+    this.sep(i36)
+    val pair = x.tparams[i36].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.name))
+    this.close(")")
+  }
+  this.close("]")
+  this.field("bounds",false)
+  this.begin("[",false)
+  for (i37 in 0u64 until x.bounds.len) {
+    this.sep(i37)
+    val pair = x.bounds[i37].share()
+    this.begin("(",false)
+    this.text(quoteString(pair.name))
+    this.sep(1)
+    this.begin("[",true)
+    for (i39 in 0u64 until pair.traits.len) {
+      this.sep(i39)
+      this.text(quoteString(pair.traits[i39]))
+    }
+    this.close("]")
+    this.close(")")
+  }
+  this.close("]")
+  this.field("traitReq",false)
+  this.text("${x.traitReq}")
+  this.field("isOperator",false)
+  this.text("${x.isOperator}")
+  this.field("assocConst",false)
+  this.text("${x.assocConst}")
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putLawDecl(&mut this, a: &SyntaxArena, x: &LawDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("params",false)
+  this.begin("[",false)
+  for (i2 in 0u64 until x.params.len) {
+    this.sep(i2)
+    this.putParam(a,x.params[i2],false)
+  }
+  this.close("]")
+  this.field("claim",false)
+  this.putExpr(a,a.exprs[x.claim],false)
+  this.field("proof",false)
+  val o4 = x.proof.share()
+  if (o4 == null) { this.text("none") } else {
+    this.some(false)
+    this.text(quoteString(o4))
+    this.afterSome(false)
+  }
+  this.field("proofPos",false)
+  this.putPos(a,x.proofPos,false)
+  this.field("test",false)
+  this.text("${x.test}")
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putConstDecl(&mut this, a: &SyntaxArena, x: &ConstDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("ty",false)
+  this.putTypeExpr(a,a.types[x.ty],false)
+  this.field("value",false)
+  this.putExpr(a,a.exprs[x.value],false)
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putProofRole(&mut this, a: &SyntaxArena, x: ProofRole, arg: Bool) {
+  when (x) {
+    ProofRole.Own -> { this.ctor("Clever.Syntax.ProofRole.own",arg); this.done(arg) }
+    ProofRole.Support -> { this.ctor("Clever.Syntax.ProofRole.support",arg); this.done(arg) }
+    ProofRole.Foreign -> { this.ctor("Clever.Syntax.ProofRole.foreign",arg); this.done(arg) }
+  }
+}
+partial fun Repr.putDerivedProofs(&mut this, a: &SyntaxArena, x: &DerivedProofs, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("role",true)
+  this.putProofRole(a,x.role,false)
+  this.field("pkg",false)
+  this.text(quoteString(x.pkg))
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putDataDecl(&mut this, a: &SyntaxArena, x: &DataDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("fields",false)
+  this.begin("[",false)
+  for (i2 in 0u64 until x.fields.len) {
+    this.sep(i2)
+    this.putFieldDecl(a,x.fields[i2],false)
+  }
+  this.close("]")
+  this.field("capModel",false)
+  val o3 = x.capModel.share()
+  if (o3 == null) { this.text("none") } else {
+    this.some(false)
+    this.begin("(",false)
+    this.putPos(a,o3.pos,false)
+    this.sep(1)
+    this.text(quoteString(o3.name))
+    this.close(")")
+    this.afterSome(false)
+  }
+  this.field("capWorld",false)
+  this.text("${x.capWorld}")
+  this.field("capMembers",false)
+  this.begin("[",false)
+  for (i5 in 0u64 until x.capMembers.len) {
+    this.sep(i5)
+    this.putFunDecl(a,x.capMembers[i5],false)
+  }
+  this.close("]")
+  this.field("isActor",false)
+  this.text("${x.isActor}")
+  this.field("isLocked",false)
+  this.text("${x.isLocked}")
+  this.field("actorMembers",false)
+  this.begin("[",false)
+  for (i8 in 0u64 until x.actorMembers.len) {
+    this.sep(i8)
+    this.putFunDecl(a,x.actorMembers[i8],false)
+  }
+  this.close("]")
+  this.field("tparams",false)
+  this.begin("[",false)
+  for (i9 in 0u64 until x.tparams.len) {
+    this.sep(i9)
+    val pair = x.tparams[i9].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.name))
+    this.close(")")
+  }
+  this.close("]")
+  this.field("derives",false)
+  this.begin("[",false)
+  for (i10 in 0u64 until x.derives.len) {
+    this.sep(i10)
+    val pair = x.derives[i10].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.name))
+    this.close(")")
+  }
+  this.close("]")
+  this.field("delegates",false)
+  this.begin("[",false)
+  for (i11 in 0u64 until x.delegates.len) {
+    this.sep(i11)
+    val pair = x.delegates[i11].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.first))
+    this.sep(2)
+    this.text(quoteString(pair.second))
+    this.close(")")
+  }
+  this.close("]")
+  this.field("isValue",false)
+  this.text("${x.isValue}")
+  this.field("requires",false)
+  this.begin("[",false)
+  for (i13 in 0u64 until x.requires.len) {
+    this.sep(i13)
+    val pair = x.requires[i13].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.putExpr(a,a.exprs[pair.expr],false)
+    this.close(")")
+  }
+  this.close("]")
+  this.field("align",false)
+  this.text("${x.align}")
+  this.field("members",false)
+  this.begin("[",false)
+  for (i15 in 0u64 until x.members.len) {
+    this.sep(i15)
+    this.putFunDecl(a,x.members[i15],false)
+  }
+  this.close("]")
+  this.field("derivedProofs",false)
+  this.putDerivedProofs(a,x.derivedProofs,false)
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putVariantDecl(&mut this, a: &SyntaxArena, x: &VariantDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("fields",false)
+  this.begin("[",false)
+  for (i2 in 0u64 until x.fields.len) {
+    this.sep(i2)
+    this.putFieldDecl(a,x.fields[i2],false)
+  }
+  this.close("]")
+  this.field("discr",false)
+  val o3 = x.discr.share()
+  if (o3 == null) { this.text("none") } else {
+    this.some(false)
+    this.text("${o3.share()}")
+    this.afterSome(false)
+  }
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putEnumDecl(&mut this, a: &SyntaxArena, x: &EnumDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("repr",false)
+  val o2 = x.repr
+  if (o2 == null) { this.text("none") } else {
+    this.some(false)
+    this.putTypeExpr(a,a.types[o2],true)
+    this.afterSome(false)
+  }
+  this.field("variants",false)
+  this.begin("[",false)
+  for (i3 in 0u64 until x.variants.len) {
+    this.sep(i3)
+    this.putVariantDecl(a,x.variants[i3],false)
+  }
+  this.close("]")
+  this.field("tparams",false)
+  this.begin("[",false)
+  for (i4 in 0u64 until x.tparams.len) {
+    this.sep(i4)
+    val pair = x.tparams[i4].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.name))
+    this.close(")")
+  }
+  this.close("]")
+  this.field("derives",false)
+  this.begin("[",false)
+  for (i5 in 0u64 until x.derives.len) {
+    this.sep(i5)
+    val pair = x.derives[i5].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.name))
+    this.close(")")
+  }
+  this.close("]")
+  this.field("members",false)
+  this.begin("[",false)
+  for (i6 in 0u64 until x.members.len) {
+    this.sep(i6)
+    this.putFunDecl(a,x.members[i6],false)
+  }
+  this.close("]")
+  this.field("derivedProofs",false)
+  this.putDerivedProofs(a,x.derivedProofs,false)
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putInstanceDecl(&mut this, a: &SyntaxArena, x: &InstanceDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("modulePos",false)
+  this.putPos(a,x.modulePos,false)
+  this.field("module",false)
+  this.text(quoteString(x.module))
+  this.field("args",false)
+  this.begin("[",false)
+  for (i4 in 0u64 until x.args.len) {
+    this.sep(i4)
+    this.putExpr(a,a.exprs[x.args[i4]],false)
+  }
+  this.close("]")
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putTraitDecl(&mut this, a: &SyntaxArena, x: &TraitDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("name",false)
+  this.text(quoteString(x.name))
+  this.field("methods",false)
+  this.begin("[",false)
+  for (i2 in 0u64 until x.methods.len) {
+    this.sep(i2)
+    this.putFunDecl(a,x.methods[i2],false)
+  }
+  this.close("]")
+  this.field("supers",false)
+  this.begin("[",true)
+  for (i3 in 0u64 until x.supers.len) {
+    this.sep(i3)
+    this.text(quoteString(x.supers[i3]))
+  }
+  this.close("]")
+  this.field("laws",false)
+  this.begin("[",false)
+  for (i4 in 0u64 until x.laws.len) {
+    this.sep(i4)
+    this.putLawDecl(a,x.laws[i4],false)
+  }
+  this.close("]")
+  this.field("tparams",false)
+  this.begin("[",false)
+  for (i5 in 0u64 until x.tparams.len) {
+    this.sep(i5)
+    val pair = x.tparams[i5].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.name))
+    this.close(")")
+  }
+  this.close("]")
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putImplDecl(&mut this, a: &SyntaxArena, x: &ImplDecl, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("pos",true)
+  this.putPos(a,x.pos,false)
+  this.field("trait",false)
+  this.text(quoteString(x.trait))
+  this.field("head",false)
+  this.putTypeExpr(a,a.types[x.head],false)
+  this.field("methods",false)
+  this.begin("[",false)
+  for (i3 in 0u64 until x.methods.len) {
+    this.sep(i3)
+    this.putFunDecl(a,x.methods[i3],false)
+  }
+  this.close("]")
+  this.field("tparams",false)
+  this.begin("[",false)
+  for (i4 in 0u64 until x.tparams.len) {
+    this.sep(i4)
+    val pair = x.tparams[i4].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.name))
+    this.close(")")
+  }
+  this.close("]")
+  this.field("bounds",false)
+  this.begin("[",false)
+  for (i5 in 0u64 until x.bounds.len) {
+    this.sep(i5)
+    val pair = x.bounds[i5].share()
+    this.begin("(",false)
+    this.text(quoteString(pair.name))
+    this.sep(1)
+    this.begin("[",true)
+    for (i7 in 0u64 until pair.traits.len) {
+      this.sep(i7)
+      this.text(quoteString(pair.traits[i7]))
+    }
+    this.close("]")
+    this.close(")")
+  }
+  this.close("]")
+  this.field("laws",false)
+  this.begin("[",false)
+  for (i6 in 0u64 until x.laws.len) {
+    this.sep(i6)
+    val pair = x.laws[i6].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.name))
+    this.sep(2)
+    this.text(quoteString(pair.proof))
+    this.sep(3)
+    this.putPos(a,pair.proofPos,false)
+    this.close(")")
+  }
+  this.close("]")
+  this.end()
+  this.close(" }")
+}
+partial fun Repr.putDecl(&mut this, a: &SyntaxArena, x: &Decl, arg: Bool) {
+  when (x) {
+    is Decl.Const -> {
+      this.ctor("Clever.Syntax.Decl.const",arg)
+      this.line()
+      this.putConstDecl(a,x.d,true)
+      this.done(arg)
+    }
+    is Decl.Data -> {
+      this.ctor("Clever.Syntax.Decl.data",arg)
+      this.line()
+      this.putDataDecl(a,x.d,true)
+      this.done(arg)
+    }
+    is Decl.Func -> {
+      this.ctor("Clever.Syntax.Decl.func",arg)
+      this.line()
+      this.putFunDecl(a,x.d,true)
+      this.done(arg)
+    }
+    is Decl.Law -> {
+      this.ctor("Clever.Syntax.Decl.law",arg)
+      this.line()
+      this.putLawDecl(a,x.d,true)
+      this.done(arg)
+    }
+    is Decl.Module -> {
+      this.ctor("Clever.Syntax.Decl.module",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.line()
+      this.begin("[",false)
+      for (i2 in 0u64 until x.params.len) {
+        this.sep(i2)
+        this.putParam(a,x.params[i2],false)
+      }
+      this.close("]")
+      this.line()
+      this.begin("[",false)
+      for (i3 in 0u64 until x.decls.len) {
+        this.sep(i3)
+        this.putDecl(a,a.decls[x.decls[i3]],false)
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Decl.Inst -> {
+      this.ctor("Clever.Syntax.Decl.inst",arg)
+      this.line()
+      this.putInstanceDecl(a,x.d,true)
+      this.done(arg)
+    }
+    is Decl.Enum -> {
+      this.ctor("Clever.Syntax.Decl.enum",arg)
+      this.line()
+      this.putEnumDecl(a,x.d,true)
+      this.done(arg)
+    }
+    is Decl.Limits -> {
+      this.ctor("Clever.Syntax.Decl.limits",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      val o1 = x.heap.share()
+      if (o1 == null) { this.text("none") } else {
+        this.some(true)
+        this.text("${o1.share()}")
+        this.afterSome(true)
+      }
+      this.line()
+      val o2 = x.stack.share()
+      if (o2 == null) { this.text("none") } else {
+        this.some(true)
+        this.text("${o2.share()}")
+        this.afterSome(true)
+      }
+      this.done(arg)
+    }
+    is Decl.Budget -> {
+      this.ctor("Clever.Syntax.Decl.budget",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text("${x.code}")
+      this.done(arg)
+    }
+    is Decl.Sandbox -> {
+      this.ctor("Clever.Syntax.Decl.sandbox",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.begin("[",true)
+      for (i1 in 0u64 until x.connect.len) {
+        this.sep(i1)
+        this.text("${x.connect[i1]}")
+      }
+      this.close("]")
+      this.line()
+      this.begin("[",true)
+      for (i2 in 0u64 until x.listen.len) {
+        this.sep(i2)
+        this.text("${x.listen[i2]}")
+      }
+      this.close("]")
+      this.line()
+      this.begin("[",true)
+      for (i3 in 0u64 until x.read.len) {
+        this.sep(i3)
+        this.text(quoteString(x.read[i3]))
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Decl.Consensus -> {
+      this.ctor("Clever.Syntax.Decl.consensus",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.done(arg)
+    }
+    is Decl.LoopHints -> {
+      this.ctor("Clever.Syntax.Decl.loopHints",arg)
+      this.line()
+      this.begin("[",false)
+      for (i0 in 0u64 until x.hints.len) {
+        this.sep(i0)
+        val pair = x.hints[i0].share()
+        this.begin("(",false)
+        this.putPos(a,pair.pos,false)
+        this.sep(1)
+        this.text("${pair.unroll}")
+        this.close(")")
+      }
+      this.close("]")
+      this.done(arg)
+    }
+    is Decl.Trait -> {
+      this.ctor("Clever.Syntax.Decl.trait",arg)
+      this.line()
+      this.putTraitDecl(a,x.d,true)
+      this.done(arg)
+    }
+    is Decl.Impl -> {
+      this.ctor("Clever.Syntax.Decl.impl",arg)
+      this.line()
+      this.putImplDecl(a,x.d,true)
+      this.done(arg)
+    }
+    is Decl.TypeAlias -> {
+      this.ctor("Clever.Syntax.Decl.typeAlias",arg)
+      this.line()
+      this.putPos(a,x.pos,true)
+      this.line()
+      this.text(quoteString(x.name))
+      this.line()
+      this.putTypeExpr(a,a.types[x.ty],true)
+      this.done(arg)
+    }
+  }
+}
+partial fun Repr.putProgram(&mut this, a: &SyntaxArena, x: &Program, arg: Bool) {
+  this.begin("{ ",false)
+  this.field("decls",true)
+  this.begin("[",false)
+  for (i0 in 0u64 until x.decls.len) {
+    this.sep(i0)
+    this.putDecl(a,a.decls[x.decls[i0]],false)
+  }
+  this.close("]")
+  this.field("hiddenErrs",false)
+  this.begin("[",false)
+  for (i1 in 0u64 until x.hiddenErrs.len) {
+    this.sep(i1)
+    val pair = x.hiddenErrs[i1].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.first))
+    this.sep(2)
+    this.text(quoteString(pair.second))
+    this.close(")")
+  }
+  this.close("]")
+  this.field("aliasSrc",false)
+  this.begin("[",false)
+  for (i2 in 0u64 until x.aliasSrc.len) {
+    this.sep(i2)
+    val pair = x.aliasSrc[i2].share()
+    this.begin("(",false)
+    this.putPos(a,pair.pos,false)
+    this.sep(1)
+    this.text(quoteString(pair.first))
+    this.sep(2)
+    this.text(quoteString(pair.second))
+    this.close(")")
+  }
+  this.close("]")
+  this.end()
+  this.close(" }")
+}
+
+partial fun reprProgram(a: &SyntaxArena, p: &Program): String {
+  var b = reprBuilder()
+  b.putProgram(a,p,false)
+  b.render()
+}
+partial fun reprTokens(ts: &Buf<Token>): String {
+  val a = syntaxArena()
+  var b = reprBuilder()
+  b.begin("[",false)
+  for (i in 0u64 until ts.len) { b.sep(i); b.putToken(a,ts[i],false) }
+  b.close("]")
+  b.render()
+}
+partial fun reprFunDecl(a: &SyntaxArena, f: &FunDecl): String {
+  var b = reprBuilder()
+  b.putFunDecl(a,f,false)
+  b.render()
+}
+partial fun reprExpr(a: &SyntaxArena, e: U64): String {
+  var b = reprBuilder()
+  b.putExpr(a,a.exprs[e],false)
+  b.render()
+}

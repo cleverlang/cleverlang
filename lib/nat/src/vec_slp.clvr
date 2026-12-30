@@ -1,0 +1,380 @@
+package nat
+
+// =============================================================================================
+// SLP (superword-level parallelism) vectorizer, store-seeded (Larsen & Amarasinghe 2000, in
+// the bottom-up form LLVM uses): in one block, VF stores of one scalar type to consecutive
+// constant offsets of one base are a seed; the stored values are packed into a tree:
+//   isomorphic lane operations (same op, vectorizable)   -> one vector operation
+//   loads of consecutive offsets of one base             -> one vector load
+//   one value in every lane                              -> a splat
+//   constants                                            -> a 16-byte constant in rodata
+//   anything else                                        -> a gather (lane inserts, costed)
+// Memory safety: the vector code is placed at the last store of the group; every load of the
+// tree and every store of the group must commute with the memory accesses between, decided
+// exactly for one base and constant offsets and by the noalias model otherwise.
+// =============================================================================================
+
+const SLP_MAXNODES: U64 = 64u64
+
+data Slp(
+  val lanes: Buf<U32>,      // node k: lanes[k*16 .. k*16+vf)
+  val kind: Buf<U8>,        // 1 op, 2 load, 3 splat, 4 const, 5 gather
+  val vec: Buf<U32>         // emitted vector value per node
+)
+
+// base (root value) and constant offset of an address v + imm
+partial fun M.baseOff(&this, v: U32, imm: U64, off: &mut U64): U32 {
+  var b = v
+  var o = imm
+  var steps = 0u64
+  while (steps < 8u64 && this.iOp[b.toU64()] == O_ADD && this.isC(this.iB[b.toU64()])) {
+    o = o +% this.cv(this.iB[b.toU64()])
+    b = this.iA[b.toU64()]
+    steps = steps + 1u64
+  }
+  off = o
+  b
+}
+
+// may the access [p + po, +ps) overlap [q + qo, +qs)?  exact for one base
+partial fun M.overlaps(&this, f: U32, p: U32, po: U64, ps: U64, q: U32, qo: U64, qs: U64): Bool {
+  var a = 0u64
+  var c = 0u64
+  val pb = this.baseOff(p, po, a)
+  val qb = this.baseOff(q, qo, c)
+  if (pb == qb) { return (a -% c) < qs || (c -% a) < ps }
+  this.mayAlias(f, p, q)
+}
+
+// pos: per local instruction number, its position in its block (filled here for b; later rewrites
+// insert instructions but never reorder the old ones, so the order of old positions stays right)
+partial fun M.slpBlock(&mut this, f: U32, b: U32, pos: &mut Buf<U64>): U64 {
+  var done = 0u64
+  var pn = 0u64
+  var j0 = this.bFirst[b.toU64()]
+  while (j0 != NONE) {
+    pos[this.li(j0.toU64())] = pn
+    pn = pn + 1u64
+    j0 = this.iNext[j0.toU64()]
+  }
+  // candidate stores: (store, base, offset, type)
+  var st = Buf<U32>()
+  var sb = Buf<U32>()
+  var so = Buf<U64>()
+  var i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    if (this.iOp[ii] == O_STORE) {
+      val t = this.iTy[this.iA[ii].toU64()]
+      if (!isVecTy(t) && t != T_I1 && vecOf(t) != T_VOID) {
+        var o = 0u64
+        val base = this.baseOff(this.iB[ii], this.iImm[ii], o)
+        st.push(i)
+        sb.push(base)
+        so.push(o)
+      }
+    }
+    i = this.iNext[ii]
+  }
+  var used = Buf<U8>.zeros(st.len)
+  // an index of the candidates by (base, offset, type): open addressing over chains of equal
+  // keys (ascending candidate numbers), so each lane is found in O(1) instead of a scan
+  var cap = 16u64
+  while (cap < 2u64 * st.len) { cap = cap * 2u64 }
+  var tab = filled32(cap, NONE)
+  var chain = filled32(st.len, NONE)     // next candidate with the same key (descending: the last first)
+  for (q in 0u64 until st.len) {
+    val tq = this.iTy[this.iA[st[q].toU64()].toU64()]
+    var h = gvnHash(0u8, tq, sb[q], 0u32, 0u32, so[q]) & (cap - 1u64)
+    var placed = false
+    while (!placed) {
+      val e = tab[h]
+      if (e == NONE) {
+        tab[h] = q.truncU32()
+        placed = true
+      } else if (sb[e.toU64()] == sb[q] && so[e.toU64()] == so[q] && this.iTy[this.iA[st[e.toU64()].toU64()].toU64()] == tq) {
+        // same key: q becomes the head (later candidates first)
+        chain[q] = e
+        tab[h] = q.truncU32()
+        placed = true
+      } else {
+        h = (h + 1u64) & (cap - 1u64)
+      }
+    }
+  }
+  for (k in 0u64 until st.len) {
+    if (used[k] == 0u8) {
+      val t = this.iTy[this.iA[st[k].toU64()].toU64()]
+      val vt = vecOf(t)
+      val vf = laneCount(vt)
+      val esz = tySize(t)
+      // find stores at offsets o + esz * lane, lane = 0 .. vf - 1
+      var grp = Buf<U32>()
+      var gidx = Buf<U64>()
+      for (lane in 0u64 until vf) {
+        // the last unused candidate at (base, offset + esz * lane, type)
+        var found = NONE.toU64()
+        val wo = so[k] +% esz * lane
+        var h = gvnHash(0u8, t, sb[k], 0u32, 0u32, wo) & (cap - 1u64)
+        var e = tab[h]
+        while (e != NONE && !(sb[e.toU64()] == sb[k] && so[e.toU64()] == wo && this.iTy[this.iA[st[e.toU64()].toU64()].toU64()] == t)) {
+          h = (h + 1u64) & (cap - 1u64)
+          e = tab[h]
+        }
+        while (e != NONE && found == NONE.toU64()) {
+          if (used[e.toU64()] == 0u8) { found = e.toU64() }
+          e = chain[e.toU64()]
+        }
+        if (found != NONE.toU64()) {
+          grp.push(st[found])
+          gidx.push(found)
+        }
+      }
+      if (grp.len == vf && vf >= 2u64) {
+        if (this.slpGroup(f, b, grp, t, pos)) {
+          for (q in 0u64 until gidx.len) { used[gidx[q]] = 1u8 }
+          done = done + 1u64
+        }
+      }
+    }
+  }
+  done
+}
+
+partial fun M.slpGroup(&mut this, f: U32, b: U32, grp: &Buf<U32>, t: U8, pos: &Buf<U64>): Bool {
+  val vt = vecOf(t)
+  val vf = laneCount(vt)
+  val esz = tySize(t)
+  // the insertion point: the last store of the group
+  var last = grp[0]
+  var first = grp[0]
+  for (q in 0u64 until grp.len) {
+    if (pos[this.li(grp[q].toU64())] > pos[this.li(last.toU64())]) { last = grp[q] }
+    if (pos[this.li(grp[q].toU64())] < pos[this.li(first.toU64())]) { first = grp[q] }
+  }
+  // build the tree
+  var sl = Slp(Buf<U32>(), Buf<U8>(), Buf<U32>())
+  var roots = Buf<U32>()
+  for (q in 0u64 until vf) { roots.push(this.iA[grp[q].toU64()]) }
+  var work = Buf<U64>()
+  this.slpNode(sl, roots, vf)
+  work.push(0u64)
+  var cost = 0i64
+  var ops = 0u64
+  var loads = Buf<U32>()
+  while (work.len > 0u64) {
+    val k = work[work.len - 1u64]
+    work.pop()
+    if (sl.kind[k] == 1u8) {
+      ops = ops + 1u64
+      cost = cost - (vf - 1u64).truncI64()
+      val l0 = sl.lanes[k * 16u64]
+      val l0i = l0.toU64()
+      val nops = if (this.iB[l0i] == NONE) 1u64 else 2u64
+      val isShift = this.iOp[l0i] == O_SHL || this.iOp[l0i] == O_LSHR || this.iOp[l0i] == O_ROTL || this.iOp[l0i] == O_ROTR
+      for (opn in 0u64 until nops) {
+        if (!(isShift && opn == 1u64)) {
+          var ls = Buf<U32>()
+          for (q in 0u64 until vf) {
+            val li = sl.lanes[k * 16u64 + q].toU64()
+            ls.push(if (opn == 0u64) this.iA[li] else this.iB[li])
+          }
+          if (sl.kind.len >= SLP_MAXNODES) { return false }
+          val child = this.slpNode(sl, ls, vf)
+          work.push(child)
+        }
+      }
+    } else if (sl.kind[k] == 2u8) {
+      cost = cost - (vf - 1u64).truncI64()
+      for (q in 0u64 until vf) { loads.push(sl.lanes[k * 16u64 + q]) }
+    } else if (sl.kind[k] == 5u8) {
+      cost = cost + vf.truncI64()
+    } else if (sl.kind[k] == 4u8) {
+      cost = cost + 1i64
+    } else {
+      cost = cost + 1i64
+    }
+  }
+  // the stores themselves: vf scalar stores -> 1 vector store
+  cost = cost - (vf - 1u64).truncI64()
+  if (ops == 0u64 || cost >= 0i64) { return false }
+  // memory: between `first` and `last`, nothing may touch the group's bytes except the group;
+  // every tree load must not be overwritten between it and `last`
+  var gbase = 0u64
+  val gb = this.baseOff(this.iB[first.toU64()], this.iImm[first.toU64()], gbase)
+  // (the instructions strictly between first and last, walked directly)
+  var j = this.iNext[first.toU64()]
+  while (j != NONE && j != last) {
+    val ji = j.toU64()
+    val op = this.iOp[ji]
+    var inGrp = false
+    for (q in 0u64 until grp.len) { if (grp[q] == j) { inGrp = true } }
+    if (!inGrp) {
+      if (wmemBarrier(op)) { return false }
+      if (op == O_LOAD && this.overlaps(f, this.iA[ji], this.iImm[ji], tySize(this.iTy[ji]), this.iB[first.toU64()], this.iImm[first.toU64()], esz * vf)) {
+        // a load reading the group's bytes is fine only if it is one of the tree's loads that
+        // run before any group store... keep it simple: refuse
+        return false
+      }
+      if (op == O_STORE && this.overlaps(f, this.iB[ji], this.iImm[ji], tySize(this.iTy[this.iA[ji].toU64()]), this.iB[first.toU64()], this.iImm[first.toU64()], esz * vf)) { return false }
+    }
+    j = this.iNext[ji]
+  }
+  // tree loads: no store (other than none) between each load and `last` may overlap it
+  for (q in 0u64 until loads.len) {
+    val ld = loads[q]
+    if (this.iBlk[ld.toU64()] != b) { return false }
+    // from the load to `last` inclusive (nothing when the load is after `last`)
+    var j2 = if (pos[this.li(ld.toU64())] < pos[this.li(last.toU64())]) this.iNext[ld.toU64()] else NONE
+    var past = false
+    while (j2 != NONE && !past) {
+      val ji = j2.toU64()
+      val op = this.iOp[ji]
+      if (wmemBarrier(op)) { return false }
+      if (op == O_STORE && this.overlaps(f, this.iB[ji], this.iImm[ji], tySize(this.iTy[this.iA[ji].toU64()]), this.iA[ld.toU64()], this.iImm[ld.toU64()], tySize(this.iTy[ld.toU64()]))) { return false }
+      if (j2 == last) { past = true }
+      j2 = this.iNext[ji]
+    }
+  }
+  // all scalar lane values used as gather / splat leaves must be available at `last`: they are
+  // (they dominate the stores that used them)
+  // emit, children before parents (reverse creation order works: children have larger ids)
+  var kk = sl.kind.len
+  while (kk > 0u64) {
+    kk = kk - 1u64
+    this.slpEmit(f, sl, kk, vf, vt, t, last)
+  }
+  // the vector store at the first lane's address
+  val vs = this.mkInst(O_STORE, T_VOID, sl.vec[0], this.iB[grp[0].toU64()], NONE, this.iImm[grp[0].toU64()], 0u32)
+  this.insertBefore(last, vs)
+  for (q in 0u64 until grp.len) { this.remove(grp[q]) }
+  this.regs[R_SLP] = this.regs[R_SLP] + 1u64
+  true
+}
+
+// classify a bundle of lane values into a new node; returns its index
+partial fun M.slpNode(&this, sl: &mut Slp, ls: &Buf<U32>, vf: U64): U64 {
+  val k = sl.kind.len
+  for (q in 0u64 until 16u64) { sl.lanes.push(if (q < ls.len) ls[q] else NONE) }
+  sl.vec.push(NONE)
+  val l0 = ls[0]
+  val l0i = l0.toU64()
+  val op = this.iOp[l0i]
+  val t = this.iTy[l0i]
+  // all the same value
+  var same = true
+  for (q in 1u64 until vf) { if (ls[q] != l0) { same = false } }
+  if (same && op != O_CONST) {
+    sl.kind.push(3u8)
+    return k
+  }
+  var allConst = true
+  for (q in 0u64 until vf) { if (this.iOp[ls[q].toU64()] != O_CONST) { allConst = false } }
+  if (allConst) {
+    sl.kind.push(4u8)
+    return k
+  }
+  // consecutive loads
+  if (op == O_LOAD) {
+    var ok = true
+    var o0 = 0u64
+    val b0 = this.baseOff(this.iA[l0i], this.iImm[l0i], o0)
+    for (q in 1u64 until vf) {
+      val li = ls[q].toU64()
+      var oq = 0u64
+      if (this.iOp[li] != O_LOAD || this.iTy[li] != t) { ok = false } else {
+        val bq = this.baseOff(this.iA[li], this.iImm[li], oq)
+        if (bq != b0 || oq != o0 +% tySize(t) * q) { ok = false }
+      }
+    }
+    if (ok) {
+      sl.kind.push(2u8)
+      return k
+    }
+  }
+  // isomorphic operations
+  val isShift = op == O_SHL || op == O_LSHR || op == O_ROTL || op == O_ROTR
+  var iso = this.isPure(l0) && op != O_CONST && !isVecTy(t) && op != O_SELECT && op != O_ICMP && op != O_PHI
+  if (iso) {
+    val bc = this.iB[l0i] != NONE && this.isC(this.iB[l0i])
+    if (!this.vecOpOk(op, t, bc)) { iso = false }
+  }
+  for (q in 1u64 until vf) {
+    val li = ls[q].toU64()
+    if (this.iOp[li] != op || this.iTy[li] != t) { iso = false }
+    if (iso && isShift && (this.iB[li] != this.iB[l0i])) {
+      // shift amounts must be one constant
+      if (!(this.isC(this.iB[li]) && this.isC(this.iB[l0i]) && this.cv(this.iB[li]) == this.cv(this.iB[l0i]))) { iso = false }
+    }
+  }
+  sl.kind.push(if (iso) 1u8 else 5u8)
+  k
+}
+
+partial fun M.slpEmit(&mut this, f: U32, sl: &mut Slp, k: U64, vf: U64, vt: U8, t: U8, at: U32) {
+  val kind = sl.kind[k]
+  val l0 = sl.lanes[k * 16u64]
+  val l0i = l0.toU64()
+  var v = NONE
+  if (kind == 3u8) {
+    v = this.before(at, O_SPLAT, vt, l0, NONE, 0u64)
+  } else if (kind == 4u8) {
+    // a constant vector in rodata
+    val g = this.gOff.len
+    while (this.gData.len % 16u64 != 0u64) { this.gData.push(0u8) }
+    this.gOff.push(this.gData.len)
+    this.gLen.push(16u64)
+    this.gAlign.push(16u64)
+    this.gMut.push(0u8)
+    val esz = tySize(t)
+    for (q in 0u64 until vf) {
+      val c = this.iImm[sl.lanes[k * 16u64 + q].toU64()]
+      for (bb in 0u64 until esz) { this.gData.push((c >> (8u64 * bb)).truncU8()) }
+    }
+    val ga = this.before(at, O_GADDR, T_I64, NONE, NONE, g)
+    v = this.before(at, O_LOAD, vt, ga, NONE, 0u64)
+  } else if (kind == 2u8) {
+    v = this.before(at, O_LOAD, vt, this.iA[l0i], NONE, this.iImm[l0i])
+  } else if (kind == 5u8) {
+    val z = this.before(at, O_CONST, t, NONE, NONE, 0u64)
+    v = this.before(at, O_SPLAT, vt, z, NONE, 0u64)
+    for (q in 0u64 until vf) {
+      val ins = this.mkInst(O_INSERT, vt, v, sl.lanes[k * 16u64 + q], NONE, q, 0u32)
+      this.insertBefore(at, ins)
+      v = ins
+    }
+  } else {
+    // an operation: children are the nodes created right after this one's operands were
+    // bundled; find them by lane identity
+    val op = this.iOp[l0i]
+    val isShift = op == O_SHL || op == O_LSHR || op == O_ROTL || op == O_ROTR
+    val a = this.slpChild(sl, k, vf, 0u64)
+    val b = if (this.iB[l0i] == NONE) NONE else if (isShift) this.iB[l0i] else this.slpChild(sl, k, vf, 1u64)
+    v = this.before(at, op, vt, a, b, 0u64)
+  }
+  sl.vec[k] = v
+}
+
+// the vector of operand `opn` of node k: the node (created after k) whose lanes are k's lanes'
+// operand opn
+partial fun M.slpChild(&this, sl: &Slp, k: U64, vf: U64, opn: U64): U32 {
+  for (c in k + 1u64 until sl.kind.len) {
+    var match = true
+    for (q in 0u64 until vf) {
+      val li = sl.lanes[k * 16u64 + q].toU64()
+      val want = if (opn == 0u64) this.iA[li] else this.iB[li]
+      if (sl.lanes[c * 16u64 + q] != want) { match = false }
+    }
+    if (match && sl.vec[c] != NONE) { return sl.vec[c] }
+  }
+  NONE
+}
+
+partial fun M.slpVectorize(&mut this, f: U32): U64 {
+  if (this.isRtFn(f)) { return 0u64 }
+  var n = 0u64
+  val bs = this.liveBlocks(f)
+  var pos = Buf<U64>.zeros(this.nLoc(f))
+  for (k in 0u64 until bs.len) { n = n + this.slpBlock(f, bs[k], pos) }
+  n
+}

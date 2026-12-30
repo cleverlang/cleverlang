@@ -1,0 +1,390 @@
+package nat
+
+import isa.*
+import weave.*
+
+// =============================================================================================
+// Weave Stage 2 on lib/nat: every function clever-nat emits (the user's and the runtime's) is a
+// unit the lib/weave replay checker verifies in one linear pass before the image is written.
+//
+// A unit is the function's bytes [fnOff[f], next function) of Obj.text, x86-64 int3 padding
+// included. Its contract is lifted (lib/weave/src/replay_lift.clvr) from the bytes, the clever-nat
+// calling convention of the function's signature (docs/NATIR_FORMAT.md section 5) and its call
+// relocations: every bl / call / tail b with a fixup is a declared WE_CALL effect at that pc,
+// WE_EXIT when the callee is __rt_trap (it never returns). A WE_CALL effect states the callee's
+// results and, on arm64, its keep set (a WE_KEEP effect); the callee's own unit is checked
+// against the same statement. The function's IR stack slots are declared as its stack objects. The checker then rejects a call the
+// relocations do not declare, a declared call that is not there, a misaligned stack at a call,
+// and everything wrCheck checks of a lifted unit.
+//
+// Jump tables (A_JT / X_JMPR). The checker rejects an indirect jump: it cannot tell where it goes. A
+// switch's jump goes only to the entries of its table, so natWeaveTable writes that out, in the copy of
+// the unit it hands to the checker: the jump becomes direct branches, one to every entry, where the table
+// was. The checker then takes each entry for the successor it is. It is done only when the bytes show
+//   - the whole sequence the emitter makes, ending in the jump;
+//   - before it, the test that keeps the index below the number of entries (none for a table of 256: the
+//     index is a byte then);
+//   - a table inside the unit, behind the jump, whose entries are distances to places in the unit outside
+//     the table. An entry inside an instruction is refused here (arm64) or by the checker, which has no
+//     block there (x86-64).
+// Taken from the instruction selector and not proven: that a byte or 32-bit index is zero-extended.
+// Any other indirect jump stays as it is, and is rejected.
+// =============================================================================================
+
+// the results of function f, as `ret` lists them: (integer, vector)
+partial fun natWeaveResults(m: &M, f: U64): (U32, U32) {
+  var g = 0u32
+  var v = 0u32
+  if (m.fDefined[f] != 0u8) {
+    val bs = m.blocksOf(f.truncU32())
+    for (k in 0u64 until bs.len) {
+      val l = m.bLast[bs[k].toU64()]
+      if (l != NONE) {
+        val ii = l.toU64()
+        if (m.iOp[ii] == O_RET) {
+          var xs = Buf<U32>()
+          if (m.iA[ii] != NONE) { xs.push(m.iA[ii]) }
+          if (m.iB[ii] != NONE) { xs.push(m.iB[ii]) }
+          for (q in 0u64 until m.listLen(m.iX[ii])) { xs.push(m.listAt(m.iX[ii], q)) }
+          for (q in 0u64 until xs.len) { if (clsOf(m.iTy[xs[q].toU64()]) == 0u8) { g = g + 1u32 } else { v = v + 1u32 } }
+          return (g, v)
+        }
+      }
+    }
+  }
+  // no `ret` of its own (it never returns, or only by a tail call): the declared type
+  val rt = m.fRet[f]
+  if (rt == T_VOID) { return (0u32, 0u32) }
+  if (rt >= T_F32) { (0u32, 1u32) } else { (1u32, 0u32) }
+}
+// the keep set of f on arm64, as a mask of locations: exactly what the instruction selector lets a caller
+// rely on (keepOf). A register-preserving helper (FF_PRESERVE) and a function whose whole call graph uses no
+// vector register (FF_NOVEC) are two of its cases.
+partial fun natWeaveKeep(m: &M, f: U64): U64 = keepRegs(keepOf(m, f))
+
+// declare the call at `pc` of function `callee`: its results and its keep set
+partial fun natWeaveCall(m: &M, tab: &mut WeaveTables, arch: U32, pc: U32, callee: U64, trap: Bool) {
+  val (ri, rv) = natWeaveResults(m, callee)
+  wtEffect(tab, pc, callee.truncU32(), wccPack(ri, rv), 0u16, if (trap) { WE_EXIT } else { WE_CALL }, WM_PLAIN)
+  val keep = if (arch == ARCH_A64 && !trap) { natWeaveKeep(m, callee) } else { 0u64 }
+  if (keep != 0u64) { wtEffect(tab, pc, keep.truncU32(), (keep >> 32u64).truncU32(), 0u16, WE_KEEP, WM_PLAIN) }
+}
+
+// the clever-nat ABI of function f on target t (0 darwin-arm64, 1 linux-x86_64, 2 linux-arm64):
+// its parameters, results and saved registers, and where its stack slots lie
+partial fun natWeaveAbi(m: &M, o: &Obj, f: U64, t: U64): WrAbi {
+  var nInt = 0u32
+  var nVec = 0u32
+  for (k in 0u64 until m.fNPar[f].toU64()) {
+    val ty = m.parTy(f.truncU32(), k)
+    if (ty >= T_F32) { nVec = nVec + 1u32 } else { nInt = nInt + 1u32 }
+  }
+  // the rest is on the stack: 8 bytes per scalar, 16 (aligned) per vector (NATIR_FORMAT.md 5.1)
+  var gi = 0u32
+  var vi = 0u32
+  var sa = 0u64
+  for (k in 0u64 until m.fNPar[f].toU64()) {
+    val ty = m.parTy(f.truncU32(), k)
+    val over = if (ty >= T_F32) { vi >= 8u32 } else { gi >= 8u32 }
+    if (ty >= T_F32) { vi = vi + 1u32 } else { gi = gi + 1u32 }
+    if (over) { sa = if (isVecTy(ty)) alignUp(sa, 16u64) + 16u64 else sa + 8u64 }
+  }
+  if (nInt > 8u32) { nInt = 8u32 }
+  if (nVec > 8u32) { nVec = 8u32 }
+  val (ri, rv) = natWeaveResults(m, f)
+  var a = if (t == 1u64) { wrAbiX64(X64_NAT_ARGS, nInt, nVec, 0u32, 0u32) } else { wrAbiA64(nInt, nVec, 0u32, 0u32, t == 0u64) }
+  wrAbiResults(a, ri, rv)
+  if (t != 1u64) { wrAbiKeep(a, natWeaveKeep(m, f)) }
+  wrAbiStackArgs(a, sa.truncU32())
+  if (2u64 * f + 1u64 < o.fnObj.len) { wrAbiObjects(a, o.fnObj[2u64 * f].truncU32(), o.fnObj[2u64 * f + 1u64].truncU32()) }
+  a
+}
+
+// ---- unit boundaries and call sites in O(F + X + text) --------------------------------------------
+// A module of F functions and X fixups is checked unit by unit. Finding each unit's end by scanning
+// every function start, its call sites by scanning every fixup and `__rt_trap` by name made the
+// whole-module check O(F * (F + X)): 251M comparisons for the 15,849 functions of a Linux SMP
+// build. NatWeaveIndex sorts the function starts and the call fixups once (LSD radix, 16-bit
+// digits) and walks both in text order: a unit's end is the next distinct start, its call sites a
+// cursor that only moves forward.
+
+const NW_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+data NatWeaveIndex(val order: Buf<U32>,   // emitted functions by text offset (ties: by index)
+                   val end: Buf<U64>,     // per function: the end of its bytes
+                   val fix: Buf<U32>,     // call / tail-call fixups by text offset (ties: by index)
+                   val trap: U64)         // __rt_trap's function index
+
+// is fixup kind kd a call site (bl, x86-64 call rel32, tail-call b)?
+@noabort(strict)
+fun natWeaveCallFix(kd: U8): Bool = kd == FX_BL || kd == FX_REL32 || kd == FX_B
+
+// one stable counting pass of 16-bit digit `sh` of key[id] from src to dst
+partial fun natRadixPass(key: &Buf<U64>, src: &Buf<U32>, dst: &mut Buf<U32>, sh: U64) {
+  var cnt = Buf<U64>.zeros(65537u64)
+  for (i in 0u64 until src.len) {
+    val d = (key[src[i].toU64()] >> sh) & 0xFFFFu64
+    cnt[d + 1u64] = cnt[d + 1u64] + 1u64
+  }
+  for (d in 0u64 until 65536u64) { cnt[d + 1u64] = cnt[d + 1u64] + cnt[d] }
+  for (i in 0u64 until src.len) {
+    val id = src[i]
+    val d = (key[id.toU64()] >> sh) & 0xFFFFu64
+    dst[cnt[d]] = id
+    cnt[d] = cnt[d] + 1u64
+  }
+}
+
+// ids sorted by key[id], stably: LSD radix, one pass per 16 bits of the largest key
+partial fun natRadixSort(key: &Buf<U64>, ids: Buf<U32>): Buf<U32> {
+  var mx = 0u64
+  for (i in 0u64 until ids.len) { if (key[ids[i].toU64()] > mx) { mx = key[ids[i].toU64()] } }
+  var a = ids
+  var b = Buf<U32>.zeros(a.len)
+  var sh = 0u64
+  var inA = true
+  while (sh < 64u64 && (sh == 0u64 || (mx >> sh) != 0u64)) decreases (64u64 - sh) {
+    if (inA) { natRadixPass(key, a, b, sh) } else { natRadixPass(key, b, a, sh) }
+    inA = !inA
+    sh = sh + 16u64
+  }
+  if (inA) { a } else { b }
+}
+
+// the index of a built module: O(F + X)
+partial fun natWeaveIndex(m: &M, o: &Obj): NatWeaveIndex {
+  var fs = Buf<U32>()
+  for (f in 0u64 until o.fnOff.len) { if (o.fnOff[f] != NW_NONE) { fs.push(f.truncU32()) } }
+  val order = natRadixSort(o.fnOff, fs)
+  var end = Buf<U64>.zeros(o.fnOff.len)
+  // right to left: a unit ends at the next distinct start (functions sharing a start share an end)
+  var nxt = o.text.len
+  var cur = o.text.len
+  var k = order.len
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    val f = order[k].toU64()
+    val s = o.fnOff[f]
+    if (s != cur) {
+      nxt = cur
+      cur = s
+    }
+    end[f] = nxt
+  }
+  var xs = Buf<U32>()
+  for (j in 0u64 until o.fixOff.len) { if (natWeaveCallFix(o.fixKind[j])) { xs.push(j.truncU32()) } }
+  NatWeaveIndex(order, end, natRadixSort(o.fixOff, xs), m.findFn(b"__rt_trap").toU64())
+}
+
+// the end of function f's bytes: the next emitted function's start, or the end of the text (one
+// unit; natWeaveIndex has every unit's end)
+partial fun natWeaveEnd(o: &Obj, f: U64): U64 {
+  val s = o.fnOff[f]
+  var e = o.text.len
+  for (g in 0u64 until o.fnOff.len) {
+    val x = o.fnOff[g]
+    if (x != NW_NONE && x > s && x < e) { e = x }
+  }
+  e
+}
+
+partial fun nwGet32(c: &Buf<U8>, at: U64): U64 {
+  var x = 0u64
+  for (i in 0u64 until 4u64) { x = x | (c[at + i].toU64() << (8u64 * i)) }
+  x
+}
+
+// entry j of the table at `at`: its target in the unit, or NW_NONE
+partial fun nwEntry(c: &Buf<U8>, at: U64, n: U64, j: U64): U64 {
+  val t = at +% wSext(nwGet32(c, at + 4u64 * j), 32u64)
+  if (t >= c.len || (t >= at && t < at + 4u64 * n)) { NW_NONE } else { t }
+}
+
+// arm64, `br` at pc: adr x16, T; ldrsw x17, [x16, index, #2]; add x16, x16, x17; br x16. The table's words
+// become `cbz x16, entry` .. `b entry`, and the br a branch to them: all pcs stay. True when done.
+partial fun nwTableA64(c: &mut Buf<U8>, pc: U64): Bool {
+  if (pc < 12u64 || nwGet32(c, pc) != 0xD61F0200u64 || nwGet32(c, pc - 4u64) != 0x8B110210u64) { return false }
+  val ld = nwGet32(c, pc - 8u64)
+  val adr = nwGet32(c, pc - 12u64)
+  if ((ld & 0xFFE0DFFFu64) != 0xB8A05A11u64 || (adr & 0xFF00001Fu64) != 0x10000010u64) { return false }
+  val at = (pc - 12u64) +% ((adr >> 5u64) & 0x7FFFFu64) * 4u64
+  // cmp index, #n - 1; b.hi default, directly in front of it
+  var n = 256u64
+  if (pc >= 20u64 && (nwGet32(c, pc - 16u64) & 0xFF00001Fu64) == 0x54000008u64) {
+    val cmp = nwGet32(c, pc - 20u64)
+    if ((cmp & 0x7F80001Fu64) != 0x7100001Fu64 || ((cmp >> 5u64) & 31u64) != ((ld >> 16u64) & 31u64)) { return false }
+    if ((cmp >> 31u64) < ((ld >> 13u64) & 1u64)) { return false }      // all 64 bits index, 32 were compared
+    n = (((cmp >> 10u64) & 0xFFFu64) << (((cmp >> 22u64) & 1u64) * 12u64)) + 1u64
+  }
+  if (at <= pc || at + 4u64 * n > c.len) { return false }
+  for (j in 0u64 until n) {
+    val e = nwEntry(c, at, n, j)
+    if (e == NW_NONE || (e & 3u64) != 0u64) { return false }
+  }
+  for (j in 0u64 until n) {
+    val here = at + 4u64 * j
+    val d = (nwEntry(c, at, n, j) -% here) >> 2u64
+    // cbz reaches 1 MiB, as the adr does
+    patch32(c, here, if (j + 1u64 == n) { 0x14000000u64 | (d & 0x3FFFFFFu64) } else { 0xB4000010u64 | ((d & 0x7FFFFu64) << 5u64) })
+  }
+  patch32(c, pc, 0x14000000u64 | ((at - pc) >> 2u64))
+  true
+}
+
+// x86-64, `jmp r` at pc: lea t, [rip + T]; movsxd r, [t + 4 * index]; add r, t; jmp r. The add and the jmp
+// become a jump behind the unit, to `add r, t` and one `je entry` each (a `jmp` for the last); the table int3.
+// ja: the end of the last `ja` before pc; its cmp compared register reg with bound. True when done.
+partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, ja: U64, reg: U64, bound: U64): Bool {
+  // lea: 7 bytes; movsxd: 4, or 5 when t is rbp / r13; add: 3
+  if (pc < 14u64 || pc + 3u64 > c.len || (c[pc] & 0xFEu8) != 0x40u8 || c[pc + 1u64] != 0xFFu8 || (c[pc + 2u64] & 0xF8u8) != 0xE0u8) { return false }
+  val r = (c[pc + 2u64] & 7u8).toU64() | ((c[pc] & 1u8).toU64() << 3u64)
+  val ad = pc - 3u64
+  if ((c[ad] & 0xFAu8) != 0x48u8 || c[ad + 1u64] != 0x01u8 || c[ad + 2u64] < 0xC0u8) { return false }
+  val t = ((c[ad + 2u64] >> 3u8) & 7u8).toU64() | (((c[ad] >> 2u8) & 1u8).toU64() << 3u64)
+  if (((c[ad + 2u64] & 7u8).toU64() | ((c[ad] & 1u8).toU64() << 3u64)) != r || r == t) { return false }
+  val five = (t & 7u64) == 5u64
+  val ld = ad - (if (five) 5u64 else 4u64)
+  if ((c[ld] & 0xF8u8) != 0x48u8 || c[ld + 1u64] != 0x63u8 || (c[ld + 2u64] & 0xC7u8) != (if (five) 0x44u8 else 0x04u8) ||
+      (c[ld + 3u64] >> 6u8) != 2u8 || (five && c[ld + 4u64] != 0u8)) { return false }
+  if ((((c[ld + 2u64] >> 3u8) & 7u8).toU64() | (((c[ld] >> 2u8) & 1u8).toU64() << 3u64)) != r ||
+      ((c[ld + 3u64] & 7u8).toU64() | ((c[ld] & 1u8).toU64() << 3u64)) != t) { return false }
+  if (ld < 7u64) { return false }
+  val le = ld - 7u64
+  if ((c[le] & 0xFBu8) != 0x48u8 || c[le + 1u64] != 0x8Du8 || (c[le + 2u64] & 0xC7u8) != 0x05u8 ||
+      (((c[le + 2u64] >> 3u8) & 7u8).toU64() | (((c[le] >> 2u8) & 1u8).toU64() << 3u64)) != t) { return false }
+  val at = ld +% wSext(nwGet32(c, le + 3u64), 32u64)
+  val n = if (ja == le) { bound + 1u64 } else { 256u64 }
+  if (ja == le && (((c[ld + 3u64] >> 3u8) & 7u8).toU64() | (((c[ld] >> 1u8) & 1u8).toU64() << 3u64)) != reg) { return false }
+  if (n == 0u64 || n > c.len || at <= pc || at + 4u64 * n > c.len) { return false }
+  var to = Buf<U64>()
+  for (j in 0u64 until n) {
+    val e = nwEntry(c, at, n, j)
+    if (e == NW_NONE) { return false }
+    to.push(e)
+  }
+  for (k in at until at + 4u64 * n) { c[k] = 0xCCu8 }
+  val out = c.len
+  for (k in 0u64 until 3u64) { c.push(c[ad + k]) }
+  for (j in 0u64 until n) {
+    if (j + 1u64 < n) { c.push(0x0Fu8)
+                        c.push(0x84u8) } else { c.push(0xE9u8) }
+    put32(c, (to[j] -% (c.len + 4u64)) & 0xFFFFFFFFu64)
+  }
+  c[ad] = 0xE9u8
+  patch32(c, ad + 1u64, out - (ad + 5u64))
+  c[ad + 5u64] = 0x90u8
+  true
+}
+
+// copy [s, e) of the text to `code` and declare its call sites: fix[fc..] are the call fixups at
+// offsets >= s in text order. Every call / branch holding a call fixup is a WE_CALL effect at its
+// pc (WE_EXIT when the callee is __rt_trap, which never returns).
+partial fun natWeaveDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, trap: U64, arch: U32,
+                            code: &mut Buf<U8>, tab: &mut WeaveTables) {
+  code.clear()
+  wtClear(tab)
+  for (i in s until e) { code.push(o.text[i]) }
+  var u = uNew()
+  var p = fc
+  var pc = 0u64
+  // the last `ja` (its end) and what the cmp in front of it compared with
+  var ja = NW_NONE
+  var bound = NW_NONE
+  var cmpEnd = NW_NONE
+  var cmpImm = 0u64
+  var cmpReg = 0u64
+  val own = code.len      // (behind it is what nwTableX64 adds: no calls)
+  while (pc < own) decreases (own - pc) {
+    rdUop(arch, code, pc, code.len, u)
+    val l = if (u.len == 0u32) { 1u64 } else { u.len.toU64() }
+    if (u.cls == UC_JMPR) {
+      val done = if (arch == ARCH_A64) { nwTableA64(code, pc) } else { nwTableX64(code, pc, ja, cmpReg, bound) }
+    } else if (arch != ARCH_A64) {
+      // cmp r, imm8 / imm32
+      if (l >= 4u64 && (code[pc] & 0xF0u8) == 0x40u8 && (code[pc + 1u64] == 0x83u8 || code[pc + 1u64] == 0x81u8) && (code[pc + 2u64] & 0xF8u8) == 0xF8u8) {
+        cmpEnd = pc + l
+        cmpReg = (code[pc + 2u64] & 7u8).toU64() | ((code[pc] & 1u8).toU64() << 3u64)
+        cmpImm = if (code[pc + 1u64] == 0x83u8) { wSext(code[pc + 3u64].toU64(), 8u64) } else { wSext(nwGet32(code, pc + 3u64), 32u64) }
+      } else if (u.cls == UC_BCOND && cmpEnd == pc && (code[pc] == 0x77u8 || (code[pc] == 0x0Fu8 && code[pc + 1u64] == 0x87u8))) {
+        ja = pc + l
+        bound = cmpImm
+      }
+    }
+    while (p < fix.len && o.fixOff[fix[p].toU64()] < s + pc) decreases (fix.len - p) { p = p + 1u64 }
+    if (u.cls == UC_CALL || u.cls == UC_B) {
+      var q = p
+      while (q < fix.len && o.fixOff[fix[q].toU64()] < s + pc + l) decreases (fix.len - q) {
+        val callee = o.fixTgt[fix[q].toU64()]
+        natWeaveCall(m, tab, arch, pc.truncU32(), callee, callee == trap)
+        q = q + 1u64
+      }
+    }
+    pc = pc + l
+  }
+}
+
+// copy function f's bytes to `code` and declare its call relocations in t (one unit: O(F + X);
+// natWeaveVerifyAll checks a whole module through natWeaveIndex)
+partial fun natWeaveUnit(m: &M, o: &Obj, f: U64, t: U64, code: &mut Buf<U8>, tab: &mut WeaveTables): WrAbi {
+  val s = o.fnOff[f]
+  val e = natWeaveEnd(o, f)
+  // this unit's call fixups in text order (insertion sort: a function holds few)
+  var fx = Buf<U32>()
+  for (j in 0u64 until o.fixOff.len) {
+    if (o.fixOff[j] >= s && o.fixOff[j] < e && natWeaveCallFix(o.fixKind[j])) {
+      fx.push(j.truncU32())
+      var i = fx.len - 1u64
+      while (i > 0u64 && o.fixOff[fx[i - 1u64].toU64()] > o.fixOff[fx[i].toU64()]) decreases (i) {
+        val x = fx[i]
+        fx[i] = fx[i - 1u64]
+        fx[i - 1u64] = x
+        i = i - 1u64
+      }
+    }
+  }
+  val abi = natWeaveAbi(m, o, f, t)
+  natWeaveDeclare(m, o, s, e, fx, 0u64, m.findFn(b"__rt_trap").toU64(), abi.arch, code, tab)
+  abi
+}
+
+// lift and check one unit: 0 = accepted, wrErr(class, step, pc) otherwise
+partial fun natWeaveVerify(code: &Buf<U8>, abi: &WrAbi, tab: &WeaveTables, k: &mut WeaveContract, r: &mut ReplayState): U64 {
+  val cm = Buf<U32>()
+  wrLiftUnit(code, abi, tab, k, r)
+  wrCheck(k, code, abi, tab, cm, r)
+}
+
+// compile NatIR text for target t as a library (no process entry): the functions' code is in o
+partial fun natWeaveBuild(src: &Bytes, t: U64, m: &mut M, o: &mut Obj): Bool {
+  var errs = Buf<U8>()
+  if (!linkNatIR(m, src, natRuntimeSource(), t, errs)) { return false }
+  var clk = NoClock(0u8)
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  buildLibrary(m, t, m.regs[R_OPT], o, errs, clk, pt)
+}
+
+// verify every emitted function of a built module in O(F + X + text) (plus the units' own lift +
+// check); returns the number of rejected units and leaves the lowest rejected function index in
+// `bad` (0xFFFFFFFF if none)
+partial fun natWeaveVerifyAll(m: &M, o: &Obj, t: U64, k: &mut WeaveContract, tab: &mut WeaveTables, r: &mut ReplayState,
+                              code: &mut Buf<U8>, bad: &mut U64, badRes: &mut U64): U64 {
+  val ix = natWeaveIndex(m, o)
+  var n = 0u64
+  bad = 0xFFFFFFFFu64
+  badRes = 0u64
+  var fc = 0u64
+  for (i in 0u64 until ix.order.len) {
+    val f = ix.order[i].toU64()
+    val s = o.fnOff[f]
+    while (fc < ix.fix.len && o.fixOff[ix.fix[fc].toU64()] < s) decreases (ix.fix.len - fc) { fc = fc + 1u64 }
+    val abi = natWeaveAbi(m, o, f, t)
+    natWeaveDeclare(m, o, s, ix.end[f], ix.fix, fc, ix.trap, abi.arch, code, tab)
+    val res = natWeaveVerify(code, abi, tab, k, r)
+    if (res != 0u64) {
+      if (f < bad) { bad = f
+                     badRes = res }
+      n = n + 1u64
+    }
+  }
+  n
+}

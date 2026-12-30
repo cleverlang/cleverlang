@@ -1,0 +1,174 @@
+// Adversarial programs for cleverc's range analyzer (src/emit_range.clvr): every check here
+// is either provable or must stay. Each function is called with arguments that pass and with
+// arguments that trap; the outputs are the Lean reference's (`clever run`).
+
+// a guard that does not cover the access
+fun g1(n: U64, i: U64): U64 {
+  var b = Bytes.zeros(n)
+  if (i <= b.len) { return b[i].toU64() }
+  7u64
+}
+
+// a counter that walks down past zero
+partial fun g2(n: U64): U64 {
+  val b = Bytes.zeros(8u64)
+  var i = n
+  var s = 0u64
+  while (s < 20u64) {
+    s = s + b[i - 1u64].toU64() + 1u64
+    i = i - 1u64
+  }
+  s
+}
+
+// a branch join: one branch keeps the index in range, the other does not
+fun g3(c: Bool, k: U64): U64 {
+  val b = Bytes.zeros(4u64)
+  var i = 0u64
+  if (c) { i = 3u64 } else { i = k }
+  b[i].toU64()
+}
+
+fun bump(x: &mut U64, by: U64) { x = x + by }
+
+// a `&mut` borrow changes the index after its guard
+fun g4(k: U64): U64 {
+  val b = Bytes.zeros(4u64)
+  var i = 0u64
+  if (i < b.len) {
+    bump(i, k)
+    return b[i].toU64()
+  }
+  9u64
+}
+
+// a wrapping sum used as an index
+fun g5(a: U64, x: U64): U64 {
+  val b = Bytes.zeros(16u64)
+  val i = a +% x
+  b[i].toU64()
+}
+
+// a Bool computed from the old value of a variable
+fun g6(k: U64): U64 {
+  val b = Bytes.zeros(4u64)
+  var i = 1u64
+  val ok = i < b.len
+  i = i + k
+  if (ok) { return b[i].toU64() }
+  5u64
+}
+
+// an assignment inside the right operand of `&&`
+fun g7(k: U64, c: Bool): U64 {
+  val b = Bytes.zeros(4u64)
+  var i = 0u64
+  if (c && { i = k; true }) { return b[i].toU64() + 100u64 }
+  b[i].toU64()
+}
+
+// a loop that changes its own bound variable
+fun g8(n: U64): U64 {
+  val b = Bytes.zeros(8u64)
+  var m = n
+  var s = 0u64
+  for (i in 0u64 until 8u64) {
+    if (i < m) { s = s + b[m - i - 1u64].toU64() + 1u64 }
+    m = m + 1u64
+  }
+  s
+}
+
+// a subtraction that underflows on one path
+fun g9(x: U64, y: U64): U64 {
+  val v = if (x > y) { x - y } else { y - x }
+  v - 1u64
+}
+
+// `when` arms that assign
+fun g10(k: U64): U64 {
+  val b = Bytes.zeros(4u64)
+  var i = 2u64
+  when {
+    k == 0u64 -> { i = 1u64 }
+    k == 1u64 -> { i = 7u64 }
+    else -> { i = 3u64 }
+  }
+  b[i].toU64()
+}
+
+// requires gives a fact; a caller that violates it traps at the contract
+fun g11(b: &Bytes, i: U64): U64 requires i < b.len = b[i].toU64()
+
+fun g11c(n: U64, i: U64): U64 {
+  val b = Bytes.zeros(n)
+  g11(b, i)
+}
+
+// nested loops with a break: the inner index escapes
+partial fun g12(n: U64): U64 {
+  val b = Bytes.zeros(10u64)
+  var j = 0u64
+  for (i in 0u64 until 3u64) {
+    while (j < n) {
+      j = j + 4u64
+      if (j > 6u64) { break }
+    }
+  }
+  b[j].toU64()
+}
+
+// a word load just past the end
+fun g13(n: U64, off: U64): U64 {
+  val b = Bytes.zeros(n)
+  if (off + 4u64 <= b.len) { return b.loadLe32(off).toU64() }
+  b.loadLe32(off + 1u64).toU64()
+}
+
+// min / max shaped if-expressions
+fun g14(n: U64, k: U64): U64 {
+  val b = Bytes.zeros(16u64)
+  val head = if (n < 16u64) { n } else { 16u64 }
+  var s = 0u64
+  for (i in 0u64 until head) { s = s + b[i + k].toU64() + 1u64 }
+  s
+}
+
+// overflow of an add that looks bounded only by an unrelated guard
+fun g15(a: U64, b: U64): U64 {
+  if (a < 1000u64) { return a + b }
+  0u64
+}
+
+// a store through a `&mut` view after its guard, and one beyond
+fun put(v: &mut Bytes, i: U64, x: U8) {
+  if (i < v.len) { v[i] = x }
+  v[i +% 1u64] = x
+}
+
+fun g16(n: U64, i: U64): U64 {
+  var b = Bytes.zeros(n)
+  put(b, i, 9u8)
+  var s = 0u64
+  for (k in 0u64 until b.len) { s = s + b[k].toU64() }
+  s
+}
+
+// signed arithmetic near the limits
+fun g17(a: I64, b: I64): I64 {
+  if (a > 0i64 && b > 0i64) { return a + b }
+  if (a < 0i64 && b < 0i64) { return a + b }
+  a - b
+}
+
+// a decreasing loop with a guard on the right variable
+partial fun g18(n: U64): U64 {
+  val b = Bytes.zeros(n)
+  var s = 0u64
+  var i = b.len
+  while (i > 0u64) {
+    i = i - 1u64
+    s = s + b[i].toU64() + 1u64
+  }
+  s
+}

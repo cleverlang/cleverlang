@@ -1,3 +1,4 @@
+import Clever.Par
 import Clever.Syntax.Lexer
 import Clever.Syntax.Parse.Packages
 import Clever.Proof.Sha256
@@ -57,13 +58,15 @@ structure PkgInfo where
 
 def manifestFile : String := "clever.toml"
 
+/-- `display` of `p`, whose real path is `real`, in the working directory `cwd`. -/
+def displayReal (cwd p real : FilePath) : String :=
+  let c := cwd.toString ++ "/"
+  if real.toString.startsWith c then (real.toString.drop c.length).toString else p.toString
+
 /-- `p` relative to the working directory when it is below it (paths in messages). -/
 def display (p : FilePath) : IO String := do
   let cwd ← IO.currentDir
-  let real ← try IO.FS.realPath p catch _ => pure p
-  let c := cwd.toString ++ "/"
-  if real.toString.startsWith c then return (real.toString.drop c.length).toString
-  return p.toString
+  return displayReal cwd p (← try IO.FS.realPath p catch _ => pure p)
 
 /-- Is `name` a Clever source file (`.clvr` canonical, `.clv` legacy alias)? -/
 def isSourceFile (name : String) : Bool :=
@@ -236,11 +239,10 @@ def storeRoot : IO FilePath := do
 def storeDir (hash : String) : IO FilePath := do
   return (← storeRoot) / ("sha256-" ++ (hash.drop 7).toString)
 
-/-- Prefix of `text` covering leading comments, blank lines, `package` and `import` lines
-(including multiline `import ... { ... }`), so a lex error later in an unsaved buffer
-does not hide the file's header. -/
-private def headerPrefix (text : String) : String := Id.run do
+/-- `headerPrefix`, and whether a line of another kind follows it. -/
+private def headerLines (text : String) : String × Bool := Id.run do
   let mut out : Array String := #[]
+  let mut ended := false
   let mut inBrace := false
   let mut inBlockComment := false
   for l in text.splitOn "\n" do
@@ -262,8 +264,26 @@ private def headerPrefix (text : String) : String := Id.run do
       out := out.push l
       if t.contains '{' && !t.contains '}' then inBrace := true
     else
+      ended := true
       break
-  return "\n".intercalate out.toList
+  return ("\n".intercalate out.toList, ended)
+
+/-- Prefix of `text` covering leading comments, blank lines, `package` and `import` lines
+(including multiline `import ... { ... }`), so a lex error later in an unsaved buffer
+does not hide the file's header. -/
+private def headerPrefix (text : String) : String := (headerLines text).1
+
+/-- The first lines of `text`: enough of them to say what `headerPrefix` says of the whole. -/
+private def headOf (text : String) : String := Id.run do
+  let b := text.toUTF8
+  let mut size := 4096
+  while size < b.size do
+    let mut stop := size
+    while stop > 0 && b.get! (stop - 1) != 10 do stop := stop - 1
+    let head := String.Pos.Raw.extract text 0 ⟨stop⟩
+    if (headerLines head).2 then return head
+    size := size * 4
+  return text
 
 /-- Parse the header (`package`, imports) of `text`, returning a header syntax error when the
 file has a malformed `package`/`import` header rather than silently discarding it. When the
@@ -283,8 +303,9 @@ def headerOf (text : String) : Syntax.Parse.Packages.Header :=
 /-- `headerOf text`, lexing only the header and the line after it where that shows the header
 ended: a line of its own that starts a declaration. Else the whole text. -/
 private def headerOfQuick (text : String) : Syntax.Parse.Packages.Header := Id.run do
-  let pre := headerPrefix text
-  let next := (((text.drop pre.length).toString.dropWhile (· == '\n')).takeWhile (· != '\n')).toString
+  let head := headOf text
+  let pre := headerPrefix head
+  let next := (((head.drop pre.length).toString.dropWhile (· == '\n')).takeWhile (· != '\n')).toString
   if let .ok toks := Syntax.Lexer.tokenize (pre ++ "\n" ++ next) then
     if let .ok (h, rest) := Syntax.Parse.Packages.splitHeader toks then
       if let some t := rest.find? (·.tok != .newline) then
@@ -295,8 +316,14 @@ private def headerOfQuick (text : String) : Syntax.Parse.Packages.Header := Id.r
 
 /-- Does a source of `dir` import `std` (`import std..` or `public import std..`)? -/
 def importsStd (dir : FilePath) : IO Bool := do
-  for (f, _) in ← sourcesOf dir do
-    if (headerOfQuick (← IO.FS.readFile f)).imports.any (·.path.head? == some "std") then return true
+  -- (read side by side; a file that cannot be read is an error only where no file before it does)
+  let one (f : FilePath) : IO Bool := do
+    return (headerOfQuick (← IO.FS.readFile f)).imports.any (·.path.head? == some "std")
+  let tasks ← (Par.chunks 8 (← sourcesOf dir).toArray).mapM fun fs =>
+    IO.asTask (fs.mapM fun (f, _) => (one f).toBaseIO)
+  for t in tasks do
+    for r in ← IO.ofExcept (← IO.wait t) do
+      if ← IO.ofExcept r then return true
   return false
 
 /-- The toolchain's `std` (SPEC-v3 §8.1): one version per toolchain. When the toolchain has
@@ -505,15 +532,27 @@ def combine (entry : FilePath) (rootPkg : String) (rootDeps : List String) (mode
     | some t => pure t
     | none => IO.FS.readFile entry
   refuseTextual entry out
+  -- the files are read side by side, then put together in order (the first error is the error)
+  let read (f : FilePath) : IO (Option (FilePath × String)) := do
+    let real ← try IO.FS.realPath f catch _ => pure f
+    if real == entryReal then return none
+    let text ← IO.FS.readFile f
+    refuseTextual f text
+    return some (real, text)
+  let texts ← (Par.chunks 8 (pkgs.flatMap (·.files)).toArray).mapM fun fs =>
+    IO.asTask (fs.mapM fun f => (read f).toBaseIO)
+  let mut todo := #[]
+  for t in texts do todo := todo ++ (← IO.ofExcept (← IO.wait t))
+  let mut i := 0
+  let cwd ← IO.currentDir
   for p in pkgs do
     for f in p.files do
-      let real ← try IO.FS.realPath f catch _ => pure f
-      if real == entryReal then continue
-      let text ← IO.FS.readFile f
-      refuseTextual f text
+      let r := todo[i]?.getD (.ok none)
+      i := i + 1
+      let some (real, text) ← IO.ofExcept r | continue
       -- real paths (when not below the working directory), so paths in one build compare
       let mod := ((p.mods.find? (·.1 == f)).map (·.2)).getD ""
-      out := out ++ "\n" ++ fileMarker p.name p.depEntries (← display real) p.hash mod ++ "\n" ++ text
+      out := out ++ "\n" ++ fileMarker p.name p.depEntries (displayReal cwd real real) p.hash mod ++ "\n" ++ text
   out := out ++ "\n" ++ entryMarker rootPkg rootDeps mode (← display entryReal) entryMod ++ "\n"
   return out
 

@@ -916,6 +916,29 @@ def RecordEnv.isHeapAgg (env : RecordEnv) (t : Ty) : Bool :=
 /-- A heap value of any kind: a handle, a heap record or a heap enum. -/
 def RecordEnv.isHeapTy (env : RecordEnv) (t : Ty) : Bool := t.isHeap || env.isHeapAgg t
 
+/-- Does the program have a locked class in use (SPEC-v3 §10.12)? -/
+def RecordEnv.hasLocked (env : RecordEnv) : Bool := env.any (·.name.startsWith "Locked$")
+
+/-- Does a value of type `t` hold a locked object (the record `Locked$A`, SPEC-v3 §10.12)?
+Copying such a value would make a second object with a lock and a state of its own. -/
+partial def RecordEnv.holdsLocked (env : RecordEnv) (t : Ty) (seen : List Ty := []) : Bool :=
+  if seen.contains t || seen.length > 64 then false else
+  let go (u : Ty) : Bool := RecordEnv.holdsLocked env u (t :: seen)
+  let inDef (d : DataDef) : Bool :=
+    d.fields.any (go ·.ty) || d.variants.any (·.fields.any (go ·.ty))
+  match t with
+  | .record n => n.startsWith "Locked$" || (env.find? n).any inDef
+  | .adt .. => ((env.genericRecord? t).orElse fun _ => env.enumDef? t).any inDef
+  | .array e n => n > 0 && go e
+  | .buf e => go e
+  | .tuple ts => ts.any go
+  | _ => false
+
+/-- Does a value of type `t` move when it is read: a heap value, or one that holds a locked
+object, whatever its state? `locked` is `env.hasLocked`, computed once. -/
+def RecordEnv.moves (env : RecordEnv) (locked : Bool) (t : Ty) : Bool :=
+  env.isHeapTy t || (locked && RecordEnv.holdsLocked env t)
+
 /-! ## Values -/
 
 /-- Fully evaluated values: folded constants, interpreter arguments and results.

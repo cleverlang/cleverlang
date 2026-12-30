@@ -1,0 +1,1269 @@
+package nat
+
+// ---- statements, control flow, function bodies -----------------------------------------------
+
+// is the current block already terminated?
+partial fun Fe.closed(&this, m: &M): Bool {
+  val l = m.bLast[this.blk().toU64()]
+  l != NONE && isTerm(m.iOp[l.toU64()])
+}
+
+// after a diverging statement: continue in a fresh (unreachable) block
+partial fun Fe.deadBlk(&mut this, m: &mut M) {
+  val b = this.newBlk(m)
+  this.setBlk(b)
+}
+
+// the position of an assignment operator in the statement starting at the cursor (depth 0), or
+// 0 when there is none
+partial fun Fe.findAssign(&this, lx: &Lx): U64 {
+  var p = this.regs[P_POS]
+  var depth = 0u64
+  while (true) {
+    val k = lx.kind[p]
+    if (k == K_EOF) { return 0u64 }
+    if (depth == 0u64 && (k == K_NL || k == K_SEMI || k == K_RB)) { return 0u64 }
+    if (k == K_LP || k == K_LS || k == K_LB) { depth = depth + 1u64 }
+    if (k == K_RP || k == K_RS || k == K_RB) {
+      if (depth == 0u64) { return 0u64 }
+      depth = depth - 1u64
+    }
+    if (depth == 0u64 && (k == K_ASSIGN || k > K_OPEQ)) { return p }
+    p = p + 1u64
+  }
+  0u64
+}
+
+// `{ stmts }`: the value of the final expression when wanted
+partial fun Fe.lowerBlock(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect: U32): U32 {
+  this.expect(lx, K_LB, b"`{`")
+  this.blockBody(lx, m, wantValue, expect)
+}
+// the statements after a `{` and its `}`
+partial fun Fe.blockBody(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect: U32): U32 {
+  val mark = this.lSym.len
+  val nw = this.nwKey.len
+  var result = NONE
+  this.setTy(ST_UNIT)
+  while (this.regs[P_NERR] == 0u64) {
+    this.skipNl(lx)
+    if (this.pk(lx) == K_RB) { break }
+    if (this.pk(lx) == K_EOF) {
+      this.err(lx, b"unexpected end of file")
+      break
+    }
+    result = this.lowerStmt(lx, m, wantValue, expect)
+  }
+  this.expect(lx, K_RB, b"`}`")
+  this.popLocals(mark)
+  this.nwKey.truncate(nw)
+  this.nwVar.truncate(nw)
+  result
+}
+
+// a statement; when `wantValue` and the statement is an expression that ends the block, its value
+partial fun Fe.lowerStmt(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect: U32): U32 {
+  this.setTy(ST_UNIT)
+  if (this.closed(m)) { this.deadBlk(m) }
+  while (this.pk(lx) == K_AT) {
+    // a statement attribute (`@unroll`, `@vectorize`, ..): a hint only
+    this.bump()
+    val a = this.ident(lx)
+    if (this.pk(lx) == K_LP) { this.skipGroup(lx) }
+    this.skipNlOnly(lx)
+  }
+  val p = this.regs[P_POS]
+  val k = lx.kind[p]
+  if (k == K_LB) {
+    return this.lowerBlock(lx, m, wantValue, expect)
+  }
+  if (k == K_IDENT) {
+    val s = lx.sym[p]
+    if (lx.symIs(s, b"val") || lx.symIs(s, b"var")) {
+      this.lowerLet(lx, m, lx.symIs(s, b"var"))
+      this.setTy(ST_UNIT)
+      return NONE
+    }
+    if (lx.symIs(s, b"return")) {
+      this.bump()
+      val rt = this.regs[P_RETST].truncU32()
+      if (this.pk(lx) == K_NL || this.pk(lx) == K_RB || this.pk(lx) == K_SEMI || this.isId(lx, b"else")) {
+        this.retValue(lx, m, NONE, ST_UNIT)
+      } else {
+        val v = this.exExpr(lx, m, rt)
+        val vt = this.ty()
+        if (vt != ST_NEVER) {
+          val vv = this.coerce(lx, m, v, vt, rt)
+          this.retValue(lx, m, if (rt == ST_UNIT) NONE else vv, rt)
+        }
+      }
+      this.setTy(ST_NEVER)
+      return NONE
+    }
+    if (lx.symIs(s, b"break") || lx.symIs(s, b"continue")) {
+      this.bump()
+      if (this.brk.len == 0u64) {
+        this.err(lx, b"break outside a loop")
+        return NONE
+      }
+      val t = if (lx.symIs(s, b"break")) this.brk[this.brk.len - 1u64] else this.cont[this.cont.len - 1u64]
+      m.br(this.blk(), t)
+      this.setTy(ST_NEVER)
+      return NONE
+    }
+    if (lx.symIs(s, b"while")) {
+      this.lowerWhile(lx, m)
+      return NONE
+    }
+    if (lx.symIs(s, b"for") || (lx.symIs(s, b"lanes") && this.pkAt(lx, 1u64) == K_IDENT && lx.symIs(lx.sym[p + 1u64], b"for"))) {
+      // `lanes for`: the sequential loop over a constant range (SPEC-v2 6.3)
+      if (lx.symIs(s, b"lanes")) { this.bump() }
+      this.lowerFor(lx, m)
+      return NONE
+    }
+    if (lx.symIs(s, b"if") && !this.endsInOp(lx)) {
+      val v = this.exIf(lx, m, expect, wantValue)
+      return v
+    }
+    if (lx.symIs(s, b"par") && (this.pkAt(lx, 1u64) == K_LP || (this.pkAt(lx, 1u64) == K_IDENT && lx.symIs(lx.sym[p + 1u64], b"for")))) {
+      // `par for` / `par(gpu) for`: race-free and equal to its sequential loop (SPEC-v1 10.1),
+      // which is what runs here
+      this.bump()
+      if (this.pk(lx) == K_LP) { this.skipGroup(lx) }
+      if (!this.isId(lx, b"for")) {
+        this.err(lx, b"unsupported par form")
+        return NONE
+      }
+      this.lowerFor(lx, m)
+      return NONE
+    }
+    if (lx.symIs(s, b"when") && !this.endsInOp(lx)) { return this.exWhen(lx, m, expect, wantValue) }
+  }
+  val ap = this.findAssign(lx)
+  if (ap != 0u64) {
+    this.lowerAssign(lx, m, ap)
+    this.setTy(ST_UNIT)
+    return NONE
+  }
+  // an expression statement
+  val v = this.exExpr(lx, m, if (wantValue) expect else NONE)
+  v
+}
+
+// does the `when` / `if` at the cursor go on as an operand: `when (x) { .. } * 2`?
+partial fun Fe.endsInOp(&this, lx: &Lx): Bool {
+  var p = this.regs[P_POS] + 1u64
+  var d = 0u64
+  while (lx.kind[p] != K_EOF) {
+    val k = lx.kind[p]
+    if (d == 0u64 && (k == K_NL || k == K_RB || k == K_RP || k == K_SEMI)) { return false }
+    if (k == K_LP || k == K_LB || k == K_LS) { d = d + 1u64 }
+    if (k == K_RP || k == K_LB && false || k == K_RB || k == K_RS) { d = d - 1u64 }
+    p = p + 1u64
+    if (d == 0u64 && k == K_RB) {
+      val n = lx.kind[p]
+      if (n == K_IDENT && lx.symIs(lx.sym[p], b"else")) { p = p + 1u64 }
+      else { return (isBinTok(n) && n != K_AMP) || n == K_DOT || n == K_QDOT || n == K_ELVIS || n == K_PLUS || n == K_MINUS }
+    }
+  }
+  false
+}
+
+// return v (source type t): an array result is copied to the caller's slot
+partial fun Fe.retValue(&mut this, lx: &Lx, m: &mut M, v: U32, t: U32) {
+  if (this.regs[P_INL] != 0u64) {
+    this.inlineRet(lx, m, v, t)
+    return
+  }
+  if (this.isTuple(t) && !this.memRet(t)) {
+    this.retTuple(lx, m, t, t)
+    return
+  }
+  if (this.memRet(t)) {
+    val v1 = this.mat(lx, m, v, t)
+    val rp = this.vget(m, this.regs[P_RETPTR].truncU32())
+    var args = Buf<U32>()
+    args.push(rp)
+    args.push(v1)
+    val __h2 = this.stSize(t)
+    args.push(this.cst(m, T_I64, __h2))
+    val c = this.rtCall(lx, m, b"__rt_copy", args)
+    val r = m.emit(this.blk(), O_RET, T_VOID, rp, NONE, 0u64)
+    return
+  }
+  if (t != NONE && is128(t)) {
+    val h = this.hiV()
+    val r = m.emit(this.blk(), O_RET, T_VOID, v, h, 0u64)
+    return
+  }
+  val r = m.emit(this.blk(), O_RET, T_VOID, v, NONE, 0u64)
+}
+
+// return the elements of the last tuple expression (type have, coerced to want)
+partial fun Fe.retTuple(&mut this, lx: &Lx, m: &mut M, have: U32, want: U32) {
+  var vals = Buf<U32>()
+  var hs = Buf<U32>()
+  for (k in 0u64 until this.tupV.len) {
+    vals.push(this.tupV[k])
+    hs.push(if (k < this.tupH.len) this.tupH[k] else NONE)
+  }
+  if (this.tupN(have) != this.tupN(want) || vals.len != this.tupN(want)) {
+    this.err(lx, b"tuple size mismatch")
+    return
+  }
+  var outv = Buf<U32>()
+  for (k in 0u64 until vals.len) {
+    val hk = this.tupAt(have, k)
+    val wk = this.tupAt(want, k)
+    if (hs[k] != NONE) { this.setHi(hs[k]) }
+    val c = this.coerce(lx, m, vals[k], hk, wk)
+    outv.push(c)
+    if (is128(wk)) {
+      val h = if (hk == ST_LIT) this.hiV() else hs[k]
+      outv.push(h)
+    }
+  }
+  val l = m.newList(outv)
+  val r = m.mkInst(O_RET, T_VOID, NONE, NONE, NONE, 0u64, l)
+  m.append(this.blk(), r)
+}
+
+// `val x [: T] = e`, `val (a, b) = e`
+partial fun Fe.lowerLet(&mut this, lx: &Lx, m: &mut M, mu: Bool) {
+  this.bump()
+  if (this.pk(lx) == K_LP) {
+    this.bump()
+    var names = Buf<U32>()
+    while (this.regs[P_NERR] == 0u64) {
+      names.push(this.ident(lx))
+      if (this.pk(lx) != K_COMMA) { break }
+      this.bump()
+    }
+    this.expect(lx, K_RP, b"`)`")
+    this.expect(lx, K_ASSIGN, b"`=`")
+    this.skipNl(lx)
+    val v = this.exExpr(lx, m, NONE)
+    val t = this.ty()
+    if (this.regs[P_NERR] != 0u64) { return }
+    if (this.isRec(t) && this.dSgN[this.declOf(t)].toU64() == names.len) {
+      // the fields of a record
+      val f0 = this.iF0[this.inst(t)].toU64()
+      for (k in 0u64 until names.len) {
+        val f = f0 + k
+        val a = this.fieldAddr(m, v, f)
+        val x = this.loadRaw(m, this.fdSt[f], a)
+        val h = this.hiV()
+        if (!lx.symIs(names[k], b"_")) { this.bindVal(m, names[k], this.fdSt[f], x, h) }
+      }
+      return
+    }
+    if (this.kd(t) != SK_TUPLE || this.tupN(t) != names.len) {
+      this.err(lx, b"destructuring: not a tuple of that size")
+      return
+    }
+    var vals = Buf<U32>()
+    var hs = Buf<U32>()
+    for (k in 0u64 until this.tupV.len) {
+      vals.push(this.tupV[k])
+      hs.push(if (k < this.tupH.len) this.tupH[k] else NONE)
+    }
+    for (k in 0u64 until names.len) {
+      if (!lx.symIs(names[k], b"_")) {
+        val et = this.tupAt(t, k)
+        val __h5 = if (this.isAgg(et)) LK_AGG else LK_VAL
+        var pv = vals[k]
+        if (this.isMem(et)) {
+          val sz = this.stSize(et)
+          pv = this.slot(m, sz, 16u64)
+          this.copyMem(lx, m, pv, vals[k], sz)
+        }
+        val li = this.addLocal(m, names[k], et, __h5, mu)
+        this.vset(m, this.lVar[li], pv)
+        if (is128(et)) { this.vset(m, this.lVar[li] + 1u32, hs[k]) }
+      }
+    }
+    return
+  }
+  val s = this.ident(lx)
+  var dt = NONE
+  var fnt = 0u64
+  if (this.pk(lx) == K_COLON) {
+    this.bump()
+    if (this.isFnType(lx, this.regs[P_POS])) {
+      fnt = this.regs[P_POS]
+      this.skipType(lx)
+    } else { dt = this.parseType(lx) }
+  }
+  this.expect(lx, K_ASSIGN, b"`=`")
+  this.skipNl(lx)
+  if (fnt != 0u64) {
+    // a local function value
+    val fr = this.fnValue(lx, fnt)
+    this.lSym.push(s)
+    this.lSt.push(ST_UNIT)
+    this.lKind.push(LK_FN)
+    this.lVar.push(fr)
+    this.lMut.push(0u8)
+    return
+  }
+  // an immutable table of integer literals: a read-only global
+  if (!mu && this.pk(lx) == K_LS) {
+    val g = this.constTable(lx, m, dt)
+    if (g != NONE) {
+      val __h58 = this.ty()
+      val li = this.addLocal(m, s, __h58, LK_AGG, false)
+      this.vset(m, this.lVar[li], g)
+      return
+    }
+  }
+  val v = this.exExpr(lx, m, dt)
+  if (this.regs[P_NERR] != 0u64) { return }
+  var t = this.ty()
+  var vv = v
+  if (dt != NONE) {
+    vv = this.coerce(lx, m, v, t, dt)
+    t = dt
+  } else {
+    vv = this.settle(lx, m, v, t)
+    t = this.ty()
+  }
+  if (t == ST_NEVER) {
+    // the initializer diverges: the binding is unreachable (a placeholder keeps the name bound)
+    val pt = if (dt != NONE && stIsScalar(dt) && !is128(dt)) dt else ST_U64
+    val __h1 = this.irTy(pt)
+    val z = this.cst(m, __h1, 0u64)
+    val li = this.addLocal(m, s, pt, LK_VAL, mu)
+    this.vset(m, this.lVar[li], z)
+    return
+  }
+  if (t == ST_UNIT || t == ST_NEVER) {
+    this.err(lx, b"binding a unit value")
+    return
+  }
+  if (t == ST_NULL) {
+    this.err(lx, b"unsupported: null without a type")
+    return
+  }
+  vv = this.mat(lx, m, vv, t)
+  if (this.isAgg(t)) {
+    if (this.isMem(t) && !this.lastWasFresh(m, vv) && (mu || m.iOp[vv.toU64()] != O_GADDR)) {
+      // `var a = otherArray`: a copy
+      val sz = this.stSize(t)
+      val cp = this.slot(m, sz, 16u64)
+      var args = Buf<U32>()
+      args.push(cp)
+      args.push(vv)
+      args.push(this.cst(m, T_I64, sz))
+      val c = this.rtCall(lx, m, b"__rt_copy", args)
+      vv = cp
+    }
+    val li = this.addLocal(m, s, t, LK_AGG, mu)
+    this.vset(m, this.lVar[li], vv)
+    return
+  }
+  if (this.kd(t) == SK_CAP) {
+    val li = this.addLocal(m, s, t, LK_CAP, mu)
+    return
+  }
+  val hv = this.hiV()
+  val li = this.addLocal(m, s, t, LK_VAL, mu)
+  this.vset(m, this.lVar[li], vv)
+  if (is128(t)) { this.vset(m, this.lVar[li] + 1u32, hv) }
+}
+
+// was v just created (a slot address of a literal, or a call result)?
+partial fun Fe.lastWasFresh(&this, m: &M, v: U32): Bool {
+  val op = m.iOp[v.toU64()]
+  op == O_SLOTADDR || op == O_CALL
+}
+
+// `[lit, lit, ..]` of integer literals as a read-only global; NONE (cursor unchanged) otherwise
+partial fun Fe.constTable(&mut this, lx: &Lx, m: &mut M, dt: U32): U32 {
+  val save = this.regs[P_POS]
+  var p = save + 1u64
+  var vals = Buf<U64>()
+  var et = if (dt != NONE && this.kd(dt) == SK_ARRAY) this.stA[dt.toU64()] else NONE
+  while (true) {
+    while (lx.kind[p] == K_NL) { p = p + 1u64 }
+    if (lx.kind[p] == K_RS) { break }
+    if (lx.kind[p] != K_INT) { return NONE }
+    val suf = (lx.val1[p] & 255u64).truncU32()
+    if (lx.val2[p] != 0u64 || suf == 15u32 || suf == 19u32) { return NONE }
+    if (suf != 0u32) {
+      if (et == NONE) { et = suf }
+      if (et != suf) { return NONE }
+    }
+    vals.push(lx.val0[p])
+    p = p + 1u64
+    while (lx.kind[p] == K_NL) { p = p + 1u64 }
+    if (lx.kind[p] == K_COMMA) { p = p + 1u64 } else if (lx.kind[p] != K_RS) { return NONE }
+  }
+  if (vals.len < 4u64) { return NONE }
+  if (et == NONE) { et = ST_U64 }
+  if (!stIsInt(et)) { return NONE }
+  val esz = this.stSize(et)
+  val g = m.gOff.len
+  while (m.gData.len % 16u64 != 0u64) { m.gData.push(0u8) }
+  m.gOff.push(m.gData.len)
+  m.gLen.push(vals.len * esz)
+  m.gAlign.push(16u64)
+  m.gMut.push(0u8)
+  for (k in 0u64 until vals.len) {
+    val x = vals[k]
+    if (x > tyMask(this.irTy(et))) {
+      this.err(lx, b"table literal out of range")
+      return NONE
+    }
+    for (b in 0u64 until esz) { m.gData.push((x >> (8u64 * b)).truncU8()) }
+  }
+  this.regs[P_POS] = p + 1u64
+  val __h59 = this.mkType(SK_ARRAY, et, NONE, vals.len)
+  this.setTy(__h59)
+  m.emit(this.blk(), O_GADDR, T_I64, NONE, NONE, g)
+}
+
+// assignment to a place: `x = e`, `x op= e`, `a.f[i]..g op= e`
+partial fun Fe.lowerAssign(&mut this, lx: &Lx, m: &mut M, ap: U64) {
+  if (this.pk(lx) != K_IDENT) {
+    this.err(lx, b"unsupported assignment")
+    return
+  }
+  val opk = lx.kind[ap]
+  val binop = if (opk == K_ASSIGN) 0u8 else opk - K_OPEQ
+  if (this.isId(lx, b"_") && binop == 0u8) {
+    this.regs[P_POS] = ap + 1u64
+    val v = this.exExpr(lx, m, NONE)
+    return
+  }
+  val addr0 = this.place(lx, m)
+  if (this.regs[P_NERR] != 0u64) { return }
+  if (this.regs[P_POS] != ap) {
+    this.err(lx, b"unsupported assignment target")
+    return
+  }
+  val t = this.ty()
+  val li = this.regs[P_PLV]
+  var addr = addr0
+  this.regs[P_POS] = ap + 1u64
+  this.skipNl(lx)
+  if (addr == NONE && this.lKind[li] == LK_AGG) {
+    // a buffer local: its handle; a `&mut` parameter's caller sees the new contents
+    if (binop != 0u8) {
+      this.err(lx, b"unsupported aggregate assignment")
+      return
+    }
+    val v = this.exExpr(lx, m, t)
+    val vt = this.ty()
+    val vv = this.coerce(lx, m, v, vt, t)
+    if (this.lMut[li] == 0u8) {
+      val h = this.vget(m, this.lVar[li])
+      this.copyMem(lx, m, h, vv, 24u64)
+    } else { this.vset(m, this.lVar[li], vv) }
+    return
+  }
+  if (addr == NONE && this.lKind[li] == LK_REF) { addr = this.vget(m, this.lVar[li]) }
+  if (addr == NONE && this.lMut[li] == 0u8) {
+    this.err(lx, b"assignment to a val")
+    return
+  }
+  var rhs = this.exExpr(lx, m, t)
+  var rt = this.ty()
+  if (rt == ST_NEVER) { return }
+  if (binop != 0u8) {
+    val rhi = this.hiV()
+    val rm = this.mat(lx, m, rhs, rt)
+    var cur = NONE
+    if (addr != NONE) { cur = this.loadRaw(m, t, addr) } else {
+      cur = this.vget(m, this.lVar[li])
+      if (is128(t)) {
+        val ch = this.vget(m, this.lVar[li] + 1u32)
+        this.setHi(ch)
+      }
+    }
+    this.regs[P_AHI] = this.regs[P_HI]
+    this.setHi(rhi)
+    rhs = this.binop(lx, m, binop, cur, t, rm, rt, t)
+    rt = this.ty()
+  }
+  rhs = this.coerce(lx, m, rhs, rt, t)
+  rhs = this.mat(lx, m, rhs, t)
+  if (this.regs[P_NERR] != 0u64) { return }
+  if (addr != NONE) {
+    this.storeAt(lx, m, rhs, addr, 0u64, t)
+    return
+  }
+  val hv = this.hiV()
+  this.vset(m, this.lVar[li], rhs)
+  if (is128(t)) { this.vset(m, this.lVar[li] + 1u32, hv) }
+}
+
+// a branch body: a block, or a single statement / expression
+partial fun Fe.branchBody(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect: U32): U32 {
+  this.skipNl(lx)
+  if (this.pk(lx) == K_LB) { return this.lowerBlock(lx, m, wantValue, expect) }
+  if (wantValue) {
+    val v = this.lowerStmt(lx, m, true, expect)
+    return v
+  }
+  this.lowerStmt(lx, m, false, NONE)
+}
+
+// is the next non-newline token `else`?
+partial fun Fe.elseNext(&this, lx: &Lx): U64 {
+  var q = this.regs[P_POS]
+  while (lx.kind[q] == K_NL) { q = q + 1u64 }
+  if (lx.kind[q] == K_IDENT && lx.symIs(lx.sym[q], b"else")) { q } else { 0u64 }
+}
+
+// `if (c) a [else b]`
+partial fun Fe.exIf(&mut this, lx: &Lx, m: &mut M, expect: U32, wantValue: Bool): U32 {
+  this.bump()
+  this.expect(lx, K_LP, b"`(`")
+  this.skipNl(lx)
+  this.regs[P_NARV] = 0u64
+  val c0 = this.exExpr(lx, m, ST_BOOL)
+  val __h67 = this.ty()
+  val c = this.coerce(lx, m, c0, __h67, ST_BOOL)
+  this.skipNl(lx)
+  this.expect(lx, K_RP, b"`)`")
+  val nk = this.regs[P_NARV]
+  val nq = this.regs[P_NARQ]
+  val nn = this.regs[P_NARN]
+  val tb = this.newBlk(m)
+  val eb = this.newBlk(m)
+  val join = this.newBlk(m)
+  m.cbr(this.blk(), c, tb, eb)
+  val nw = this.nwKey.len
+  val mk = this.mgB.len
+  // then
+  this.setBlk(tb)
+  if (nk != 0u64 && nn == 0u64) {
+    this.nwKey.push((nk - 1u64).truncU32())
+    this.nwVar.push(nq.truncU32())
+  }
+  val mark = this.lSym.len
+  val tv = this.branchBody(lx, m, wantValue, expect)
+  this.popLocals(mark)
+  this.nwKey.truncate(nw)
+  this.nwVar.truncate(nw)
+  val e = this.elseNext(lx)
+  val want = wantValue && e != 0u64
+  if (!want && this.ty() != ST_NEVER) { this.setTy(ST_UNIT) }
+  this.mgAdd(lx, m, tv)
+  val tt = this.mgT[mk]
+  // else
+  this.setBlk(eb)
+  if (nk != 0u64 && nn == 1u64 && (e != 0u64 || tt == ST_NEVER)) {
+    this.nwKey.push((nk - 1u64).truncU32())
+    this.nwVar.push(nq.truncU32())
+  }
+  if (e != 0u64) {
+    this.regs[P_POS] = e + 1u64
+    val ev = this.branchBody(lx, m, want, if (tt != ST_NEVER && tt != ST_LIT && tt != ST_LITF && tt != ST_NULL && tt != ST_UNIT && expect == NONE) tt else expect)
+    this.popLocals(mark)
+    this.nwKey.truncate(nw)
+    this.nwVar.truncate(nw)
+    if (!want && this.ty() != ST_NEVER) { this.setTy(ST_UNIT) }
+    this.mgAdd(lx, m, ev)
+  } else {
+    this.setTy(ST_UNIT)
+    this.mgAddM(m, NONE)
+  }
+  this.mgEnd(lx, m, mk, join, want, expect)
+}
+
+// loop clauses after the header: `invariant (..)`, `decreases (..)`, `proof ..` (a proof
+// block up to the body's `{`), in any order and across lines; the measure's token position
+// (0 when none)
+partial fun Fe.loopClauses(&mut this, lx: &Lx): U64 {
+  var meas = 0u64
+  while (this.regs[P_NERR] == 0u64) {
+    var q = this.regs[P_POS]
+    while (lx.kind[q] == K_NL) { q = q + 1u64 }
+    if (lx.kind[q] != K_IDENT) { break }
+    if (lx.symIs(lx.sym[q], b"invariant") || lx.symIs(lx.sym[q], b"decreases")) {
+      val isD = lx.symIs(lx.sym[q], b"decreases")
+      this.regs[P_POS] = q + 1u64
+      if (isD) { meas = q + 1u64 }
+      if (this.pk(lx) == K_LP) { this.skipGroup(lx) } else { this.skipExprBody(lx) }
+    } else if (lx.symIs(lx.sym[q], b"proof") && lx.kind[q + 1u64] != K_ASSIGN) {
+      this.regs[P_POS] = q
+      while (this.pk(lx) != K_LB && this.pk(lx) != K_EOF) { this.bump() }
+    } else { break }
+  }
+  meas
+}
+
+// check a loop measure at token position mp: each iteration's value must be below the previous
+// one's (from the second iteration on); prev / first are IR variables
+partial fun Fe.checkMeasure(&mut this, lx: &Lx, m: &mut M, mp: U64, prev: U32, first: U32) {
+  val save = this.regs[P_POS]
+  this.regs[P_POS] = mp
+  if (this.pk(lx) != K_LP) {
+    this.err(lx, b"unsupported measure")
+    return
+  }
+  this.bump()
+  val v0 = this.exExpr(lx, m, NONE)
+  var t = this.ty()
+  var v = v0
+  if (t == ST_LIT) {
+    v = this.coerce(lx, m, v0, t, ST_U64)
+    t = ST_U64
+  }
+  if (this.pk(lx) != K_RP || !stIsInt(t)) {
+    this.err(lx, b"unsupported: lexicographic or non-integer measure")
+    return
+  }
+  this.regs[P_POS] = save
+  val ir = this.irTy(t)
+  var wv = v
+  if (ir != T_I64) { wv = this.op1(m, if (stIsSigned(t)) O_SEXT else O_ZEXT, T_I64, v) }
+  val pv = this.vget(m, prev)
+  val fv = this.vget(m, first)
+  val notLess = this.icmp(m, if (stIsSigned(t)) CC_SGE else CC_UGE, wv, pv)
+  val __h2 = this.cst(m, T_I1, 1u64)
+  val notFirst = this.op2(m, O_XOR, T_I1, fv, __h2)
+  val bad = this.op2(m, O_AND, T_I1, notFirst, notLess)
+  this.trapIf(m, bad, TR_MEASURE)
+  this.vset(m, prev, wv)
+  val __h3 = this.cst(m, T_I1, 0u64)
+  this.vset(m, first, __h3)
+}
+
+// `while (c) [decreases (..)] body`
+partial fun Fe.lowerWhile(&mut this, lx: &Lx, m: &mut M) {
+  this.bump()
+  val h = this.newBlk(m)
+  val body = this.newBlk(m)
+  val exit = this.newBlk(m)
+  this.regs[P_LOOPPRE] = this.blk().toU64()
+  m.br(this.blk(), h)
+  this.setBlk(h)
+  this.expect(lx, K_LP, b"`(`")
+  this.skipNl(lx)
+  val c0 = this.exExpr(lx, m, ST_BOOL)
+  val __h69 = this.ty()
+  val c = this.coerce(lx, m, c0, __h69, ST_BOOL)
+  this.skipNl(lx)
+  this.expect(lx, K_RP, b"`)`")
+  // the measure: prev / first live from before the loop
+  val mp = this.loopClauses(lx)
+  var prevV = NONE
+  var firstV = NONE
+  if (mp != 0u64) {
+    prevV = this.tmpVar(m, T_I64)
+    firstV = this.tmpVar(m, T_I1)
+    // initialized in the block before the header
+    val t0 = m.mkInst(O_CONST, T_I64, NONE, NONE, NONE, 0u64, 0u32)
+    val t1 = m.mkInst(O_CONST, T_I1, NONE, NONE, NONE, 1u64, 0u32)
+    val s0 = m.mkInst(O_VSET, T_VOID, t0, NONE, NONE, prevV.toU64(), 0u32)
+    val s1 = m.mkInst(O_VSET, T_VOID, t1, NONE, NONE, firstV.toU64(), 0u32)
+    // the branch into the header is the last instruction of the entry block of the loop
+    val into = this.regs[P_LOOPPRE].truncU32()
+    m.insertBefore(m.bLast[into.toU64()], t0)
+    m.insertBefore(m.bLast[into.toU64()], t1)
+    m.insertBefore(m.bLast[into.toU64()], s0)
+    m.insertBefore(m.bLast[into.toU64()], s1)
+  }
+  m.cbr(this.blk(), c, body, exit)
+  this.setBlk(body)
+  if (mp != 0u64) { this.checkMeasure(lx, m, mp, prevV, firstV) }
+  m.bLoopHint[h.toU64()] = 1u32
+  this.brk.push(exit)
+  this.cont.push(h)
+  val mark = this.lSym.len
+  val r = this.branchBody(lx, m, false, NONE)
+  this.popLocals(mark)
+  this.brk.pop()
+  this.cont.pop()
+  if (!this.closed(m)) { m.br(this.blk(), h) }
+  this.setBlk(exit)
+  this.setTy(ST_UNIT)
+}
+
+// `for ([i,] c in x.chunksExact(k)[, d in y.chunksExact(k2)..]) body`: views of k elements (the
+// last one shorter with chunks); several sources must have equal chunk counts (trap: index out of
+// bounds, before any chunk runs). The first source was parsed by the caller (regs P_CH*).
+partial fun Fe.lowerChunkFor(&mut this, lx: &Lx, m: &mut M, si: U32, sc: U32) {
+  var names = Buf<U32>()
+  var bases = Buf<U32>()
+  var tys = Buf<U32>()
+  var ks = Buf<U32>()
+  var exs = Buf<U8>()
+  names.push(sc)
+  bases.push(this.regs[P_CHB].truncU32())
+  tys.push(this.regs[P_CHT].truncU32())
+  ks.push(this.regs[P_CHK].truncU32())
+  exs.push(this.regs[P_CHEX].truncU8())
+  while (this.pk(lx) == K_COMMA && this.regs[P_NERR] == 0u64) {
+    this.bump()
+    this.skipNl(lx)
+    val nm = this.ident(lx)
+    if (!this.isId(lx, b"in")) {
+      this.err(lx, b"expected `in`")
+      return
+    }
+    this.bump()
+    val e = this.exExpr(lx, m, NONE)
+    val et0 = this.ty()
+    if (this.kd(et0) != SK_CHUNKS) {
+      this.err(lx, b"unsupported loop source")
+      return
+    }
+    names.push(nm)
+    bases.push(this.regs[P_CHB].truncU32())
+    tys.push(this.regs[P_CHT].truncU32())
+    ks.push(this.regs[P_CHK].truncU32())
+    exs.push(this.regs[P_CHEX].truncU8())
+  }
+  this.skipNl(lx)
+  this.expect(lx, K_RP, b"`)`")
+  val mp = this.loopClauses(lx)
+  // per source: data pointer, length, chunk count
+  var dats = Buf<U32>()
+  var lens = Buf<U32>()
+  var n = NONE
+  for (q in 0u64 until names.len) {
+    val bq = bases[q]
+    val btq = tys[q]
+    val kq = ks[q]
+    val d = if (this.kd(btq) == SK_ARRAY) bq else this.load(m, T_I64, bq, 0u64)
+    val len = this.aggLen(m, bq, btq)
+    var nq = this.op2(m, O_UDIV, T_I64, len, kq)
+    if (exs[q] == 0u8) {
+      // len / k + (len % k != 0): no overflow for any k (SPEC-v1 S11)
+      val r = this.op2(m, O_UREM, T_I64, len, kq)
+      val z = this.cst(m, T_I64, 0u64)
+      val nz = this.icmp(m, CC_NE, r, z)
+      val nzw = this.op1(m, O_ZEXT, T_I64, nz)
+      nq = this.op2(m, O_ADD, T_I64, nq, nzw)
+    }
+    dats.push(d)
+    lens.push(len)
+    if (n == NONE) { n = nq } else {
+      val ne = this.icmp(m, CC_NE, nq, n)
+      this.trapIf(m, ne, TR_BOUNDS)
+    }
+  }
+  var hs = Buf<U32>()
+  for (q in 0u64 until names.len) { hs.push(this.slot(m, 24u64, 8u64)) }
+  val iv = this.tmpVar(m, T_I64)
+  val nv = this.tmpVar(m, T_I64)
+  val z0 = this.cst(m, T_I64, 0u64)
+  this.vset(m, iv, z0)
+  this.vset(m, nv, n)
+  val hd = this.newBlk(m)
+  val body = this.newBlk(m)
+  val latch = this.newBlk(m)
+  val exit = this.newBlk(m)
+  m.br(this.blk(), hd)
+  this.setBlk(hd)
+  val i = this.vget(m, iv)
+  val nn = this.vget(m, nv)
+  val c = this.icmp(m, CC_ULT, i, nn)
+  m.cbr(this.blk(), c, body, exit)
+  this.setBlk(body)
+  val i2 = this.vget(m, iv)
+  val mark = this.lSym.len
+  if (si != NONE) {
+    val li = this.addLocal(m, si, ST_U64, LK_VAL, false)
+    this.vset(m, this.lVar[li], i2)
+  }
+  for (q in 0u64 until names.len) {
+    val et = this.stA[tys[q].toU64()]
+    val esz = this.stSize(et)
+    val kq = ks[q]
+    val off = this.op2(m, O_MUL, T_I64, i2, kq)
+    val ec = this.cst(m, T_I64, esz)
+    val boff = this.op2(m, O_MUL, T_I64, off, ec)
+    val cd = this.op2(m, O_ADD, T_I64, dats[q], boff)
+    var cl = kq
+    if (exs[q] == 0u8) {
+      // min(k, len - off)
+      val rest = this.op2(m, O_SUB, T_I64, lens[q], off)
+      val lt = this.icmp(m, CC_ULT, rest, kq)
+      cl = m.emit3(this.blk(), O_SELECT, T_I64, lt, rest, kq, 0u64)
+    }
+    this.store(m, cd, hs[q], 0u64)
+    this.store(m, cl, hs[q], 8u64)
+    this.store(m, cl, hs[q], 16u64)
+    if (exs[q] == 2u8) {
+      // `elements()`: the element itself, a `&mut` place
+      val lc = this.addLocal(m, names[q], et, LK_REF, true)
+      this.vset(m, this.lVar[lc], cd)
+    } else {
+      val vt = this.mkType(SK_SLICE, et, NONE, 0u64)
+      val lc = this.addLocal(m, names[q], vt, LK_AGG, false)
+      this.vset(m, this.lVar[lc], hs[q])
+    }
+  }
+  this.brk.push(exit)
+  this.cont.push(latch)
+  val r = this.branchBody(lx, m, false, NONE)
+  this.brk.pop()
+  this.cont.pop()
+  this.popLocals(mark)
+  if (!this.closed(m)) { m.br(this.blk(), latch) }
+  this.setBlk(latch)
+  val i3 = this.vget(m, iv)
+  val one2 = this.cst(m, T_I64, 1u64)
+  val inc = this.op2(m, O_ADD, T_I64, i3, one2)
+  this.vset(m, iv, inc)
+  m.br(this.blk(), hd)
+  this.setBlk(exit)
+  this.setTy(ST_UNIT)
+}
+
+// `for (i in a until b)` / `for (i in a..b)`
+partial fun Fe.lowerFor(&mut this, lx: &Lx, m: &mut M) {
+  this.bump()
+  this.expect(lx, K_LP, b"`(`")
+  var pat = Buf<U32>()
+  if (this.pk(lx) == K_LP) {
+    // `for ((k, v) in m)`
+    this.bump()
+    while (this.pk(lx) != K_RP && this.regs[P_NERR] == 0u64) {
+      pat.push(this.ident(lx))
+      if (this.pk(lx) == K_COMMA) { this.bump() }
+    }
+    this.bump()
+  }
+  val s = if (pat.len > 0u64) NONE else this.ident(lx)
+  var s2 = NONE
+  if (this.pk(lx) == K_COMMA) {
+    // `for (i, c in x.chunksExact(k))`
+    this.bump()
+    s2 = this.ident(lx)
+  }
+  var vt = NONE
+  if (this.pk(lx) == K_COLON) {
+    this.bump()
+    vt = this.parseType(lx)
+  }
+  if (!this.isId(lx, b"in")) {
+    this.err(lx, b"unsupported for loop")
+    return
+  }
+  this.bump()
+  val a0 = this.exExpr(lx, m, vt)
+  var at = this.ty()
+  if (at != ST_LIT && at != ST_LITF && this.kd(at) == SK_CHUNKS) {
+    this.lowerChunkFor(lx, m, if (s2 == NONE) NONE else s, if (s2 == NONE) s else s2)
+    return
+  }
+  if (s2 != NONE) {
+    this.err(lx, b"unsupported for loop")
+    return
+  }
+  if (this.isRec(at) && this.pk(lx) == K_RP) {
+    // a map or a set: its keys (and values) in order
+    val dn = this.dSym[this.declOf(at)]
+    if (lx.symIs(dn, b"Map") || lx.symIs(dn, b"Set")) {
+      val f0 = this.iF0[this.inst(at)].toU64()
+      val ks = this.load(m, T_I64, a0, this.fdOff[f0].toU64())
+      if (pat.len == 2u64) {
+        val vs = this.load(m, T_I64, a0, this.fdOff[f0 + 1u64].toU64())
+        this.lowerForEach(lx, m, pat, ks, this.fdSt[f0], vs, this.fdSt[f0 + 1u64])
+      } else {
+        pat.push(s)
+        this.lowerForEach(lx, m, pat, ks, this.fdSt[f0], NONE, NONE)
+      }
+      return
+    }
+  }
+  if (this.isView(at) && this.pk(lx) == K_RP) {
+    if (pat.len == 0u64) { pat.push(s) }
+    this.lowerForEach(lx, m, pat, a0, at, NONE, NONE)
+    return
+  }
+  var inclusive = false
+  if (this.isId(lx, b"until")) { this.bump() }
+  else if (this.pk(lx) == K_DOTDOT) {
+    this.bump()
+    inclusive = true
+  } else {
+    this.err(lx, b"unsupported for loop range")
+    return
+  }
+  val b0 = this.exExpr(lx, m, if (at == ST_LIT) vt else at)
+  var bt = this.ty()
+  var a = a0
+  var b = b0
+  if (vt != NONE) {
+    a = this.coerce(lx, m, a0, at, vt)
+    b = this.coerce(lx, m, b0, bt, vt)
+    at = vt
+    bt = vt
+  }
+  if (at == ST_LIT && bt == ST_LIT) {
+    a = this.coerce(lx, m, a, at, ST_U64)
+    b = this.coerce(lx, m, b, bt, ST_U64)
+    at = ST_U64
+    bt = ST_U64
+  } else if (at == ST_LIT) {
+    a = this.coerce(lx, m, a, at, bt)
+    at = bt
+  } else if (bt == ST_LIT) {
+    b = this.coerce(lx, m, b, bt, at)
+    bt = at
+  }
+  if (at != bt || !stIsInt(at)) {
+    this.err(lx, b"for bounds must be integers of one type")
+    return
+  }
+  if (this.isId(lx, b"step")) {
+    this.err(lx, b"unsupported: step")
+    return
+  }
+  this.expect(lx, K_RP, b"`)`")
+  val mp = this.loopClauses(lx)
+  if (mp != 0u64) {
+    this.err(lx, b"unsupported: for-loop measure")
+    return
+  }
+  val ir = this.irTy(at)
+  val sg = stIsSigned(at)
+  val iv = this.tmpVar(m, ir)
+  val bv = this.tmpVar(m, ir)
+  this.vset(m, iv, a)
+  this.vset(m, bv, b)
+  val h = this.newBlk(m)
+  val body = this.newBlk(m)
+  val latch = this.newBlk(m)
+  val exit = this.newBlk(m)
+  m.br(this.blk(), h)
+  this.setBlk(h)
+  m.bLoopHint[h.toU64()] = 2u32
+  val i = this.vget(m, iv)
+  val bb = this.vget(m, bv)
+  val cc = if (inclusive) (if (sg) CC_SLE else CC_ULE) else (if (sg) CC_SLT else CC_ULT)
+  val __h3 = this.blk()
+  val __h4 = this.icmp(m, cc, i, bb)
+  m.cbr(__h3, __h4, body, exit)
+  this.setBlk(body)
+  val mark = this.lSym.len
+  val li = this.addLocal(m, s, at, LK_VAL, false)
+  val __h70 = this.vget(m, iv)
+  this.vset(m, this.lVar[li], __h70)
+  this.brk.push(exit)
+  this.cont.push(latch)
+  val r = this.branchBody(lx, m, false, NONE)
+  this.brk.pop()
+  this.cont.pop()
+  this.popLocals(mark)
+  if (!this.closed(m)) { m.br(this.blk(), latch) }
+  this.setBlk(latch)
+  val i2 = this.vget(m, iv)
+  if (inclusive) {
+    // stop after the bound (i == b): no wrap past the maximum
+    val __h71 = this.vget(m, bv)
+    val done = this.icmp(m, CC_EQ, i2, __h71)
+    val inc = this.newBlk(m)
+    m.cbr(this.blk(), done, exit, inc)
+    this.setBlk(inc)
+  }
+  val __h73 = this.vget(m, iv)
+  val __h74 = this.cst(m, ir, 1u64)
+  val __h72 = this.op2(m, O_ADD, ir, __h73, __h74)
+  this.vset(m, iv, __h72)
+  m.br(this.blk(), h)
+  this.setBlk(exit)
+  this.setTy(ST_UNIT)
+}
+
+// `for (x in xs)`: the elements of an array, buffer or slice in order
+// (`pat`: the names; two with a second buffer w for the values of a map, or the elements of a tuple)
+partial fun Fe.lowerForEach(&mut this, lx: &Lx, m: &mut M, pat: &Buf<U32>, v: U32, t: U32, w: U32, wt: U32) {
+  this.expect(lx, K_RP, b"`)`")
+  val mp = this.loopClauses(lx)
+  val et = this.stA[t.toU64()]
+  val n = this.aggLen(m, v, t)
+  val d = this.viewData(m, v, t)
+  val esz = this.stSize(et)
+  val latch = this.newBlk(m)
+  val l = this.loopOpen(m, n)
+  val p = this.loopElem(m, l, d, esz)
+  val x = this.loadRaw(m, et, p)
+  val h = this.hiV()
+  val mark = this.lSym.len
+  if (w != NONE) {
+    this.bindVal(m, pat[0], et, x, h)
+    val vt = this.stA[wt.toU64()]
+    val wd = this.viewData(m, w, wt)
+    val vsz = this.stSize(vt)
+    val q = this.loopElem(m, l, wd, vsz)
+    val y = this.loadRaw(m, vt, q)
+    val yh = this.hiV()
+    this.bindVal(m, pat[1], vt, y, yh)
+  } else if (pat.len > 1u64) {
+    if (!this.isTuple(et) || this.tupN(et) != pat.len) {
+      this.err(lx, b"unsupported for pattern")
+      return
+    }
+    for (k in 0u64 until pat.len) {
+      val ft = this.tupAt(et, k)
+      val o = this.tupOff(et, k)
+      val a = this.addOff(m, x, o)
+      val y = this.loadRaw(m, ft, a)
+      val yh = this.hiV()
+      this.bindVal(m, pat[k], ft, y, yh)
+    }
+  } else { this.bindVal(m, pat[0], et, x, h) }
+  this.brk.push(l[2])
+  this.cont.push(latch)
+  val r = this.branchBody(lx, m, false, NONE)
+  this.brk.pop()
+  this.cont.pop()
+  this.popLocals(mark)
+  if (!this.closed(m)) { m.br(this.blk(), latch) }
+  this.setBlk(latch)
+  this.loopClose(m, l)
+  this.setTy(ST_UNIT)
+}
+
+// ---- functions ----
+// the precondition at the cursor: a trap when it is false
+partial fun Fe.checkRequires(&mut this, lx: &Lx, m: &mut M) {
+  val c0 = this.exExpr(lx, m, ST_BOOL)
+  val t = this.ty()
+  val c = this.coerce(lx, m, c0, t, ST_BOOL)
+  val one = this.cst(m, T_I1, 1u64)
+  val nc = this.op2(m, O_XOR, T_I1, c, one)
+  this.trapIf(m, nc, TR_REQUIRES)
+}
+// the preconditions a trait states for the member that fi implements, over the trait's names
+partial fun Fe.traitRequires(&mut this, lx: &Lx, m: &mut M, fi: U64) {
+  if (this.fnG[fi] == NONE) { return }
+  val g = this.fnG[fi].toU64()
+  if (this.gImpl[g] == NONE) { return }
+  val tr = findU32(this.trSym, this.imTr[this.gImpl[g].toU64()])
+  if (tr == NF) { return }
+  val g0 = this.trG0[tr].toU64()
+  for (h in g0 until g0 + this.trGN[tr].toU64()) {
+    if (this.gSym[h] == this.gSym[g] && this.gSgN[h] == this.gSgN[g]) {
+      val mark = this.lSym.len
+      val n = this.gSgN[h].toU64()
+      for (k in 0u64 until n) {
+        val i = mark - n + k
+        this.lSym.push(this.sgSym[this.gSg0[h].toU64() + k])
+        this.lSt.push(this.lSt[i])
+        this.lKind.push(this.lKind[i])
+        this.lVar.push(this.lVar[i])
+        this.lMut.push(0u8)
+      }
+      this.regs[P_POS] = this.gTok[h].toU64()
+      while (this.pk(lx) != K_LP && this.pk(lx) != K_EOF) { this.bump() }
+      this.skipGroup(lx)
+      // the clauses, up to the default body or the next member
+      while (this.pk(lx) != K_LB && this.pk(lx) != K_ASSIGN && this.pk(lx) != K_RB && this.pk(lx) != K_EOF && !this.isId(lx, b"fun")) {
+        if (this.isId(lx, b"requires")) {
+          this.bump()
+          val q = this.regs[P_POS]
+          this.checkRequires(lx, m)
+          this.regs[P_POS] = q
+          this.skipClause(lx)
+        } else if (this.isId(lx, b"ensures")) {
+          this.bump()
+          this.skipClause(lx)
+        } else { this.bump() }
+      }
+      this.popLocals(mark)
+      return
+    }
+  }
+}
+
+partial fun Fe.lowerFn(&mut this, lx: &Lx, m: &mut M, fi: U64) {
+  val f = this.fnIr[fi]
+  // runtime intrinsics only inside the runtime / harness (functions named __*, outside user text)
+  val nm = if (this.fnSym[fi] != NONE) lx.symText(this.fnSym[fi]) else b""
+  val isRt = nm.len > 2u64 && nm[0] == 95u8 && nm[1] == 95u8
+  this.regs[P_RT] = if (isRt) 1u64 else 0u64
+  this.regs[P_FN] = f.toU64()
+  this.regs[P_SFN] = fi
+  this.regs[P_RETST] = this.fnRet[fi].toU64()
+  this.fnLow[fi] = 1u8
+  m.fDefined[f.toU64()] = 1u8
+  val entry = m.newBlock(f)
+  this.setBlk(entry)
+  this.popLocals(this.regs[P_LB])
+  val p0 = this.fnPar0[fi].toU64()
+  var irk = 0u64
+  for (k in 0u64 until this.fnNPar[fi].toU64()) {
+    val t = this.parSt[p0 + k]
+    val mode = this.parMode[p0 + k]
+    val pty = m.parTy(f, irk)
+    val pv = m.emit(entry, O_PARAM, pty, NONE, NONE, irk)
+    irk = irk + 1u64
+    var phi = NONE
+    if (mode != 2u8 && is128(t)) {
+      phi = m.emit(entry, O_PARAM, T_I64, NONE, NONE, irk)
+      irk = irk + 1u64
+    }
+    var kind = LK_VAL
+    if (this.kd(t) == SK_CAP) { kind = LK_CAP }
+    else if (this.isAgg(t)) { kind = LK_AGG }
+    else if (mode == 2u8) { kind = LK_REF }
+    val li = this.addLocal(m, this.parSym[p0 + k], t, kind, false)
+    if (kind != LK_CAP) { this.vset(m, this.lVar[li], pv) }
+    if (phi != NONE) { this.vset(m, this.lVar[li] + 1u32, phi) }
+  }
+  if (this.memRet(this.fnRet[fi])) {
+    val np = irk
+    val rp = m.emit(entry, O_PARAM, T_I64, NONE, NONE, np)
+    val rv = this.tmpVar(m, T_I64)
+    this.vset(m, rv, rp)
+    this.regs[P_RETPTR] = rv.toU64()
+  }
+  // preconditions
+  this.traitRequires(lx, m, fi)
+  for (q in 0u64 until this.reqFn.len) {
+    if (this.reqFn[q].toU64() == fi) {
+      this.regs[P_POS] = this.reqPos[q].toU64()
+      this.checkRequires(lx, m)
+    }
+  }
+  // the recursion measure of this call, for the checks at recursive calls
+  val outerMe = this.meV.len
+  var meSave = Buf<U32>()
+  for (q in 0u64 until outerMe) { meSave.push(this.meV[q]) }
+  this.meV.clear()
+  if (this.fnMeas[fi] != 0u32) {
+    var vs = Buf<U32>()
+    var ts = Buf<U32>()
+    this.measure(lx, m, this.fnMeas[fi].toU64(), vs, ts)
+    for (q in 0u64 until vs.len) {
+      val mv = this.tmpVar(m, T_I64)
+      this.vset(m, mv, vs[q])
+      this.meV.push(mv)
+    }
+  }
+  this.lowerBody(lx, m, fi, f)
+  this.meV.clear()
+  for (q in 0u64 until outerMe) { this.meV.push(meSave[q]) }
+}
+partial fun Fe.lowerBody(&mut this, lx: &Lx, m: &mut M, fi: U64, f: U32) {
+  if (this.regs[P_NERR] != 0u64) { return }
+  this.regs[P_POS] = this.fnBody[fi].toU64()
+  if (this.fnRet[fi] == ST_INFER) {
+    // the result type is the body's (untyped literals settle to U64 / F64)
+    this.bump()
+    this.skipNl(lx)
+    val v0 = this.exExpr(lx, m, NONE)
+    val t0 = this.ty()
+    val v1 = this.settle(lx, m, v0, t0)
+    val rt = this.ty()
+    if (rt == ST_NEVER || rt == ST_NULL) {
+      this.err(lx, b"unsupported: inferred result type")
+      return
+    }
+    this.fnRet[fi] = rt
+    m.fRet[f.toU64()] = this.retIr(rt)
+    this.regs[P_RETST] = rt.toU64()
+    if (this.memRet(rt)) {
+      // no hidden parameter was declared: the result is a fresh block
+      this.fnHeap[fi] = 1u8
+      val a = this.mat(lx, m, v1, rt)
+      var args = Buf<U32>()
+      val sz = this.stSize(rt)
+      args.push(this.cst(m, T_I64, sz))
+      val c = this.rtCall(lx, m, b"__rt_alloc", args)
+      this.copyMem(lx, m, c, a, sz)
+      val r = m.emit(this.blk(), O_RET, T_VOID, c, NONE, 0u64)
+    } else { this.retValue(lx, m, if (rt == ST_UNIT) NONE else v1, rt) }
+    this.closeBlocks(m, f)
+    return
+  }
+  val ret = this.fnRet[fi]
+  val wantValue = ret != ST_UNIT
+  var v = NONE
+  if (this.fnExprBody[fi] == 1u8) {
+    this.bump()
+    this.skipNl(lx)
+    v = this.exExpr(lx, m, ret)
+  } else {
+    v = this.lowerBlock(lx, m, wantValue, ret)
+  }
+  val t = this.ty()
+  if (!this.closed(m)) {
+    if (wantValue && t != ST_NEVER) {
+      if (t == ST_UNIT) {
+        this.err(lx, b"missing result value")
+        return
+      }
+      val vv = this.coerce(lx, m, v, t, ret)
+      this.retValue(lx, m, vv, ret)
+    } else if (!wantValue) {
+      val r = m.emit(this.blk(), O_RET, T_VOID, NONE, NONE, 0u64)
+    } else {
+      val r = m.emit(this.blk(), O_TRAP, T_VOID, NONE, NONE, TR_UNREACH)
+    }
+  }
+  this.closeBlocks(m, f)
+}
+
+// close any open block (unreachable continuations)
+partial fun Fe.closeBlocks(&mut this, m: &mut M, f: U32) {
+  val bs = m.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    val l = m.bLast[bs[k].toU64()]
+    if (l == NONE || !isTerm(m.iOp[l.toU64()])) {
+      val r = m.emit(bs[k], O_TRAP, T_VOID, NONE, NONE, TR_UNREACH)
+    }
+  }
+}
+
+// lex, scan and lower a whole source file into m; false on error (message in fe.errs)
+partial fun lowerSource(fe: &mut Fe, lx: &mut Lx, m: &mut M, src: &Bytes, rt: Bool): Bool {
+  var errs = Buf<U8>()
+  if (!lexAll(lx, src, errs)) {
+    fe.errs.append(errs)
+    return false
+  }
+  expandModules(lx)
+  fe.regs[P_RT] = 0u64
+  fe.scanDecls(lx, m)
+  if (fe.regs[P_NERR] == 0u64 && fe.regs[P_USERLEN] > 0u64) {
+    // user code may not define runtime names
+    for (fi in 0u64 until fe.fnSym.len) {
+      val nm = if (fe.fnSym[fi] != NONE) lx.symText(fe.fnSym[fi]) else b""
+      val at = lx.start[fe.fnBody[fi].toU64()].toU64()
+      if (nm.len > 2u64 && nm[0] == 95u8 && nm[1] == 95u8 && at < fe.regs[P_USERLEN]) {
+        fe.errs.append(b"names starting with __ are reserved for the runtime\n")
+        return false
+      }
+    }
+  }
+  if (fe.regs[P_NERR] != 0u64) { return false }
+  var order = Buf<U64>()
+  for (fi in 0u64 until fe.fnSym.len) { if (fe.fnRet[fi] == ST_INFER) { order.push(fi) } }
+  for (fi in 0u64 until fe.fnSym.len) { if (fe.fnRet[fi] != ST_INFER) { order.push(fi) } }
+  var oi = 0u64
+  while (oi < order.len || order.len < fe.fnSym.len) {
+    // instances made on the way are lowered after the declared functions
+    if (oi >= order.len) { order.push(order.len) }
+    val fi = order[oi]
+    oi = oi + 1u64
+    if (fe.fnLow[fi] == 0u8) {
+    val n = fe.fnEN[fi].toU64()
+    val e0 = fe.fnE0[fi].toU64()
+    var cs = Buf<U32>()
+    var ct = Buf<U32>()
+    for (k in 0u64 until n) {
+      cs.push(fe.peSym[e0 + k])
+      ct.push(fe.peTy[e0 + k])
+    }
+    val old = fe.envPush(cs, ct)
+    fe.lowerFn(lx, m, fi)
+    fe.envPop(old)
+    }
+    if (fe.regs[P_NERR] != 0u64) {
+      fe.errs.append(b"  in function ")
+      if (fe.fnSym[fi] != NONE) { fe.errs.append(lx.symText(fe.fnSym[fi])) } else { fe.errs.append(b"(an instance)") }
+      fe.errs.push(10u8)
+      return false
+    }
+  }
+  true
+}

@@ -1137,6 +1137,12 @@ partial def parseStmt : P Stmt := do
   | .kw .for => parseFor .seq
   | .kw .while => parseWhile
   | .kw .break => bump_; return .brk t.pos
+  | .ident "continue" =>
+    let s ← get
+    if [Tok.newline, .semi, .rbrace, .eof, .kw .else].contains (tokAt s (s.i + 1)).tok then
+      bump_
+      return .cont t.pos
+    parseExprStmt
   | .ident "par" =>
     -- `par for (...)` (v1 §10) and `par(gpu) for (...)` (§10.5); `par` is otherwise an
     -- ordinary identifier (`par(gpu)` followed by anything but `for` is a call)
@@ -1365,29 +1371,18 @@ partial def parseWhile : P Stmt := do
     expect_ .rparen "`)` to close the `while` condition"
     pure c
   skipNls
-  let n ← peek
-  let m ← if n.tok == .ident "decreases" then do
-      bump_
-      expect_ .lparen "`(` after `decreases`"
-      let m ← withNl true do
-        let m ← parseExpr
-        expect_ .rparen "`)` to close the `decreases` measure"
-        pure m
-      skipNls
-      pure (some m)
-    else pure none
+  let measure : P (Option Expr) := do
+    if (← peek).tok != .ident "decreases" then return none
+    bump_
+    let lp ← peek
+    unless lp.tok == .lparen do failAt lp.pos "expected `(` after `decreases`"
+    let m ← parsePrimary
+    skipNls
+    return some m
+  let m ← measure
   -- `while (c) invariant (e) decreases (m)` (SPEC-v3 §9.7); also after the measure
   parseLoopInv? t.pos
-  let m ← if m.isNone && (← peek).tok == .ident "decreases" then do
-      bump_
-      expect_ .lparen "`(` after `decreases`"
-      let m ← withNl true do
-        let m ← parseExpr
-        expect_ .rparen "`)` to close the `decreases` measure"
-        pure m
-      skipNls
-      pure (some m)
-    else pure m
+  let m ← if m.isNone then measure else pure m
   let body ← if (← peekTok) == .lbrace then (·.2) <$> parseBlock
     else do let st ← parseStmt; pure [st]
   return .whileLoop t.pos c m body
@@ -2707,6 +2702,20 @@ def parseScript (src : String) : Except String (Program × List Stmt) := do
 def parseTokens (toks : Array Token) : Except String Program := do
   checkReserved toks
   parseProgramP.run' { toks }
+
+/-- `src` is one whole expression and nothing else: what a text must be before it is put between
+parentheses in another source (the arguments of proof scripts, `Proof.recScriptExprs`). -/
+def checkExpr (src : String) : Except String Unit := do
+  let toks ← Lexer.tokenize src
+  checkReserved toks
+  let whole : P Unit := do
+    let _ ← parseExpr
+    skipNls
+    let st ← get
+    unless st.errs.isEmpty do throw (Diag.join st.errs.toList)
+    let n ← peek
+    unless n.tok == .eof do failAt n.pos s!"unexpected {n.tok.describe} after the expression"
+  whole.run' { toks, ignoreNl := true }
 
 /-- Lex and parse a source file: `Lexer.tokenize src >>= parseTokens`. This is what the
 driver calls. -/

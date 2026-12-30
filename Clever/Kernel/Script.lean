@@ -17,18 +17,30 @@ Clever's kernel checks, `Clever/Kernel/Kernel.lean`):
 * `decide` — evaluation: a claim without variables is evaluated, one with at most 16 input
   bits is split into every value of every input (closes);
 * `rfl` — `s == s` (closes);
+* `ac_rfl` — an equation whose sides are equal up to associativity and commutativity of `&`,
+  `|`, `^`, `+%`, `*%`, `&&`, `||` (and the order of `==`'s sides): no solver (closes);
+* `tauto` — a propositional tautology over the claim's comparisons (De Morgan, contraposition,
+  case analysis on `!`, `&&`, `||`, `==` of Booleans, `if`) (closes);
+* `by_contra` — the goal `C` becomes `!(!C) || false`: assume `!C`, derive `false`;
 * `exact L`, `exact L(e₁, ..)` — the goal is the law `L` (at those arguments) (closes);
 * `use L(e₁, ..)` — law `L` at those arguments becomes a hypothesis: the goal `C` becomes
   `!L(e₁, ..) || C`;
 * `rewrite L₁, L₂` (or `rw`) — each `L` is an equation `f(x̄) == g(x̄)`; every instance of
   its left side in the goal is replaced by its right side;
 * `simp [L₁, ..]` — `rewrite` with the laws until nothing changes, then `rfl` or `decide`
-  if they close the goal;
+  if they close the goal, else the built-in rules (`x ^ x == 0`, `x & 0 == 0`, `x | x == x`,
+  `x +% 0 == x`, De Morgan, constant folding, .., `Clever/Kernel/Simp.lean`) followed by `rfl`,
+  `ac_rfl` or `tauto` if they close it;
 * `intro` — the goal must be an implication `!H || C` (it keeps `H` as a hypothesis of the
   closing tactic; laws are first-order, so there is nothing else to introduce);
 * `cases e` — split on the Boolean expression `e`: goals `!e || C` and `e || C`;
 * `induction x` — over the word parameter `x`: goals `C[x := 0]` and `!C || C[x := x +% 1]`.
-  Over data also `induction x with L, ..` (mutual) and `induction decreasing e` (a measure).
+  Over data also `induction x with L, ..` (mutual) and `induction decreasing e` (a measure);
+* `grind` — congruence closure over the hypotheses' equations, the read-over-write laws of
+  arrays and slices, index (dis)equalities over words by the certificate-checked solver, and
+  splitting of `if`s (closes; `Clever/Proof/Tactic/Grind.lean`). Over words alone it is `bv`;
+* `ext` — array extensionality: the goal `a == b` (two chains of writes over one array)
+  becomes `a[z] == b[z]` at a new index `z` where the array can be read.
 
 A law over data (enums, recursive functions: outside the word kernel's fragment) is proven by
 the data kernel (`Clever/Kernel/Rec/`), whose tactics are `induction x` (structural, on an
@@ -45,10 +57,14 @@ namespace Clever.Kernel
 inductive Tactic where
   | bv (timeout : Nat)
   | linear
+  | nlinarith
   | ring
   | modp
   | decide
   | rfl
+  | acRfl
+  | tauto
+  | byContra
   | exact (law : String) (args : Option (List String))
   | use (law : String) (args : List String)
   | rewrite (laws : List String)
@@ -56,16 +72,22 @@ inductive Tactic where
   | intro
   | cases (e : String)
   | induction (x : String)
+  | grind
+  | ext
   deriving Repr, BEq, Inhabited
 
 def Tactic.render : Tactic → String
   | .bv 60 => "bv"
   | .bv t => s!"bv(timeout = {t})"
   | .linear => "linear"
+  | .nlinarith => "nlinarith"
   | .ring => "ring"
   | .modp => "modp"
   | .decide => "decide"
   | .rfl => "rfl"
+  | .acRfl => "ac_rfl"
+  | .tauto => "tauto"
+  | .byContra => "by_contra"
   | .exact l none => s!"exact {l}"
   | .exact l (some as) => s!"exact {l}({", ".intercalate as})"
   | .use l as => s!"use {l}({", ".intercalate as})"
@@ -74,6 +96,8 @@ def Tactic.render : Tactic → String
   | .intro => "intro"
   | .cases e => s!"cases {e}"
   | .induction x => s!"induction {x}"
+  | .grind => "grind"
+  | .ext => "ext"
 
 /-- The laws a tactic names. -/
 def Tactic.laws : Tactic → List String
@@ -122,8 +146,8 @@ def parseApp (s : String) : Except String (String × Option (List String)) := do
 
 def unknownTactic (txt : String) : String :=
   s!"unknown Clever proof `{txt}`: the Clever kernel knows `bv`, `bv(timeout = N)`, `linear`, \
-  `ring`, `modp`, `decide`, `rfl`, `exact L`, `use L(..)`, `rewrite L, ..`, `simp [L, ..]`, `intro`, \
-  `cases e` and `induction x`; a Lean proof starts with `lean:`"
+  `nlinarith`, `ring`, `modp`, `decide`, `rfl`, `ac_rfl`, `tauto`, `by_contra`, `exact L`, `use L(..)`, `rewrite L, ..`, `simp [L, ..]`, `intro`, \
+  `cases e`, `induction x`, `grind` and `ext`; a Lean proof starts with `lean:`"
 
 /-- Parse one tactic. -/
 def parseTactic (txt : String) : Except String Tactic := do
@@ -136,11 +160,17 @@ def parseTactic (txt : String) : Except String Tactic := do
     | none => pure ()
     throw (unknownTactic t)
   if nows == "linear" then return .linear
+  if nows == "nlinarith" then return .nlinarith
   if nows == "ring" then return .ring
   if nows == "modp" then return .modp
+  if nows == "grind" then return .grind
+  if nows == "ext" then return .ext
   if nows == "decide" then return .decide
   if nows == "rfl" then return .rfl
   if nows == "intro" then return .intro
+  if nows == "ac_rfl" then return .acRfl
+  if nows == "tauto" then return .tauto
+  if nows == "by_contra" then return .byContra
   let (kw, rest) := match t.splitOn " " with
     | k :: r => (k, trim (" ".intercalate r))
     | [] => ("", "")

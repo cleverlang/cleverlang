@@ -64,7 +64,7 @@ expect_exit 1 c tests/effects/noabort_ensures.clvr --require-noabort -o "$OUT/ne
 expect_exit 0 c -o "$OUT/ne.c" --require-noabort tests/effects/noabort_ensures.clvr --use-proofs "$M"
 expect_exit 0 wasm tests/effects/noabort_ensures.clvr --use-proofs "$M" --require-noabort -o "$OUT/ne.wasm"
 expect_exit 1 wasm tests/effects/noabort_ensures.clvr --require-noabort -o "$OUT/ne.wasm"
-expect_exit 1 c tests/effects/noabort_ensures.clvr --use-proofs "$OUT/noabort_ok.proofs.json" --require-noabort -o "$OUT/ne.c"
+expect_exit 1 c tests/effects/noabort_ensures.clvr --use-proofs "$OUT/noabort_ok.proofs.json" --no-verify --require-noabort -o "$OUT/ne.c"
 expect_exit 1 c tests/effects/noabort_recursion.clvr --require-noabort -o "$OUT/nr.c"
 expect_exit 1 wasm tests/effects/noabort_recursion.clvr --require-noabort -o "$OUT/nr.wasm"
 expect_exit 1 wasm tests/effects/noabort_recursion.clvr --direct --require-noabort -o "$OUT/nr.wasm"
@@ -100,14 +100,14 @@ for how in "c -o $OUT/ne.c" "wasm -o $OUT/ne.wasm" "wasm --direct -o $OUT/ned.wa
            "c --caps=host --trap=return -o $OUT/ne.c" "c --check-elisions -o $OUT/ne.c" \
            "c --opt-off sched --opt-off expand -o $OUT/ne.c"; do
   set -- $how
-  expect_exit 0 "$@" --use-proofs "$MX" --require-noabort "$X"
-  expect_exit 0 "$@" "$X" --require-noabort --use-proofs "$MX"
+  expect_exit 0 "$@" --use-proofs "$MX" --no-verify --require-noabort "$X"
+  expect_exit 0 "$@" "$X" --require-noabort --use-proofs "$MX" --no-verify
   expect_exit 1 "$@" "$X" --require-noabort
-  expect_exit 1 "$@" "$X" --use-proofs "$MX" --require-noabort --use-proofs "$OUT/noabort_ok.proofs.json"
-  expect_exit 0 "$@" "$X" --use-proofs "$OUT/noabort_ok.proofs.json" --require-noabort --use-proofs "$MX"
+  expect_exit 1 "$@" "$X" --use-proofs "$MX" --no-verify --require-noabort --use-proofs "$OUT/noabort_ok.proofs.json"
+  expect_exit 0 "$@" "$X" --use-proofs "$OUT/noabort_ok.proofs.json" --no-verify --require-noabort --use-proofs "$MX"
 done
 for o in --no-opt -g "--opt-off facts --opt-off linear,fold"; do
-  expect_exit 1 c "$F" $o --use-proofs "$M" --require-noabort -o "$OUT/ne.c"
+  expect_exit 1 c "$F" $o --use-proofs "$M" --no-verify --require-noabort -o "$OUT/ne.c"
 done
 expect_exit 1 c "$F" --require-noabort -o "$OUT/ne.c" -- --freestanding
 expect_exit 1 c "$F" --require-noabort -o "$OUT/--freestanding"
@@ -134,11 +134,12 @@ expect_exit 4 prove "$N" -o "$OUT/nu.proofs.json" --cache "$OUT/cache"
 expect_exit 1 c "$N" --use-proofs "$OUT/nu.proofs.json" --require-noabort -o "$OUT/nu.c"
 sed -e '/"name": "noproof.ensures.0"/s/"unproven"/"proven"/' "$OUT/nu.proofs.json" > "$OUT/nu1.proofs.json"
 cmp -s "$OUT/nu.proofs.json" "$OUT/nu1.proofs.json" && { echo "nu1.proofs.json: not edited"; bad=1; }
-grep -q 'noabort     lookNoproof: FAILED' <("$CLEVER" c "$N" --use-proofs "$OUT/nu1.proofs.json" --require-noabort -o "$OUT/nu.c" 2>&1) \
+grep -q 'noabort     lookNoproof: FAILED' <("$CLEVER" c "$N" --use-proofs "$OUT/nu1.proofs.json" --no-verify --require-noabort -o "$OUT/nu.c" 2>&1) \
   || { echo "$N: an ensures without a proof was assumed from an edited manifest"; bad=1; }
 sed -e 's/"failed"/"proven (clever kernel)"/' -e 's/"unproven"/"proven"/' "$OUT/nu.proofs.json" > "$OUT/nu2.proofs.json"
 for how in "c -o $OUT/nu.c" "wasm -o $OUT/nu.wasm" "wasm --direct -o $OUT/nu.wasm" "trust"; do
   expect_exit 1 $how "$N" --use-proofs "$OUT/nu2.proofs.json" --verify
+  expect_exit 1 $how "$N" --use-proofs "$OUT/nu2.proofs.json"
 done
 expect_exit 0 c "$F" --use-proofs "$M" --verify --require-noabort -o "$OUT/ne.c"
 I=tests/effects/verify_invariant.clvr
@@ -148,7 +149,8 @@ sed -e 's/"message": "invariant (data)/&, start where used/' "$OUT/vi.proofs.jso
 cmp -s "$OUT/vi.proofs.json" "$OUT/vi1.proofs.json" && { echo "vi1.proofs.json: not edited"; bad=1; }
 expect_exit 4 prove "$I" --verify "$OUT/vi1.proofs.json" --cache "$OUT/cache"
 { cat "$F"; echo "// another source"; } > "$OUT/ne_stale.clvr"
-expect_exit 1 c "$OUT/ne_stale.clvr" --use-proofs "$M" --require-noabort -o "$OUT/ne.c"
+expect_exit 1 c "$OUT/ne_stale.clvr" --use-proofs "$M" --no-verify --require-noabort -o "$OUT/ne.c"
+expect_exit 1 c "$OUT/ne_stale.clvr" --use-proofs "$M" -o "$OUT/ne.c"
 expect_exit 2 c "$F" --verify -o "$OUT/ne.c"
 # an assumption is about the values passed: `f(v, v)` writes its by-value argument's variable
 A=tests/effects/ensures_alias.clvr

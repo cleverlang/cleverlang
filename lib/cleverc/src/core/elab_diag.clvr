@@ -1,0 +1,250 @@
+package cleverc
+
+// Token.Diag adapters used for the help lines in Elab.lean 1420–1513.
+fun coreChars(s: &Bytes): Buf<U32> {
+  val text = String(corePart(s,0u64,s.len))
+  var cs = Buf<U32>()
+  for (c in text.codepoints()) { cs.push(c) }
+  cs
+}
+fun diagMin(x: U64,y: U64): U64 = if (x < y) x else y
+fun editDistance(a: &Buf<U32>,b: &Buf<U32>): U64 {
+  var prev2 = Buf<U64>()
+  var prev = Buf<U64>()
+  for (j in 0u64 until b.len+1u64) { prev.push(j) }
+  for (i in 0u64 until a.len) {
+    var cur = coreOne(i+1u64)
+    for (j in 0u64 until b.len) {
+      val sub = prev[j] + (if (a[i] == b[j]) 0u64 else 1u64)
+      var d = diagMin(sub,diagMin(prev[j+1u64]+1u64,cur[j]+1u64))
+      if (i > 0u64 && j > 0u64 && a[i] == b[j-1u64] && a[i-1u64] == b[j]) {
+        d = diagMin(d,prev2[j-1u64]+1u64)
+      }
+      cur.push(d)
+    }
+    prev2 = prev
+    prev = cur
+  }
+  prev[b.len]
+}
+fun lowerName(n: &Bytes): Bytes {
+  var out = Bytes()
+  for (i in 0u64 until n.len) {
+    val b = n[i]
+    out.push(if (b >= 65u8 && b <= 90u8) b+32u8 else b)
+  }
+  out
+}
+fun didYouMean(n: &Bytes,cands: &Buf<Bytes>): Bytes? {
+  val a = coreChars(n)
+  val lower = lowerName(n)
+  var limit = if (a.len <= 2u64) 0u64 else coreMax(1u64,a.len/3u64)
+  var best: U64? = null
+  for (i in 0u64 until cands.len) {
+    if (!coreEq(cands[i],n)) {
+      if (coreEq(lowerName(cands[i]),lower)) { best = Some(i); break }
+      if (limit > 0u64) {
+        val c = coreChars(cands[i])
+        // The distance is never below the difference in length.
+        if (coreMax(a.len,c.len)-diagMin(a.len,c.len) <= limit) {
+          val d = editDistance(a,c)
+          if (d <= limit) { best = Some(i); limit = d-1u64 }
+        }
+      }
+    }
+  }
+  val k = best
+  if (k == null) null else Some(coreEnclose(b"did you mean `",cands[k],b"`?"))
+}
+fun FState.localNames(&this): Buf<Bytes> {
+  var ns = Buf<Bytes>()
+  for (i in 0u64 until this.scopes.len) {
+    val k = this.scopes.len-1u64-i
+    for (j in 0u64 until this.scopes[k].len) { ns.push(this.scopes[k][j].name.share()) }
+  }
+  ns
+}
+enum NameUse { Variable, Function, Type }
+fun St.declNames(&this,u: NameUse): Buf<Bytes> {
+  var ns = Buf<Bytes>()
+  for (i in 0u64 until this.decls.len) {
+    val k = this.decls[i].kind
+    val ok = when (u) {
+      is NameUse.Variable -> k == DeclKind.Const || k == DeclKind.Func
+      is NameUse.Function -> k == DeclKind.Func || k == DeclKind.Data
+      is NameUse.Type -> k == DeclKind.Data || k == DeclKind.Enum || k == DeclKind.Trait
+    }
+    if (ok) {
+      var allow = true
+      for (j in 0u64 until this.decls[i].name.len) {
+        val c = this.decls[i].name[j]
+        if (c == 36u8 || c == 39u8) { allow = false; break }
+      }
+      if (allow) { ns.push(this.decls[i].name.share()) }
+    }
+  }
+  ns
+}
+fun St.nameHelp(&this,n: &Bytes): Bytes? {
+  // `peekTy` and a first try of `optionExpr` discard the message, and this one reads all the program's names
+  if (this.peeking || this.quiet) { return null }
+  var xs = this.f.localNames()
+  xs.append(this.declNames(NameUse.Variable))
+  didYouMean(n,xs)
+}
+fun foreignFunHelp(n: &Bytes): Bytes? {
+  if (coreEq(n,b"switch") || coreEq(n,b"match")) {
+    return Some(b"Clever's `switch` is `when (x) { A -> .. else -> .. }`")
+  }
+  if (coreEq(n,b"println") || coreEq(n,b"print") || coreEq(n,b"printf") || coreEq(n,b"puts")) {
+    return Some(b"output goes through the `io` capability: `fun main(io: Io)`, then `io.out.println(b\"..\")`")
+  }
+  if (coreEq(n,b"sizeof") || coreEq(n,b"typeof")) {
+    return Some(b"Clever has no `sizeof`/`typeof`")
+  }
+  if (coreEq(n,b"assert")) {
+    return Some(b"state a fact with `requires`/`ensures` on the function, or `if (!c) { unreachable() }`")
+  }
+  null
+}
+fun foreignTypeHelp(n: &Bytes): Bytes? {
+  if (coreEq(n,b"int") || coreEq(n,b"long") || coreEq(n,b"usize") || coreEq(n,b"size_t") || coreEq(n,b"uint") || coreEq(n,b"u64")) {
+    return Some(b"write `U64` (Clever's integer types are U8 .. U128 and I8 .. I128)")
+  }
+  if (coreEq(n,b"i32") || coreEq(n,b"int32")) {
+    return Some(b"write `I32`")
+  }
+  if (coreEq(n,b"bool") || coreEq(n,b"boolean")) {
+    return Some(b"write `Bool`")
+  }
+  if (coreEq(n,b"str") || coreEq(n,b"string")) {
+    return Some(b"write `String` (text) or `Bytes` (bytes)")
+  }
+  if (coreEq(n,b"void")) {
+    return Some(b"write `Unit`, or leave the result type out")
+  }
+  null
+}
+fun St.funHelp(&this,n: &Bytes,extra: &Buf<Bytes>): Bytes? {
+  if (this.peeking || this.quiet) { return null }
+  val h = foreignFunHelp(n)
+  if (h != null) { return Some(h.share()) }
+  var xs = this.f.localNames()
+  xs.append(extra)
+  xs.append(this.declNames(NameUse.Function))
+  didYouMean(n,xs)
+}
+fun builtinTypeNames(): Buf<Bytes> {
+  var xs = Buf<Bytes>()
+  xs.push(b"Bool")
+  xs.push(b"U8")
+  xs.push(b"U16")
+  xs.push(b"U32")
+  xs.push(b"U64")
+  xs.push(b"U128")
+  xs.push(b"I8")
+  xs.push(b"I16")
+  xs.push(b"I32")
+  xs.push(b"I64")
+  xs.push(b"I128")
+  xs.push(b"F32")
+  xs.push(b"F64")
+  xs.push(b"FastF32")
+  xs.push(b"Unit")
+  xs.push(b"Array")
+  xs.push(b"Slice")
+  xs.push(b"Bytes")
+  xs.push(b"Vec")
+  xs.push(b"Secret")
+  xs.push(b"Option")
+  xs.push(b"Result")
+  xs.push(b"String")
+  xs.push(b"Buf")
+  xs.push(b"Map")
+  xs.push(b"Set")
+  xs
+}
+fun St.typeHelp(&this,n: &Bytes): Bytes? {
+  if (this.peeking || this.quiet) { return null }
+  var xs = this.declNames(NameUse.Type)
+  xs.append(builtinTypeNames())
+  val h = didYouMean(n,xs)
+  if (h != null) Some(h.share()) else foreignTypeHelp(n)
+}
+fun scalarMethodNames(prims: &Buf<Bytes>): Buf<Bytes> {
+  var xs = Buf<Bytes>()
+  xs.append(prims)
+  val ws = allWidths()
+  for (i in 0u64 until ws.len) {
+    xs.push(coreCat(b"to",ws[i].typeName()))
+    xs.push(coreCat(b"to",ws[i].sTypeName()))
+    xs.push(coreCat(b"trunc",ws[i].typeName()))
+    xs.push(coreCat(b"trunc",ws[i].sTypeName()))
+    xs.push(coreCat(b"checked",ws[i].typeName()))
+    xs.push(coreCat(b"checked",ws[i].sTypeName()))
+  }
+  xs
+}
+fun methodHelpOf(ds: &Buf<SyntaxDecl>,m: &Bytes,prims: &Buf<Bytes>): Bytes? {
+  var xs = scalarMethodNames(prims)
+  for (i in 0u64 until ds.len) {
+    var count = 0u64
+    var start = 0u64
+    for (j in 0u64 until ds[i].name.len) {
+      if (ds[i].name[j] == 36u8) { count = count+1u64; start = j+1u64 }
+    }
+    if (count == 1u64) { xs.push(corePart(ds[i].name,start,ds[i].name.len)) }
+  }
+  xs.push(b"len")
+  xs.push(b"copy")
+  didYouMean(m,xs)
+}
+fun St.methodHelp(&this,m: &Bytes,prims: &Buf<Bytes>): Bytes? = methodHelpOf(this.decls,m,prims)
+fun fieldOnValueHelp(n: &Bytes,t: &Ty): Bytes? {
+  if (coreEq(n,b"length") || coreEq(n,b"size") || coreEq(n,b"count")) {
+    if (t is Ty.Str || t is Ty.Buf || t is Ty.Slice || t is Ty.Array) {
+      return Some(b"the length is the field `.len` (no parentheses)")
+    }
+  }
+  null
+}
+
+fun coreFindText(s: &Bytes,part: &Bytes): Bool {
+  if (part.len > s.len) { return false }
+  for (i in 0u64 until s.len-part.len+1u64) {
+    var same = true
+    for (j in 0u64 until part.len) { if (s[i+j] != part[j]) { same = false; break } }
+    if (same) { return true }
+  }
+  false
+}
+fun inInstance(n: &Bytes,e: &Bytes): Bytes {
+  var dots = 0u64
+  var end = 0u64
+  for (i in 0u64 until n.len) { if (n[i] == 46u8) { dots = dots+1u64; end = i } }
+  if (dots != 1u64) { return corePart(e,0u64,e.len) }
+  val suffix = coreEnclose(b" (in instance ",corePart(n,0u64,end),b")")
+  var msgs = Buf<Bytes>()
+  var lo = 0u64
+  for (i in 0u64 until e.len+1u64) {
+    if (i == e.len || e[i] == 30u8) {
+      if (lo < i) {
+        var msg = corePart(e,lo,i)
+        if (!coreEq(msg,b"\x1fpoisoned") && !coreFindText(msg,b"(in instance ")) { msg.append(suffix) }
+        coreAddNew(msgs,msg)
+      }
+      lo = i+1u64
+    }
+  }
+  coreJoin(msgs,b"\x1e")
+}
+fun isNotThisMethodErr(p: Pos,f: &Bytes,e: &Bytes): Bool {
+  val pre = p.errorAt(b"")
+  if (!corePrefix(e,pre)) { return false }
+  val msg = corePart(e,pre.len,e.len)
+  val tail = coreEnclose(b" has no member `",f,b"`")
+  return corePrefix(msg,coreEnclose(b"unknown method `",f,b"`")) ||
+    (msg.len >= tail.len && coreEq(corePart(msg,msg.len-tail.len,msg.len),tail)) ||
+    coreFindText(msg,coreEnclose(b" has no method `",f,b"`: its bounds are ")) ||
+    coreFindText(msg,coreEnclose(b".",f,b"` has no receiver: call it as "))
+}

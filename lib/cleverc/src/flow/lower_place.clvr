@@ -1,0 +1,142 @@
+package cleverc
+
+
+data MfView(val addr: FAddr,val len: FOp)
+partial fun MfLower.lenOf(&mut this,h: FOp): FOp {
+  val d = this.fresh(mfBv(64),b"blen",false)
+  this.emit(FI.Load(d,64,mfAddr(h,8)))
+  this.st.loadBounds.push(FBound(d,mfMaxCap().v))
+  lloc(d)
+}
+partial fun MfEnv.elem(&this,p: U64): U64 {
+  val t = this.core.types[mfPlaceTy(this.core.places[p])].share()
+  if (t is MfTy.Buf) { return t.elem }
+  if (t is MfTy.Array) { return t.elem }
+  if (t is MfTy.Slice) { return t.elem }
+  0u64
+}
+partial fun MfLower.uniqueH(&mut this,c: &MfEnv,ty: U64,cell: FAddr,h: FOp,len: FOp,sz: U64): FOp {
+  val esz = if (sz == 0) 1u64 else sz
+  val rc = this.fresh(mfBv(64),b"rc",false)
+  this.emit(FI.Load(rc,64,mfAddr(h,0)))
+  val uniq = this.bin(13,64,lloc(rc),lword(1),b"uniq")
+  val d = this.fresh(mfPtr(),b"hd",true)
+  var args = mfArgs3(h,len,lword(esz.toU128()))
+  args.push(lword(mfMinCap(esz).toU128()))
+  var slow = mfInst(FI.Direct(mfOne(d),b"clv$buf$reserve",args))
+  if (c.layout[ty].heapBuf) {
+    slow.push(FI.Direct(Buf<U64>(),mfHElems(c.heapTb,true,mfIdx(c.heapTb.heap,ty)),mfArgs3(lloc(d),lword(0),len)))
+  }
+  slow.push(FI.Store(64,cell,lloc(d)))
+  val yes = mfBody(this.bodies,mfInst(FI.Mov(d,h)))
+  val no = mfBody(this.bodies,slow)
+  this.emit(FI.Ite(uniq,yes,no))
+  lloc(d)
+}
+partial fun MfLower.view(&mut this,c: &MfEnv,base: U64,off: U64,n: U64,chk: Bool,write: Bool,ratio: U64): MfView {
+  val v = this.slicePlace(c,base,write)
+  val o0 = this.value(c,off)
+  val o = if (c.core.pureE(n)) o0 else this.stabilize(o0)
+  val k0 = this.value(c,n)
+  val k = this.stabilize(k0)
+  if (chk) {
+    this.check(17,64,o,v.len,b"oob",2)
+    val room = this.bin(1,64,v.len,o,b"room")
+    val fit = if (ratio == 1) room else this.bin(4,64,room,lword(ratio.toU128()),b"fit")
+    this.check(17,64,k,fit,b"oob",2)
+  }
+  MfView(this.indexAddr(v.addr,o,c.layout[c.elem(base)].size),k)
+}
+partial fun MfLower.slicePlace(&mut this,c: &MfEnv,id: U64,write: Bool): MfView {
+  val p = c.core.places[id].share()
+  val ty = mfPlaceTy(p)
+  val t = c.core.types[ty].share()
+  if (p is MfPlace.Sub) {
+    val saved = this.atSite(p.pos,c.core.placeText(4,id))
+    val v = this.view(c,p.base,p.off,p.n,p.checked,write,1)
+    this.st.here = saved
+    return v
+  }
+  if (p is MfPlace.Records) {
+    val ratio = c.layout[c.elem(id)].size/c.layout[c.elem(p.base)].size
+    return this.view(c,p.base,p.off,p.n,p.checked,write,ratio)
+  }
+  if (t is MfTy.Slice && p is MfPlace.Var) {
+    val d = this.st.vars.names.find(p.name)
+    if (d != 0) {
+      val b = this.st.vars.values[d-1]
+      if (b is MfBinding.Slice) { return MfView(mfAddr(b.ptr,0),b.len) }
+    }
+  } else if (t is MfTy.Array || t is MfTy.Buf) {
+    val loc = this.placeLoc(c,id,write)
+    if (loc is MfLoc.Mem) {
+      if (t is MfTy.Array) { return MfView(loc.a,lword(t.len.toU128())) }
+      if (t is MfTy.Buf) {
+        var h = this.cellHandle(loc.a)
+        val key = c.core.cowChainP(id)
+        if (write && !this.parUniqueBufs && !this.cowKnown(key)) {
+          val len = this.lenOf(h)
+          h = this.uniqueH(c,ty,loc.a,h,len,c.layout[t.elem].size)
+          this.cowAdd(key)
+        }
+        val length = this.lenOf(h)
+        this.assumeStableLen(c,id,length)
+        return MfView(mfAddr(h,32),length)
+      }
+    }
+  }
+  this.fail(b"expected slice place")
+  MfView(mfAddr(mfAbsent(),0),mfAbsent())
+}
+partial fun MfLower.variantAddr(&mut this,c: &MfEnv,a: FAddr,ty: U64,v: U64,k: U64): FAddr {
+  val vd = c.layout[ty].variants[v].share()
+  val fa = mfOffset(a,vd.offsets[k])
+  if (!vd.defn.fields[k].boxed) { return fa }
+  val cell = this.fresh(mfPtr(),b"cell",false)
+  this.emit(FI.Load(cell,64,fa))
+  mfAddr(lloc(cell),32)
+}
+partial fun MfLower.placeLoc(&mut this,c: &MfEnv,id: U64,write: Bool): MfLoc {
+  val p = c.core.places[id].share()
+  if (p is MfPlace.Var) {
+    val k = this.st.vars.names.find(p.name)
+    if (k == 0) { return MfLoc.Val(this.fail(ll2(b"unbound variable ",p.name))) }
+    val b = this.st.vars.values[k-1]
+    if (b is MfBinding.Mem) { return MfLoc.Mem(mfAddr(b.ptr,0)) }
+    if (b is MfBinding.Val) { return MfLoc.Val(b.op) }
+    if (b is MfBinding.Slot) { return MfLoc.Slot(b.id,b.w) }
+  }
+  if (p is MfPlace.Const) {
+    if (mfIsAgg(c.core.types[p.ty])) { return MfLoc.Mem(mfAddr(this.dataPtr(p.name),0)) }
+    return MfLoc.Val(this.constOperand(c,p.name))
+  }
+  if (p is MfPlace.Field) {
+    val loc = this.placeLoc(c,p.base,write)
+    val t = mfPlaceTy(c.core.places[p.base])
+    if (loc is MfLoc.Mem) { return MfLoc.Mem(mfOffset(loc.a,c.layout[t].offsets[p.index])) }
+  }
+  if (p is MfPlace.VariantField && !write) {
+    val loc = this.placeLoc(c,p.base,false)
+    val t = mfPlaceTy(c.core.places[p.base])
+    if (loc is MfLoc.Mem) { return MfLoc.Mem(this.variantAddr(c,loc.a,t,p.variant,p.field)) }
+  }
+  if (p is MfPlace.Sub) { return MfLoc.Mem(this.slicePlace(c,id,write).addr) }
+  if (p is MfPlace.Index) {
+    val saved = this.atSite(p.pos,c.core.placeText(4,id))
+    val view = this.slicePlace(c,p.base,write)
+    val ix = this.value(c,p.idx)
+    val i = this.stabilize(ix)
+    val w = c.width(p.idx)
+    if (p.checked) {
+      val t = c.core.types[mfPlaceTy(c.core.places[p.base])].share()
+      if (t is MfTy.Array) { this.boundsCheck(i,w,t.len) }
+      else {
+        val u = this.zext64(i,w)
+        this.check(18,64,u,view.len,b"oob",2)
+      }
+    }
+    this.st.here = saved
+    return MfLoc.Mem(this.indexAddr(view.addr,i,c.layout[c.elem(p.base)].size))
+  }
+  MfLoc.Val(this.fail(b"expected a single location"))
+}

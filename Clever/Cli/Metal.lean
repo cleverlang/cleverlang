@@ -5,7 +5,7 @@ import Clever.Proof.Prove
 /-!
 # Clever.Cli.Metal — `clever metal` (SPEC-v1 §10.5)
 
-    clever metal F [-o out.c] [--no-opt] [--use-proofs M]   host C with the launch stubs
+    clever metal F [-o out.c] [--no-opt] [--use-proofs M [--no-verify]]   host C with the launch stubs
     clever metal F --msl-source [-o out.c] ...              the same, kernels compiled at run time
     clever metal F --msl [-o out.metal] [--no-opt]          the MSL of every kernel
 
@@ -28,7 +28,7 @@ Owner: Metal.
 namespace Clever.Cli.Metal
 
 def usage : List String :=
-  ["clever metal F [-o out.c] [--msl | --msl-source] [--no-opt] [--use-proofs M] [--emit-reflection FILE]"]
+  ["clever metal F [-o out.c] [--msl | --msl-source] [--no-opt] [--use-proofs M [--no-verify]] [--emit-reflection FILE]"]
 
 structure Opts where
   out : Option String := none
@@ -38,6 +38,8 @@ structure Opts where
   mslSource : Bool := false
   optimize : Bool := true
   useProofs : Option String := none
+  /-- The manifest is proven again before it is used; `--no-verify` turns that off. -/
+  verify : Bool := true
 
 def parse : List String → List String → Opts → List String × Opts
   | "-o" :: p :: rest, pos, o => parse rest pos { o with out := some p }
@@ -46,6 +48,8 @@ def parse : List String → List String → Opts → List String × Opts
   | "--msl-source" :: rest, pos, o => parse rest pos { o with mslSource := true }
   | "--no-opt" :: rest, pos, o => parse rest pos { o with optimize := false }
   | "--use-proofs" :: m :: rest, pos, o => parse rest pos { o with useProofs := some m }
+  | "--verify" :: rest, pos, o => parse rest pos { o with verify := true }
+  | "--no-verify" :: rest, pos, o => parse rest pos { o with verify := false }
   | a :: rest, pos, o => parse rest (pos ++ [a]) o
   | [], pos, o => (pos, o)
 
@@ -98,7 +102,15 @@ def run (file : String) (o : Opts) : IO UInt32 := do
       match Driver.frontend src with
       | .error e => IO.eprintln (Driver.formatError file e); return 1
       | .ok core =>
-        try pure (← Proof.loadProven core m src).1
+        try
+          if o.verify then
+            -- against the program as `clever prove` reads it; the keys then bind it to this one
+            match Driver.frontend src with
+            | .error e => IO.eprintln (Driver.formatError file e); return 1
+            | .ok lawCore =>
+              if let some why ← Proof.verifyManifest file src lawCore m then
+                IO.eprintln s!"clever: --use-proofs: {why}"; return 1
+          pure (← Proof.loadProven core m src).1
         catch e => IO.eprintln s!"clever: cannot use {m}: {e}"; return 1
   if o.msl then
     return ← writeShader file o.out o.reflection (Driver.compileMSLParts src o.optimize proven o.reflection.isSome)

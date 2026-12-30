@@ -1,0 +1,855 @@
+package cleverc
+
+// Optimize.LoopVersion: an innermost loop gets a copy without trap guards, run when a preheader
+// shows that none can fire; else the overflow check of a running sum moves behind the copy.
+
+// What is known of a local. inv: its value in every iteration. ub: an upper bound over all
+// iterations when none of the preheader conditions conds holds. Width 255: unknown.
+data MfLvVal(val inv: FOp,val ub: FOp,val conds: Buf<U64>)
+data MfLvEnv(val id: U64,val v: MfLvVal)
+data MfLvDef(val id: U64,val op: U8,val w: U64,val a: FOp,val b: FOp)
+data MfLvAt(val id: U64,val a: FOp)
+data MfLvStage(val insts: Buf<FI>,val conds: Buf<U64>)
+data MfLvConds(val ok: Bool,val ids: Buf<U64>)
+// n := s+z; o := n < _; if (o) trap; s := n
+data MfLvAcc(val on: Bool,val s: U64,val n: U64,val o: U64,val w: U64,val z: FOp,val r: U8,val site: U64,val uses: U64)
+data MfLvBound(val has: Bool,val hi: U128)
+data MfLvFn(val names: Buf<Bytes>,val tys: Buf<FTy>,val known: Bytes,val slot: Bytes,val extents: Buf<FExtent>,
+  val bounds: Buf<MfLvBound>,val params: Bytes,val consts: Bytes,val allocas: Bytes,val handles: Bytes)
+data MfLv(val info: MfLvFn,
+  // of one loop
+  val written: Buf<U64>,val stores: Buf<FAddr>,val back: Bytes,val acc: MfLvAcc,val part: U64,val body: U64,
+  // of the function
+  val locals: Buf<FLocal>,val next: U64,val loadBounds: Buf<FBound>,val label: U64,val grown: U64,val changed: Bool,
+  // of the walk
+  val env: Buf<MfLvEnv>,val defs: Buf<MfLvDef>,val nots: Buf<MfLvAt>,val heapLen: Buf<MfLvAt>,
+  val stages: Buf<MfLvStage>,val cur: MfLvStage,val head: MfLvDef,val exited: Bool,val guards: U64,val fail: Bool)
+
+partial fun mfLvNone(): MfLvVal = MfLvVal(mfAbsent(),mfAbsent(),Buf<U64>())
+partial fun mfLvNoAcc(): MfLvAcc = MfLvAcc(false,0,0,0,0,mfAbsent(),0,0,0)
+partial fun mfLvStage(): MfLvStage = MfLvStage(Buf<FI>(),Buf<U64>())
+partial fun mfLvNoConds(): MfLvConds = MfLvConds(false,Buf<U64>())
+fun mfIsBv(t: FTy): Bool = t.w != 0 && t.lanes == 0
+partial fun mfCost(bs: &Buf<Buf<FI>>,id: U64): U64 {
+  var n = bs[id].len
+  for (j in 0u64 until bs[id].len) {
+    if (mfIsCompound(bs[id][j])) {
+      val ids = mfChildren(bs[id][j])
+      for (k in 0u64 until ids.len) { n += mfCost(bs,ids[k]) }
+    }
+  }
+  n
+}
+partial fun mfHasLoop(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    if (mfIsCompound(bs[id][j])) {
+      if (bs[id][j].share() is FI.Loop) { return true }
+      val ids = mfChildren(bs[id][j])
+      for (k in 0u64 until ids.len) { if (mfHasLoop(bs,ids[k])) { return true } }
+    }
+  }
+  false
+}
+partial fun mfStores(bs: &Buf<Buf<FI>>,id: U64,out: &mut Buf<FAddr>) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    when (i) {
+      is FI.Store -> out.push(i.addr)
+      is FI.Vstore -> out.push(i.addr)
+      is FI.Memcpy -> out.push(i.dst)
+      is FI.Memset -> out.push(i.dst)
+      is FI.CopyBytes -> out.push(i.dst)
+      is FI.FillBytes -> out.push(i.dst)
+      else -> {
+        val ids = mfChildren(i)
+        for (k in 0u64 until ids.len) { mfStores(bs,ids[k],out) }
+      }
+    }
+  }
+}
+partial fun MfLvFn.isSlot(&this,d: U64): Bool = d < this.slot.len && this.slot[d] != 0
+partial fun MfLvFn.bound(&this,d: U64): MfLvBound = if (d < this.bounds.len) this.bounds[d] else MfLvBound(false,0)
+partial fun mfFlag(xs: &Bytes,d: U64): Bool = d < xs.len && xs[d] != 0
+// Only Lower's length read loads a word with this bound from offset 8.
+partial fun MfLvFn.lenLoad(&this,d: U64,w: U64,a: FAddr): Bool {
+  val b = this.bound(d)
+  w == 64 && a.index.w == 255 && a.offset == 8 && b.has && b.hi == mfMaxCap().v
+}
+partial fun mfLvFn(bs: &Buf<Buf<FI>>,f: &FFunc): MfLvFn {
+  val n = mfNext(f)
+  var r = MfLvFn(Buf<Bytes>(),Buf<FTy>(),Bytes.zeros(n),Bytes.zeros(n),f.extents.share(),Buf<MfLvBound>(),
+    Bytes.zeros(n),Bytes.zeros(n),Bytes.zeros(n),Bytes.zeros(n))
+  for (k in 0u64 until n) { r.names.push(Bytes()); r.tys.push(mfPtr()); r.bounds.push(MfLvBound(false,0)) }
+  var j = f.locals.len
+  while (j > 0) {
+    j = j-1
+    val d = f.locals[j].id
+    r.names[d] = f.locals[j].name.share()
+    r.tys[d] = f.locals[j].t
+    r.known[d] = 1
+    r.slot[d] = if (f.locals[j].mutable) 1u8 else 0u8
+  }
+  for (k in 0u64 until f.loadBounds.len) {
+    val b = f.loadBounds[k]
+    if (b.id < n) { r.bounds[b.id] = MfLvBound(true,b.hi) }
+  }
+  for (k in 0u64 until f.params.len) { if (f.params[k] < n) { r.params[f.params[k]] = 1 } }
+  for (k in 0u64 until f.readOnly.len) {
+    val d = f.readOnly[k]
+    if (d < n && !mfHas(f.aliased,d)) { r.consts[d] = 1 }
+  }
+  val ps = mfAll(bs,f.body)
+  for (k in 0u64 until ps.len) {
+    val i = bs[ps[k].id][ps[k].index].share()
+    if (i is FI.Alloca) { r.allocas[i.d] = 1 }
+    if (i is FI.Load) {
+      if (i.addr.base.w == 0 && r.lenLoad(i.d,i.w,i.addr)) { r.handles[i.addr.base.v.truncU64()] = 1 }
+    }
+  }
+  r
+}
+
+partial fun MfLv.fresh(&mut this,t: FTy,name: Bytes,mutable: Bool): U64 {
+  val d = this.next
+  this.next = d+1
+  this.locals.push(FLocal(d,name,t,mutable,0))
+  d
+}
+partial fun MfLv.bin(&mut this,t: FTy,name: Bytes,op: U8,w: U64,a: FOp,b: FOp): U64 {
+  val d = this.fresh(t,name,false)
+  this.cur.insts.push(FI.Bin(d,op,w,a,b))
+  d
+}
+partial fun MfLv.closeStage(&mut this) {
+  val done = this.cur.share()
+  this.stages.push(done)
+  this.cur = mfLvStage()
+}
+partial fun MfLv.hasEnv(&this,d: U64): Bool {
+  for (k in 0u64 until this.env.len) { if (this.env[k].id == d) { return true } }
+  false
+}
+partial fun MfLv.valOf(&this,o: FOp): MfLvVal {
+  if (o.w != 0) { return MfLvVal(o,o,Buf<U64>()) }
+  val d = o.v.truncU64()
+  for (k in 0u64 until this.env.len) { if (this.env[k].id == d) { return this.env[k].v.share() } }
+  // a slot of the loop before its first write: whatever the last iteration left
+  if (mfHas(this.written,d)) { return mfLvNone() }
+  MfLvVal(o,if (d < this.info.tys.len && mfIsBv(this.info.tys[d])) o else mfAbsent(),Buf<U64>())
+}
+partial fun MfLv.setEnv(&mut this,d: U64,v: MfLvVal) {
+  for (k in 0u64 until this.env.len) { if (this.env[k].id == d) { this.env[k].v = v; return } }
+  this.env.push(MfLvEnv(d,v))
+}
+partial fun mfDropAt(xs: &mut Buf<MfLvAt>,d: U64,reads: Bool) {
+  var n = 0u64
+  for (k in 0u64 until xs.len) {
+    if (xs[k].id != d && !(reads && lis(xs[k].a,d))) { val x = xs[k]; xs[n] = x; n += 1 }
+  }
+  xs.truncate(n)
+}
+partial fun MfLv.define(&mut this,d: U64,v: MfLvVal) {
+  val slot = this.info.isSlot(d)
+  this.setEnv(d,v)
+  var n = 0u64
+  for (k in 0u64 until this.defs.len) {
+    val x = this.defs[k]
+    if (x.id != d && !(slot && (lis(x.a,d) || lis(x.b,d)))) { this.defs[n] = x; n += 1 }
+  }
+  this.defs.truncate(n)
+  mfDropAt(this.nots,d,slot)
+  mfDropAt(this.heapLen,d,false)
+}
+partial fun MfLv.def(&this,d: U64): MfLvDef {
+  for (k in 0u64 until this.defs.len) { if (this.defs[k].id == d) { return this.defs[k] } }
+  MfLvDef(d,255,0,mfAbsent(),mfAbsent())
+}
+partial fun mfFindAt(xs: &Buf<MfLvAt>,d: U64): FOp {
+  for (k in 0u64 until xs.len) { if (xs[k].id == d) { return xs[k].a } }
+  mfAbsent()
+}
+partial fun mfJoinIds(a: &Buf<U64>,b: &Buf<U64>): Buf<U64> { var r = a.share(); r.append(b); r }
+partial fun mfWithId(a: &Buf<U64>,d: U64): Buf<U64> { var r = a.share(); r.push(d); r }
+
+// Bounds of a+b and a*b, with the condition that the operation wraps.
+partial fun MfLv.addBound(&mut this,w: U64,a: &MfLvVal,b: &MfLvVal): MfLvVal {
+  val cs = mfJoinIds(a.conds,b.conds)
+  val x = a.ub
+  val y = b.ub
+  if (x.w != 0 && y.w != 0) {
+    return if (x.v <= lmask(w) && y.v <= lmask(w)-x.v) MfLvVal(mfAbsent(),FOp(w,x.v+y.v),cs) else mfLvNone()
+  }
+  if (y.w != 0 && y.v == 0) { return MfLvVal(mfAbsent(),x,cs) }
+  if (x.w != 0 && x.v == 0) { return MfLvVal(mfAbsent(),y,cs) }
+  val d = this.bin(mfBv(w),b"lv_sum",0,w,x,y)
+  val c = this.bin(mfBv(1),b"lv_ovf",15,w,lloc(d),x)
+  MfLvVal(mfAbsent(),lloc(d),mfWithId(cs,c))
+}
+partial fun MfLv.mulBound(&mut this,w: U64,a: &MfLvVal,b: &MfLvVal): MfLvVal {
+  if (w > 64) { return mfLvNone() }
+  val cs = mfJoinIds(a.conds,b.conds)
+  val x = a.ub
+  val y = b.ub
+  if (x.w != 0 && y.w != 0) {
+    return if (x.v*y.v <= lmask(w)) MfLvVal(mfAbsent(),FOp(w,x.v*y.v),cs) else mfLvNone()
+  }
+  if ((x.w != 0 && x.v == 0) || (y.w != 0 && y.v == 0)) { return MfLvVal(mfAbsent(),FOp(w,0),cs) }
+  if (y.w != 0 && y.v == 1) { return MfLvVal(mfAbsent(),x,cs) }
+  if (x.w != 0 && x.v == 1) { return MfLvVal(mfAbsent(),y,cs) }
+  val d = this.bin(mfBv(w),b"lv_prod",2,w,x,y)
+  val h = this.bin(mfBv(w),b"lv_hi",3,w,x,y)
+  val c = this.bin(mfBv(1),b"lv_ovf",14,w,lloc(h),FOp(w,0))
+  MfLvVal(mfAbsent(),lloc(d),mfWithId(cs,c))
+}
+// The conditions under which a op l (uge or ugt) is false in every iteration.
+partial fun MfLv.belowBound(&mut this,op: U8,w: U64,a: &MfLvVal,l: FOp): MfLvConds {
+  if (a.ub.w != 0 && l.w != 0) {
+    val ok = if (op == 18) a.ub.v < l.v else a.ub.v <= l.v
+    return MfLvConds(ok,a.conds.share())
+  }
+  val c = this.bin(mfBv(1),b"lv_oob",op,w,a.ub,l)
+  MfLvConds(true,mfWithId(a.conds,c))
+}
+fun mfLvNeg(op: U8): U8 =
+  if (op == 13) 14 else if (op == 14) 13 else if (op == 15) 18 else if (op == 18) 15 else if (op == 16) 17
+  else if (op == 17) 16 else 255
+partial fun MfLv.asCmp(&this,c: U64,truth: Bool): MfLvDef {
+  val n = mfFindAt(this.nots,c)
+  if (n.w == 0) { return this.asCmp(n.v.truncU64(),!truth) }
+  var d = this.def(c)
+  if (d.op != 255 && !truth) { d.op = mfLvNeg(d.op) }
+  d
+}
+// n < s after n := s+z: the sum wrapped.
+partial fun MfLv.carry(&this,n: FOp,s: FOp,w: U64): MfLvConds {
+  if (n.w != 0) { return mfLvNoConds() }
+  val d = this.def(n.v.truncU64())
+  if (d.op != 0 || d.w != w || (!leq(s,d.a) && !leq(s,d.b))) { return mfLvNoConds() }
+  val v = this.valOf(n)
+  MfLvConds(v.ub.w != 255,v.conds.share())
+}
+// The high half of a product is not 0: the product wrapped.
+partial fun MfLv.high(&mut this,h: FOp): MfLvConds {
+  if (h.w != 0) { return mfLvNoConds() }
+  val d = this.def(h.v.truncU64())
+  if (d.op != 3) { return mfLvNoConds() }
+  val x = this.valOf(d.a)
+  val y = this.valOf(d.b)
+  if (x.ub.w == 255 || y.ub.w == 255) { return mfLvNoConds() }
+  val r = this.mulBound(d.w,x,y)
+  MfLvConds(r.ub.w != 255,r.conds.share())
+}
+partial fun MfLv.below(&mut this,op: U8,w: U64,x: FOp,l: FOp): MfLvConds {
+  val lim = this.valOf(l).inv
+  if (lim.w == 255) { return mfLvNoConds() }
+  val bx = this.valOf(x)
+  if (bx.ub.w == 255) { return mfLvNoConds() }
+  this.belowBound(op,w,bx,lim)
+}
+// Preheader conditions that, all false, make c differ from bad in every iteration.
+partial fun MfLv.never(&mut this,c: U64,bad: Bool): MfLvConds {
+  val inv = this.valOf(lloc(c)).inv
+  if (inv.w == 0) {
+    if (bad) { return MfLvConds(true,mfOne(inv.v.truncU64())) }
+    return MfLvConds(true,mfOne(this.bin(mfBv(1),b"lv_not",13,1,inv,FOp(1,0))))
+  }
+  if (inv.w != 255) { return MfLvConds((inv.v != 0) != bad,Buf<U64>()) }
+  val d = this.asCmp(c,bad)
+  if (d.op == 255) { return mfLvNoConds() }
+  if (d.op == 7 && d.w == 1) {
+    if (d.a.w != 0 || d.b.w != 0) { return mfLvNoConds() }
+    val x = this.never(d.a.v.truncU64(),true)
+    if (!x.ok) { return x }
+    val y = this.never(d.b.v.truncU64(),true)
+    return if (y.ok) MfLvConds(true,mfJoinIds(x.ids,y.ids)) else y
+  }
+  if (d.op == 14) {
+    if (d.b.w != 0 && d.b.v == 0) { return this.high(d.a) }
+    return if (d.a.w != 0 && d.a.v == 0) this.high(d.b) else mfLvNoConds()
+  }
+  if (d.op == 18) { return this.below(18,d.w,d.a,d.b) }
+  if (d.op == 16) { return this.below(18,d.w,d.b,d.a) }
+  if (d.op == 17 || d.op == 15) {
+    val x = if (d.op == 17) d.a else d.b
+    val y = if (d.op == 17) d.b else d.a
+    val cs = this.carry(y,x,d.w)
+    if (cs.ok) { return cs }
+    if (y.w != 0 && y.v == 0) {
+      val hs = this.high(x)
+      if (hs.ok) { return hs }
+    }
+    return this.below(17,d.w,x,y)
+  }
+  mfLvNoConds()
+}
+fun mfPartialOp(op: U8): Bool = op == 4 || op == 5 || op == 9 || op == 10 || op == 19 || op == 20 || op == 21
+fun mfConstOk(op: U8,w: U64,b: FOp): Bool =
+  if (b.w == 0) false else if (op == 4 || op == 5) b.v != 0 else (op == 9 || op == 10 || op == 21) && b.v < w.toU128()
+
+partial fun MfLv.binBound(&mut this,op: U8,w: U64,a: FOp,b: FOp): MfLvVal {
+  if (lcmp(op)) { return MfLvVal(mfAbsent(),FOp(1,1),Buf<U64>()) }
+  val x = this.valOf(a)
+  val y = this.valOf(b)
+  val hx = x.ub.w != 255
+  val hy = y.ub.w != 255
+  if (op == 0 && hx && hy) { return this.addBound(w,x,y) }
+  if (op == 2 && hx && hy) { return this.mulBound(w,x,y) }
+  if (op == 6) {
+    if (hy && y.ub.w != 0) { return MfLvVal(mfAbsent(),y.ub,y.conds.share()) }
+    if (hx) { return MfLvVal(mfAbsent(),x.ub,x.conds.share()) }
+    return MfLvVal(mfAbsent(),y.ub,y.conds.share())
+  }
+  if (op == 5) {
+    if (hy && y.ub.w != 0 && y.ub.v != 0) { return MfLvVal(mfAbsent(),FOp(w,y.ub.v-1),Buf<U64>()) }
+    val m = y.inv
+    if (m.w == 255) { return mfLvNone() }
+    val z = this.bin(mfBv(1),b"lv_div0",13,w,m,FOp(w,0))
+    val r = this.bin(mfBv(w),b"lv_rem",1,w,m,FOp(w,1))
+    return MfLvVal(mfAbsent(),lloc(r),mfOne(z))
+  }
+  if (op == 4 && hx && hy && y.ub.w != 0 && y.ub.v != 0) { return MfLvVal(mfAbsent(),x.ub,x.conds.share()) }
+  if (op == 10 && hx && hy && y.ub.w != 0) {
+    if (y.ub.v >= w.toU128()) { return mfLvNone() }
+    if (x.ub.w != 0) { return MfLvVal(mfAbsent(),FOp(w,x.ub.v >> y.ub.v),x.conds.share()) }
+    val d = this.bin(mfBv(w),b"lv_shr",10,w,x.ub,FOp(w,y.ub.v))
+    return MfLvVal(mfAbsent(),lloc(d),x.conds.share())
+  }
+  mfLvNone()
+}
+// The operands of i replaced by their invariant values; false when one has none.
+partial fun MfLv.invariant(&mut this,i: &FI,out: &mut Buf<FI>): Bool {
+  var ids = Buf<U64>()
+  mfReadsI(i,ids)
+  var map = MfMap(Buf<FOp>(),Buf<U64>(),Bytes(),false)
+  for (k in 0u64 until ids.len) {
+    val v = this.valOf(lloc(ids[k])).inv
+    if (v.w == 255) { return false }
+    while (map.values.len <= ids[k]) { map.values.push(mfAbsent()) }
+    map.values[ids[k]] = v
+  }
+  out.push(map.apply(i))
+  true
+}
+partial fun mfSetDst(d: U64,i: &FI): FI = when (i) {
+  is FI.Bin -> FI.Bin(d,i.op,i.w,i.a,i.b)
+  is FI.Not -> FI.Not(d,i.w,i.a)
+  is FI.Zext -> FI.Zext(d,i.w,i.to,i.a)
+  is FI.Trunc -> FI.Trunc(d,i.w,i.to,i.a)
+  is FI.Sext -> FI.Sext(d,i.w,i.to,i.a)
+  is FI.Select -> FI.Select(d,i.t,i.cond,i.a,i.b)
+  is FI.Mov -> FI.Mov(d,i.a)
+  is FI.DataAddr -> FI.DataAddr(d,i.name.share())
+  is FI.Addr -> FI.Addr(d,i.addr)
+  is FI.Load -> FI.Load(d,i.w,i.addr)
+  else -> i.share()
+}
+// A pure instruction writing d: computed in the preheader when it may be and its operands are
+// invariant. False: the caller defines d.
+partial fun MfLv.hoist(&mut this,d: U64,i: &FI,ok: Bool): Bool {
+  if (d >= this.info.known.len || this.info.known[d] == 0) { this.fail = true; return true }
+  if (!ok) { return false }
+  var xs = Buf<FI>()
+  if (!this.invariant(i,xs)) { return false }
+  val t = this.info.tys[d]
+  val h = this.fresh(t,b"lv_inv",false)
+  this.cur.insts.push(mfSetDst(h,xs[0]))
+  this.define(d,MfLvVal(lloc(h),if (mfIsBv(t)) lloc(h) else mfAbsent(),Buf<U64>()))
+  true
+}
+partial fun MfLv.pureOnly(&mut this,d: U64,i: &FI) { if (!this.hoist(d,i,true)) { this.define(d,mfLvNone()) } }
+
+partial fun MfLv.loopHead(&mut this,c: U64) {
+  val t = this.asCmp(c,true)
+  if (t.op != 18 && t.op != 16) { this.fail = true; return }
+  val x = if (t.op == 18) t.a else t.b
+  val l0 = if (t.op == 18) t.b else t.a
+  if (x.w != 0) { this.fail = true; return }
+  val d = x.v.truncU64()
+  if (!mfHas(this.written,d) || this.hasEnv(d)) { this.fail = true; return }
+  val l = this.valOf(l0).inv
+  if (l.w == 255 || (l.w != 0 && l.v <= 8)) { this.fail = true; return }
+  val need = this.bin(mfBv(1),b"lv_empty",18,t.w,x,l)
+  this.cur.conds.push(need)
+  this.closeStage()
+  val last = if (l.w != 0) FOp(t.w,l.v-1) else lloc(this.bin(mfBv(t.w),b"lv_last",1,t.w,l,FOp(t.w,1)))
+  this.setEnv(d,MfLvVal(mfAbsent(),last,Buf<U64>()))
+  this.head = MfLvDef(d,0,t.w,l,mfAbsent())
+}
+partial fun MfLv.within(&mut this,ui: &MfLvVal,len: FOp) {
+  val cs = this.belowBound(18,64,ui,len)
+  if (cs.ok) { this.cur.conds.append(cs.ids) } else { this.fail = true }
+}
+// With a deferred sum the preheader itself has to show every load in bounds.
+partial fun MfLv.checkLoad(&mut this,first: Bool,w: U64,a: FAddr) {
+  val base = this.valOf(a.base).inv
+  if (base.w == 255) { this.fail = true; return }
+  if (a.index.w == 255) { if (!first) { this.fail = true }; return }
+  val ui = this.valOf(a.index)
+  if (ui.ub.w == 255) { this.fail = true; return }
+  if (base.w == 0) {
+    for (k in 0u64 until this.info.extents.len) {
+      val e = this.info.extents[k]
+      if (lis(base,e.id)) {
+        if (a.scale == e.stride && a.offset+mfBytes(w) <= e.stride) {
+          val len = this.valOf(e.length).inv
+          if (len.w == 255) { this.fail = true; return }
+          this.within(ui,len)
+          return
+        }
+        break
+      }
+    }
+  }
+  if (a.base.w != 0) { this.fail = true; return }
+  val len = mfFindAt(this.heapLen,a.base.v.truncU64())
+  if (len.w == 255 || a.offset < 32 || a.offset-32+mfBytes(w) > a.scale) { this.fail = true; return }
+  this.within(ui,len)
+}
+// The deferred sum's step in the copy.
+partial fun MfLv.accStep(&mut this,bs: &Buf<Buf<FI>>,out: &mut Buf<FI>) {
+  val h = this.head
+  if (h.op == 255 || h.w != 64) { this.fail = true; return }
+  val x = lloc(h.id)
+  var found = false
+  for (k in 0u64 until bs[this.body].len) {
+    val i = bs[this.body][k].share()
+    if (i is FI.Bin) {
+      if (i.d == h.id && i.op == 0 && i.w == 64 && leq(i.a,x) && leq(i.b,lword(1))) { found = true }
+    }
+  }
+  if (!found || mfCount(this.written,h.id) != 1) { this.fail = true; return }
+  val w = this.acc.w
+  val z = this.acc.z
+  val ub = this.valOf(z)
+  if (!(ub.ub.w != 0 && ub.ub.w != 255 && ub.conds.len == 0) && w >= 64) { this.fail = true; return }
+  val most = if (ub.ub.w != 0 && ub.ub.w != 255 && ub.conds.len == 0) ub.ub.v else lmask(w)
+  val room = lmask(64)-(if (w < 64) lmask(w) else 0u128)
+  val trips = room/lmax(most,1)
+  if (!(h.a.w != 0 && h.a.v <= trips) && trips < lmask(64)) {
+    val n = this.bin(mfBv(64),b"lv_trips",1,64,h.a,x)
+    val need = this.bin(mfBv(1),b"lv_many",17,64,lloc(n),lword(trips))
+    this.cur.conds.push(need)
+  }
+  var y = z
+  if (z.w != 0) { y = lword(z.v) }
+  else if (w != 64) {
+    y = lloc(this.fresh(mfBv(64),b"lv_wide",false))
+    out.push(FI.Zext(y.v.truncU64(),w,64,z))
+  }
+  this.define(this.acc.s,mfLvNone())
+  this.exited = true
+  out.push(FI.Bin(this.part,0,64,lloc(this.part),y))
+}
+partial fun mfCount(xs: &Buf<U64>,d: U64): U64 {
+  var n = 0u64
+  for (k in 0u64 until xs.len) { if (xs[k] == d) { n += 1 } }
+  n
+}
+
+partial fun MfLv.walk(&mut this,bs: &mut Buf<Buf<FI>>,top: Bool,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  var j = 0u64
+  while (j < xs.len && !this.fail) {
+    val i = xs[j].share()
+    var sum = false
+    if (this.acc.on && i is FI.Bin) { sum = i.op == 0 && i.d == this.acc.n }
+    if (sum) { this.accStep(bs,out); j += 4 }
+    else { this.step(bs,top,j+1 == xs.len,i,out); j += 1 }
+  }
+  mfBody(bs,out)
+}
+// Behind a nested sequence nothing is known any more of what it wrote.
+partial fun MfLv.nested(&mut this,bs: &mut Buf<Buf<FI>>,i: &FI,out: &mut Buf<FI>) {
+  val ids = mfChildren(i)
+  val env = this.env.share()
+  val defs = this.defs.share()
+  val nots = this.nots.share()
+  val heapLen = this.heapLen.share()
+  var copies = Buf<U64>()
+  for (k in 0u64 until ids.len) {
+    copies.push(this.walk(bs,false,ids[k]))
+    this.env = env.share()
+    this.defs = defs.share()
+    this.nots = nots.share()
+    this.heapLen = heapLen.share()
+    if (this.fail) { return }
+  }
+  for (k in 0u64 until ids.len) {
+    val ws = mfAccess(bs,ids[k],true)
+    for (q in 0u64 until ws.len) { this.define(ws[q],mfLvNone()) }
+  }
+  out.push(mfRebuild(i,copies))
+}
+partial fun MfLv.store(&mut this,i: &FI,out: &mut Buf<FI>) { if (this.acc.on) { this.fail = true }; out.push(i.share()) }
+partial fun MfLv.leave(&mut this,i: &FI,out: &mut Buf<FI>) { this.exited = true; this.store(i,out) }
+// No length of a block changes in the loop: Lower changes one only by storing the word at 8.
+partial fun MfLv.lenKept(&this): Bool {
+  for (k in 0u64 until this.stores.len) {
+    if (this.stores[k].index.w == 255 && this.stores[k].offset == 8) { return false }
+  }
+  true
+}
+// No write of the loop reaches the memory at base, a Buf variable's cell.
+partial fun MfLv.cellKept(&this,base: FOp): Bool {
+  if (base.w != 0) { return false }
+  val c = base.v.truncU64()
+  if (!mfFlag(this.info.allocas,c) && !mfFlag(this.info.consts,c)) { return false }
+  for (k in 0u64 until this.stores.len) {
+    val a = this.stores[k]
+    if (a.base.w != 0) { return false }
+    val q = a.base.v.truncU64()
+    if (q == c || !(mfFlag(this.info.params,q) || mfFlag(this.info.allocas,q) ||
+        (mfFlag(this.info.handles,q) && a.offset >= 32))) { return false }
+  }
+  true
+}
+partial fun MfLv.load(&mut this,first: Bool,d: U64,w: U64,a: FAddr,i: &FI) {
+  if (this.acc.on) { this.checkLoad(first,w,a); if (this.fail) { return } }
+  val isLen = this.info.lenLoad(d,w,a)
+  val kept = this.stores.len == 0 || (isLen && this.lenKept()) || (a.index.w == 255 && this.cellKept(a.base))
+  if (!this.hoist(d,i,first && kept)) { this.define(d,mfLvNone()); return }
+  val inv = this.valOf(lloc(d)).inv
+  val hi = this.info.bound(d)
+  if (inv.w == 0 && hi.has) {
+    this.loadBounds.push(FBound(inv.v.truncU64(),hi.hi))
+    if (isLen && a.base.w == 0) {
+      val h = a.base.v.truncU64()
+      mfDropAt(this.heapLen,h,false)
+      this.heapLen.push(MfLvAt(h,inv))
+    }
+  }
+}
+// A guard that traps when c is bad: gone from the copy, on the preheader's conditions.
+partial fun MfLv.guard(&mut this,c: U64,bad: Bool) {
+  val cs = this.never(c,bad)
+  if (!cs.ok) { this.fail = true; return }
+  this.cur.conds.append(cs.ids)
+  this.guards += 1
+  this.closeStage()
+}
+partial fun mfBareTrap(bs: &Buf<Buf<FI>>,id: U64): Bool = bs[id].len == 1 && bs[id][0].share() is FI.Trap
+partial fun MfLv.step(&mut this,bs: &mut Buf<Buf<FI>>,top: Bool,last: Bool,i: &FI,out: &mut Buf<FI>) {
+  val first = top && !this.exited
+  when (i) {
+    is FI.Bin -> {
+      val total = !mfPartialOp(i.op) || mfConstOk(i.op,i.w,i.b)
+      if (this.acc.on && !total) { this.fail = true; return }
+      if (!this.hoist(i.d,i,total || first)) { val v = this.binBound(i.op,i.w,i.a,i.b); this.define(i.d,v) }
+      if (!lis(i.a,i.d) && !lis(i.b,i.d)) { this.defs.push(MfLvDef(i.d,i.op,i.w,i.a,i.b)) }
+      out.push(i.share())
+    }
+    is FI.Not -> {
+      this.pureOnly(i.d,i)
+      if (i.w == 1 && !lis(i.a,i.d)) { this.nots.push(MfLvAt(i.d,i.a)) }
+      out.push(i.share())
+    }
+    is FI.Zext -> {
+      if (!this.hoist(i.d,i,true)) {
+        val v = this.valOf(i.a)
+        val u = v.ub
+        if (u.w == 255) { this.define(i.d,MfLvVal(mfAbsent(),FOp(i.to,lmask(i.w)),Buf<U64>())) }
+        else if (u.w != 0) { this.define(i.d,MfLvVal(mfAbsent(),FOp(i.to,u.v),v.conds.share())) }
+        else {
+          val z = this.fresh(mfBv(i.to),b"lv_zx",false)
+          this.cur.insts.push(FI.Zext(z,i.w,i.to,u))
+          this.define(i.d,MfLvVal(mfAbsent(),lloc(z),v.conds.share()))
+        }
+      }
+      out.push(i.share())
+    }
+    is FI.Trunc -> { this.pureOnly(i.d,i); out.push(i.share()) }
+    is FI.Sext -> { this.pureOnly(i.d,i); out.push(i.share()) }
+    is FI.Select -> { this.pureOnly(i.d,i); out.push(i.share()) }
+    is FI.Mov -> { val v = this.valOf(i.a); this.define(i.d,v); out.push(i.share()) }
+    is FI.DataAddr -> { this.pureOnly(i.d,i); out.push(i.share()) }
+    is FI.Addr -> { this.pureOnly(i.d,i); out.push(i.share()) }
+    is FI.Load -> { this.load(first,i.d,i.w,i.addr,i); out.push(i.share()) }
+    is FI.Vload -> { if (this.acc.on) { this.fail = true }; this.define(i.d,mfLvNone()); out.push(i.share()) }
+    is FI.Prim -> { for (k in 0u64 until i.ds.len) { this.define(i.ds[k],mfLvNone()) }; out.push(i.share()) }
+    is FI.Assume -> this.store(i,out)
+    is FI.Store -> this.store(i,out)
+    is FI.Vstore -> this.store(i,out)
+    is FI.Memcpy -> this.store(i,out)
+    is FI.Memset -> this.store(i,out)
+    is FI.CopyBytes -> this.store(i,out)
+    is FI.FillBytes -> this.store(i,out)
+    is FI.BrIf -> {
+      if (i.cond.w != 0) { this.fail = true }
+      else if (top && this.head.op == 255) { this.loopHead(i.cond.v.truncU64()); out.push(i.share()) }
+      else { this.leave(i,out) }
+    }
+    is FI.Br -> { if (top && last && feq(i.label,this.back)) { out.push(i.share()) } else { this.leave(i,out) } }
+    is FI.Ret -> this.leave(i,out)
+    is FI.Ite -> {
+      if (i.cond.w == 0 && mfBareTrap(bs,i.yes) && bs[i.no].len == 0) { this.guard(i.cond.v.truncU64(),true) }
+      else if (i.cond.w == 0 && bs[i.yes].len == 0 && mfBareTrap(bs,i.no)) { this.guard(i.cond.v.truncU64(),false) }
+      else { this.nested(bs,i,out) }
+    }
+    is FI.Switch -> this.nested(bs,i,out)
+    is FI.Block -> this.nested(bs,i,out)
+    // a call, a nested loop, a heap operation, a bare trap: not this kind of loop
+    else -> this.fail = true
+  }
+}
+
+partial fun MfLvFn.sums(&this,bs: &Buf<Buf<FI>>,id: U64,out: &mut Buf<MfLvAcc>) {
+  val xs = bs[id].share()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Ite) { this.sums(bs,i.yes,out); this.sums(bs,i.no,out) }
+    else if (i is FI.Bin && j+3 < xs.len) {
+      val c = xs[j+1].share()
+      val g = xs[j+2].share()
+      val m = xs[j+3].share()
+      if (i.op == 0 && c is FI.Bin && g is FI.Ite && m is FI.Mov) {
+        if (c.op == 15 && c.w == i.w && lis(c.a,i.d) && lis(m.a,i.d) && lis(g.cond,c.d) &&
+            mfBareTrap(bs,g.yes) && bs[g.no].len == 0 && (leq(c.b,i.a) || leq(c.b,i.b)) && i.w <= 64 &&
+            this.isSlot(m.d) && !this.isSlot(i.d) && !this.isSlot(c.d)) {
+          val t = bs[g.yes][0].share()
+          val uses = if (lis(c.b,m.d)) 2u64 else 1u64
+          if (t is FI.Trap && (lis(i.a,m.d) || lis(i.b,m.d))) {
+            out.push(MfLvAcc(true,m.d,i.d,c.d,i.w,if (lis(i.a,m.d)) i.b else i.a,t.reason,t.site,uses))
+          }
+        }
+      }
+    }
+  }
+}
+partial fun mfSumAlone(bs: &Buf<Buf<FI>>,a: &MfLvAcc,body: U64,written: &Buf<U64>): Bool {
+  val rs = mfAccess(bs,body,false)
+  mfCount(rs,a.s) == a.uses && mfCount(rs,a.n) == 2 && mfCount(rs,a.o) == 1 && mfCount(written,a.s) == 1
+}
+partial fun mfLabels(bs: &Buf<Buf<FI>>,id: U64,out: &mut FlowIndex) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Block) { out.add(i.label) }
+    if (i is FI.Loop) { out.add(i.label) }
+    val ids = mfChildren(i)
+    for (k in 0u64 until ids.len) { mfLabels(bs,ids[k],out) }
+  }
+}
+// A copy with other locals; the labels in own get the suffix.
+data MfRelabel(val map: MfMap,val own: FlowIndex,val suffix: Bytes)
+partial fun MfRelabel.label(&this,s: &Bytes): Bytes = if (this.own.find(s) != 0) ll2(s,this.suffix) else lcopy(s)
+partial fun MfRelabel.clone(&this,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = this.map.apply(xs[j])
+    when (i) {
+      is FI.Block -> { val b = this.clone(bs,i.body); out.push(FI.Block(this.label(i.label),b)) }
+      is FI.Loop -> { val b = this.clone(bs,i.body); out.push(FI.Loop(this.label(i.label),b)) }
+      is FI.Br -> out.push(FI.Br(this.label(i.label)))
+      is FI.BrIf -> out.push(FI.BrIf(i.cond,this.label(i.label)))
+      else -> {
+        if (mfIsCompound(i)) {
+          var ids = mfChildren(i)
+          for (k in 0u64 until ids.len) { ids[k] = this.clone(bs,ids[k]) }
+          out.push(mfRebuild(i,ids))
+        } else { out.push(i.share()) }
+      }
+    }
+  }
+  mfBody(bs,out)
+}
+// The preheader's code without what no condition needs.
+partial fun MfLv.dropUnused(&mut this) {
+  var live = Bytes.zeros(this.next)
+  var s = this.stages.len
+  while (s > 0) {
+    s -= 1
+    val st = this.stages[s].share()
+    for (k in 0u64 until st.conds.len) { live[st.conds[k]] = 1 }
+    var kept = Bytes.zeros(st.insts.len)
+    var j = st.insts.len
+    while (j > 0) {
+      j -= 1
+      var ds = Buf<U64>()
+      mfWritesI(st.insts[j],ds)
+      if (live[ds[0]] != 0) {
+        kept[j] = 1
+        var reads = Buf<U64>()
+        mfReadsI(st.insts[j],reads)
+        for (r in 0u64 until reads.len) { live[reads[r]] = 1 }
+      }
+    }
+    var xs = Buf<FI>()
+    for (q in 0u64 until st.insts.len) { if (kept[q] != 0) { xs.push(st.insts[q].share()) } }
+    this.stages[s].insts = xs
+  }
+}
+partial fun MfLv.version(&mut this,bs: &mut Buf<Buf<FI>>,exit: &Bytes): Buf<FI> {
+  val copy = this.walk(bs,true,this.body)
+  this.closeStage()
+  if (this.fail || this.head.op == 255 || (this.guards == 0 && !this.acc.on)) { this.fail = true; return Buf<FI>() }
+  val k = this.label
+  this.label = k+1
+  // the copy has its own temps, each written by one instruction, and labels
+  var ids = Buf<U64>.withCapacity(this.next)
+  for (d in 0u64 until this.next) { ids.push(d) }
+  val ws = mfAccess(bs,copy,true)
+  for (j in 0u64 until ws.len) {
+    val d = ws[j]
+    if (mfFlag(this.info.known,d) && !this.info.isSlot(d) && ids[d] == d) {
+      val name = this.info.names[d].share()
+      val e = this.fresh(this.info.tys[d],name,false)
+      ids[d] = e
+      val hi = this.info.bound(d)
+      if (hi.has) { this.loadBounds.push(FBound(e,hi.hi)) }
+    }
+  }
+  val whole = mfLoopAt(bs,lcopy(exit),this.back.share(),copy)
+  val loop = mfBody(bs,mfInst(whole))
+  var own = flowIndex(8)
+  mfLabels(bs,loop,own)
+  val fast = MfRelabel(MfMap(Buf<FOp>(),ids,Bytes(),false),own,ll2(b"_lv",lnum(k))).clone(bs,loop)
+  var yes = Buf<FI>()
+  if (this.acc.on) { yes.push(FI.Mov(this.part,lword(0))) }
+  yes.append(bs[fast])
+  if (this.acc.on) {
+    val a = this.acc
+    val p = lloc(this.part)
+    val n = this.fresh(mfBv(64),b"lv_total",false)
+    val o = this.fresh(mfBv(1),b"lv_ovf",false)
+    val trap = mfBody(bs,mfInst(FI.Trap(a.r,a.site)))
+    val check = FI.Ite(lloc(o),trap,mfBody(bs,Buf<FI>()))
+    if (a.w == 64) {
+      yes.push(FI.Bin(n,0,64,lloc(a.s),p))
+      yes.push(FI.Bin(o,15,64,lloc(n),lloc(a.s)))
+      yes.push(check)
+      yes.push(FI.Mov(a.s,lloc(n)))
+    } else {
+      val s = this.fresh(mfBv(64),b"lv_wide",false)
+      yes.push(FI.Zext(s,a.w,64,lloc(a.s)))
+      yes.push(FI.Bin(n,0,64,lloc(s),p))
+      yes.push(FI.Bin(o,17,64,lloc(n),lword(lmask(a.w))))
+      yes.push(check)
+      yes.push(FI.Trunc(a.s,64,a.w,lloc(n)))
+    }
+  }
+  val ok = this.fresh(mfBv(1),b"lv_ok",true)
+  var code = mfInst(FI.Mov(ok,mfBool(true)))
+  this.dropUnused()
+  // a condition is tested once, by the first stage that has it
+  var tested = Buf<U64>()
+  for (s in 0u64 until this.stages.len) {
+    val all = this.stages[s].conds.share()
+    var cs = Buf<U64>()
+    for (j in 0u64 until all.len) { if (!mfHas(cs,all[j]) && !mfHas(tested,all[j])) { cs.push(all[j]) } }
+    tested.append(cs)
+    this.stages[s].conds = cs
+  }
+  var s = this.stages.len
+  while (s > 0) {
+    s -= 1
+    val st = this.stages[s].share()
+    var xs = st.insts.share()
+    if (st.conds.len == 0) { xs.append(code) }
+    else {
+      var any = st.conds[0]
+      for (j in 1u64 until st.conds.len) {
+        val d = this.fresh(mfBv(1),b"lv_bad",false)
+        xs.push(FI.Bin(d,7,1,lloc(any),lloc(st.conds[j])))
+        any = d
+      }
+      val skip = mfBody(bs,Buf<FI>())
+      xs.push(FI.Ite(lloc(any),skip,mfBody(bs,code)))
+    }
+    code = xs
+  }
+  var out = mfInst(FI.Mov(ok,mfBool(false)))
+  out.append(code)
+  val old = mfLoopAt(bs,lcopy(exit),this.back.share(),this.body)
+  val slow = mfBody(bs,mfInst(old))
+  out.push(FI.Ite(lloc(ok),mfBody(bs,yes),slow))
+  out
+}
+partial fun MfLv.start(&mut this) {
+  this.env = Buf<MfLvEnv>()
+  this.defs = Buf<MfLvDef>()
+  this.nots = Buf<MfLvAt>()
+  this.heapLen = Buf<MfLvAt>()
+  this.stages = Buf<MfLvStage>()
+  this.cur = mfLvStage()
+  this.head = MfLvDef(0,255,0,mfAbsent(),mfAbsent())
+  this.exited = false
+  this.guards = 0
+  this.fail = false
+}
+// Version one innermost loop, if it can be. False leaves the state as it was.
+partial fun MfLv.loop(&mut this,bs: &mut Buf<Buf<FI>>,exit: &Bytes,back: &Bytes,body: U64,out: &mut Buf<FI>): Bool {
+  val size = mfCost(bs,body)
+  if (!mfHasTraps(bs,body) || size > 200 || this.grown+size > 800) { return false }
+  this.start()
+  this.body = body
+  this.back = lcopy(back)
+  this.stores = Buf<FAddr>()
+  mfStores(bs,body,this.stores)
+  this.written = mfAccess(bs,body,true)
+  this.acc = mfLvNoAcc()
+  val saved = this.share()
+  this.grown += size
+  this.changed = true
+  val xs = this.version(bs,exit)
+  if (!this.fail) { out.append(xs); return true }
+  this = saved.share()
+  if (this.stores.len != 0) { return false }
+  var all = Buf<MfLvAcc>()
+  this.info.sums(bs,body,all)
+  var alone = Buf<MfLvAcc>()
+  for (k in 0u64 until all.len) { if (mfSumAlone(bs,all[k],body,this.written)) { alone.push(all[k]) } }
+  if (alone.len != 1) { return false }
+  this.grown += size
+  this.changed = true
+  val part = this.fresh(mfBv(64),b"lv_part",true)
+  this.part = part
+  this.acc = alone[0]
+  val ys = this.version(bs,exit)
+  if (!this.fail) { out.append(ys); return true }
+  this = saved
+  false
+}
+partial fun mfOnlyLoop(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  if (bs[id].len != 1) { return false }
+  val i = bs[id][0].share()
+  if (i is FI.Block) { bs[i.body].len == 1 && bs[i.body][0].share() is FI.Loop } else { false }
+}
+partial fun MfLv.go(&mut this,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (!mfIsCompound(i)) { out.push(i.share()); continue }
+    if (i is FI.Block && bs[i.body].len == 1) {
+      val l = bs[i.body][0].share()
+      if (l is FI.Loop) {
+        if (mfHasLoop(bs,l.body)) {
+          val b = this.go(bs,l.body)
+          out.push(FI.Block(i.label.share(),mfBody(bs,mfInst(FI.Loop(l.label.share(),b)))))
+        } else if (!this.loop(bs,i.label,l.label,l.body,out)) { out.push(i.share()) }
+        continue
+      }
+    }
+    var ids = mfChildren(i)
+    // CoWHoist versioned this loop: its second arm is the original
+    val done = i is FI.Ite && mfOnlyLoop(bs,ids[0]) && mfOnlyLoop(bs,ids[1])
+    for (k in 0u64 until ids.len) { if (!(done && k == 1)) { ids[k] = this.go(bs,ids[k]) } }
+    out.push(mfRebuild(i,ids))
+  }
+  mfBody(bs,out)
+}
+partial fun mfLoopVersion(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,secret: Bool): Bool {
+  if (secret || f.secretParams.len != 0 || lprefix(f.name,b"gpu$") || !mfHasLoop(bs,f.body) || !mfHasTraps(bs,f.body)) {
+    return false
+  }
+  var s = MfLv(mfLvFn(bs,f),Buf<U64>(),Buf<FAddr>(),Bytes(),mfLvNoAcc(),0,0,f.locals.share(),mfNext(f),f.loadBounds.share(),
+    0,0,false,Buf<MfLvEnv>(),Buf<MfLvDef>(),Buf<MfLvAt>(),Buf<MfLvAt>(),Buf<MfLvStage>(),mfLvStage(),
+    MfLvDef(0,255,0,mfAbsent(),mfAbsent()),false,0,false)
+  val b = s.go(bs,f.body)
+  if (!s.changed) { return false }
+  f.body = b
+  f.locals = s.locals.share()
+  f.loadBounds = s.loadBounds.share()
+  true
+}

@@ -98,6 +98,70 @@ theorem urem_bounds (a k : Nat) (hk : 0 < k) :
   simp only [binNat, if_neg (Nat.pos_iff_ne_zero.1 hk)]
   exact ⟨by have := Nat.mod_lt a hk; omega, Nat.mod_le a k⟩
 
+/-! ### Variable divisors and variable products (ARITH_KERNEL_RECEIPTS.md)
+
+The engine gives `urem`/`udiv` by a non-constant divisor and `mulhiU`/`mul` of two
+non-constant operands the facts below; the product facts are added only on paths where the
+product is proven to fit (`mul_fit_of_le`), so the wrapped `mul` is the exact product. -/
+
+/-- `urem` by any `b` (`a % 0 = a`): `d ≤ a`. -/
+theorem urem_le (a b : Nat) : binNat .urem w a b ≤ a := by
+  simp only [binNat]; split
+  · exact Nat.le_refl a
+  · exact Nat.mod_le a b
+
+/-- `urem` by a `b > 0`: `d < b`. -/
+theorem urem_lt (a b : Nat) (hb : 0 < b) : binNat .urem w a b < b := by
+  simp only [binNat, if_neg (Nat.pos_iff_ne_zero.1 hb)]; exact Nat.mod_lt a hb
+
+/-- `udiv` by a `b > 0`: `d ≤ a`. -/
+theorem udiv_le (a b : Nat) (hb : 0 < b) : binNat .udiv w a b ≤ a := by
+  simp only [binNat, if_neg (Nat.pos_iff_ne_zero.1 hb)]; exact Nat.div_le_self a b
+
+/-- `udiv` against a product: `a < L·b ⇒ a / b < L` (the page index of an offset inside
+`L` pages of `b` bytes is below `L`). -/
+theorem udiv_lt_of_lt_mul (a b L : Nat) (hb : 0 < b) (h : a < L * b) : binNat .udiv w a b < L := by
+  simp only [binNat, if_neg (Nat.pos_iff_ne_zero.1 hb)]
+  exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact h)
+
+/-- `udiv` against a product: `L·b ≤ a ⇒ L ≤ a / b`. -/
+theorem udiv_ge_of_mul_le (a b L : Nat) (hb : 0 < b) (h : L * b ≤ a) : L ≤ binNat .udiv w a b := by
+  simp only [binNat, if_neg (Nat.pos_iff_ne_zero.1 hb)]
+  exact (Nat.le_div_iff_mul_le hb).2 h
+
+/-- A product dominated by a product that fits fits too. -/
+theorem mul_fit_of_le (a b a' b' : Nat) (ha : a ≤ a') (hb : b ≤ b') (h : a' * b' < w.modulus) :
+    a * b < w.modulus :=
+  Nat.lt_of_le_of_lt (Nat.mul_le_mul ha hb) h
+
+/-- The checked-mul guard of a product that fits: `mulhiU a b = 0`. -/
+theorem mulhi_zero_of_fit (a b : Nat) (h : a * b < w.modulus) : binNat .mulhiU w a b = 0 := by
+  simp [binNat, Nat.div_eq_of_lt h]
+
+/-- McCormick's four bounds for a product that fits, with `a ∈ [la, ha]`, `b ∈ [lb, hb]`
+(written without subtraction). -/
+theorem mul_mccormick (a b la ha lb hb : Nat) (h1 : la ≤ a) (h2 : a ≤ ha) (h3 : lb ≤ b)
+    (h4 : b ≤ hb) (h : a * b < w.modulus) :
+    la * b + lb * a ≤ binNat .mul w a b + la * lb ∧
+    ha * b + hb * a ≤ binNat .mul w a b + ha * hb ∧
+    binNat .mul w a b + ha * lb ≤ ha * b + lb * a ∧
+    binNat .mul w a b + la * hb ≤ la * b + hb * a := by
+  rw [mul_exact w a b h]
+  obtain ⟨da, rfl⟩ := Nat.exists_eq_add_of_le h1
+  obtain ⟨db, rfl⟩ := Nat.exists_eq_add_of_le h3
+  obtain ⟨ea, rfl⟩ := Nat.exists_eq_add_of_le h2
+  obtain ⟨eb, rfl⟩ := Nat.exists_eq_add_of_le h4
+  simp only [Nat.add_mul, Nat.mul_add, Nat.mul_comm, Nat.mul_left_comm, Nat.mul_assoc]
+  omega
+
+/-- The gap between two products with a shared factor: `u + k ≤ u' ⇒ u·v + k·v ≤ u'·v`
+(`r < rows ⇒ r·cols + cols ≤ rows·cols`), for products that fit. -/
+theorem mul_gap (u u' v k : Nat) (h : u + k ≤ u') (hu : u * v < w.modulus)
+    (hu' : u' * v < w.modulus) :
+    binNat .mul w u v + k * v ≤ binNat .mul w u' v := by
+  rw [mul_exact w u v hu, mul_exact w u' v hu', ← Nat.add_mul]
+  exact Nat.mul_le_mul_right v h
+
 /-- `and`: `d ≤ a` and `d ≤ b`. -/
 theorem and_bounds (a b : Nat) : binNat .and w a b ≤ a ∧ binNat .and w a b ≤ b :=
   ⟨Nat.and_le_left, Nat.and_le_right⟩

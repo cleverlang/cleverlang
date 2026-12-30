@@ -1,0 +1,180 @@
+package cleverc
+
+// Label ids 0 and 1 are leaf false and leaf true. Compound ids start at 2.
+data MsLabel(val tuple: Bool, val children: Buf<U64>)
+data MsPrim(val kind: String, val name: String, val ctSelect: U64)
+data MsMeta(val labels: Buf<MsLabel>, val prims: Buf<MsPrim>, val ctBool: U64)
+data MsCtx(val funcs: Buf<MpFunc>, val datas: Buf<MpData>, val funcIx: MpNameMap, val dataIx: MpNameMap, val meta: MsMeta, val fname: String, val ret: U64, val retL: U64,
+  val bind: Buf<MpBinding>, val hoistAll: Bool, val hoist: Buf<String>)
+data MsState(val labels: Buf<MsLabel>, val env: Buf<MpBinding>, val masks: Buf<String>, val used: Buf<String>,
+  val pos: Buf<MpPos>, val declass: Buf<MpPos>, val counts: Buf<U64>, val errors: Buf<String>)
+data MsExpr(val id: U64, val l: U64)
+data MsReport(val name: String, val secretParams: Buf<String>, val secretResult: Bool, val declassify: Buf<MpPos>,
+  val barriers: U64, val ctSelects: U64)
+data MsResult(val prog: MpProgram, val reports: Buf<MsReport>)
+data MsRun(val f: MpFunc, val used: Buf<String>, val report: MsReport)
+
+partial fun MsState.compound(&mut this, tuple: Bool, xs: Buf<U64>): U64 {
+  this.labels.push(MsLabel(tuple, xs))
+  this.labels.len + 1
+}
+partial fun MsState.sec(&this, l: U64): Bool {
+  if (l < 2) { return l == 1 }
+  val xs = this.labels[l - 2].children.share()
+  for (i in 0u64 until xs.len) { if (this.sec(xs[i])) { return true } }
+  false
+}
+partial fun MsState.elem(&this, l: U64): U64 =
+  if (l >= 2 && !this.labels[l - 2].tuple) this.labels[l - 2].children[0] else l
+partial fun msLeaf(b: Bool): U64 = if (b) 1u64 else 0u64
+partial fun MsState.norm(&mut this, ir: &MpIR, ty: U64, l: U64): U64 {
+  val t = ir.ty(ty)
+  if (t.kind == "unit" || t.kind == "record") { return 0 }
+  if ((t.kind == "slice" || t.kind == "array") && (l < 2 || !this.labels[l - 2].tuple)) {
+    val e = this.elem(l)
+    val a = this.norm(ir, t.args[0], e)
+    return this.compound(false, mpOne(a))
+  }
+  if (t.kind == "tuple" && (l < 2 || this.labels[l - 2].tuple)) {
+    var xs = Buf<U64>()
+    for (i in 0u64 until t.args.len) {
+      val a =
+        if (l < 2) l else if (i < this.labels[l - 2].children.len) this.labels[l - 2].children[i] else 0u64
+      xs.push(this.norm(ir, t.args[i], a))
+    }
+    return this.compound(true, xs)
+  }
+  msLeaf(this.sec(l))
+}
+partial fun MsState.join(&mut this, a: U64, b: U64): U64 {
+  if (a == 0) { return b }
+  if (b == 0) { return a }
+  if (a == 1 || b == 1) { return 1 }
+  val x = this.labels[a - 2].share()
+  val y = this.labels[b - 2].share()
+  if (x.tuple != y.tuple) { return msLeaf(this.sec(a) || this.sec(b)) }
+  var xs = Buf<U64>()
+  for (i in 0u64 until x.children.len) {
+    if (i < y.children.len) { xs.push(this.join(x.children[i], y.children[i])) }
+  }
+  this.compound(x.tuple, xs)
+}
+partial fun MsState.le(&this, a: U64, b: U64): Bool {
+  if (a < 2 && b < 2) { return a <= b }
+  if (a < 2 || b < 2 || this.labels[a - 2].tuple != this.labels[b - 2].tuple) { return !this.sec(a) }
+  val x = this.labels[a - 2].children.share()
+  val y = this.labels[b - 2].children.share()
+  if (x.len != y.len) { return false }
+  for (i in 0u64 until x.len) { if (!this.le(x[i], y[i])) { return false } }
+  true
+}
+partial fun MsState.reject(&mut this, c: &MsCtx, lenient: Bool, rule: &String, msg: &String) {
+  if (!lenient && this.errors.len == 0) { this.errors.push(mpError(
+    this.pos[0],
+    "${rule}: ${msg} (in `${c.fname}`)"
+  )) }
+}
+partial fun MsState.bind(&mut this, ir: &MpIR, n: &String, t: U64, l: U64) {
+  val a = this.norm(ir, t, l)
+  this.env.push(MpBinding(n.share(), a))
+}
+partial fun MsState.label(&this, n: &String): U64 {
+  for (i in 0u64 until this.env.len) {
+    val j = this.env.len - 1 - i
+    if (this.env[j].name == n) { return this.env[j].ty }
+  }
+  0
+}
+partial fun msField(ir: &MpIR, s: &mut MsState, c: &MsCtx, r: &String, k: U64, t: U64): U64 {
+  val j = c.dataIx.find(r)
+  if (j == 0) { return 0 }
+  val fs = c.datas[j - 1].fields.share()
+  s.norm(ir, t, if (k < fs.len) fs[k].labels else 0u64)
+}
+partial fun msCpu(f: &MpFunc): Bool {
+  val n = f.flags.hw.share() ?: return false
+  n == "sha256Rounds4" ||
+    n == "sha256Sched4" ||
+    n == "sha512Rounds2" ||
+    n == "sha512Sched2" ||
+    n == "keccakP1600" ||
+    n == "keccakP1600x2" ||
+    n == "keccakP1600x4" ||
+    n == "keccak256_32" ||
+    n == "keccak256_64" ||
+    n == "clmulLo" ||
+    n == "clmulHi" ||
+    n == "aesEncRound" ||
+    n == "aesEncLastRound" ||
+    n == "aesDecRound" ||
+    n == "aesDecLastRound" ||
+    n == "aesInvMixColumns" ||
+    n == "aesSubWord" ||
+    n == "aesEncRound4" ||
+    n == "aesEncLastRound4" || n == "crc32u8" || n == "crc32u32" || n == "crc32u64" ||
+    n == "crc32cu8" || n == "crc32cu32" || n == "crc32cu64" || n == "udotU8" || n == "aesHardware"
+}
+partial fun msMask(ir: &mut MpIR, s: &mut MsState, c: &MsCtx, id: U64): U64 {
+  val f = ir.nodes[id - 1].form.share()
+  if (f is MpForm.Prim) { if (f.prim == c.meta.ctBool) { return id } }
+  val u = ir.u64Ty()
+  if (f is MpForm.Var) {
+    if (mpHas(s.masks, f.name)) {
+      if (!mpHas(s.used, f.name)) { s.used.push(f.name.share()) }
+      return ir.v(u, "${f.name}\$ct")
+    }
+  }
+  s.counts[1] = s.counts[1] + 1
+  ir.add(u, MpPos(0, 0), MpForm.Prim(c.meta.ctBool, false), mpOne(id))
+}
+partial fun msHoist(
+  ir: &mut MpIR,
+  s: &mut MsState,
+  c: &MsCtx,
+  lenient: Bool,
+  n: &String,
+  out: &mut Buf<U64>
+) {
+  if (lenient || (!c.hoistAll && !mpHas(c.hoist, n))) { return }
+  s.masks.push(n.share())
+  s.counts[1] = s.counts[1] + 1
+  val u = ir.u64Ty()
+  val b = ir.basic("bool", "")
+  val v = ir.v(b, n)
+  val mask = ir.add(u, MpPos(0, 0), MpForm.Prim(c.meta.ctBool, false), mpOne(v))
+  out.push(ir.letE(u, s.pos[0], "${n}\$ct", mask))
+}
+partial fun msBinary(s: &mut MsState, c: &MsCtx, le: Bool, op: &String, rhs: Bool) {
+  var n = ""
+  if (op == "addChecked" || op == "saddChecked") { n = "+" }
+  if (op == "subChecked" || op == "ssubChecked") { n = "-" }
+  if (op == "mulChecked" || op == "smulChecked") { n = "*" }
+  if (n != "") { s.reject(
+    c,
+    le,
+    "no secret traps",
+    "checked `${n}` with a secret operand; write `${n}%`"
+  ) }
+  if (op == "udivChecked" || op == "uremChecked" || op == "udivNZ" || op == "uremNZ" || op == "sdivChecked" || op == "sremChecked") {
+    val sym = if (op == "udivChecked" || op == "udivNZ" || op == "sdivChecked") "/" else "%"
+    s.reject(
+      c,
+      le,
+      "no secret traps",
+      "`${sym}` with a secret operand (it traps on zero and its time depends on the operands)"
+    )
+  }
+  if (rhs && (op == "shlChecked" || op == "shlInRange" || op == "lshrChecked" || op == "lshrInRange" || op == "ashrChecked" || op == "ashrInRange")) {
+    val sym = if (mpStarts(op, "shl")) "<<" else ">>"
+    s.reject(c, le, "no secret traps", "`${sym}` by a secret amount")
+  }
+  if (op == "and" || op == "or") {
+    val sym = if (op == "and") "&" else "|"
+    s.reject(
+      c,
+      le,
+      "no secret control flow",
+      "`${sym}${sym}` with a secret operand; write `${sym}`, which evaluates both sides"
+    )
+  }
+}

@@ -1,0 +1,226 @@
+package cleverc
+
+// Materialize the preorder as expression IDs. A shared edge occurs once
+// per visit. The consumers below fold over exactly this sequence.
+partial fun CoreArena.foldExpr(&this, out: &mut Buf<U64>, id: U64) {
+  out.push(id)
+  val e = this.exprs[id].share()
+  when (e) {
+    is Expr.Lit -> {}
+    is Expr.BoolLit -> {}
+    is Expr.Unit -> {}
+    is Expr.Var -> {}
+    is Expr.Const -> {}
+    is Expr.Unary -> { this.foldExpr(out,e.arg) }
+    is Expr.Binary -> { this.foldExpr(out,e.lhs); this.foldExpr(out,e.rhs) }
+    is Expr.Cast -> { this.foldExpr(out,e.arg) }
+    is Expr.Intrinsic -> this.foldExprs(out,e.args)
+    is Expr.Call -> { for (i in 0u64 until e.args.len) { this.foldArg(out,e.args[i]) } }
+    is Expr.Field -> { this.foldExpr(out,e.recv) }
+    is Expr.Index -> { this.foldExpr(out,e.arr); this.foldExpr(out,e.idx) }
+    is Expr.Record -> this.foldExprs(out,e.fields)
+    is Expr.ArrayLit -> this.foldExprs(out,e.elems)
+    is Expr.ArrayRepeat -> { this.foldExpr(out,e.elem) }
+    is Expr.Ite -> { this.foldExpr(out,e.cond); this.foldExpr(out,e.thenE); this.foldExpr(out,e.elseE) }
+    is Expr.Block -> { this.foldStmts(out,e.stmts); this.foldExpr(out,e.result) }
+    is Expr.Unreachable -> {}
+    is Expr.Prim -> this.foldExprs(out,e.args)
+    is Expr.Tuple -> this.foldExprs(out,e.elems)
+    is Expr.OfPlace -> this.foldPlace(out,e.p)
+    is Expr.SliceOp -> {
+      for (i in 0u64 until e.places.len) { this.foldPlace(out,e.places[i]) }
+      this.foldExprs(out,e.args)
+    }
+    is Expr.Construct -> this.foldExprs(out,e.args)
+    is Expr.Cases -> {
+      this.foldExpr(out,e.scrut)
+      for (i in 0u64 until e.arms.len) { this.foldExpr(out,e.arms[i].body) }
+      val d = e.fallback
+      if (d != null) { this.foldExpr(out,d) }
+    }
+    is Expr.VariantField -> { this.foldExpr(out,e.e) }
+    is Expr.UnwrapFail -> {}
+  }
+}
+partial fun CoreArena.foldExprs(&this, out: &mut Buf<U64>, xs: &Buf<U64>) {
+  for (i in 0u64 until xs.len) { this.foldExpr(out,xs[i]) }
+}
+partial fun CoreArena.foldArg(&this, out: &mut Buf<U64>, a: CallArg) {
+  when (a) {
+    is CallArg.Val -> this.foldExpr(out,a.e)
+    is CallArg.RefTemp -> this.foldExpr(out,a.e)
+    is CallArg.Ref -> this.foldPlace(out,a.p)
+    is CallArg.RefMut -> this.foldPlace(out,a.p)
+  }
+}
+partial fun CoreArena.foldPlace(&this, out: &mut Buf<U64>, id: U64) {
+  val p = this.places[id].share()
+  when (p) {
+    is Place.Var -> {}
+    is Place.Const -> {}
+    is Place.Index -> { this.foldPlace(out,p.base); this.foldExpr(out,p.idx) }
+    is Place.Field -> this.foldPlace(out,p.base)
+    is Place.VariantField -> this.foldPlace(out,p.base)
+    is Place.Sub -> { this.foldPlace(out,p.base); this.foldExpr(out,p.off); this.foldExpr(out,p.n) }
+    is Place.Records -> { this.foldPlace(out,p.base); this.foldExpr(out,p.off); this.foldExpr(out,p.n) }
+  }
+}
+partial fun CoreArena.foldStmts(&this, out: &mut Buf<U64>, xs: &Buf<U64>) {
+  for (i in 0u64 until xs.len) { this.foldStmt(out,xs[i]) }
+}
+partial fun CoreArena.foldStmt(&this, out: &mut Buf<U64>, id: U64) {
+  val s = this.stmts[id].share()
+  when (s) {
+    is Stmt.Let -> this.foldExpr(out,s.init)
+    is Stmt.Ret -> this.foldExpr(out,s.value)
+    is Stmt.Expr -> this.foldExpr(out,s.e)
+    is Stmt.LetTuple -> this.foldExpr(out,s.init)
+    is Stmt.Assign -> { this.foldPlace(out,s.place); this.foldExpr(out,s.value) }
+    is Stmt.ForRange -> {
+      this.foldExpr(out,s.lo)
+      this.foldExpr(out,s.hi)
+      this.foldStmts(out,s.body)
+    }
+    is Stmt.ForChunks -> {
+      for (i in 0u64 until s.srcs.len) { this.foldPlace(out,s.srcs[i].src) }
+      this.foldStmts(out,s.body)
+    }
+    is Stmt.While -> {
+      this.foldExpr(out,s.cond)
+      val m = s.measure
+      if (m != null) { this.foldExpr(out,m) }
+      this.foldStmts(out,s.body)
+    }
+    is Stmt.Brk -> {}
+  }
+}
+
+fun coreContains(xs: &Buf<Bytes>, n: &Bytes): Bool {
+  for (i in 0u64 until xs.len) { if (coreEq(xs[i],n)) { return true } }
+  false
+}
+fun coreAddNew(xs: &mut Buf<Bytes>, n: &Bytes) {
+  if (!coreContains(xs,n)) { xs.push(corePart(n,0u64,n.len)) }
+}
+fun addLiteral(xs: &mut Buf<U128>, n: U128) {
+  for (i in 0u64 until xs.len) { if (xs[i] == n) { return } }
+  xs.push(n)
+}
+partial fun CoreArena.callees(&this, id: U64): Buf<Bytes> {
+  var ids = Buf<U64>()
+  this.foldExpr(ids,id)
+  var r = Buf<Bytes>()
+  for (i in 0u64 until ids.len) {
+    val e = this.exprs[ids[i]].share()
+    if (e is Expr.Call) { coreAddNew(r,e.callee) }
+  }
+  r
+}
+partial fun CoreArena.placeConst(&this, out: &mut Buf<Bytes>, id: U64) {
+  val p = this.places[this.rootPlace(id)].share()
+  if (p is Place.Const) { coreAddNew(out,p.name) }
+}
+partial fun CoreArena.constRefs(&this, id: U64): Buf<Bytes> {
+  var ids = Buf<U64>()
+  this.foldExpr(ids,id)
+  var r = Buf<Bytes>()
+  for (i in 0u64 until ids.len) {
+    val e = this.exprs[ids[i]].share()
+    when (e) {
+      is Expr.Const -> coreAddNew(r,e.name)
+      is Expr.OfPlace -> this.placeConst(r,e.p)
+      is Expr.SliceOp -> {
+        for (j in 0u64 until e.places.len) { this.placeConst(r,e.places[j]) }
+      }
+      is Expr.Call -> {
+        for (j in 0u64 until e.args.len) {
+          val a = e.args[j]
+          if (a is CallArg.Ref) { this.placeConst(r,a.p) }
+          if (a is CallArg.RefMut) { this.placeConst(r,a.p) }
+        }
+      }
+      else -> {}
+    }
+  }
+  r
+}
+partial fun CoreArena.literals(&this, id: U64): Buf<U128> {
+  var ids = Buf<U64>()
+  this.foldExpr(ids,id)
+  var r = Buf<U128>()
+  for (i in 0u64 until ids.len) {
+    val e = this.exprs[ids[i]].share()
+    if (e is Expr.Lit) { addLiteral(r,e.value) }
+  }
+  r
+}
+fun Func.codeExprs(&this): Buf<U64> {
+  var r = Buf<U64>()
+  for (i in 0u64 until this.preconditions.len) { r.push(this.preconditions[i].clause) }
+  val b = this.body
+  if (b != null) { r.push(b) }
+  r
+}
+
+// The end of the stack is Lean's list head. Push sibling groups in reverse.
+fun pushNames(stack: &mut Buf<Bytes>, ns: &Buf<Bytes>) {
+  for (i in 0u64 until ns.len) { stack.push(ns[ns.len-1u64-i].share()) }
+}
+partial fun Program.reach(&this, a: &CoreArena, roots: &Buf<Bytes>): Buf<Bytes> {
+  var todo = Buf<Bytes>()
+  pushNames(todo,roots)
+  var seen = Buf<Bytes>()
+  while (todo.len != 0u64) {
+    val n = todo.pop()!!
+    if (!coreContains(seen,n)) {
+      val k = this.findFunc(n)
+      if (k != null) {
+        val es = this.funcs[k].codeExprs()
+        for (j in 0u64 until es.len) { pushNames(todo,a.callees(es[es.len-1u64-j])) }
+      }
+      seen.push(n)
+    }
+  }
+  seen
+}
+partial fun Program.reachFrom(&this, a: &CoreArena, id: U64): Buf<Bytes> = this.reach(a,a.callees(id))
+partial fun Program.constsOf(&this, a: &CoreArena, es: &Buf<U64>, fs: &Buf<Bytes>): Buf<Bytes> {
+  var todo = Buf<Bytes>()
+  for (i in 0u64 until fs.len) {
+    val k = this.findFunc(fs[fs.len-1u64-i])
+    if (k != null) {
+      val xs = this.funcs[k].codeExprs()
+      for (j in 0u64 until xs.len) { pushNames(todo,a.constRefs(xs[xs.len-1u64-j])) }
+    }
+  }
+  for (i in 0u64 until es.len) { pushNames(todo,a.constRefs(es[es.len-1u64-i])) }
+  var seen = Buf<Bytes>()
+  while (todo.len != 0u64) {
+    val n = todo.pop()!!
+    if (!coreContains(seen,n)) {
+      val k = this.findConst(n)
+      if (k != null) { pushNames(todo,a.constRefs(this.consts[k].init)) }
+      seen.push(n)
+    }
+  }
+  seen
+}
+partial fun Program.interestingNats(&this, a: &CoreArena): Buf<U128> {
+  var es = Buf<U64>()
+  for (i in 0u64 until this.funcs.len) {
+    es.append(this.funcs[i].codeExprs())
+    for (j in 0u64 until this.funcs[i].postconditions.len) { es.push(this.funcs[i].postconditions[j].claim) }
+  }
+  for (i in 0u64 until this.laws.len) { es.push(this.laws[i].claim) }
+  var ns = Buf<U128>()
+  for (i in 0u64 until this.consts.len) {
+    val v = a.values[this.consts[i].value].share()
+    if (v is Value.Uint) { addLiteral(ns,v.n) }
+    if (v is Value.Sint) { addLiteral(ns,v.n) }
+  }
+  for (i in 0u64 until es.len) {
+    val xs = a.literals(es[i])
+    for (j in 0u64 until xs.len) { addLiteral(ns,xs[j]) }
+  }
+  ns
+}

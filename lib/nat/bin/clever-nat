@@ -1,0 +1,57 @@
+#!/bin/sh
+# clever-nat driver: runs the native core (pure CleverLang, out/nat-core) from `/` because the
+# Fs capability is confined to the working directory and never follows symbolic links.
+#   clever-nat build FILE.clvr -o OUT [--harness] [--target a64|x64|darwin-arm64|linux-arm64|linux-x86_64] [-O0|-O2]
+#   clever-nat ir FILE.clvr [--opt]
+#   clever-nat emit-ir FILE.clvr [-o OUT.natir]
+#   clever-nat compile-ir FILE.natir -o OUT [--target a64|x64|darwin-arm64|linux-arm64|linux-x86_64] [-O0|-O2] [--stats]   (docs/NATIR_FORMAT.md)
+# Paths are made physical and relative to / without forking (cd -P sets PWD to the physical
+# directory): the driver costs a shell start and one chmod (about 4 ms on an M5 Max; it was
+# about 25 ms with a subshell and `sed` per path).
+start=$PWD
+case $0 in */*) self=${0%/*};; *) self=.;; esac
+cd -P "$self/.." || exit 2
+here=$PWD
+cd "$start" || exit 2
+CORE=${NAT_CORE:-$here/out/nat-core}
+RT=${NAT_RT:-$here/rt/natrt.clvr}
+phys() { # physical absolute path of $1 without the leading / in $P (the file may not exist yet)
+  case "$1" in /*) p=$1;; *) p=$start/$1;; esac
+  d=${p%/*}; b=${p##*/}
+  [ -n "$d" ] || d=/
+  if [ -d "$d" ] && cd -P "$d" 2>/dev/null; then d=$PWD; cd "$start" || exit 2; fi
+  P=${d#/}/$b
+  P=${P#/}
+}
+cmd=$1; shift
+# Rotate the original positional arguments so paths retain spaces and glob characters.
+out=""; prev=""
+cache=${NAT_RT_CACHE-${HOME:+$HOME/.cache/clever-nat}}
+case $cmd in build|compile-ir) ;; *) cache="";; esac
+for a in "$@"; do
+  shift
+  case "$prev" in
+    --rt-cache) cache=$a;;
+    -o) out=$a; phys "$a"; set -- "$@" "$P";;
+    --target|--passes|--ls-vregs|--vecstop) set -- "$@" "$a";;
+    *) case "$a" in
+         --rt-cache) ;;
+         --no-rt-cache) cache="";;
+         -*) set -- "$@" "$a";;
+         *) phys "$a"; set -- "$@" "$P";;
+       esac;;
+  esac
+  prev=$a
+done
+if [ "$prev" = --rt-cache ]; then echo "missing --rt-cache DIR" >&2; exit 2; fi
+if [ -n "$cache" ]; then
+  if [ -d "$cache" ] || (umask 077 && mkdir -p -- "$cache"); then
+    phys "$cache/rt"
+    set -- "$@" --rt-cache "${P%/*}"
+  fi
+fi
+phys "$RT"; rtp=$P
+cd / || exit 2
+"$CORE" "$cmd" "$@" --rt "$rtp" || exit $?
+cd "$start" || exit 2
+if [ -n "$out" ] && [ -f "$out" ] && [ ! -x "$out" ]; then chmod +x "$out"; fi

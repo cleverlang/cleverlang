@@ -2427,6 +2427,36 @@ def FragS : Core.Stmt → Bool
   | _ => false
 end
 
+theorem FragSs.mem : ∀ {ss : List Core.Stmt} {st : Core.Stmt}, FragSs ss = true → st ∈ ss → FragS st = true
+  | s :: ss, st, h, hm => by
+    simp only [FragSs, Bool.and_eq_true] at h
+    rcases List.mem_cons.1 hm with rfl | hm
+    · exact h.1
+    · exact FragSs.mem h.2 hm
+
+theorem FragE.brkArm {e : Core.Expr} (h : FragE e = true) : Kernel.CoreSem.brkArm? e = none := by
+  unfold Kernel.CoreSem.brkArm?
+  split
+  · rename_i ss _
+    split
+    · rename_i hl
+      simp only [FragE, Bool.and_eq_true] at h
+      have := FragSs.mem h.1 (List.mem_of_getLast? hl)
+      simp [FragS] at this
+    · rfl
+  · rfl
+
+/-- The fragment has no `break`: its loops are `CoreSem.loop`. -/
+theorem FragSs.brkTail {body : List Core.Stmt} (h : FragSs body = true) :
+    Kernel.CoreSem.brkTail? body = none := by
+  unfold Kernel.CoreSem.brkTail?
+  split <;> try rfl
+  all_goals
+    rename_i hl
+    have := FragSs.mem h (List.mem_of_getLast? hl)
+    simp only [FragS, FragE, Bool.and_eq_true] at this
+    simp [FragE.brkArm this.1.2]
+
 /-- A value operand that is not a variable's slot (so an assignment cannot change it). -/
 def NotSlot (s : St) : Operand → Prop
   | .local i => s.varSlots.contains i = false
@@ -3595,6 +3625,7 @@ theorem stmt_for (p : Core.Program) (m : Module) (F N : Nat) (Γ : Ref.TEnv) (po
     (hst : ((stabilize hv).run ctx).run s2 = .ok (hv', s3))
     (hfs : ((forScheme (wOf w) x lv hv' fun _ => do
       let _ ← Ref.lowerSs p F ((x, .uint w) :: Γ) body).run ctx).run s3 = .ok ((), s4))
+    (hnb : Kernel.CoreSem.brkTail? body = none)
     (hB : ∀ S Γb S', ((Ref.lowerSs p F ((x, .uint w) :: Γ) body).run ctx).run S = .ok (Γb, S') →
       S.ghost = false → StmtsOk p m 0 ((x, .uint w) :: Γ) body S Γb S' ∧
         ∀ n', n' < N → StmtsOk p m n' ((x, .uint w) :: Γ) body S Γb S') :
@@ -3858,7 +3889,7 @@ theorem stmt_for (p : Core.Program) (m : Module) (F N : Nat) (Γ : Ref.TEnv) (po
     obtain ⟨⟨h, ρ2⟩, heh, he3⟩ := R_bind_ok he2
     obtain ⟨a, hbv, σ3, rfl, rfl, ha, hbw, hr3, hol, ho3, hb3v, hns, hi3, hs3⟩ :=
       bounds _ _ _ _ hel heh
-    simp only [and_self, ↓reduceIte] at he3
+    simp only [and_self, ↓reduceIte, hnb] at he3
     obtain ⟨ρ3, hloop, he4⟩ := R_bind_ok he3
     simp only [Kernel.CoreSem.pure_ok] at he4; cases he4
     have hi4 : Inv Γ ρ2 s3 (σ3.set s3.locals.size a) :=
@@ -3882,7 +3913,7 @@ theorem stmt_for (p : Core.Program) (m : Module) (F N : Nat) (Γ : Ref.TEnv) (po
       exact ⟨0, r, σ2, reach_stop (reach_stop (reach_seq hr1 hr2) trivial) trivial⟩
     obtain ⟨a, hbv, σ3, rfl, rfl, ha, hbw, hr3, hol, ho3, hb3v, hns, hi3, hs3⟩ :=
       bounds _ _ _ _ hel heh
-    simp only [and_self, ↓reduceIte] at he3
+    simp only [and_self, ↓reduceIte, hnb] at he3
     rcases R_bind_trap he3 with hloop | ⟨ρ3, hloop, he4⟩
     · have hi4 : Inv Γ ρ2 s3 (σ3.set s3.locals.size a) :=
         hi3.set_out hb3 (fun _ _ _ => rfl) (Nat.le_refl _)
@@ -4453,7 +4484,7 @@ theorem lower_ok (p : Core.Program) (m : Module) :
         (sameTy_eq hhi) hg
         (fun n => lowerE_pure p (runM 0 m) F n Γ lo ctx s (some lv) s1 hflo h3 hg)
         (fun n => lowerE_pure p (runM 0 m) F n Γ hi ctx s1 (some hv) s4 hfhi h9 hg1)
-        h13 h15
+        h13 h15 (FragSs.brkTail hfb)
         (fun S Γb S' hl hgS => ⟨h0.2.1 _ body ctx S Γb S' hfb hl hgS,
           fun n' hn' => (ih n' (fun k hk => hN k (by omega))).2.1 _ body ctx S Γb S' hfb hl hgS⟩)
     | _ => simp [FragS] at hf

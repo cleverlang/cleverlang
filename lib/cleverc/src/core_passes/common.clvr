@@ -1,0 +1,108 @@
+package cleverc
+
+data MpPos(val line: U64, val col: U64)
+partial fun mpError(p: MpPos, msg: &String): String = "${p.line}:${p.col}: ${msg}"
+partial fun mpHas(xs: &Buf<String>, x: &String): Bool {
+  for (i in 0u64 until xs.len) { if (mpSame(xs[i], x)) { return true } }
+  false
+}
+// A task may read what it borrows from its parent, but not share it (SPEC-v3 §10.2). Comparing or
+// copying a string inside an enum or a buffer takes a share of it, and so does reading its bytes
+// (`utf8`); passing it on as `&` does not. So the checks that run in tasks (checks.clvr) use
+// mpSame, mpCopy and lookup, and take a node's form as a parameter instead of sharing the node.
+fun mpSame(a: &String, b: &String): Bool = a == b
+partial fun mpCopy(n: &String): String = "${n}"
+partial fun mpEnds(x: &String, p: &String): Bool {
+  val a = x.utf8
+  val b = p.utf8
+  if (a.len < b.len) { return false }
+  for (i in 0u64 until p.utf8.len) { if (a[x.utf8.len - p.utf8.len + i] != b[i]) { return false } }
+  true
+}
+partial fun mpStarts(x: &String, p: &String): Bool {
+  val a = x.utf8
+  val b = p.utf8
+  if (x.utf8.len < p.utf8.len) { return false }
+  for (i in 0u64 until p.utf8.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+partial fun mpOne(a: U64): Buf<U64> {
+  var xs = Buf<U64>()
+  xs.push(a)
+  xs
+}
+partial fun mpTwo(a: U64, b: U64): Buf<U64> {
+  var xs = mpOne(a)
+  xs.push(b)
+  xs
+}
+data MpNameMap(val names: Buf<String>, val slots: Buf<U64>)
+fun mpHash(s: &String): U64 {
+  val bs = s.utf8
+  var h = 2166136261u64
+  for (i in 0u64 until bs.len) { h = (h ^ bs[i].toU64()) *% 16777619u64 }
+  h
+}
+// Position of the first entry with each name, plus one. Zero means absent.
+fun mpNameMap(names: Buf<String>): MpNameMap {
+  if (names.len == 0u64) { return MpNameMap(names, Buf<U64>()) }
+  var cap = 16u64
+  val need = names.len * 2u64
+  for (k in 0u64 until 60u64) {
+    if (cap >= need) { break }
+    cap = cap * 2u64
+  }
+  var slots = Buf<U64>.zeros(cap)
+  val mask = cap - 1u64
+  for (i in 0u64 until names.len) {
+    var p = mpHash(names[i]) & mask
+    for (step in 0u64 until cap) {
+      val s = slots[p]
+      if (s == 0u64) { slots[p] = i + 1u64; break }
+      if (names[s - 1u64] == names[i]) { break }
+      p = (p + 1u64) & mask
+    }
+  }
+  MpNameMap(names, slots)
+}
+fun mpFuncMap(fs: &Buf<MpFunc>): MpNameMap {
+  var names = Buf<String>.withCapacity(fs.len)
+  for (i in 0u64 until fs.len) { names.push(fs[i].name.share()) }
+  mpNameMap(names)
+}
+fun mpDataMap(ds: &Buf<MpData>): MpNameMap {
+  var names = Buf<String>.withCapacity(ds.len)
+  for (i in 0u64 until ds.len) { names.push(ds[i].name.share()) }
+  mpNameMap(names)
+}
+fun mpInstMap(xs: &Buf<MpInst>): MpNameMap {
+  var names = Buf<String>.withCapacity(xs.len)
+  for (i in 0u64 until xs.len) { names.push(xs[i].name.share()) }
+  mpNameMap(names)
+}
+fun mpPairMap(xs: &Buf<MpPair>): MpNameMap {
+  var names = Buf<String>.withCapacity(xs.len)
+  for (i in 0u64 until xs.len) { names.push(xs[i].name.share()) }
+  mpNameMap(names)
+}
+fun MpNameMap.find(&this, name: &String): U64 = this.slot(mpHash(name), name)
+// the same in a task: hashes the bytes of a copy
+partial fun MpNameMap.lookup(&this, name: &String): U64 = this.slot(mpHash(mpCopy(name)), name)
+fun MpNameMap.slot(&this, hash: U64, name: &String): U64 {
+  val cap = this.slots.len
+  if (cap == 0u64) { return 0u64 }
+  val mask = cap - 1u64
+  var p = hash & mask
+  for (step in 0u64 until cap) {
+    val s = this.slots[p]
+    if (s == 0u64) { return 0u64 }
+    if (mpSame(this.names[s - 1u64], name)) { return s }
+    p = (p + 1u64) & mask
+  }
+  0u64
+}
+partial fun mpThree(a: U64, b: U64, c: U64): Buf<U64> {
+  var xs = mpTwo(a, b)
+  xs.push(c)
+  xs
+}

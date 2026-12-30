@@ -1,0 +1,233 @@
+package cleverc
+
+// Questions the passes ask about every function: which functions does it call, does it use a type,
+// is there anything here for this pass? A scan answers one of them for all functions at once, on
+// several threads. It only reads the program, so the answers go by the functions and not by the
+// threads, and one worker gives the same ones (mpScanSeq).
+//
+// The walks run in tasks and so read without sharing: see mpSame in common.clvr.
+const MQ_CALLS: U8 = 0u8     // 1 if there is a `par(gpu)` loop, then each call: node, callee
+const MQ_FOUND: U8 = 1u8     // each callee that is in `names`
+const MQ_TYPES: U8 = 2u8     // its types in the order of mmFuncTys, each once
+const MQ_EFFECT: U8 = 3u8    // ME_ flags, number of calls in the body, their callees, those of `requires`
+// The nodes that have, themselves or below them, a type, a callee or a record name to be replaced; there
+// is a record too if only the signature has one
+const MQ_CHANGES: U8 = 4u8
+// The others only mark the functions that have
+const MQ_QUERY: U8 = 5u8     // a question about a type (mpQuery)
+const MQ_TYPED: U8 = 6u8     // an expression in the body with a type of `types`
+const MQ_PAR: U8 = 7u8       // a parallel loop in the body
+const MQ_CALLSIN: U8 = 8u8   // a call of one of `names`
+const ME_TRAP: U64 = 1u64
+const ME_SHARED: U64 = 2u64
+const ME_PAR: U64 = 4u64       // a parallel loop
+const ME_ARENA: U64 = 8u64     // an `arena` block
+// types, by id, for MQ_CHANGES: does it stay as it is, and is it a record?
+const MT_KEPT: U8 = 1u8
+const MT_RECORD: U8 = 2u8
+// A callee is its position in `names` plus one, or 0. requires: MQ_CALLS reads those clauses too.
+// caps: the names of records are replaced by themselves, whatever their type (caps.clvr).
+data MpQuery(val kind: U8, val names: MpNameMap, val types: Buf<U8>, val requires: Bool = false, val caps: Bool = false)
+partial fun mpQueryOf(kind: U8, names: MpNameMap): MpQuery = MpQuery(kind, names, Buf<U8>())
+partial fun mpNoNames(): MpNameMap = MpNameMap(Buf<String>(), Buf<U64>())
+// The records of the workers: function, length, words. at: by function, where its length is, or 0
+data MpRecs(val parts: Buf<Buf<U64>>, val part: Buf<U64>, val at: Buf<U64>)
+partial fun MpRecs.has(&this, i: U64): Bool = this.at[i] != 0
+partial fun MpRecs.size(&this, i: U64): U64 = if (this.at[i] == 0) 0u64 else this.parts[this.part[i]][this.at[i]]
+partial fun MpRecs.get(&this, i: U64, k: U64): U64 = this.parts[this.part[i]][this.at[i] + 1 + k]
+partial fun MpRecs.any(&this): Bool {
+  for (i in 0u64 until this.parts.len) { if (this.parts[i].len != 0) { return true } }
+  false
+}
+
+partial fun mqTypeBits(q: &MpQuery, t: U64): U8 = if (t == 0) MT_KEPT else q.types[t]
+partial fun mqKept(q: &MpQuery, t: U64): Bool = (mqTypeBits(q, t) & MT_KEPT) != 0
+// a record type and the name in a field access or a constructor agree
+partial fun mqNamed(ir: &MpIR, q: &MpQuery, t: U64, n: &String): Bool {
+  if (t == 0) { return false }
+  if ((q.types[t] & MT_RECORD) == 0) { return !q.caps }
+  mpSame(ir.tys[t - 1].name, n)
+}
+partial fun mqHit(ir: &MpIR, q: &MpQuery, f: &MpForm, x: &MpNode): Bool {
+  if (q.kind == MQ_CHANGES) {
+    if (!mqKept(q, x.ty)) { return true }
+    when (f) {
+      is MpForm.Call -> { return q.names.slots.len != 0 && q.names.lookup(f.callee) != 0 }
+      is MpForm.Field -> { return !mqNamed(ir, q, ir.nodes[x.kids[0] - 1].ty, f.record) }
+      is MpForm.PField -> { return !mqNamed(ir, q, ir.nodes[x.kids[0] - 1].ty, f.record) }
+      is MpForm.Record -> { return !mqNamed(ir, q, x.ty, f.name) }
+      is MpForm.LetTuple -> { for (i in 0u64 until f.names.len) { if (!mqKept(q, f.names[i].ty)) { return true } } }
+      is MpForm.SliceOp -> { return !mqKept(q, f.ops[0].ty) }
+      else -> {}
+    }
+    return false
+  }
+  if (q.kind == MQ_QUERY) { return mpQuery(f) != 0 }
+  if (q.kind == MQ_TYPED) { return x.ty != 0 && q.types[x.ty] != 0 && mpIsExpr(f) }
+  if (q.kind == MQ_PAR) { return mqIsPar(f) }
+  if (f is MpForm.Call) { return q.names.lookup(f.callee) != 0 }
+  false
+}
+partial fun mqAny(ir: &MpIR, q: &MpQuery, id: U64): Bool {
+  if (id == 0) { return false }
+  if (mqHit(ir, q, ir.nodes[id - 1].form, ir.nodes[id - 1])) { return true }
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) { if (mqAny(ir, q, ir.nodes[id - 1].kids[i])) { return true } }
+  false
+}
+// MQ_CHANGES: appends the nodes to be replaced below id, and id if it is one
+partial fun mqDirty(ir: &MpIR, q: &MpQuery, id: U64, out: &mut Buf<U64>): Bool {
+  if (id == 0) { return false }
+  var hit = mqHit(ir, q, ir.nodes[id - 1].form, ir.nodes[id - 1])
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) { if (mqDirty(ir, q, ir.nodes[id - 1].kids[i], out)) { hit = true } }
+  if (hit) { out.push(id) }
+  hit
+}
+// by node, 1 for those in the answers to MQ_CHANGES
+partial fun MpRecs.marks(&this, nodes: U64): Bytes {
+  var out = Bytes.zeros(nodes + 1)
+  for (i in 0u64 until this.at.len) { for (k in 0u64 until this.size(i)) { out[this.get(i, k)] = 1 } }
+  out
+}
+partial fun mqCall(q: &MpQuery, f: &MpForm, id: U64, gpu: &mut Bool, out: &mut Buf<U64>) {
+  if (f is MpForm.Call) {
+    val j = q.names.lookup(f.callee)
+    if (q.kind == MQ_CALLS) { out.push(id); out.push(j) } else if (j != 0) { out.push(j) }
+  }
+  if (f is MpForm.ForChunks) { if (mpSame(f.par, "gpu")) { gpu = true } }
+}
+partial fun mqCalls(ir: &MpIR, q: &MpQuery, id: U64, gpu: &mut Bool, out: &mut Buf<U64>) {
+  if (id == 0) { return }
+  mqCall(q, ir.nodes[id - 1].form, id, gpu, out)
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) { mqCalls(ir, q, ir.nodes[id - 1].kids[i], gpu, out) }
+}
+partial fun mqEffect(ir: &MpIR, q: &MpQuery, f: &MpForm, x: &MpNode, flags: &mut U64, out: &mut Buf<U64>) {
+  if (f is MpForm.Call) { out.push(q.names.lookup(f.callee)) }
+  if (meTraps(ir, f, x)) { flags = flags | ME_TRAP }
+  if (meShares(f)) { flags = flags | ME_SHARED }
+  if (mqIsPar(f)) { flags = flags | ME_PAR }
+  if (mvIsArena(f)) { flags = flags | ME_ARENA }
+}
+partial fun mqIsPar(f: &MpForm): Bool {
+  if (f is MpForm.ForChunks) { return !mpSame(f.par, "seq") }
+  false
+}
+partial fun mqEffects(ir: &MpIR, q: &MpQuery, id: U64, flags: &mut U64, out: &mut Buf<U64>) {
+  if (id == 0) { return }
+  mqEffect(ir, q, ir.nodes[id - 1].form, ir.nodes[id - 1], flags, out)
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) { mqEffects(ir, q, ir.nodes[id - 1].kids[i], flags, out) }
+}
+// what MQ_CHANGES asks of the signature
+partial fun mqSigChanges(q: &MpQuery, f: &MpFunc): Bool {
+  if (!mqKept(q, f.ret)) { return true }
+  for (i in 0u64 until f.params.len) { if (!mqKept(q, f.params[i].ty)) { return true } }
+  false
+}
+partial fun mqRoots(q: &MpQuery, f: &MpFunc): Buf<U64> {
+  if (q.kind == MQ_QUERY || q.kind == MQ_FOUND) { return mpCode(f, true) }
+  var out = mpOne(f.body)
+  if (q.kind == MQ_TYPED || q.kind == MQ_PAR || (q.kind == MQ_CALLS && !q.requires)) { return out }
+  for (i in 0u64 until f.pres.len) { out.push(f.pres[i].clause) }
+  if (q.kind == MQ_CALLS) { return out }
+  for (i in 0u64 until f.posts.len) { out.push(f.posts[i].claim) }
+  for (i in 0u64 until f.loopInvs.len) { out.push(f.loopInvs[i].claim) }
+  if (q.kind == MQ_CHANGES) { out.append(f.decreasesList) }
+  out
+}
+// Appends the record of function i, if it has one. seen: by type, 1 + the last function that had it
+partial fun mqFunc(ir: &MpIR, q: &MpQuery, f: &MpFunc, i: U64, seen: &mut Buf<U64>, out: &mut Buf<U64>) {
+  val start = out.len
+  out.push(i)
+  out.push(0)
+  var keep = true
+  if (q.kind == MQ_TYPES) {
+    var ts = Buf<U64>()
+    mmFuncTys(ir, f, ts)
+    for (k in 0u64 until ts.len) { if (seen[ts[k]] != i + 1) { seen[ts[k]] = i + 1; out.push(ts[k]) } }
+  } else if (q.kind == MQ_EFFECT) {
+    var flags = 0u64
+    out.push(0)
+    out.push(0)
+    mqEffects(ir, q, f.body, flags, out)
+    out[start + 3] = out.len - start - 4
+    for (k in 0u64 until f.pres.len) { mqEffects(ir, q, f.pres[k].clause, flags, out) }
+    out[start + 2] = flags
+  } else {
+    val roots = mqRoots(q, f)
+    if (q.kind == MQ_CALLS || q.kind == MQ_FOUND) {
+      var gpu = false
+      if (q.kind == MQ_CALLS) { out.push(0) }
+      for (k in 0u64 until roots.len) { mqCalls(ir, q, roots[k], gpu, out) }
+      if (gpu && q.kind == MQ_CALLS) { out[start + 2] = 1 }
+    } else {
+      keep = q.kind == MQ_CHANGES && mqSigChanges(q, f)
+      if (q.kind == MQ_CHANGES) { for (k in 0u64 until roots.len) { if (mqDirty(ir, q, roots[k], out)) { keep = true } } }
+      else { for (k in 0u64 until roots.len) { if (!keep && mqAny(ir, q, roots[k])) { keep = true } } }
+    }
+  }
+  if (keep) { out[start + 1] = out.len - start - 2 } else { out.truncate(start) }
+}
+partial fun mqWork(ir: &MpIR, fs: &Buf<MpFunc>, q: &MpQuery, next: &Atomic<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  var seen = Buf<U64>()
+  if (q.kind == MQ_TYPES) { seen = Buf<U64>.zeros(ir.tys.len + 1) }
+  while (true) {
+    val lo = next.fetchAdd(CK_BLOCK)
+    if (lo >= fs.len) { return out }
+    for (i in lo until ckMin(lo + CK_BLOCK, fs.len)) { mqFunc(ir, q, fs[i], i, seen, out) }
+  }
+  out
+}
+partial fun mqJoin(n: U64, parts: Buf<Buf<U64>>): MpRecs {
+  var r = MpRecs(parts, Buf<U64>.zeros(n), Buf<U64>.zeros(n))
+  for (k in 0u64 until r.parts.len) {
+    var j = 0u64
+    while (j < r.parts[k].len) {
+      val i = r.parts[k][j]
+      r.part[i] = k
+      r.at[i] = j + 1
+      j += 2 + r.parts[k][j + 1]
+    }
+  }
+  r
+}
+partial fun mpScanSeq(ir: &MpIR, fs: &Buf<MpFunc>, q: &MpQuery): MpRecs {
+  val next = Atomic<U64>(0u64)
+  var parts = Buf<Buf<U64>>()
+  parts.push(mqWork(ir, fs, q, next))
+  mqJoin(fs.len, parts)
+}
+suspend fun mpScan(ir: &MpIR, fs: &Buf<MpFunc>, q: &MpQuery, jobs: U64): MpRecs {
+  val width = ckMin(jobs, 1 + ir.nodes.len / CK_GRAIN)
+  if (width <= 1) { return mpScanSeq(ir, fs, q) }
+  val next = Atomic<U64>(0u64)
+  var parts = Buf<Buf<U64>>()
+  scope {
+    val done = Channel<Buf<U64>>(width)
+    for (j in 0u64 until width) {
+      spawn {
+        val r = mqWork(ir, fs, q, next)
+        done.send(r)
+      }
+    }
+    for (j in 0u64 until width) {
+      val r = done.receive()
+      parts.push(r)
+    }
+  }
+  mqJoin(fs.len, parts)
+}
+// The types that a pass replaces, for MQ_CHANGES. mode: as for MpKeep.
+partial fun mpChanges(ir: &MpIR, ds: &Buf<MpData>, caps: &Buf<MpPair>, mode: String, calls: MpNameMap): MpQuery {
+  var types = Buf<U8>()
+  types.push(MT_KEPT)
+  for (i in 0u64 until ir.tys.len) {
+    types.push((if (mpTyAlters(ir, ds, caps, mode, ir.tys[i])) 0u8 else MT_KEPT) | (if (ir.tys[i].kind == "record") MT_RECORD else 0u8))
+  }
+  MpQuery(MQ_CHANGES, calls, types, false, mode == "caps")
+}
+// by type: is it one of these?
+partial fun mpTyped(env: &Buf<Bool>): MpQuery {
+  var types = Buf<U8>()
+  for (i in 0u64 until env.len) { types.push(if (env[i]) 1u8 else 0u8) }
+  MpQuery(MQ_TYPED, mpNoNames(), types)
+}

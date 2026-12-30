@@ -16,6 +16,7 @@ import Clever.Syntax.Parser
 import Clever.Syntax.Parse.Packages
 import Clever.Pkg.Manifest
 import Clever.Pkg.Resolve
+import Clever.Pkg.Align
 import Clever.Pkg.Load
 import Clever.Pkg.Lock
 import Clever.Pkg.Build
@@ -98,11 +99,15 @@ import Clever.Proof.Sha256
 import Clever.Proof.Key
 import Clever.Proof.Cache
 import Clever.Proof.DepKey
+import Clever.Proof.Audit
 import Clever.Proof.Prove
 import Clever.Kernel.Kernel
+import Clever.Kernel.Nonlinear
+import Clever.Proof.Tactic.Nlinarith
 import Clever.Kernel.FromCore
 import Clever.Kernel.CoreSem
 import Clever.Kernel.FromCoreSound
+import Clever.Kernel.WordLaw
 import Clever.Kernel.Rec.CoreTy
 import Clever.Kernel.Rec.CoreSem
 import Clever.Kernel.Rec.FromCoreSound

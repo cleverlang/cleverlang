@@ -1,0 +1,58 @@
+package cleverc
+
+partial fun mpHintsEraseExpr(ir: &mut MpIR, id: U64): U64 =
+  mpMapExprX(ir, Buf<MpData>(), mpMaps("hints"), id)
+partial fun mpHintedExpr(ir: &MpIR, id: U64): Bool = mpUses(ir, mpOne(id), true)
+
+partial fun mhFuncs(ir: &mut MpIR, ds: &Buf<MpData>, fs: &Buf<MpFunc>, all: Bool): Buf<MpFunc> {
+  var out = Buf<MpFunc>()
+  val m = mpMaps("hints")
+  for (i in 0u64 until fs.len) {
+    val f = fs[i].share()
+    var claims = f.decreasesList.share()
+    for (j in 0u64 until f.pres.len) { claims.push(f.pres[j].clause) }
+    for (j in 0u64 until f.posts.len) { claims.push(f.posts[j].claim) }
+    for (j in 0u64 until f.loopInvs.len) { claims.push(f.loopInvs[j].claim) }
+    val fixed = if (mpUses(ir, claims, true)) mpMapFunc(ir, ds, m, f, true) else f.share()
+    if (all && f.body != 0 && mpHintedExpr(ir, f.body)) {
+      out.push(mpWithBody(fixed, mpHintsEraseExpr(ir, f.body)))
+    } else { out.push(fixed) }
+  }
+  out
+}
+partial fun mhErase(prog: MpProgram, all: Bool): MpProgram {
+  var p = prog
+  var ir = p.takeIR()
+  val fs = mhFuncs(ir, p.datas, p.funcs, all)
+  val gs = mhFuncs(ir, p.datas, p.generics, all)
+  var ls = Buf<MpLaw>()
+  for (i in 0u64 until p.laws.len) {
+    val l = p.laws[i].share()
+    val e = if (mpHintedExpr(ir, l.claim)) mpHintsEraseExpr(ir, l.claim) else l.claim
+    ls.push(MpLaw(
+      l.pos,
+      l.name.share(),
+      l.params.share(),
+      e,
+      l.proof.share(),
+      l.proofPos,
+      l.hostParams.share()
+    ))
+  }
+  MpProgram(
+    ir,
+    p.datas.share(),
+    fs,
+    p.consts.share(),
+    ls,
+    p.ctFuncs.share(),
+    gs,
+    p.instances.share(),
+    p.traits.share(),
+    p.impls.share(),
+    p.genericImpls.share(),
+    p.caps.share()
+  )
+}
+partial fun mpHintsEraseClaims(p: MpProgram): MpProgram = mhErase(p, false)
+partial fun mpHintsErase(p: MpProgram): MpProgram = mhErase(p, true)

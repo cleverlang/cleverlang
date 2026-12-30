@@ -68,6 +68,7 @@ python3 tests/io/modes.py
 tests/io/world.sh
 tests/io/sys.sh
 bash tests/io/udp.sh
+bash tests/io/netunix.sh
 bash tests/io/mapfile.sh --quick
 lake env lean --run tests/io/boundary.lean
 "$CLEVER" trust tests/io/hello.clvr --target c --no-env > "$OUT/hello.trust"

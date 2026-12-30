@@ -14,7 +14,8 @@ import Std.Data.HashSet
 - `frameCost(f) = 32 + alignUp(Σ slot(t), 16)` over `f`'s parameters and local bindings
   (`val`/`var`, tuple components, loop variables, chunk bindings), plus the most bytes of
   temporaries that hold an array or record at one time (`temps`: the result of a call that is
-  an argument of another, a by-value copy). A heap handle or a borrow is 8 bytes, a slice 16.
+  an argument of another, a by-value copy). Inside a loop each temporary counts for itself:
+  those do not share memory. A heap handle or a borrow is 8 bytes, a slice 16.
 - The **check points** are every `export`, `main`, and every member of a recursive strongly
   connected component of the Core call graph.
 - `chainCost(f)` for a check point `f` is the largest sum of `frameCost`s over the call paths
@@ -71,79 +72,134 @@ def bindsOf (env : RecordEnv) (e : Expr) : Nat :=
     | .block _ ss _ => a + stmtsBinds env ss
     | _ => a) 0 e
 
+/-- The bytes of temporaries: `peak`, the most that are in use at one time outside loops, and
+`kept`, the sum of those made inside a loop. `Flow.StackSlots` gives a buffer in a loop to
+another one only if its first use sets all of it, which a call that writes its result there does
+not: each keeps its memory for as long as the function runs. -/
+structure Temps where
+  peak : Nat := 0
+  kept : Nat := 0
+  deriving Inhabited
+
+/-- One after the other, or one of two. -/
+def Temps.or (a b : Temps) : Temps := { peak := max a.peak b.peak, kept := a.kept + b.kept }
+
+def Temps.total (a : Temps) : Nat := a.peak + a.kept
+
 mutual
-/-- The most bytes of temporaries evaluating `e` has at one time: the memory `Flow.Lower` gives
-an array or record that is not a variable, without the memory for the value of `e` itself.
-`fresh`: that memory is new (a binding, a temporary), so a call writes its result there. -/
-partial def temps (env : RecordEnv) (e : Expr) (fresh : Bool := false) : Nat :=
+/-- The bytes of temporaries evaluating `e` has: the memory `Flow.Lower` gives an array or record
+that is not a variable, without the memory for the value of `e` itself. `fresh`: that memory is
+new (a binding, a temporary), so a call writes its result there. `lp`: `e` is inside a loop. -/
+partial def temps (env : RecordEnv) (lp : Bool) (e : Expr) (fresh : Bool := false) : Temps :=
   let own (e : Expr) : Nat := if e.ty.isAggregate then slot env e.ty else 0
   match e with
-  | .lit .. | .boolLit .. | .unit _ | .var .. | .const .. | .unreachable _ | .unwrapFail .. => 0
-  | .unary _ _ a | .cast _ _ a | .field _ a _ _ _ | .variantField _ a _ _ => operand env a
-  | .arrayRepeat _ a _ => temps env a true
-  | .binary _ _ _ l r => max (operand env l) (operand env r)
+  | .lit .. | .boolLit .. | .unit _ | .var .. | .const .. | .unreachable _ | .unwrapFail .. => {}
+  | .unary _ _ a | .cast _ _ a | .field _ a _ _ _ | .variantField _ a _ _ => operand env lp a
+  | .arrayRepeat _ a _ => temps env lp a true
+  | .binary _ _ _ l r => (operand env lp l).or (operand env lp r)
   | .index _ _ a i _ => match a with
     -- the index runs while the array waits, in a copy if the index could change it
-    | .const .. => temps env i
-    | _ => max (operand env a) ((if noCall i && isVar a then 0 else own a) + temps env i)
-  | .intrinsic _ _ as | .prim _ _ as => as.foldl (max · <| operand env ·) 0
-  | .record _ _ as | .arrayLit _ as | .tuple _ as => as.foldl (max · <| temps env · true) 0
-  | .construct _ _ as => own e + as.foldl (max · <| temps env · true) 0
+    | .const .. => temps env lp i
+    | _ =>
+      let copy := if noCall i && isVar a then 0 else own a
+      let arr := operand env lp a
+      -- (in a loop `operand` has counted an array that is no variable)
+      arr.or (hold lp (if lp && !isPlace a then 0 else copy) (temps env lp i))
+  | .intrinsic _ _ as | .prim _ _ as => as.foldl (·.or <| operand env lp ·) {}
+  | .record _ _ as | .arrayLit _ as | .tuple _ as => as.foldl (·.or <| temps env lp · true) {}
+  | .construct _ _ as => hold lp (own e) (as.foldl (·.or <| temps env lp · true) {})
   | .call _ _ _ args =>
+    if lp then
+      -- every argument that is not read from a variable has memory of its own; a by-value copy
+      -- of one is set whole, so those share (and are in the callee's frame, `paramSlot`)
+      let as := args.foldl (fun (t : Temps) a => t.or (match a with
+        | .val x => hold lp (if isPlace x then 0 else own x) (temps env lp x true)
+        | .refTemp x => hold lp (own x) (temps env lp x true)
+        | .ref p | .refMut p => placeTemps env lp p)) {}
+      hold lp (if fresh then 0 else own e) as
+    else
     -- the arguments wait for each other and for the call. A by-value copy is a parameter of
     -- the callee and in its frame (`paramSlot`): it counts here only while a later argument
     -- is evaluated that makes calls itself. `lent`, `all`: the temporaries so far, without
     -- and with those copies
-    let (peak, _, _) := args.foldl (fun (peak, lent, all) a =>
-      let at_ (x : Expr) (k : Nat) := if noCall x then lent + k else all + k + temps env x true
+    let (t, _, _) := args.foldl (fun ((t : Temps), lent, all) a =>
+      let at_ (x : Expr) (k : Nat) : Temps :=
+        if noCall x then { peak := lent + k } else hold lp (all + k) (temps env lp x true)
       match a with
-      | .val x => (max peak (at_ x 0), lent, all + own x)
-      | .refTemp x => (max peak (at_ x (own x)), lent + own x, all + own x)
+      | .val x => (t.or (at_ x 0), lent, all + own x)
+      | .refTemp x => (t.or (at_ x (own x)), lent + own x, all + own x)
       | .ref p | .refMut p =>
-        let k := placeTemps env p
-        (if k == 0 then peak else max peak (all + k), lent, all)) (0, 0, 0)
-    (if fresh then 0 else own e) + peak
-  | .ite _ c t f => max (temps env c) (max (temps env t fresh) (temps env f fresh))
-  | .block _ ss r => max (stmtsTemps env ss) (temps env r fresh)
-  | .ofPlace _ p => placeTemps env p
+        let k := placeTemps env lp p
+        (t.or (if k.peak == 0 then k else hold lp all k), lent, all)) (({} : Temps), 0, 0)
+    hold lp (if fresh then 0 else own e) t
+  | .ite _ c t f => (temps env lp c).or ((temps env lp t fresh).or (temps env lp f fresh))
+  | .block _ ss r => (stmtsTemps env lp ss).or (temps env lp r fresh)
+  | .ofPlace _ p => placeTemps env lp p
   | .sliceOp _ _ _ ps as _ =>
-    max (ps.foldl (max · <| placeTemps env ·) 0) (as.foldl (max · <| operand env ·) 0)
+    as.foldl (·.or <| operand env lp ·) (ps.foldl (·.or <| placeTemps env lp ·) {})
   | .cases _ sc arms d =>
-    max (operand env sc) (max (arms.foldl (max · <| temps env ·.body fresh) 0)
-      ((d.map (temps env · fresh)).getD 0))
+    let t := arms.foldl (·.or <| temps env lp ·.body fresh) (operand env lp sc)
+    t.or ((d.map (temps env lp · fresh)).getD {})
 where
   isVar : Expr → Bool
     | .var .. => true
     | .field _ a _ _ _ => isVar a
+    | _ => false
+  /-- Read from memory that is there: copied whole when it is copied. -/
+  isPlace : Expr → Bool
+    | .var .. | .const .. | .ofPlace .. => true
+    | .field _ a _ _ _ | .variantField _ a _ _ | .index _ _ a _ _ => isPlace a
     | _ => false
   /-- Nothing that calls a function or writes a variable. -/
   noCall (e : Expr) : Bool := foldExpr (fun ok x => ok && match x with
     | .call .. | .block .. | .sliceOp .. => false
     | _ => true) true e
 
+/-- `n` more bytes while `t` is evaluated. -/
+partial def hold (lp : Bool) (n : Nat) (t : Temps) : Temps :=
+  if lp then { t with kept := t.kept + n } else { t with peak := t.peak + n }
+
 /-- `temps`, with the memory of the value of `e` when it is an array or record that no
 variable holds. -/
-partial def operand (env : RecordEnv) (e : Expr) : Nat := match e with
-  | .var .. | .const .. | .field .. | .variantField .. | .index .. | .ofPlace .. => temps env e
-  | .block _ ss r => max (stmtsTemps env ss) (operand env r)
-  | _ => if e.ty.isAggregate then slot env e.ty + temps env e true else temps env e
+partial def operand (env : RecordEnv) (lp : Bool) (e : Expr) : Temps := match e with
+  | .var .. | .const .. | .field .. | .variantField .. | .index .. | .ofPlace .. => temps env lp e
+  | .block _ ss r => (stmtsTemps env lp ss).or (operand env lp r)
+  | _ => if e.ty.isAggregate then hold lp (slot env e.ty) (temps env lp e true) else temps env lp e
 
-partial def placeTemps (env : RecordEnv) : Place → Nat
-  | .var .. | .const .. => 0
-  | .index _ _ b i _ => max (placeTemps env b) (temps env i)
-  | .field _ b _ _ _ | .variantField _ b _ _ => placeTemps env b
-  | .sub _ _ b o n _ | .records _ _ b o n _ => max (placeTemps env b) (max (temps env o) (temps env n))
+partial def placeTemps (env : RecordEnv) (lp : Bool) : Place → Temps
+  | .var .. | .const .. => {}
+  | .index _ _ b i _ => (placeTemps env lp b).or (temps env lp i)
+  | .field _ b _ _ _ | .variantField _ b _ _ => placeTemps env lp b
+  | .sub _ _ b o n _ | .records _ _ b o n _ =>
+    (placeTemps env lp b).or ((temps env lp o).or (temps env lp n))
 
-partial def stmtsTemps (env : RecordEnv) (ss : List Stmt) : Nat :=
-  ss.foldl (fun a s => max a (match s with
-    | .let _ _ _ _ e | .letTuple _ _ e => temps env e true
-    | .ret _ e => temps env e
-    | .expr _ e => operand env e
-    | .assign _ p v => max (placeTemps env p) (temps env v)
-    | .forRange _ _ _ lo hi b => max (max (temps env lo) (temps env hi)) (stmtsTemps env b)
-    | .forChunks _ _ _ srcs b => max (srcs.foldl (max · <| placeTemps env ·.src) 0) (stmtsTemps env b)
-    | .while _ c m b => max (max (temps env c) ((m.map (temps env ·)).getD 0)) (stmtsTemps env b)
-    | .brk _ => 0)) 0
+partial def stmtsTemps (env : RecordEnv) (lp : Bool) (ss : List Stmt) : Temps :=
+  ss.foldl (fun a s => a.or (match s with
+    | .let _ _ _ _ e | .letTuple _ _ e => temps env lp e true
+    | .ret _ e => temps env lp e
+    | .expr _ e => operand env lp e
+    | .assign _ p v =>
+      -- a new array or record is made in memory of its own, then copied to `p`
+      -- (`Lower.assign`); one with heap values always is, as it moves
+      let t := if v.ty.isAggregate && (env.holdsHeap v.ty || !isRead v)
+        then hold lp (slot env v.ty) (temps env lp v true) else temps env lp v
+      (placeTemps env lp p).or t
+    | .forRange _ _ _ lo hi b =>
+      ((temps env lp lo).or (temps env lp hi)).or (stmtsTemps env true b)
+    | .forChunks _ _ _ srcs b =>
+      (srcs.foldl (fun (t : Temps) c => t.or (placeTemps env lp c.src)) {}).or (stmtsTemps env true b)
+    | .while _ c m b =>
+      ((temps env true c).or ((m.map (temps env true ·)).getD {})).or (stmtsTemps env true b)
+    | .brk _ => {})) {}
+where
+  /-- Copied from where it is (`Lower.isPlaceRead`). -/
+  isRead : Expr → Bool
+    | .var .. | .const .. => true
+    | .field _ a _ _ _ => isRead a
+    | .index _ _ a i _ => isRead a && foldExpr (fun ok x => ok && match x with
+      | .call .. | .block .. | .cases .. | .sliceOp .. => false
+      | _ => true) true i
+    | _ => false
 end
 
 /-- The bytes of the arrays and records among the by-value parameters and bindings of `f`, with
@@ -161,7 +217,7 @@ def memory (env : RecordEnv) (f : Func) : Nat :=
   match f.body with
   | some b => foldExpr (fun a x => match x with
       | .block _ ss _ => a + stmts ss
-      | _ => a) params b + temps env b
+      | _ => a) params b + (temps env false b).total
   | none => 0
 
 /-- `frameCost(f)` (SPEC-v3 §2.5). -/
@@ -170,7 +226,7 @@ def frameCost (env : RecordEnv) (f : Func) : Nat :=
   -- a `requires` clause runs in the callee's frame, at every call
   let locals := (f.body.map (bindsOf env)).getD 0 +
     f.requires.foldl (fun a r => a + bindsOf env r.clause) 0
-  32 + alignUp (params + locals + (f.body.map (temps env)).getD 0) 16
+  32 + alignUp (params + locals + (f.body.map (temps env false · |>.total)).getD 0) 16
 
 /-- The call graph and the costs of a program. -/
 structure Graph where

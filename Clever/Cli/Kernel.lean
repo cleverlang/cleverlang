@@ -1,6 +1,7 @@
 import Clever.Driver
-import Clever.Kernel.FromCore
+import Clever.Kernel.WordLaw
 import Clever.Kernel.CoreSem
+import Clever.Kernel.Rec.Memo
 import Clever.Proof.Tactic.BV
 import Clever.Proof.Tactic.Rec
 
@@ -55,16 +56,21 @@ def renderVal : (t : Ty) → t.den → String
   | .bool, b => toString b
   | .bv _, v => toString v.toNat
 
-/-- The kernel's value of a translated function on arguments. -/
-def kernelEval (k : FromCore.KT) (args : List (Σ w, BitVec w)) : String :=
-  match den (envOf args) k.2 with
-  | some v => renderVal k.1 v
+/-- The kernel's value of a translated function on arguments: its scalars in order, one for a
+scalar result, `trap` when one of them traps. -/
+def kernelEval (k : FromCore.KVal) (args : List (Σ w, BitVec w)) : String :=
+  let A := envOf args
+  match k.leaves.mapM fun t => (den A t.2).map (renderVal t.1) with
+  | some vs => " ".intercalate vs
   | none => "trap"
 
-def interpVal : Core.Value → Option String
-  | .uint _ n => some (toString n)
-  | .bool b => some (toString b)
-  | _ => none
+/-- The scalars of a value, in order. -/
+partial def scalars : Core.Value → Option (List String)
+  | .uint _ n => some [toString n]
+  | .bool b => some [toString b]
+  | v => do pure (← (← CoreSem.kids? v).mapM scalars).flatten
+
+def interpVal (v : Core.Value) : Option String := (scalars v).map (" ".intercalate ·)
 
 /-- Edge values for a width, then pseudo-random ones. -/
 def edges (w : Nat) : List Nat :=
@@ -104,12 +110,11 @@ def tyWidth : Ty → Nat
 def toArgs (ps : List (String × Ty)) (xs : List Nat) : List (Σ w, BitVec w) :=
   (ps.zip xs).map fun ((_, t), x) => ⟨tyWidth t, BitVec.ofNat (tyWidth t) x⟩
 
-def coreArgs (f : Core.Func) (xs : List Nat) : List Core.Value :=
-  (f.params.zip xs).map fun (p, x) =>
-    match p.ty with
-    | .bool => .bool (x % 2 == 1)
-    | .uint w => .uint w x
-    | _ => .unit
+/-- The arguments whose scalars are `xs`. -/
+def coreArgs (ps : List (String × FromCore.Shape)) (xs : List Nat) : List Core.Value :=
+  (FromCore.Shape.valueL (ps.map (·.2)) xs).1
+
+def nodes (k : FromCore.KVal) : Nat := FromCore.sizeL FromCore.maxSize k.leaves
 
 def candidates (core : Core.Program) : List Core.Func :=
   core.funcs.filter fun f => f.body.isSome && !f.isExtern && f.tparams.isEmpty
@@ -122,7 +127,7 @@ def cmdFragment (file : String) : IO UInt32 := do
     let fs := candidates core
     for f in fs do
       match FromCore.func core f.name with
-      | .ok (_, some k) => ok := ok + 1; IO.println s!"fun {f.name}: {k.2.sizeUpTo FromCore.maxSize} nodes"
+      | .ok (_, some k) => ok := ok + 1; IO.println s!"fun {f.name}: {nodes k} nodes"
       | .ok (_, none) => ok := ok + 1; IO.println s!"fun {f.name}: Unit"
       | .error e => IO.println s!"fun {f.name}: {e}"
     let mut lok := 0
@@ -133,6 +138,20 @@ def cmdFragment (file : String) : IO UInt32 := do
     IO.println s!"{ok}/{fs.length} functions and {lok}/{core.laws.length} laws in the kernel fragment"
     return 0
 
+/-- Compile the reference machine once per differential sweep of a module. Each
+call still gets fresh memory, heap and fuel. As in the test harness, the data
+segments can sit above unused caller space. Fall back to exact sizing for
+buffers larger than 4096 bytes. -/
+private def diffRunner (core : Core.Program) (m : Flow.Module) (fuel : Nat) :
+    Except String (String → List Core.Value → Except String Flow.Interp.RunResult) := do
+  let prepared ← Flow.Interp.prepare { fuel } m 4096
+  return Flow.Interp.runFunctionVia (fun cfg mod fn args mem heap cells => do
+    if mem.size > 4096 then
+      Flow.Interp.callFuncWith cfg mod fn args mem heap cells
+    else
+      Flow.Interp.callPrepared prepared cfg.fuel fn args mem heap cells)
+    { fuel } core m
+
 def cmdDiff (file : String) (n : Nat) : IO UInt32 := do
   match ← load file with
   | .error e => IO.eprintln (Driver.formatError file e); return 1
@@ -140,6 +159,9 @@ def cmdDiff (file : String) (n : Nat) : IO UInt32 := do
     let m ← match Driver.toFlow core .interp false with
       | .ok m => pure m
       | .error e => IO.eprintln (Driver.formatError file e); return 1
+    let run ← match diffRunner core m Flow.Interp.runFuel with
+      | .ok run => pure run
+      | .error e => IO.eprintln e; return 1
     let mut funcs := 0
     let mut calls := 0
     let mut bad := 0
@@ -147,20 +169,29 @@ def cmdDiff (file : String) (n : Nat) : IO UInt32 := do
     let mut errS := 0
     for f in candidates core do
       let .ok (ps, some k) := FromCore.func core f.name | continue
+      -- the form with named values too, which `func` returns only when the plain one is too large
+      let .ok (_, some ks) := FromCore.funcWith core f.name (aggs := true) (share := true)
+        | bad := bad + 1; IO.println s!"MISMATCH {f.name}: translated without sharing but not with it"; continue
       funcs := funcs + 1
-      for xs in inputs (ps.map (tyWidth ·.2)) n (f.name.hash.toNat + 1) do
+      let ss := FromCore.scalarsOf ps
+      for xs in inputs (ss.map (tyWidth ·.2)) n (f.name.hash.toNat + 1) do
         calls := calls + 1
-        let kv := kernelEval k (toArgs ps xs)
-        let iv := match Flow.Interp.runFunction core m f.name (coreArgs f xs) with
+        let kv := kernelEval k (toArgs ss xs)
+        let iv := match run f.name (coreArgs ps xs) with
           | .ok r => match r.outcome with
             | .ok v => (interpVal v).getD "?"
             | .error _ => "trap"
           | .error e => s!"error: {e}"
+        let sv := kernelEval ks (toArgs ss xs)
+        if sv != iv then
+          bad := bad + 1
+          if bad ≤ 20 then
+            IO.println s!"MISMATCH {f.name} {" ".intercalate (xs.map toString)}: kernel with sharing {sv}, interpreter {iv}"
         if kv != iv then
           bad := bad + 1
           if bad ≤ 20 then
             IO.println s!"MISMATCH {f.name} {" ".intercalate (xs.map toString)}: kernel {kv}, interpreter {iv}"
-        match CoreSem.run core f.name (coreArgs f xs) with
+        match CoreSem.run core f.name (coreArgs ps xs) with
         | .err => errS := errS + 1
         | r =>
           let sv := match r with
@@ -182,12 +213,12 @@ def cmdEval (file fn : String) (args : List String) : IO UInt32 := do
     | .ok (_, none) => IO.println "()"; return 0
     | .ok (ps, some k) =>
       let some xs := args.mapM String.toNat? | IO.eprintln "arguments must be naturals"; return 2
-      IO.println (kernelEval k (toArgs ps xs))
+      IO.println (kernelEval k (toArgs (FromCore.scalarsOf ps) xs))
       return 0
 
 def lawOf (core : Core.Program) (name : String) : Except String FromCore.KLaw := do
   let some l := core.findLaw? name | throw s!"no law {name}"
-  FromCore.law core l
+  wordLaw core l
 
 def cmdCnf (file law : String) (out : Option String) : IO UInt32 := do
   match ← load file with
@@ -238,7 +269,7 @@ def cmdBench (files : List String) : IO UInt32 := do
       let fs := candidates core
       for f in fs do
         match FromCore.func core f.name with
-        | .ok (_, some k) => defs := defs + 1; nodes := nodes + k.2.sizeUpTo FromCore.maxSize
+        | .ok (_, some k) => defs := defs + 1; nodes := nodes + Kernel.nodes k
         | .ok (_, none) => defs := defs + 1
         | .error _ => pure ()
       for l in core.laws do
@@ -320,7 +351,9 @@ partial def genValue (core : Core.Program) (depth : Nat) (t : Core.Ty) : StateM 
   | .tuple ts => return .tuple (← ts.mapM (genValue core depth))
   -- sequences: up to 9 elements (a third of them with bytes of the RESP and glob syntax)
   | .buf e | .slice e =>
-    let n := (← next) % 10
+    -- A record can contain itself through buffers, even without an enum.
+    let r ← next
+    let n := if depth == 0 && core.recordEnv.isHeapAgg e then 0 else r % 10
     let xs ← (List.range n).mapM fun _ => genElem e
     return if t matches .slice _ then .slice e xs else .buf e xs
   | .array e n => return .array e (← (List.range n).mapM fun _ => genElem e)
@@ -437,6 +470,45 @@ where
       | .ok x => profRun S n f x
       | r => pure r
 
+open Flow.Interp in
+/-- The ordinary host decoder treats an enum field as inline. Recursive fields
+instead point to cells, including immortal cells in data segments. -/
+private partial def decodeEnum (env : Core.RecordEnv) (mem : Mem) (t : Core.Ty)
+    (bytes : ByteArray) (off : Nat) : Except String Core.Value := do
+  let some d := env.enumDef? t | return ← Marshal.decode env t bytes off
+  let .uint _ tag ← Marshal.decode env (.uint d.tagWidth) bytes off
+    | throw "invalid enum tag"
+  let some v := d.variants.find? (·.discr == tag) | throw s!"unknown variant of {t}"
+  let fields ← (v.fields.zip (Core.variantFieldOffsets env d v)).mapM fun (field, pos) => do
+    if field.boxed then
+      let .uint _ ptr ← Marshal.decode env .u64 bytes (off + pos) | throw "invalid cell pointer"
+      let cell ← Marshal.readAny mem (ptr + 32) (Core.Ty.sizeOf env field.ty)
+      decodeEnum env mem field.ty cell 0
+    else
+      decodeEnum env mem field.ty bytes (off + pos)
+  return .variant t v.name fields
+
+open Flow.Interp in
+/-- Compare constructors taking scalar inputs and returning a recursive enum
+using the reference machine's raw return buffer and final heap. -/
+private def runEnum (core : Core.Program) (m : Flow.Module) (fn : String)
+    (ret : Core.Ty) (args : List Core.Value) : Except String RunResult := do
+  let some ff := m.findFunc? fn | throw s!"missing Flow function {fn}"
+  unless ff.sret do throw s!"missing return buffer for {fn}"
+  let vals ← args.mapM fun a => match a with
+    | .bool b => pure (Flow.Interp.Val.bv .w1 (if b then 1 else 0))
+    | .uint w n | .sint w n => pure (.bv (Marshal.coreW w) n)
+    | _ => throw "expected scalar input"
+  let actual ← Marshal.adaptArgs fn (.ptr 0 :: vals) ff.paramTys
+  let size := Core.alignUp (Core.Ty.sizeOf core.recordEnv ret) 16
+  let r ← callFuncWith { fuel := 20000000 } m fn actual (zeroBytes size)
+  match r.outcome with
+  | .trapped reason => return { outcome := .error reason, steps := r.steps }
+  | .returned [] =>
+    let v ← decodeEnum core.recordEnv r.final ret r.mem 0
+    return { outcome := .ok v, steps := r.steps }
+  | .returned _ => throw s!"unexpected scalar return from {fn}"
+
 /-- `clever kernel rec-diff F [--n N]`: every function the data kernel translates, evaluated
 with the kernel's semantics and by the interpreter on `N` inputs each. -/
 def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
@@ -463,6 +535,9 @@ def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
     let m ← match Driver.toFlow core .interp false with
       | .ok m => pure m
       | .error e => IO.eprintln (Driver.formatError file e); return 1
+    let run ← match diffRunner core m 20000000 with
+      | .ok run => pure run
+      | .error e => IO.eprintln e; return 1
     let names := (candidates core).map (·.name)
     let (S, res, _) := Rec.FromCore.funcs core names
     let datas := Rec.FromCore.dataTypes core names
@@ -516,8 +591,7 @@ def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
         (← IO.getStdout).flush
       let mut seed := name.hash.toNat + 1
       for k in List.range n do
-        -- a time budget per function (the kernel's evaluator has no sharing across calls, so
-        -- a large input can be slow): the inputs left are not run
+        -- Keep the per-function time budget for large inputs.
         if (← IO.monoMsNow) - t0 > 4000 then
           undecided := undecided + (n - k)
           break
@@ -539,8 +613,8 @@ def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
           let (_, _, fnNames) := Rec.FromCore.funcs core names
           let top := ((counts.toList.zip fnNames).toArray.qsort (fun a b => a.1 > b.1)).toList.take 8
           IO.println s!"profile {name}: {top}"
-        let r1 := match Rec.run S 32 fi arg with
-          | .more => Rec.run S (if reachesRec fi then 400 else 4096) fi arg
+        let r1 := match Rec.Memo.execute S 32 fi arg with
+          | .more => Rec.Memo.execute S (if reachesRec fi then 400 else 4096) fi arg
           | r => r
         let kv : Option (Option Core.Value) := match r1 with
           | .ok v => (RecDiff.ofVal core retT v).map some
@@ -552,7 +626,11 @@ def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
           if verbose then IO.println s!"undecided {name} {repr args} ({tk - t0} ms so far)"
         if verbose then IO.println s!"  kernel answered at {tk - t0} ms"
         calls := calls + 1
-        let (iv, note) : Option Core.Value × String := match Flow.Interp.runFunctionWith { fuel := 20000000 } core m name args with
+        let boxed := (core.recordEnv.enumDef? f.ret).any fun d =>
+          d.variants.any fun v => v.fields.any (·.boxed)
+        let observed := if boxed && f.params.all (fun p => p.mode == .own && scalar p.ty)
+          then runEnum core m name f.ret args else run name args
+        let (iv, note) : Option Core.Value × String := match observed with
           | .ok r => match r.outcome with
             | .ok v =>
               -- with `&mut` parameters: the result and their final values

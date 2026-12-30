@@ -1,0 +1,111 @@
+package cleverc
+
+import self.syntax.*
+import self.pkg.readText
+import self.flow.*
+import std.strings.*
+
+data WireSystem(val ast: Parsed,val globals: Buf<LGlobal>)
+// What the runtime is specialized to (LinuxInputs of Clever/Driver.lean).
+data WireHost(val arm: Bool,val darwin: Bool,val heap: U64,val shared: Bool,val guarded: Bool,
+  val ringPoller: Bool,val addon: Bool,val domains: Bool)
+// Its modules, in order.
+partial fun wireSystemFiles(host: &WireHost): String {
+  val platform = if (host.darwin) "darwin_arm64/system darwin_arm64/events" else "linux"
+  // guard defines the signal entry of signals, with the recovery of guarded code.
+  val domains = if (host.domains) " domains" else ""
+  val addon = if (host.addon) " addon" else ""
+  val signals = if (host.guarded) "" else " signals"
+  val extra = if (host.guarded) " guard" else ""
+  "$platform abi bytes sync laws mem threads$domains io jit$addon fs mapping scan net uring proc$signals dns math memory console clock args$extra"
+}
+partial fun wireSystemPath(root: &String,name: &String): String {
+  val base = "${root}lib/std/src/sys"
+  val direct = name == "memory" || name == "console" || name == "clock" || name == "args"
+  if (direct) "$base/$name.clvr" else "$base/cleverlibc/$name.clvr"
+}
+// Every file that wireSystem reads.
+partial fun wireSystemInputs(root: &String,host: &WireHost): Buf<String> {
+  var out = Buf<String>()
+  val files = wireSystemFiles(host).split(" ")
+  for (j in 0u64 until files.size()) { out.push(wireSystemPath(root,files.at(j))) }
+  out.push("${root}Clever/Prelude/unsafe.clvr")
+  out
+}
+partial fun wireSystem(fs: &mut Fs,root: &String,host: &WireHost,store: &PreludeStore): Result<WireSystem,String> {
+  val files = wireSystemFiles(host).split(" ")
+  val limits = "const heapLimit: U64 = ${host.heap}u64\nconst sharedHeap: Bool = ${host.shared}\nconst ringPoller: Bool = ${host.ringPoller}\nconst dynamicHost: Bool = ${host.addon}\nconst withDomains: Bool = ${host.domains}"
+  var p = parseTokens(tokenize(limits)?)?
+  var entry = ""
+  var globals = Buf<LGlobal>()
+  var own = flowIndex(1024)
+  for (i in 0u64 until files.size()) {
+    val name = files.at(i)
+    val file = "$name.clvr"
+    val src = readText(fs,wireSystemPath(root,name))?
+    val lines = src.split("\n")
+    var code = Buf<String>()
+    for (j in 0u64 until lines.size()) {
+      val whole = lines.at(j)
+      // the rest of the file, or this line, is for OS domains only
+      if (whole == "@domains") { if (host.domains) { continue } else { break } }
+      val marked = whole.startsWith("@domains ")
+      if (marked && !host.domains) { continue }
+      val line = if (marked) whole.slice(9,whole.len)!! else whole.share()
+      val words = line.split(" ")
+      val op = words.at(0)
+      if (words.size() == 4 && op == "@sys_global") {
+        val ty = words.at(1)
+        val size = natOf(words.at(2)) ?: return Err("invalid global extent")
+        val sym = words.at(3)
+        var w = 0u64
+        if (ty == "Atomic<U32>" || ty == "Atomic<I32>") { w = 4 }
+        if (ty == "Atomic<U64>" || ty == "Atomic<I64>") { w = 8 }
+        if (w == 0 || size == 0 || size%w != 0) { return Err("invalid atomic global") }
+        globals.push(LGlobal(sym.utf8,size,w))
+        code.push("extern fun $sym(): RawPtr")
+      } else if (words.size() == 3 && op == "@sys_tls" && words.at(2) == "sysabi_tls") {
+        val size = natOf(words.at(1)) ?: return Err("invalid TLS extent")
+        if (size < 131072 || size%16 != 0) { return Err("invalid TLS size") }
+        code.push("extern fun sysabi_tls(): RawPtr\nconst tlsSize: U64 = ${size}u64")
+      } else if (words.size() == 5 && op == "@repr(C)") {
+        val n = natOf(words.at(if (host.arm) 3u64 else 4u64)) ?: return Err("invalid kernel ABI offset")
+        code.push("const ${words.at(1)}_${words.at(2)}: U64 = ${n}u64")
+      } else if (words.size() == 2 && op == "@entry(\"_start\")") {
+        if (entry != "") { return Err("duplicate system entry") }
+        entry = words.at(1)
+      } else {
+        code.push(line.replace("@syscall(","sysabi_raw("))
+      }
+    }
+    val ids = wireAppend(p,tokenize(strJoin(code,"\n"))?)?
+    for (j in 0u64 until ids.len) {
+      val id = ids[j]
+      val x = p.arena.decls[id].share()
+      var keep = true
+      if (x is Decl.Func) {
+        var f = x.d.share()
+        if (f.isExport) { return Err(f.pos.errorAt("a system module cannot export platform handles or scratch storage")) }
+        if (f.isExtern && name != "abi" && name != "addon" && name != "guard" && !file.startsWith("darwin_arm64/")) { keep = false }
+        // a definition of cleverlibc replaces the shared console routine of that name
+        if (keep) {
+          if (name != "console") { own.add(f.name.utf8) }
+          else if (own.find(f.name.utf8) != 0) { keep = false }
+        }
+        f.origin = ModuleOrigin.System(file.share())
+        f.isUnsafe = f.isUnsafe || f.isExtern
+        p.arena.decls[id] = Decl.Func(f)
+      }
+      if (x is Decl.Data) {
+        var d = x.d.share()
+        for (k in 0u64 until d.capMembers.len) { d.capMembers[k].origin = ModuleOrigin.System(file.share()) }
+        p.arena.decls[id] = Decl.Data(d)
+      }
+      if (keep) { p.program.decls.push(id) }
+    }
+  }
+  if (entry != "sysio_boot") { return Err("expected system entry sysio_boot") }
+  val prelude = preludePart(p,fs,root,"unsafe",store)?
+  p.program.decls.append(prelude.ids)
+  Ok(WireSystem(p,globals))
+}

@@ -125,22 +125,24 @@ Other top-level declarations:
 clever check F.clvr [--effects]                       # Parse, elaborate, ownership, secrecy check
 clever run F.clvr fn args... [--target c|wasm|js] [--interp=fast|spec|check] [--stats]
 clever run F.clvr main [--clock T] [--seed S] [--root DIR] [--net FILE] [--env K=V] [-- ARGS...]
-clever c F.clvr [-o out.c] [--use-proofs M [--verify]] [--require-noabort] [--trust-report R] [-g]
+clever c F.clvr [-o out.c] [--use-proofs M [--no-verify]] [--require-noabort] [--trust-report R] [-g]
 clever c F.clvr --exe -o prog [--dev|--release] [--cgu N] [--cpu x86-64-v3] [--keep-ll] [--sandbox] [--platform P]  # Executable, by direct LLVM + cleverlibc
 clever c F.clvr --exe --via-c -o prog [--keep-c] [--link host.c] [--asan] [-g]                    # Executable, through C
 clever c F.clvr --llvm [-o out.ll]                    # LLVM IR
-clever wasm F.clvr -o out.wasm [--direct] [--use-proofs M [--verify]] [--require-noabort] [--caps=host] [--trap=return] [--heap=host] [--trust-report R]
+clever wasm F.clvr -o out.wasm [--direct] [--use-proofs M [--no-verify]] [--require-noabort] [--caps=host] [--trap=return] [--heap=host] [--trust-report R]
 clever wasm-c F.clvr [-o out.c]                       # Freestanding wasm32 C fed to clang
 clever js F.clvr [-o out.mjs] [-g]                    # ES module (32-bit limb legalization)
 clever metal F.clvr [-o out.c] [--msl | --msl-source] # Metal Shading Language / host C stubs
 clever lean F.clvr [-o Model.lean] [--calls CALLS]    # Lean 4 model + theorem stubs
 ```
+*(`clever run --target c|wasm|js` interprets the program as it is optimized for that target; it starts no C compiler, so `$CC` and sanitizer flags have no effect. For a sanitizer build, compile the output of `clever c`, or use `clever c F --exe --asan`.)*
+
 *(Add `--consensus` to forbid floats; `--tv=on|strict|log|off` controls translation validation; `--no-opt` / `--opt-off P1,P2` control Flow optimization.)*
 
 ### Verification, Trust & Law Tools
 ```sh
-clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--via lean] [--incremental] [--all-deps]
-clever trust F.clvr [--target c|wasm] [--use-proofs M] [--json] [--no-env]
+clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--via lean] [--incremental] [--all-deps] [--strict]
+clever trust F.clvr [--target c|wasm] [--use-proofs M [--no-verify]] [--json] [--no-env]
 clever hash F.clvr                                    # Canonical Core code/spec SHA-256 per def
 clever secrets F.clvr                                 # Secret<T> & declassify audit report
 clever checks F.clvr [--target c|wasm] [--fn NAME] [--counts C.json] [--input] [--json]
@@ -148,7 +150,7 @@ clever test F.clvr [--law NAME] [--n 1000] [--seed S] [--json]
 clever laws F.clvr (--explain | --vacuity | --cex) [-n N] [--seed S]
 clever spec-mutate F.clvr [--fn NAME] [--max 200] [--n 300]
 clever mutate F.clvr [--fn NAME] [--max N] [--timeout 60] [--all] [--json] [-o FILE] [--cache DIR]
-clever gate F.clvr [-o receipt.json] [--json] [--allow CHECK,..] [--declassify FILE] [--write-declassify]
+clever gate F.clvr [-o receipt.json] [--json] [--allow CHECK,..] [--declassify FILE] [--write-declassify] [--caps FILE] [--write-caps]
 clever equiv F.clvr f g [--n 10000] [--timeout 60]
 clever sim F.clvr --entry f [--seeds 1000] [--from S] [--expect V] [args...]
 ```

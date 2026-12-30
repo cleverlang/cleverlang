@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import Clever.Par
 import Clever.Core.Core
+import Clever.Core.Moves
 import Clever.Core.Strings
 import Clever.Core.ParOutline
 import Clever.Core.Walk
@@ -202,6 +203,8 @@ structure Ctx where
   /-- Copy-on-write facts are used (the optimized pipeline, not a `suspend` function): a
   write to a `Buf` place another write already made unique skips the check (below). -/
   cowOn : Bool := false
+  /-- Record decisions only when the caller requested `--opt-notes`. -/
+  optNotes : Bool := false
   /-- The copy-on-write summary of every function (`cowSummaries`). -/
   cowSums : Std.HashMap String CowSum := {}
   /-- Inside a statement: everything the enclosing statements may kill. No fact on such a
@@ -309,6 +312,8 @@ structure St where
   vcFields : Std.HashMap String Operand := {}
   /-- The `Buf` places whose block is unique or empty here (copy-on-write facts). -/
   cowFacts : List CowKey := []
+  /-- The decisions `Ctx.optNotes` asks for: function, position, check elided?, evidence. -/
+  cowNotes : Array (String × Pos × Bool × String) := #[]
   /-- The `Buf` variables whose length is known here (`val b = Buf<T>.zeros(n)`: `n`), each
   with an operand that never changes (PERF-CG-12). Kept by `lenScope` alone, statement by
   statement, and used by `assumeStableLen`. -/
@@ -358,11 +363,20 @@ def cowKill (k : CowKill) : M Unit :=
   modify fun s => { s with cowFacts := s.cowFacts.filter (!k.hits ·) }
 
 /-- Is the block of place `key` known to be unique (or empty)? -/
-def cowKnown (key : Option CowKey) : M Bool := do
-  let some key := key | return false
-  unless (← read).cowOn do return false
-  if (← get).ghost then return false
-  return (← get).cowFacts.contains key
+def cowKnown (key : Option CowKey) (parallelSource : Bool := false) : M Bool := do
+  let ctx ← read
+  let st ← get
+  if st.ghost then return false
+  let known := parallelSource || (ctx.cowOn && key.any st.cowFacts.contains)
+  if ctx.optNotes then
+    let place := key.map (".".intercalate ·) |>.getD "indexed buffer"
+    let why := if parallelSource then "made unique before parallel region"
+      else if known then "already unique or empty; no intervening share or replacement"
+      else if !ctx.cowOn then "uniqueness analysis disabled"
+      else if key.isNone then "no stable variable or record field path"
+      else "no surviving uniqueness fact; check reference count before writing"
+    set { st with cowNotes := st.cowNotes.push (ctx.fname, st.here.1, known, s!"{place}: {why}") }
+  return known
 
 /-- The block of place `key` was just made unique (or is empty): a fact, unless an
 enclosing statement may kill it. -/
@@ -441,6 +455,19 @@ def bin (op : BinOp) (w : W) (a b : Operand) (name : String := "t") : M Operand 
   let d ← fresh (if op.isComparison then .bv .w1 else .bv w) name
   emit (.bin d op w a b)
   pure (.local d)
+
+/-- Unsigned lexicographic comparison, shared by loop probes and recursive call guards. -/
+private def lexLess : List (Operand × Operand × W) → M Operand
+  | [] => pure (.imm .w1 0)
+  | [(a, b, w)] => bin .ult w a b "dec"
+  | (a, b, w) :: rest => do
+    let tail ← lexLess rest
+    let lt ← bin .ult w a b "rlt"
+    -- The left arm already covers strict descent. Using ≤ in the right arm
+    -- gives the checker an ordered complement, without splitting disequality.
+    let le ← bin .ule w a b "rle"
+    let both ← bin .and .w1 le tail "rand"
+    bin .or .w1 lt both "rlex"
 
 /-- Record that a branch on `o` is expected to find `v` (`likely` / `unlikely`, SPEC-v3 §6.13).
 The hint goes on the local that holds the condition; a variable of the program (which other
@@ -1127,7 +1154,8 @@ partial def cowChainP : Core.Place → Option CowKey
 /-- `r = r.copy(f = v, ..)`, `r` a variable of a record type (and the same record literal
 written out): the record's name and the fields given a new value, when each of those is a
 scalar and every other field is the old value's own (`r.g`, or a share of the heap field
-`r.g`). Such an assignment writes the new scalars in place (`assign`): no field moves, no
+`r.g`), and no new value writes `r` or moves it away (the kept fields are the old ones, read
+before). Such an assignment writes the new scalars in place (`assign`): no field moves, no
 block is shared or dropped, and a buffer field stays as unique as it was. -/
 def selfCopy? (p : Core.Place) (v : Core.Expr) : Option (String × List (Nat × Core.Expr)) :=
   match p with
@@ -1144,7 +1172,10 @@ def selfCopy? (p : Core.Place) (v : Core.Expr) : Option (String × List (Nat × 
           n == pn && m == pm && r == rname && k == i
         | _ => false
       let news := (fields.zipIdx).filter fun (e, i) => !own i e
-      if news.all (fun (e, _) => e.ty.isScalar) then some (rname, news.map fun (e, i) => (i, e))
+      let holdsHeap := fields.any fun | .sliceOp _ _ .bufShare .. => true | _ => false
+      let touched (e : Core.Expr) : Bool := Core.Ownership.writesE pn e ||
+        (holdsHeap && Core.Moves.movedByVal (· == .record pr) pn e)
+      if news.all (fun (e, _) => e.ty.isScalar && !touched e) then some (rname, news.map fun (e, i) => (i, e))
       else none
     | _ => none
   | _ => none
@@ -1335,7 +1366,11 @@ def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
     let ks := cowS look {} s
     est := est.filter (!ks.hits ·)
     if cowRetS s then cap := some ((cap.getD est).filter est.contains)
-    est := est ++ (cowAdds look s).filter (!ks.hits ·)
+    -- Two calls may establish the same fact. Keep each exact path once, not once
+    -- per call-graph path (exponential on diamonds). Unlike kills, a prefix is
+    -- not enough: uniqueness of a buffer says nothing about nested buffers.
+    for key in cowAdds look s do
+      unless ks.hits key || est.contains key do est := key :: est
   let kr := cowE look {} r
   est := est.filter (!kr.hits ·)
   if cowRetE r then cap := some ((cap.getD est).filter est.contains)
@@ -1573,11 +1608,16 @@ result is received as the byte it is (`importResults`), since a C `bool` that is
 def boolResultBytes (f : Core.Func) : Bool :=
   f.isExtern && !isRuntimeExtern f && f.ret.components.any (·.isBool)
 
+/-- `f$taskK$spawn` (`Elab`): starts a task, and `Flow.Coro` replaces its calls. The task is code of
+this program, so what it writes through a `&mut` capture crosses no host boundary. -/
+def isSpawnExtern (f : Core.Func) : Bool :=
+  f.isExtern && f.isSuspend && f.name.endsWith "$spawn"
+
 /-- Does `extern fun f` need a `$checked` wrapper to validate its return value or `&mut`
 out-parameters (e.g. `Bool`, `(Bool, U8)`, `Record(Bool)`, `Buf<Bool>`, `String`, `&mut Bool`,
 `&mut String`, issues #77, #79)? -/
 def externNeedsCheck (env : RecordEnv) (f : Core.Func) : Bool :=
-  f.isExtern && !f.name.startsWith "clv$" &&
+  f.isExtern && !f.name.startsWith "clv$" && !isSpawnExtern f &&
   (boolResultBytes f ||
    ((f.ret.isAggregate || f.ret.isHeap) && externTypeNeedsCheck env (hostRetTy f)) ||
    f.params.zipIdx.any fun (q, i) => q.mode == .refMut && externTypeNeedsCheck env (hostParamTy f i q))
@@ -2290,10 +2330,12 @@ partial def slicePlace (p : Core.Place) (write : Bool := false) : M (Addr × Ope
       let h ← cellHandle cell
       -- (the optimized pipeline: not when an earlier write made it unique, `cowFacts`)
       let key := cowChainP p
-      let h ← if write && !(← read).parUniqueBufs && !(← cowKnown key) then do
-          let h' ← uniqueH cell h (← lenOf h) et
-          cowAdd key
-          pure h'
+      let h ← if write then do
+          if ← cowKnown key (← read).parUniqueBufs then pure h
+          else
+            let h' ← uniqueH cell h (← lenOf h) et
+            cowAdd key
+            pure h'
         else pure h
       let len ← lenOf h
       assumeStableLen p len
@@ -3090,7 +3132,7 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
   -- argument, a value moved into a task at its spawn) is made unique first, so no block is
   -- referenced from two tasks
   let crossing := callee.startsWith "clv$chsend$" || callee.startsWith "clv$send$" ||
-    (f.isExtern && f.isSuspend && callee.endsWith "$spawn")
+    isSpawnExtern f
   -- an actor's state (§10.11): each heap field made unique as the state moves in
   if callee.startsWith "clv$start$" && f.isExtern then
     if let ([q], [o]) := (f.params, ops) then
@@ -3186,17 +3228,7 @@ partial def recCheck (f : Core.Func) (ops : List Operand) : M Unit := do
     | _ => pure ()
   let news ← f.decreases.mapM fun m => do need (← scalar m)
   modify fun s => { s with vars := saved }
-  -- lexicographic `<`, from the last component: lt_i = n_i < o_i ∨ (n_i = o_i ∧ lt_{i+1})
-  let mut acc : Option Operand := none
-  for (n, (o, w)) in (news.zip mine).reverse do
-    let lt ← bin .ult w n o "rlt"
-    acc ← match acc with
-      | none => pure (some lt)
-      | some a => do
-        let eq ← bin .eq w n o "req"
-        let both ← bin .and .w1 eq a "rand"
-        some <$> bin .or .w1 lt both "rlex"
-  let some ok := acc | fail s!"call of `{f.name}`: empty measure"
+  let ok ← lexLess (news.zip mine)
   let bad ← fresh (.bv .w1) "rbad"
   emit (.not bad .w1 ok)
   trapIf (.local bad) .recMeasure
@@ -3399,7 +3431,7 @@ partial def stmt (s : Core.Stmt) : M Unit := do
     | .expr _ e => exprText 3 e
     | .forRange _ v _ lo hi _ => s!"for ({v} in {exprText 3 lo} until {exprText 3 hi})"
     | .while _ c m _ => match m with
-      | some m => s!"while ({exprText 3 c}) decreases ({exprText 3 m})"
+      | some m => s!"while ({exprText 3 c}) decreases ({", ".intercalate (m.measureComponents.map (exprText 3))})"
       | none => s!"while ({exprText 3 c})"
     | _ => ""
   let outer := (← read).cowPoison
@@ -3645,11 +3677,12 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
   | .while wpos c (some m) body =>
     -- SPEC-v2 §5.3: condition, measure, the measure check (not on the first iteration),
     -- body. `break` is `br exit`.
-    let mw ← wOfTy m.ty
+    let ms := m.measureComponents
+    let ws ← ms.mapM fun e => wOfTy e.ty
     let first ← fresh (.bv .w1) "first" true
-    let prev ← fresh (.bv mw) "prev" true
+    let prev ← ws.mapM fun w => fresh (.bv w) "prev" true
     emit (.mov first (.imm .w1 1))
-    emit (.mov prev (.imm mw 0))
+    for (p, w) in prev.zip ws do emit (.mov p (.imm w 0))
     let exit ← newLabel "while_end"
     let lp ← newLabel "while"
     let (_, b) ← collect do
@@ -3657,14 +3690,22 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
       let nc ← fresh (.bv .w1) "stop"
       emit (.not nc .w1 cv)
       emit (.brIf (.local nc) exit)
-      let curT ← fresh (.bv mw) "cur"
-      emit (.mov curT (← withHeapScope (do need (← scalar m))))
-      let cur : Operand := .local curT
+      let cur ← withHeapScope (ms.mapM fun e => do
+        let v ← need (← scalar e)
+        let t ← fresh (← vtyOf e.ty) "cur"
+        emit (.mov t v)
+        pure (.local t : Operand))
       let (_, chk) ← collect do
-        let bad ← bin .uge mw cur (.local prev) "bad"
+        let bad ← match cur, prev, ws with
+          | [v], [p], [w] => bin .uge w v (.local p) "bad"
+          | _, _, _ => do
+            let ok ← lexLess (cur.zip ((prev.map Operand.local).zip ws))
+            let bad ← fresh (.bv .w1) "bad"
+            emit (.not bad .w1 ok)
+            pure (.local bad)
         trapIf bad .measure
       emit (.ite (.local first) [] chk)
-      emit (.mov prev cur)
+      for (p, v) in prev.zip cur do emit (.mov p v)
       emit (.mov first (.imm .w1 0))
       assumeInvariant wpos
       let n ← pure (← get).heapScopes.length
@@ -3680,9 +3721,9 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
           let nc' ← fresh (.bv .w1) "stop"
           emit (.not nc' .w1 c')
           emit (.brIf (.local nc') lbl)
-          let m' ← need (← scalar m)
+          let next ← (← scalars ms).mapM need
           modify fun s => { s with ghost := false }
-          let dec ← bin .ult mw m' cur "dec"
+          let dec ← lexLess (next.zip (cur.zip ws))
           emit (.assume dec measureProbe)
         emit (.block lbl code)
       emit (.br lp)
@@ -3980,6 +4021,17 @@ inductive Part where
   order, trap `contract` on a false one, then call `target` with the same arguments. -/
   | wrapper (target : String) (kind : CallKind)
 
+/-- What a Core function became: its Flow functions (its checking wrapper, body and thunks), next
+to each other in the module, and its trap sites, next to each other in the module's table. -/
+structure Placed where
+  name  : String
+  /-- The number of its Flow functions. -/
+  funcs : Nat
+  /-- Its first trap site, and how many it has. -/
+  base  : Nat
+  sites : Nat
+  deriving Repr, BEq, Inhabited
+
 /-- What Lower reports beside the module (SPEC-v1 §12): the assumptions it emitted, as
 `(function, origin)`, and the proven `ensures` conjuncts it could not use, as
 `(law, reason)`. -/
@@ -3988,6 +4040,10 @@ structure Notes where
   notUsed : List (String × String) := []
   /-- Every `par(gpu) for` of the module, for `Flow.GpuKernel` (§10.5). -/
   gpuLoops : List GpuLoop := []
+  /-- Function, source position, check elided?, and uniqueness evidence. -/
+  cow : List (String × Pos × Bool × String) := []
+  /-- Where each Core function went, in the program's order (`Flow.Relower`). -/
+  placed : Array Placed := #[]
   deriving Repr, Inhabited
 
 /-- Collect the root variable names of `&mut` captures passed to `$spawn` calls in `e`. -/
@@ -4102,7 +4158,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
           -- SPEC-v3 §1.2: a value class's invariant holds of every value of it (each one is
           -- built by `C$new` or checked at the boundary): for a parameter that is not `&mut`,
           -- its field is loaded once and the class's `requires`, over that local, is ghost code
-          -- (an aggregate field is not loaded: the `requires` reads it in place)
+          -- (an aggregate or a `Buf` is not loaded: the `requires` reads it in place)
           for q in f.params do
             let .record rn := q.ty | continue
             if q.mode == .refMut then continue
@@ -4114,14 +4170,17 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
             let saved := (← get).vars
             let savedVc := (← get).vcFields
             let mut vcs := savedVc
-            if fp.ty.isAggregate then bindVar fp.name (.mem (← materialize fAddr))
+            if fp.ty.isAggregate || fp.ty.isBuf then bindVar fp.name (.mem (← materialize fAddr))
             else
               let some v ← loadTy fp.ty fAddr | continue
               bindVar fp.name (.val (some v))
               vcs := savedVc.insert q.name v
             for r in nf.requires do
               for c in conjuncts r.clause do
-                let _ ← assumeGhost "ghost$" c s!"ghost invariant {rn}: {r.text}"
+                -- (the clause names the constructor's parameter: a `Buf` of `f` with the same
+                -- name is another one, so what is known of its length does not apply)
+                let _ ← withReader (fun c => { c with stableLens := [] }) <|
+                  assumeGhost "ghost$" c s!"ghost invariant {rn}: {r.text}"
             modify fun s => { s with vars := saved, vcFields := vcs }
           -- SPEC-v2 §1.3: every conjunct without a call or loop, lowered as the wrapper lowers it,
           -- as ghost code that the optimizer reads and then deletes (no code is emitted)
@@ -4251,6 +4310,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
     inline_ := f.isInline || (part matches .wrapper ..)
     hw := f.hw
     sret }, { assumed := st.assumed.toList.map (name, ·), notUsed := st.notUsed.toList
+              cow := st.cowNotes.toList
               gpuLoops := st.gpuLoops.toList.map ({ · with func := name, extents := st.ptrExtents.toList }) },
     st.thunks.toList, st.sites)
 
@@ -4309,10 +4369,8 @@ def usesHeap (p : Core.Program) : Bool :=
     h f.ret || f.params.any (h ·.ty) ||
       f.codeExprs.any (Core.foldExpr (fun b e => b || h e.ty) false)
 
-/-- The heap enums of the program and the types held in cells (SPEC-v3 §1.7 D4), from
-every type its functions mention. -/
-def heapTables (p : Core.Program) : HeapEnum.Tables :=
-  let env := p.recordEnv
+/-- Every type the functions of `p` mention, each once, in order of first occurrence. -/
+def mentionedTypes (p : Core.Program) : List Core.Ty :=
   let tys := p.funcs.flatMap fun f =>
     f.params.map (·.ty) ++ [f.ret] ++ f.codeExprs.flatMap fun e =>
       Core.foldExpr (fun acc x => match x with
@@ -4321,10 +4379,15 @@ def heapTables (p : Core.Program) : HeapEnum.Tables :=
             | _ => acc) (x.ty :: acc)
         | _ => x.ty :: acc) [] e
   -- `tys.eraseDups` (first occurrences, in order), through a hash set
-  let tys := (tys.foldl (fun (seen, acc) t =>
+  (tys.foldl (fun (seen, acc) t =>
       if seen.contains t then (seen, acc) else (seen.insert t, t :: acc))
     ((∅ : Std.HashSet Core.Ty), ([] : List Core.Ty))).2.reverse
-  let (heap, cells) := HeapEnum.collectTypes env tys
+
+/-- The heap enums of the program and the types held in cells (SPEC-v3 §1.7 D4), from
+every type its functions mention. -/
+def heapTables (p : Core.Program) : HeapEnum.Tables :=
+  let env := p.recordEnv
+  let (heap, cells) := HeapEnum.collectTypes env (mentionedTypes p)
   { env, heap, cells }
 
 /-- The contents of every `Bytes` literal, each once, in order of first occurrence. -/
@@ -4351,6 +4414,30 @@ def secretFuncs (p : Core.Program) : List String :=
     labelsSecret f.retLabels || tySecret env [] f.ret ||
     f.bindLabels.any (labelsSecret ·.2) ||
     ((f.body.map letTys).getD []).any (tySecret env [])).map (·.name)
+
+/-- Lower the function `f`, on its own (`lowerFunc` numbers its sites from 0): its import, and its
+Flow functions with what they say. -/
+def lowerOne (ctx : Ctx) (f : Core.Func) :
+    Except String (Option Import × List (Func × Notes × List Func × Array Site)) := do
+  let env := ctx.env
+  if f.isExtern then
+    -- an extern with `requires`, MMIO, or boundary-checked return/`&mut` out-params is called through a wrapper
+    if f.requires.isEmpty && !isMmioExtern f && !externNeedsCheck env f then
+      return (some (lowerImport f), [])
+    return (some (lowerImport f), [← lowerFunc ctx f (callTarget env f) (.wrapper f.name .extern) false])
+  match f.body with
+  | some b =>
+    if f.requires.isEmpty && !hostChecked env ctx.funcs f then
+      return (none, [← lowerFunc ctx f f.name (.body b) f.isExport])
+    else
+      -- v1 §6.3: `f` checks the clauses and calls `f$impl`, the body; `f` keeps the
+      -- export name
+      let impl := Core.implName f.name
+      if ctx.funcs.contains impl then
+        throw s!"Lower: function name `{impl}` is reserved for the body of `{f.name}`"
+      let w ← lowerFunc ctx f f.name (.wrapper impl .direct) f.isExport
+      return (none, [w, ← lowerFunc ctx f impl (.body b) false])
+  | none => throw s!"Lower: function `{f.name}` has no body"
 
 /-- Lower an elaborated, ownership-checked program to Flow.
 
@@ -4380,7 +4467,7 @@ Contract (see `Clever/Flow/IR.lean` for the IR rules):
 Laws are not lowered. Errors (only for unsupported constructs) are plain messages. -/
 def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermost : Bool := false)
     (assumes : Bool := false) (proven : List (String × Nat × String) := [])
-    (debugLines : Bool := false) :
+    (debugLines : Bool := false) (optNotes : Bool := false) :
     Except String (Module × Notes) := do
   let env := p.recordEnv
   -- the kernel's loop invariants travel in the same list, marked by their key
@@ -4396,7 +4483,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   let heapT := Task.spawn fun _ => heapTables p
   let secretT := Task.spawn fun _ => secretFuncs p
   let ctx : Ctx := {
-    env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines
+    env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines, optNotes
     inlineCost := inlineT.get
     callCost := callT.get
     loopHints := p.loopHints.foldl (fun m (q, u) =>
@@ -4407,33 +4494,19 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
     lits := litsT.get
     litNames := litsT.get.foldl (fun m (bs, n) => m.insert bs n) {}
     heapTb := heapT.get }
-  -- each function is lowered on its own (`lowerFunc` numbers its sites locally), in
-  -- parallel tasks; the results are added in program order (which renumbers the sites), and
-  -- the first error in that order is the error, as when lowered one after the other
-  let lowerOne (f : Core.Func) :
-      Except String (Option Import × List (Func × Notes × List Func × Array Site)) := do
-    if f.isExtern then
-      -- an extern with `requires`, MMIO, or boundary-checked return/`&mut` out-params is called through a wrapper
-      if f.requires.isEmpty && !isMmioExtern f && !externNeedsCheck env f then
-        return (some (lowerImport f), [])
-      return (some (lowerImport f), [← lowerFunc ctx f (callTarget env f) (.wrapper f.name .extern) false])
-    match f.body with
-    | some b =>
-      if f.requires.isEmpty && !hostChecked env ctx.funcs f then
-        return (none, [← lowerFunc ctx f f.name (.body b) f.isExport])
-      else
-        -- v1 §6.3: `f` checks the clauses and calls `f$impl`, the body; `f` keeps the
-        -- export name
-        let impl := Core.implName f.name
-        if (p.findFunc? impl).isSome then
-          throw s!"Lower: function name `{impl}` is reserved for the body of `{f.name}`"
-        let w ← lowerFunc ctx f f.name (.wrapper impl .direct) f.isExport
-        return (none, [w, ← lowerFunc ctx f impl (.body b) false])
-    | none => throw s!"Lower: function `{f.name}` has no body"
+  -- each function is lowered on its own (`lowerOne`), in parallel tasks; the results are added
+  -- in program order (which renumbers the sites), and the first error in that order is the
+  -- error, as when lowered one after the other
   let mut imps : Array Import := #[]
   let mut parts : Array (Func × Notes × List Func × Array Site) := #[]
-  for (im?, rs) in ← Par.parMapE lowerOne p.funcs.toArray (minChunk := 2) do
+  let mut placed_ : Array Placed := Array.mkEmpty p.funcs.length
+  let mut nSites := 0
+  let coreFuncs := p.funcs.toArray
+  for (im?, rs) in ← Par.parMapE (lowerOne ctx) coreFuncs (minChunk := 2) do
     if let some im := im? then imps := imps.push im
+    let (funcs, sites) := rs.foldl (fun (n, k) r => (n + 1 + r.2.2.1.length, k + r.2.2.2.size)) (0, 0)
+    placed_ := placed_.push { name := (coreFuncs[placed_.size]?.map (·.name)).getD "", funcs, base := nSites, sites }
+    nSites := nSites + sites
     for r in rs do parts := parts.push r
   -- where each result's trap sites start in the module's table, so that all of them can be
   -- renumbered at once: a function, then the thunks of its `par for` loops
@@ -4529,7 +4602,9 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   pure (m,
         { assumed := fs.toList.flatMap (·.2.assumed)
           notUsed := (fs.toList.flatMap (·.2.notUsed)).eraseDups
-          gpuLoops := fs.toList.flatMap (·.2.gpuLoops) })
+          cow := if optNotes then fs.toList.flatMap (·.2.cow) else []
+          gpuLoops := fs.toList.flatMap (·.2.gpuLoops)
+          placed := placed_ })
 
 /-- `lowerProgramWith` on the reference path: no assumptions (`Core.lean` invariants only). -/
 def lowerProgram (p : Core.Program) (unroll : Bool := false) (unrollInnermost : Bool := false) :

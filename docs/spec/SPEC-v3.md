@@ -1890,7 +1890,8 @@ programs) against this branch's, alternating, in one session. What changed and w
   interpreter keeps every check, so the differential runs compare the two. Tested
   (`heap_cow_facts`), not proved.
 - **A record assigned a copy of itself** (`Lower.selfCopy?`, 2026-11-17): `r = r.copy(f = v,
-  ..)`, `r` a variable (a `var` or a `&mut` parameter) and every new value a scalar, writes
+  ..)`, `r` a variable (a `var` or a `&mut` parameter) and every new value a scalar that
+  neither writes nor moves `r`, writes
   the fields in place: the new values are computed first, in field order, from the old
   fields, then stored; no field moves and no block of `r` is shared or dropped (before, each
   heap field was shared into a temporary record and the old one dropped), and the
@@ -2702,7 +2703,12 @@ infers the set bottom-up over the call graph (SCCs together): `abort` if any tra
 remains in its Core or a callee has `abort`; `partial`/`suspend` from the declaration and
 callees. The declared form bounds the inferred one (`fun` excludes `partial`, `suspend`).
 Function types write `partial`/`suspend` explicitly; `abort` is always allowed in a
-function type. `clever check --effects F.clvr` prints every function's set.
+function type. `clever check --effects F.clvr` prints every function's set, followed by the
+custom capabilities it uses (`{abort, cap:Eraser}`): those of a `cap class` that is not a
+standard one, in name order. A function uses `C` when it takes or returns a `C` (also inside
+another type), calls a member of `C`, or calls a function that uses `C`. They are not effects:
+no rule of this section reads them. `Core.Caps.run` records them (`Program.capUses`) before
+the models take the capabilities' place.
 
 `@noabort` on a declaration is an obligation: after the v2 `checks` engine has run with the
 proof manifest, the function and everything it calls must have **no remaining trap site**
@@ -2731,7 +2737,7 @@ strict failure on recursion names the functions: `recursive: f, g`). `clever c` 
 module the command emits (after its route's passes: C, `--exe`, `--freestanding`, wasm by C or
 `--direct`), so with its optimizer options, validator mode and proof manifest, whatever the order of
 the arguments; the obligation agrees with `clever trust --use-proofs` and the emitted code. Any
-other command rejects the flag. The manifest is trusted input unless `--verify` is given (SPEC-v1 §11.4).
+other command rejects the flag. The manifest is proven again first; with `--no-verify` it is trusted input (SPEC-v1 §11.4).
 With `--direct` that build has turned self tail calls into loops, which are no recursion; the LLVM
 and C routes count them.
 
@@ -2826,6 +2832,16 @@ walker, Lower and the backends are right.
     port, ms)`, `recvTimeout(c, buf, ms)` (`netAgain` when the time passed; poll(2));
     `shutdown(c)` (the write half); `setNoDelay(c, on)`; `peerAddr(c, buf)` (`1.2.3.4:5`,
     `[::1]:5`).
+  - (unreleased) `Net.setKeepAlive(c, idle, interval, count)`: TCP keepalive, the times in
+    seconds; `idle` = 0 turns it off. `idle` and `interval` up to 32767 and `count` up to 127
+    (the limits of Linux) on every host, `fsFail` beyond them and for anything but a TCP
+    connection. `Net.connectUnix(fs, path)` and `Net.listenUnix(fs, path)`: Unix domain
+    sockets. The socket is a file, so naming one takes an `Fs` as well as the `Net`, and the
+    path keeps the rules of §4.13 (below the view, no symbolic link anywhere; `listenUnix`
+    needs a writable view and a free name). The handles are those of TCP: `accept`, `recv`,
+    `send`, `watch` and the async forms work on them, `port` is 0, `peerAddr` is `unix`,
+    `setNoDelay` and `setKeepAlive` fail. `close` leaves the file. The last component may have
+    80 bytes; the folders above it do not count, since the kernel is given an open directory.
   - `Args.env(name): Bytes?` over the pure externs `ioEnvLen` / `ioEnvByte` (read only,
     fixed for a run like the arguments). `Io.env(..)` as a method is not possible: a
     function taking an `Io` other than `main` is refused (§4.5 rule 1), so the String form is
@@ -2947,8 +2963,13 @@ walker, Lower and the backends are right.
 
 ### 4.5 No ambient authority
 
-1. Only `main(io: Io)` receives `Io`. `main` exists only in programs built as executables
-   (`clever c --exe`, `clever run`, scripts).
+1. Only `main(io: Io)` receives the initial `Io`. `main` exists only in programs built as
+   executables (`clever c --exe`, `clever run`, scripts). `main(io: Io, threads: Threads)`
+   explicitly opts into §10.13. `Threads` is **not** an `Io` field. The synchronous ingress
+   borrows the caller's world for the duration of `run`; no worker receives `Io`.
+   `--sandbox` statically rejects a `Threads` grant **even when unused**, and any reachable
+   domain operation. Permission for the task executor to create kernel threads is not a
+   user grant. A Linux domain executable cannot also grant `NativeAddon`.
 2. An `export` may take capability parameters of any `cap class` except `Io`, **at most one
    per `cap class`** (in host mode two parameters of one class would be the same host
    resource behind two independent model values, and the alias check could not see it).
@@ -2984,6 +3005,12 @@ walker, Lower and the backends are right.
    for every operation its program has no capability for, and succeeds without
    `--sandbox`; Seatbelt does not mediate `socket(AF_INET)` itself, only its use) and
    tests/sandbox/linux.sh (the same programs on Linux 7.2 in a container, `SANDBOX_LINUX=1`).
+   Unix domain sockets are files, so `Net` does not include them (macOS): a build whose
+   reachable code calls `Net.connectUnix` or `Net.listenUnix` counts as `Fs` and `Net` and may
+   bind and connect beneath the root only. Linux confines `bind` (it makes a file) but
+   Landlock has no rule for `connect`, which there only the runtime confines. An `@sandbox(..)`
+   (items 6, 7) grants none: both fail (Linux: `socket(AF_UNIX)` is `EPERM`). Tested:
+   tests/sandbox/unix.sh and linux.sh.
    Not covered: what the runtime opened before `main` (the standard descriptors); a custom
    `cap class` linked with `--caps=host` gets no kernel permission of its own, so its host
    code runs under the standard capabilities' profile; other platforms refuse to run.
@@ -3381,6 +3408,7 @@ an ordinary model.
   | `Out.isTty` (2026-12-10) | `term() == 0`: never | never | `isatty` | never |
   | `Out.error`, `In.error`, `Fs.takeError` (unreleased; §4.4, "I/O errors") | `ioOutError`, `ioInputError`, `answer` | errors of the interpreter's own descriptors; files never fail | `errno` | `errno` of the exception |
   | `Net.listenOn/connectTimeout/recvTimeout/shutdown/setNoDelay/peerAddr` | `answer`, `recv` | oracle | sockets, or the oracle (`CLEVER_NET`) | oracle only |
+  | `Net.setKeepAlive/connectUnix/listenUnix` (unreleased) | `answer` | oracle: a path that `Fs` would refuse is 0, no file is made | sockets, or the oracle | oracle only |
   | exit status of `main(io: Io): U8` | — | exit code | `return` of `main` | `process.exitCode` |
 
   **Determinism.** Under the oracles every new member is a function of the world: the
@@ -3726,7 +3754,11 @@ Shader entry points (`@compute`, `@vertex`, `@fragment`) take three further tool
   function constant `n`, SPIR-V `SpecId n`, WGSL `@id(n) override`). The driver then removes the code
   the value rules out. Unset, it reads as all ones, so a feature mask defaults to every feature.
 - `atomicAdd(buffer[i], x): U32` adds to a `U32` element of a writable binding or `@shared` array and
-  returns the old value (relaxed order). Metal and SPIR-V; `clever wgsl` rejects it.
+  returns the old value (relaxed order). `clever wgsl` declares the arrays it writes
+  `array<atomic<u32>>` and reads and writes their elements with `atomicLoad` and `atomicStore`; WGSL
+  has no atomics in a vertex shader, so it is rejected there.
+- `Array<T>` buffers have a length the host chooses. In WGSL it is `arrayLength` of the binding, and
+  the reflection has no `cs_lengths` buffer. `clever wgsl` rejects `Array<Texture2D>` tables.
 - A shift amount is a constant below 32 or `n & c` with such a constant `c`.
 - `rayQueryTraceAny(scene, origin, direction, tmin, tmax, mask)` stops at the first opaque hit, for
   visibility rays; which hit it reports is unspecified. Metal and SPIR-V.
@@ -4745,7 +4777,7 @@ dispatcher 10^8 calls deep at `-O0`, the `#error`, `--trap=return`, the laws;
 ### 6.14 The gate: `clever gate` (stream `gate`)
 
 `clever gate F.clvr [-o receipt.json] [--json] [--declassify FILE] [--write-declassify]
-[--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]` runs the checks below on one
+[--caps FILE] [--write-caps] [--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]` runs the checks below on one
 build of `F` and writes a **trust receipt** (`Clever/Cli/Gate.lean`; docs/guides/GATE.md). The
 build is that of `clever c` / `clever wasm` with the proofs of this run (the gate proves
 within the run; it takes no `--use-proofs` and rejects the flag); the optimizer options are
@@ -4762,6 +4794,7 @@ the defaults and the translation validator is on.
 | `wasm-unreachable` | `unreachable` instructions not known to be dead: in a function reachable from the exports, the start function, the element segments or the globals, and not after an unconditional branch (`Trust.WasmScan`, a reader of Wasm 2.0 and tail calls that stops at any other instruction) |
 | `unsafe`, `sorry`, `axiom` | tokens of the sources, proof texts read as Lean (`sorryAx` and `admit` count as `sorry`); files of other packages where the program uses the declaration |
 | `declassify` | lines of the inventory `FILE FUNCTION COUNT` that differ from the expectation file |
+| `caps` | lines of the inventory `FILE FUNCTION CAP,CAP` of the functions that use a custom capability (§4.3) that differ from the expectation file (`caps.expect`) |
 
 A check is `pass`, `fail`, `not-applicable` or `not-run`. `fail` and `not-run` refuse the program
 unless `--allow` names the check, which the receipt records (`relaxed`, verdict
@@ -4774,7 +4807,7 @@ The receipt (`clever-trust-receipt/1`) is JSON with a fixed key order: `schema`,
 (`built` and the SHA-256 of the generated C text; the gate does not compile it, so no C
 compiler is recorded) and `wasm` (`built`, SHA-256 and, on the clang route, the route and
 clang's version line), `checks` (id, status, relaxed, count, summary,
-places), `laws` (status, axioms, message), `declassify`, `not_checked`. It is deterministic;
+places), `laws` (status, axioms, message), `declassify`, `caps`, `not_checked`. It is deterministic;
 `--stamp` adds the time and paths. Lean verdicts are asked of Lean again unless `--cache` is
 given, and the receipt says which.
 
@@ -5568,10 +5601,10 @@ test "round trip" (x: U64) { checkEq(decode(encode(x)), x) }
   without `declassify`, and nothing of it reaches `clever secrets` or the gate.
 - Tests are in no build, no lock, no Lean model and not in `clever gate`'s law count; laws
   stay the specification. `clever check` does not check test bodies; `clever test` does.
-- `clever test [F | DIR] [--all]` runs the tests, then the laws and `ensures` of each file
-  (each source file of the package for `DIR`). A law the manifest beside the file
-  (`F.proofs.json`) lists as proven for exactly this source is skipped (`proven law L
-  (skipped)`); `--all` runs it.
+- `clever test [F | DIR] [--skip-proven]` runs the tests, then the laws and `ensures` of each file
+  (each source file of the package for `DIR`). With `--skip-proven`, a law the manifest
+  beside the file (`F.proofs.json`) lists as proven for exactly this source is skipped
+  (`skipped law L`); the manifest is not checked, so this is not the default.
 - `clever spec-mutate` uses the tests too: a mutant no law kills but a test does is
   *killed by a test only*, reported apart from the laws' kills.
 
@@ -5721,8 +5754,23 @@ not compile code; every program still runs on all four, and wasm-direct as befor
   blocks, `val`/`var`/assignment to locals,
   calls of non-recursive functions with by-value scalar parameters (unfolded; `requires`
   traps), `for` over literal bounds (unrolled, at most 64 iterations), `return` as the last
-  statement. Terms above 100,000 nodes are refused. Signed integers, arrays, records,
-  slices, enums, heap values, `while`, early `return`, recursion and externs are refused
+  statement. A local is substituted into its uses. A term that this takes above 100,000
+  nodes is translated again **with sharing** (2026-12-27): every value that is not a variable
+  or a literal is named once by a kernel `let` (`Tm.letE`), so a chain of calls that each use
+  their argument several times grows with the program and not with the number of paths. Each
+  scalar of a record, a tuple or an array is named by itself. The
+  `let` is strict: a bound value that traps traps the term, used or not. The bit-blaster
+  translates a bound value once; the arithmetic rules and `rewrite` do not look inside a
+  `let`. A term above 100,000 nodes with sharing too is refused. `clever kernel diff` tests
+  both forms (`tests/kernel/let_dag.clvr`, `let_rules.lean`).
+  For `proof by bv`, the word kernel also accepts records, tuples, value classes and
+  fixed arrays of up to 64 elements. It flattens parameters in field order and starts
+  fresh names after the last scalar input. Each computed leaf can be shared across
+  projections, updates and calls. The translator records traps under the original
+  branch conditions before lifting total values into strict lets. A discarded field can
+  still trap. Value class parameters retain their constructor invariants. Other scripts
+  over aggregates use the data kernel. Signed integers, slices, enums, heap values,
+  `while`, early `return`, recursion and externs are refused
   with `not in the kernel fragment: …`. It is **proven** (2026-11-15, stream `kernel-trust`,
   below: *The word translation, proven*) against `CoreSem`, and `CoreSem` is **trusted and
   tested**: `clever kernel diff` runs every translatable function of `lib/`, `examples/` and
@@ -7149,8 +7197,11 @@ n.fetchAdd(1u64); n.load(); n.store(5u64); n.compareAndSwap(5u64, 6u64)
   count is only touched by the thread that holds the lock or by the task that owns the block,
   and the counts stay non-atomic. A block shared by two fields of one state is copied by the
   rule (a cost, not an error).
-- **No lock inside a lock.** A member takes no `Locked<_>` or `Atomic<_>` parameter and the
-  state holds none, so no thread waits for a lock while holding one.
+- **A locked object is never copied.** A `Locked<A>`, and any value that holds one, moves when
+  it is read as a value, whatever `A`'s state is (scalars too), and has no `share()`: a copy
+  would be a second object. Lend it (`&Locked<A>`).
+- **No lock inside a lock.** A member takes no `Locked<_>` or `Atomic<_>` parameter, nor one
+  whose type holds one (in a record, an enum, a buffer), and the state holds none, so no thread waits for a lock while holding one.
 - **Not in claims or `par`.** A contract (`requires`, `ensures`), law, loop invariant or
   constant may not use a `Locked<_>` or `Atomic<_>`, directly or through a function it calls
   (a claim over shared mutable state would not be a claim about values), and neither may a
@@ -7222,6 +7273,120 @@ table. Errors: `err_shared_atomic_field`, `err_shared_atomic_type`,
 map in `lib/std` with its law) is not built; `apps/kv` has its own stripes. S4: `apps/kv`
 `--threads N` runs N event loops on 16 locked stripes (`apps/kv/README.md` has the
 measurements against Garnet, Valkey and the share-nothing `--shards N`).
+
+### 10.13 Domains
+
+A `Threads` grant authorizes structured, non-nested groups, not detached threads or
+closures. The synchronous operation
+`threads.run(n, SharedMem(bytes, width), image, io): U8` creates a fixed group of
+1–64 workers. The compiler checks and roots two statically named entry points:
+
+```clever
+partial fun domainWorker(d: Domain, id: U32): U64
+partial fun domainIngress(io: Io, ports: Ports): U8
+```
+
+Indices are `0 .. n-1`. Each native member owns a dedicated joinable OS thread,
+private stack and allocator; no member occupies a task-executor seat. The supervisor
+reserves group storage before launch, opens the start gate only after creation, and
+calls ingress on the initiating thread. Ingress returns the group status. Return closes
+the ports, requests cancellation and joins **every** launched member before releasing
+storage. Invalid configuration or launch failure returns 126; a partial launch cancels
+and joins its prefix without entering user code. `ports.join(id)` can join early and
+returns a stable `DomainExit` on repeated reads. `Domain` and `Ports` are minted only
+at those entries; synchronous helpers may reborrow them, never store, export or
+return them. No direct invocation of an entry is allowed.
+
+### 10.14 Isolation and images
+
+No mutable ordinary heap allocation is reachable from two domains. Local RC, COW,
+arena and drop rules remain unchanged. A message contains copied scalar bytes, not
+a heap reference, pointer, closure or permission token. There are no captures. Worker
+call graphs (including recursive components) exclude `suspend`, `par`, `Locked`,
+unsafe code, native replacements, foreign callbacks and `NativeAddon`.
+
+The group validates the extent of the borrowed `Bytes` image and copies it into
+separate read-only storage before publication. The image is opaque bytes, not a
+serialized native object graph. `imageLen()` and bounds-checked `imageByte(offset)`
+read this single immutable image. A consumer interpreting internal offsets must
+validate its schema before following them. No image address escapes. Protection and
+ownership persist through the last kernel join.
+
+### 10.15 Shared memory
+
+A group has one fixed zero-initialized region. Each access to coherent ordinary RAM is
+a naturally aligned, sequentially consistent event of 1, 2, 4 or 8 bytes. Bounds use
+`width ≤ bytes` and `offset ≤ bytes − width`, not a wrapping end address. In one total
+order respecting program order, a read sees the last preceding write of each byte,
+little endian. An RMW reads and replaces the addressed bytes indivisibly, returning
+the old value; failed comparison returns the observed value without writing. Arithmetic
+wraps at the access width. No torn events, raw aliases or weaker orderings are allowed.
+
+`SharedMem(bytes, W)` for nonzero `W` selects `Uniform<W>` for the region lifetime:
+all accesses must have that byte width. Native operations use width-matched SC
+instructions (ARM64 LSE where available, ordered exclusive sequences otherwise;
+x86-64 locked RMW or exchange). Width zero selects `Mixed`: overlapping views are
+legal. Until a mixed-size hardware and compiler refinement is established, **all**
+Mixed accesses use canonical aligned U64 cells, padded at the end; subword updates
+use masked CAS, preserving neighboring bytes. No ordinary mixed-width LLVM atomic
+accesses may alias those cells. `d.atomic(op, width, offset, value, expected)` numbers
+load, store, add, swap, compare-exchange, subtract, and, or, xor from 0 through 8;
+store returns zero. `fetchAdd32`, `load64` and the other typed methods are shorthands.
+
+### 10.16 Waiting and ports
+
+`wait32` and `wait64` compare the expected value and register indivisibly relative
+to notification under the group mutex. A key is `(regionId, generation, byteOffset)`,
+**not width**; the group scopes the sole region and generation. Each worker has one
+pinned 64-byte wait node. A mismatch returns 1. Otherwise the worker parks on its own
+`u32 phase` using `os_sync_wait_on_address` or `FUTEX_WAIT_PRIVATE`, rechecking phase
+after every return. Timeouts are relative nanoseconds (`~0u64` means indefinite);
+a timeout returns 2. `notify(offset, count)` claims exactly the FIFO prefix of up to
+`count` matching nodes and returns its length, never a kernel wake count. Each claim
+publishes the terminal phase before waking that node; the notified wait returns 0.
+Timeout, cancellation and notification compete under the same mutex. Registration
+checks stop under that mutex, and node reuse waits for the claiming wake to finish.
+No broker, periodic polling, busy waiting or lost wake is permitted; indefinite idle
+waits consume zero CPU. `ports.waiters(offset, n)` blocks for at least `n` registrations
+or fewer than `n` live workers, returning the observed count.
+
+`ports.send(id, word)` and `d.receive(dst)` transfer a U64 request; `d.reply(word)`
+and `ports.receive(id, dst)` transfer a U64 reply. Each direction has one bounded
+FIFO slot per worker with blocking backpressure. `close(id)` prevents further sends,
+wakes blocked participants and permits draining buffered words. Operations return
+false on closed send or drained receive. Only the synchronous supervisor or its
+dedicated workers may park; an executor task shall not synchronously park on a port.
+
+### 10.17 Failure and cancellation
+
+A member publishes exactly one exit: `Exit::Ok(result)`, `Exit::Trapped(reason, site)`
+or `Exit::Cancelled`, exposed as the mutually exclusive `ok`, `trapped`, `cancelled`
+flags on `DomainExit`. The cold checked-failure path `domainFail(reason, site)` writes
+the descriptor payload, publishes completion, wakes ingress and disposes of **only**
+the current worker via `pthread_exit` or Linux `SYS_exit`. Reason 2 denotes division
+by zero and 3 bounds failure; sites are one-based trap-table indices, zero for runtime
+failures without a source site. This is not signal recovery, asynchronous unwinding or
+rollback: published writes survive. Foreign crashes and arbitrary machine faults are
+not checked failures.
+
+`ports.cancel(id)` publishes stop before claiming a registered wait and waking blocked
+ports. Stop is observed at explicit cuts including loop backedges, recursive cycles and
+blocking operations, never inside non-abandonable runtime critical sections. There is
+no wall-clock termination guarantee. The supervisor uses `pthread_join` or waits for
+the kernel-cleared child TID with non-private `FUTEX_WAIT` before releasing the stack,
+TLS and private mapping ledger, including abandoned arenas and cached slabs.
+
+### 10.18 Simulation and portability
+
+`clever sim FILE --seed S` selects a single deterministic event history. The reference
+scheduler stores interpreter frames, PC, registers, private heap and memory per member,
+not a coroutine transform of the source. A seeded SplitMix64 choice selects runnable
+participants at shared, port and stop-cut events; deadlines use virtual time. Fixed
+program, inputs, world oracles, limits and seed determine the same trace and result.
+Native executions must refine legal histories, not reproduce one particular seed;
+replaying an observed native run requires recording its choices. A target without
+the required isolation, ordering, parking and disposal primitives must reject a native
+domain build rather than silently serializing it.
 
 ## 11. js: JS target, unsafe code, assembly validation
 
@@ -10661,6 +10826,7 @@ Choices this specification makes that the design documents left open, with the r
 | A4 | RC, COW and growth are Lower-generated Flow; backends add only `halloc`/`hfree`/arena/stack instructions (§2.4) | every backend agrees by construction; the refinement target of §11.4 is Clever code |
 | A5 | Resource limits are abstract quantities with specified costs and check points (§2.5) | the only way "every node fails the same way" survives different allocators, stacks and optimisation |
 | A6 | No heap allocation in parallel regions (§2.3, §10.4); tasks allocate from their own budgets; only `ActorRef` has an atomic count (§10.2). *As built:* per-task budgets are not built (every task shares the program's heap limit, §10.8), and `ActorRef` has no count (no count is shared between tasks, §10.11) | allocation order would make the `out of memory` point schedule-dependent; non-atomic counts are touched by one thread only |
+| A6 (domains) | Explicit `Threads` only; `--sandbox` rejects used and unused grants. Dedicated private heaps and join-scoped images (§§10.13–10.18) | Trusted boundaries: pthread or clone launch and TLS installation, guarded stacks and physical stack checks, kernel join/exit and child-TID clearing, mmap/mprotect and private ledger disposal, SC machine atomics, mutexes, monotonic clocks and address-wait/futex compare-and-park and wake. OS disposal is not a sandbox for foreign code. |
 | A7 | Enum layout fixed, no niche optimisation (§1.3) | layout computable locally and identical on every target and ABI |
 | A8 | Smart casts only on immutable names, syntactic scopes (§1.2) | no flow analysis, DESIGN §9.2 |
 | A9 | Generic bodies checked once against bounds; first-order local inference; coherence by head-keyed table with orphan rule (§3.2–§3.4) | no search, errors at definitions, deterministic resolution |

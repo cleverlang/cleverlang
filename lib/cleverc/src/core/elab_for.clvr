@@ -1,0 +1,231 @@
+package cleverc
+
+// Elab.lean 8182–8287 and 9837–9862.
+partial fun CoreArena.stmtBlock(&mut this,p: Pos,ss: Buf<U64>): Buf<U64> {
+  val u = this.types.intern(Ty.Unit)
+  val unit = this.addExpr(Expr.Unit(u))
+  val e = this.addExpr(Expr.Block(u,ss,unit))
+  coreOne(this.addStmt(Stmt.Expr(p,e)))
+}
+fun SyntaxArena.byteLit(&mut this,p: Pos,k: U64): U64 = this.addExpr(SyntaxExpr.IntLit(p,k.toU128(),Some(IntSuffix.U8)))
+fun SyntaxArena.codepoint(&mut this,p: Pos,v: U64,i: U64,b: U64,n: U64): U64 {
+  if (n == 1u64) { return this.valueMethod(p,b,b"toU32$",Buf<U64>()) }
+  var result = 0u64
+  for (k in 0u64 until n) {
+    val source = if (k == 0u64) b else {
+      val index = this.natLit(p,k)
+      val off = this.binaryExpr(p,SyntaxBinOp.Add,i,index)
+      this.addExpr(SyntaxExpr.Index(p,v,off))
+    }
+    val mask = this.byteLit(p,if (k != 0u64) 63u64 else if (n == 2u64) 31u64 else if (n == 3u64) 15u64 else 7u64)
+    val masked = this.binaryExpr(p,SyntaxBinOp.Band,source,mask)
+    val x = this.valueMethod(p,masked,b"toU32$",Buf<U64>())
+    val part = if (k+1u64 == n) x else {
+      val shift = this.addExpr(SyntaxExpr.IntLit(p,((n-1u64-k)*6u64).toU128(),Some(IntSuffix.U32)))
+      this.binaryExpr(p,SyntaxBinOp.Shl,x,shift)
+    }
+    result = if (k == 0u64) part else this.binaryExpr(p,SyntaxBinOp.Bor,result,part)
+  }
+  result
+}
+fun SyntaxArena.codepointsLoop(&mut this,p: Pos,c: Bytes,body: &Buf<U64>): Buf<U64> {
+  val v = this.ident(p,b"cp$v")
+  val i = this.ident(p,b"cp$i")
+  val b = this.ident(p,b"cp$b")
+  val w = this.ident(p,b"cp$w")
+  var width = this.natLit(p,4u64)
+  var value = this.codepoint(p,v,i,b,4u64)
+  for (j in 0u64 until 3u64) {
+    val k = 3u64-j
+    val threshold = this.byteLit(p,if (k == 1u64) 128u64 else if (k == 2u64) 224u64 else 240u64)
+    val lt = this.binaryExpr(p,SyntaxBinOp.Lt,b,threshold)
+    val count = this.natLit(p,k)
+    width = this.addExpr(SyntaxExpr.IfE(p,lt,count,Some(width)))
+    val eq = this.binaryExpr(p,SyntaxBinOp.Eq,w,count)
+    val point = this.codepoint(p,v,i,b,k)
+    value = this.addExpr(SyntaxExpr.IfE(p,eq,point,Some(value)))
+  }
+  val len = this.addExpr(SyntaxExpr.Field(p,v,b"len"))
+  val cond = this.binaryExpr(p,SyntaxBinOp.Lt,i,len)
+  val measure = this.binaryExpr(p,SyntaxBinOp.Sub,len,i)
+  val head = this.addExpr(SyntaxExpr.Index(p,v,i))
+  var ss = Buf<U64>()
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"cp$b",null,head)))
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"cp$w",null,width)))
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,c,null,value)))
+  val next = this.binaryExpr(p,SyntaxBinOp.Add,i,w)
+  ss.push(this.assignName(p,b"cp$i",next))
+  ss.append(body)
+  val loop = this.addStmt(SyntaxStmt.WhileLoop(p,cond,Some(measure),ss))
+  val t = this.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  val zero = this.natLit(p,0u64)
+  val init = this.addStmt(SyntaxStmt.VarDecl(p,b"cp$i",Some(t),zero))
+  corePair(init,loop)
+}
+partial fun ElabContext.elabCodepointsFor(&mut this,h: &ResolveHooks,p: Pos,vs: &Buf<Bytes>,s: U64,body: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  if (vs.len != 1u64) { return Err(p.errorAt(b"`codepoints()` gives one value per iteration: `for (c in s.codepoints())`")) }
+  val ss = this.sx.codepointsLoop(p,vs[0].share(),body)
+  this.s.f.pushScope()
+  var pre = this.strOperand(h,p,s,b"cp$v")?
+  val loop = this.elabStmtList(h,ss,false)?
+  this.s.f.popScope()
+  // a string variable is read in place (any other string is held in a temporary)
+  val e = this.sx.exprs[s].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l != null) {
+      if (this.a.writesRootStmts(l.uname,loop)) {
+        return Err(e.pos.errorAt(coreEnclose(coreEnclose(b"`",e.name,b"` cannot be changed inside `for (.. in "),e.name,b".codepoints())`: change it after the loop")))
+      }
+    }
+  }
+  pre.append(loop)
+  Ok(this.a.stmtBlock(p,pre))
+}
+data IterSource(val pos: Pos,val name: Bytes,val range: TyPair?)
+partial fun ElabContext.iterSource(&this,src: U64): Result<IterSource,Bytes> {
+  val e = this.sx.exprs[src].share()
+  if (e is SyntaxExpr.Ident) { return Ok(IterSource(e.pos,e.name.share(),null)) }
+  if (e is SyntaxExpr.MethodCall) {
+    val x = this.sx.exprs[e.recv].share()
+    if (x is SyntaxExpr.Ident) {
+      if (coreEq(e.method,b"range") && e.args.len == 2u64) {
+        return Ok(IterSource(x.pos,x.name.share(),Some(TyPair(e.args[0].value,e.args[1].value))))
+      }
+    }
+  }
+  if (e is SyntaxExpr.Call) {
+    if (coreEq(e.callee,b"range") && e.args.len == 2u64 && this.s.freeTypeName(b"range")) {
+      val l = this.s.f.lookupLocal(b"this")
+      if (l != null) {
+        val info = this.a.types.mapInfo(l.ty)
+        if (info != null) { return Ok(IterSource(e.pos,b"this",Some(TyPair(e.args[0].value,e.args[1].value)))) }
+      }
+    }
+  }
+  Err(e.position().errorAt(b"`for (.. in e)` iterates a Map or Set variable, or `m.range(lo, hi)`"))
+}
+fun SyntaxArena.mapLoop(&mut this,p: Pos,vs: &Buf<Bytes>,prefix: &Bytes,range: TyPair?,set: Bool,body: &Buf<U64>): Buf<U64> {
+  val v = this.ident(p,b"map$view")
+  val c = this.ident(p,b"map$c")
+  val r = this.ident(p,b"map$r")
+  val hi = this.ident(p,b"map$hi")
+  val zero = this.natLit(p,0u64)
+  val one = this.natLit(p,1u64)
+  val init = if (range != null) {
+    this.valueCall(p,coreCat(prefix,b"span"),corePrepend(v,corePair(range.first,range.second)))
+  } else {
+    val first = this.valueCall(p,coreCat(prefix,b"cur0"),coreOne(v))
+    this.addExpr(SyntaxExpr.Tuple(p,corePair(first,zero)))
+  }
+  val key = this.valueCall(p,coreCat(prefix,b"key"),corePair(v,c))
+  var ss = coreOne(this.addStmt(SyntaxStmt.ValDecl(p,vs[0].share(),null,key)))
+  if (!set) {
+    val value = this.valueCall(p,coreCat(prefix,b"value"),corePair(v,c))
+    ss.push(this.addStmt(SyntaxStmt.ValDecl(p,vs[1].share(),null,value)))
+  }
+  val positive = this.binaryExpr(p,SyntaxBinOp.Gt,r,zero)
+  val more = this.binaryExpr(p,SyntaxBinOp.Ne,c,hi)
+  val cond = this.binaryExpr(p,SyntaxBinOp.And,positive,more)
+  val next = this.valueCall(p,coreCat(prefix,b"next"),corePair(v,c))
+  val rest = this.binaryExpr(p,SyntaxBinOp.Sub,r,one)
+  ss.push(this.assignName(p,b"map$c",next))
+  ss.push(this.assignName(p,b"map$r",rest))
+  ss.append(body)
+  val loop = this.addStmt(SyntaxStmt.WhileLoop(p,cond,Some(r),ss))
+  var pats = Buf<Bytes?>()
+  pats.push(Some(b"map$c0"))
+  pats.push(Some(b"map$hi"))
+  val u = this.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  val start = this.ident(p,b"map$c0")
+  val len = this.valueCall(p,coreCat(prefix,b"len"),coreOne(v))
+  var out = coreOne(this.addStmt(SyntaxStmt.ValTuple(p,pats,init)))
+  out.push(this.addStmt(SyntaxStmt.VarDecl(p,b"map$c",Some(u),start)))
+  out.push(this.addStmt(SyntaxStmt.VarDecl(p,b"map$r",Some(u),len)))
+  out.push(loop)
+  out
+}
+partial fun ElabContext.elabMapFor(&mut this,h: &ResolveHooks,p: Pos,vs: &Buf<Bytes>,src: U64,body: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  val e = this.sx.exprs[src].share()
+  val pos = e.position()
+  if (e is SyntaxExpr.MethodCall) {
+    if (coreEq(e.method,b"codepoints") && e.args.len == 0u64) { return this.elabCodepointsFor(h,p,vs,e.recv,body) }
+  }
+  if (e is SyntaxExpr.Call) {
+    if (coreEq(e.callee,b"codepoints") && e.args.len == 0u64 && this.s.freeTypeName(b"codepoints")) {
+      val local = this.s.f.lookupLocal(b"this")
+      if (local != null) {
+        val t = this.localViewTy(local)
+        if (this.a.types.ts[t].share() is Ty.Str) {
+          val x = this.sx.ident(pos,b"this")
+          val recv = if (t == local.ty) x else this.sx.addExpr(SyntaxExpr.Field(pos,x,b"$some"))
+          return this.elabCodepointsFor(h,p,vs,recv,body)
+        }
+      }
+    }
+  }
+  val it = this.iterSource(src)?
+  val local = this.s.lookupLocalAt(it.pos,it.name)
+  if (local == null) { return Err(this.s.unknownVar(it.pos,it.name)) }
+  var l = local
+  val info = this.a.types.mapInfo(l.ty)
+  if (info == null) {
+    val suffix = if (it.range == null) b"" else b".range(..)"
+    return Err(pos.errorAt(coreEnclose(coreEnclose(b"`.. in ",it.name,suffix),b"` needs a Map or Set, found ",this.a.types.render(l.ty))))
+  }
+  val ty = this.a.types.ts[l.ty].share()
+  val set = if (ty is Ty.Adt) coreEq(ty.name,b"std$Set") else false
+  if (set && vs.len != 1u64) { return Err(p.errorAt(b"a Set is iterated by its keys: `for (k in s)`")) }
+  if (!set && vs.len != 2u64) { return Err(p.errorAt(b"a Map is iterated by key and value: `for ((k, v) in m)`")) }
+  if (ty is Ty.Adt) {
+    if (it.range != null && this.a.types.ts[ty.args[0]].share() is Ty.Str) {
+      return Err(pos.errorAt(b"not implemented yet: `range` of a map with String keys (use Bytes keys)"))
+    }
+  }
+  val ss0 = this.sx.mapLoop(p,vs,info.prefix,it.range,set,body)
+  this.s.f.pushScope()
+  if (!(l.kind is LocalKind.Param)) { l.kind = LocalKind.Val }
+  this.bindMapView(b"map$view",l)
+  val ss = this.elabStmtList(h,ss0,false)?
+  this.s.f.popScope()
+  if (this.a.writesRootStmts(l.uname,ss)) {
+    return Err(pos.errorAt(coreEnclose(coreEnclose(b"`",it.name,b"` cannot be changed inside `for (.. in "),it.name,b")`: collect the changes and apply them after the loop")))
+  }
+  Ok(this.a.stmtBlock(p,ss))
+}
+partial fun ElabContext.elabForIn(&mut this,h: &ResolveHooks,p: Pos,vs: &Buf<Bytes>,src: U64,body: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  if (vs.len != 1u64) { return this.elabMapFor(h,p,vs,src,body) }
+  val e = this.sx.exprs[src].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l == null) { return Err(this.s.unknownVar(e.pos,e.name)) }
+    val info = this.a.types.mapInfo(l.ty)
+    if (info != null) { return this.elabMapFor(h,p,vs,src,body) }
+    val et = this.a.types.ts[l.ty].tyElem()
+    if (et == null) {
+      return Err(e.pos.errorAt(coreEnclose(coreEnclose(b"`for (x in ",e.name,b")` iterates a Buf, Bytes, slice, Map or Set, found "),this.a.types.render(l.ty),b"; write `for (i in lo until hi)` for a range")))
+    }
+    if (this.holdsShared(et,false)) {
+      return Err(lockedCopyError(e.pos,coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"the elements of `",e.name,b"` with `for ("),vs[0],b" in "),e.name,b")`"),b"",b"")))
+    }
+    val idx = coreCat(b"for$",vs[0])
+    val i = this.sx.ident(p,idx)
+    val at = this.sx.addExpr(SyntaxExpr.Index(e.pos,src,i))
+    val elt = this.elemReadSyntax(h,e.pos,et,at)?
+    val bind = this.sx.addStmt(SyntaxStmt.ValDecl(p,vs[0].share(),null,elt))
+    val len = this.sx.addExpr(SyntaxExpr.Field(e.pos,src,b"len"))
+    val loop = this.sx.countLoop(p,idx,len,corePrepend(bind,body))
+    val ss = this.elabStmt(h,loop)?
+    if (this.a.writesRootStmts(l.uname,ss)) {
+      return Err(e.pos.errorAt(coreEnclose(coreEnclose(b"`",e.name,b"` cannot be changed inside `for (.. in "),e.name,b")`: the loop variable borrows its elements; collect the changes and apply them after the loop")))
+    }
+    return Ok(ss)
+  }
+  if (e is SyntaxExpr.MethodCall) { return this.elabMapFor(h,p,vs,src,body) }
+  if (e is SyntaxExpr.Call) {
+    if ((coreEq(e.callee,b"codepoints") && e.args.len == 0u64) || (coreEq(e.callee,b"range") && e.args.len == 2u64)) {
+      return this.elabMapFor(h,p,vs,src,body)
+    }
+  }
+  Err(e.position().errorAt(b"`for (x in e)` iterates a Buf, Bytes or slice held in a variable or parameter; bind the value to a name first"))
+}

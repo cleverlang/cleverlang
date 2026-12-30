@@ -1,6 +1,9 @@
 import Clever.Driver
 import Clever.Tools.Gen
 import Clever.Proof.Key
+import Clever.Proof.TestKey
+import Clever.Build.TestCache
+import Clever.Build.FrontCache
 
 /-!
 # Clever.Tools.Test — `clever test` (SPEC-v1 §11.1)
@@ -23,6 +26,12 @@ optimizer, no proofs):
   **untested**.
 
 A law that passes here is *tested*, never *proven* (§1.2 rule 4).
+
+**Only what an edit affects.** `clever test` keeps the runs that passed (`Build.TestCache`), each
+under a key of everything it depends on (`Proof.TestKey`), and does not run those again. What
+failed, was untested or reaches the world runs every time; `--no-cache` runs everything. The edge
+values of a law's or test's inputs are the literals and constants of the code it reaches, so they
+are the same whatever else the file holds.
 
 Owner: tooling.
 -/
@@ -98,6 +107,9 @@ def lawCases (p : Program) : List LawCase :=
       checker := ensuresCheckerName f.name k, params := f.params, pos := e.pos,
       genTys := mapSig f }
 
+/-- The instruction budget of one call. -/
+def defaultFuel : Nat := 50000000
+
 /-- A program with its law checkers, lowered for the reference interpreter. -/
 structure Harness where
   /-- The program as written. -/
@@ -108,7 +120,7 @@ structure Harness where
   cases  : List LawCase
   gen    : GenEnv
   /-- Instruction budget of one call. -/
-  fuel   : Nat := 50000000
+  fuel   : Nat := defaultFuel
   /-- `module` compiled for the interpreter, once: entry `k` for calls whose buffers take at most
   `bufBytes k` bytes, made when the first such call comes (tasks share it). -/
   prepared : Array (Thunk (Except String Flow.Interp.Prepared)) := #[]
@@ -116,7 +128,7 @@ structure Harness where
 /-- The buffer sizes modules are compiled for (`Harness.prepared`): 256 bytes to 16 MiB. -/
 def bufBytes (k : Nat) : Nat := 256 * 4 ^ k
 
-def Harness.build (p : Program) (fuel : Nat := 50000000) : Except String Harness := do
+def Harness.build (p : Program) (fuel : Nat := defaultFuel) : Except String Harness := do
   let checkers := p.laws.map lawChecker ++
     p.funcs.flatMap fun f => f.ensures.zipIdx.map fun (e, k) => ensuresChecker f k e
   let core := { p with funcs := p.funcs ++ checkers }
@@ -191,6 +203,8 @@ structure LawResult where
   why      : String := ""
   /-- The shrunk counterexample: parameters, then what the call returned. -/
   cex      : List (String × Value) := []
+  /-- It passed before, and nothing it depends on changed: not run. -/
+  cached   : Bool := false
   deriving Inhabited
 
 /-- A generated value fitted to the type the erased program takes (`Strings.erase` turns
@@ -374,6 +388,9 @@ def Harness.testLaws (h : Harness) (cases : List LawCase) (n seed : Nat) : List 
 def Harness.testAll (h : Harness) (n seed : Nat) (only : Option String := none) : List LawResult :=
   h.testLaws (h.cases.filter fun c => only.all (· == c.name)) n seed
 
+/-- What the report says of a run that was not made. -/
+def cachedMark (cached : Bool) : String := if cached then " [cached]" else ""
+
 /-- The report lines of one law (SPEC-v1 §11.1). `cmd` is the command whose rerun line is
 printed: `clever test`, or `clever script --test` for a script (`clever test` does not
 elaborate a `.clvs`). -/
@@ -382,8 +399,8 @@ def LawResult.lines (r : LawResult) (file : String) (n seed : Nat) (cmd : String
   match r.status with
   | "ok" =>
     [if r.kind == "ensures" && r.accepted != r.inputs then
-       s!"ok law {r.name} ({r.inputs} inputs, {r.accepted} returned)"
-     else s!"ok law {r.name} ({r.inputs} inputs)"]
+       s!"ok law {r.name} ({r.inputs} inputs, {r.accepted} returned){cachedMark r.cached}"
+     else s!"ok law {r.name} ({r.inputs} inputs){cachedMark r.cached}"]
   | "fail" =>
     [s!"FAIL law {r.name}: {r.why}"] ++ r.cex.map (fun (x, v) => s!"  {x} = {v.render}") ++
     [s!"  rerun: {cmd} {file} --law {r.name} --seed {seed} --n {n}"]
@@ -401,6 +418,7 @@ def LawResult.json (r : LawResult) : String :=
     ([s!"\"name\": {jsonStr r.name}", s!"\"kind\": {jsonStr r.kind}",
       s!"\"status\": {jsonStr r.status}", s!"\"inputs\": {r.inputs}",
       s!"\"accepted\": {r.accepted}"] ++
+     (if r.cached then ["\"cached\": true"] else []) ++
      (if r.why.isEmpty then [] else [s!"\"message\": {jsonStr r.why}"]) ++
      (if r.cex.isEmpty then [] else ["\"counterexample\": { " ++ cex ++ " }"])) ++ " }"
 
@@ -425,6 +443,8 @@ structure TestResult where
   status : String
   inputs : Nat := 0
   lines  : List String := []
+  /-- As `LawResult.cached`. -/
+  cached : Bool := false
   deriving Inhabited
 
 /-- Run test `t` (on `n` generated inputs of `seed` when it has parameters). -/
@@ -505,8 +525,8 @@ def Harness.runTest (h : Harness) (src : String) (t : Syntax.Tests.TestCase) (n 
       return { smallRes with inputs := ran }
   return { base with inputs := ran }
 
-/-- The laws `clever prove` proved for exactly this source: the proven entries of the
-manifest beside `file` (`F.proofs.json`) when its source hash is `src`'s. -/
+/-- The laws the manifest says are proven for exactly this source (nothing checks that here:
+only `--skip-proven` asks): the proven entries of the manifest beside `file` (`F.proofs.json`) when its source hash is `src`'s. -/
 def provenLaws (file src : String) : IO (List String) := do
   let m := Driver.stripSourceExt file ++ ".proofs.json"
   unless ← System.FilePath.pathExists m do return []
@@ -523,34 +543,124 @@ structure TestTotals where
   failed  : Nat := 0
   errors  : Nat := 0
   untested : Nat := 0
+  /-- Those that passed without a run, and those that passed in one. -/
+  cached  : Nat := 0
+  passed  : Nat := 0
 
-/-- `clever test` of one file: its tests, then its laws (those `clever prove` proved for this
-source are skipped unless `all`). Prints the report; returns the counts. -/
-def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bool) :
+/-- The program of `src` with its tests, for `clever test F`. With `$CLEVER_CACHE` set, the front end
+starts from what the last run of the file left, as `clever check` does (`front`). -/
+private def loadTests (src : String) (front : Bool) : IO (Except String (Program × List Syntax.Tests.TestCase)) := do
+  let some c ← (if front then IO.getEnv "CLEVER_CACHE" else pure none) | return frontendTests src
+  if c.isEmpty || !Pkg.isCombined src then return frontendTests src
+  let dir : System.FilePath := c
+  let l ← Build.FrontCache.load (dir / "units") (← Pkg.Build.compilerId (← Pkg.Build.cacheRoot))
+    Core.Platform.host src "test"
+  match ← l.checkTests src with
+  | .ok (core, checked, tests) => l.keep checked; return .ok (core, tests)
+  | .error e => return .error e
+
+/-- One test or law of a file, and where its PASS is kept. -/
+private structure Planned where
+  /-- `none`: it is always run. -/
+  key  : Option String
+  /-- The interesting numbers of what it reaches (`GenEnv.nats`), when it has inputs. -/
+  nats : Unit → List Nat
+  pass : Option Build.TestCache.Pass := none
+
+/-- `clever test` of one file: its tests, then its laws (without `all`,
+those the manifest beside it calls proven are skipped). Prints the report; returns the counts.
+`cache`: where the runs that passed are kept; `front`: see `loadTests`. -/
+def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bool)
+    (cache : Option System.FilePath := none) (front : Bool := false) :
     IO (Option TestTotals) := do
   let src ← try Driver.loadSource file catch e => IO.eprintln s!"clever: cannot read {file}: {e}"; return none
-  let (core, tests) ← match frontendTests src with
+  -- everything a run depends on that is not of the program
+  let facts ← match cache with
+    | none => pure []
+    | some _ => do pure [← Pkg.Build.compilerId (← Pkg.Build.cacheRoot), reprStr Core.Platform.host,
+        toString defaultFuel]
+  -- this exact source, all of which passed
+  let suite := if law.isNone && all && !json then cache.map fun d => (d, ((Proof.keyOf
+    (["clever-test-suite v1"] ++ facts ++ [toString n, toString seed, Hash.Fast.hexStr src])).drop 7).toString) else none
+  if let some (d, key) := suite then
+    if let some rs ← Build.TestCache.readSuite? d key then
+      for (test, name, p) in rs do
+        if test then
+          IO.println s!"ok test \"{name}\"{if p.inputs > 1 then s!" ({p.inputs} inputs)" else ""}{cachedMark true}"
+        else
+          let r : LawResult := { name, kind := if p.accepted != p.inputs then "ensures" else "law", status := "ok"
+                                 inputs := p.inputs, accepted := p.accepted, cached := true }
+          for l in r.lines file n seed do IO.println l
+      let tests := (rs.filter (·.1)).length
+      return some { tests, laws := rs.length - tests, lawsOk := rs.length - tests, cached := rs.length }
+  let (core, tests) ← match ← loadTests src (front && cache.isSome) with
     | .ok r => pure r
     | .error e => IO.eprintln (Driver.formatError file e); return some { errors := 1 }
-  let h ← match Harness.build core with
-    | .ok h => pure h
-    | .error e => IO.eprintln (Driver.formatError file e); return some { errors := 1 }
+  let cases := lawCases core
   if let some l := law then
-    unless h.cases.any (·.name == l) || tests.any (·.name == l) do
+    unless cases.any (·.name == l) || tests.any (·.name == l) do
       IO.eprintln s!"clever test: {file} has no law named `{l}` (nor a test)"
       return none
   let proven ← if all then pure [] else provenLaws file src
   let mut tot : TestTotals := {}
-  -- tests
   let tests := tests.filter fun t => law.all (· == t.name)
-  let tres := (Par.parMap (h.runTest src · n seed) tests.toArray (minChunk := 1)).toList
-  -- laws
-  let cases := h.cases.filter fun c => law.all (· == c.name) && !c.name.startsWith Syntax.Tests.fnPrefix
+  let cases := cases.filter fun c => law.all (· == c.name) && !c.name.startsWith Syntax.Tests.fnPrefix
   let skipped := cases.filter (proven.contains ·.name)
-  let results := h.testLaws (cases.filter (!proven.contains ·.name)) n seed
+  let cases := cases.filter (!proven.contains ·.name)
+  -- what each depends on, and whether that passed before
+  let ix := Proof.TestKey.index facts core Syntax.Tests.fnPrefix
+  let verbose := (← IO.getEnv "CLEVER_CACHE_VERBOSE") == some "1"
+  let plan (name : String) (what roots : List String) (tys : List Ty) : IO Planned := do
+    let is := ix.closure roots tys
+    let nats := fun _ => ix.nats is 96
+    let some d := cache | return { key := none, nats }
+    if let some why := ix.outside is then
+      if verbose then IO.eprintln s!"clever cache: {name} always runs: it {why}"
+      return { key := none, nats }
+    let key := ix.key (what ++ if tys.isEmpty then [] else [toString n, toString seed]) tys is
+    return { key := some key, nats, pass := ← Build.TestCache.read? d key }
+  let tplans ← tests.toArray.mapM fun t => do
+    let f := core.findFunc? t.fn
+    let tys := (f.map fun f => (mapSig f).getD (f.params.map (·.ty))).getD []
+    let p ← plan s!"test \"{t.name}\"" ("test" :: t.checks.map fun c => reprStr (c.code, c.kind, c.reason, c.probe.isSome))
+      (t.fn :: t.checks.filterMap (·.probe)) tys
+    pure (t, if f.isNone then { p with key := none, pass := none } else p)
+  let lplans ← cases.toArray.mapM fun c => do
+    let tys := c.genTys.getD (c.params.map (·.ty))
+    let what := [c.kind, toString c.index, (c.func.map (·.name)).getD ""]
+    let p ← plan s!"law {c.name}" what [(c.func.map (·.name)).getD c.name] tys
+    pure (c, p)
+  -- the harness holds the whole program, lowered: only where something runs
+  let ran := tplans.any (·.2.pass.isNone) || lplans.any (·.2.pass.isNone)
+  let h ← if !ran then pure none else match Harness.build core with
+    | .ok h => pure (some h)
+    | .error e => IO.eprintln (Driver.formatError file e); return some { errors := 1 }
+  let near (h : Harness) (p : Planned) : Harness := { h with gen := { h.gen with nats := p.nats () } }
+  let tres := (Par.parMap (β := TestResult) (fun ((t, p) : Syntax.Tests.TestCase × Planned) => match p.pass, h with
+    | some q, _ => { name := t.name, status := "ok", inputs := q.inputs, cached := true }
+    | none, some h => (near h p).runTest src t n seed
+    | none, none => { name := t.name, status := "error" }) tplans (minChunk := 1)).toList
+  let results := (Par.parMap (β := LawResult) (fun ((c, p) : LawCase × Planned) => match p.pass, h with
+    | some q, _ => { name := c.name, kind := c.kind, status := "ok", inputs := q.inputs, accepted := q.accepted, cached := true }
+    | none, some h => (near h p).testLaw c n seed
+    | none, none => { name := c.name, kind := c.kind, status := "error" }) lplans (minChunk := 1)).toList
+  -- a PASS, and nothing else, is kept
+  if let some d := cache then
+    for ((_, p), r) in tplans.toList.zip tres do
+      if let some key := p.key then
+        if r.status == "ok" && !r.cached then Build.TestCache.write d key { inputs := r.inputs, accepted := r.inputs }
+    for ((_, p), r) in lplans.toList.zip results do
+      if let some key := p.key then
+        if r.status == "ok" && !r.cached then Build.TestCache.write d key { inputs := r.inputs, accepted := r.accepted }
+  if let some (d, key) := suite then
+    if tplans.all (·.2.key.isSome) && lplans.all (·.2.key.isSome) && tres.all (·.status == "ok") &&
+        results.all (·.status == "ok") then
+      Build.TestCache.writeSuite d key (tres.map (fun r => (true, r.name, ⟨r.inputs, r.inputs⟩)) ++
+        results.map fun r => (false, r.name, ⟨r.inputs, r.accepted⟩))
   if json then
     let tj := tres.map fun r =>
       "{ " ++ s!"\"test\": {jsonStr r.name}, \"status\": {jsonStr r.status}, \"inputs\": {r.inputs}" ++
+      (if r.cached then ", \"cached\": true" else "") ++
       (if r.lines.isEmpty then "" else s!", \"message\": {jsonStr ("\n".intercalate r.lines)}") ++ " }"
     IO.println ("{ \"source\": " ++ jsonStr file ++ s!", \"seed\": {seed}, \"n\": {n},\n  \"tests\": [\n    " ++
       ",\n    ".intercalate tj ++ " ],\n  \"proven\": [" ++ ", ".intercalate (skipped.map (jsonStr ·.name)) ++
@@ -558,7 +668,7 @@ def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bo
   else
     for r in tres do
       match r.status with
-      | "ok" => IO.println s!"ok test \"{r.name}\"{if r.inputs > 1 then s!" ({r.inputs} inputs)" else ""}"
+      | "ok" => IO.println s!"ok test \"{r.name}\"{if r.inputs > 1 then s!" ({r.inputs} inputs)" else ""}{cachedMark r.cached}"
       | "fail" =>
         IO.println s!"FAIL test \"{r.name}\""
         for l in r.lines do
@@ -566,22 +676,27 @@ def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bo
           let l := if (l.get 0).isDigit then file ++ ":" ++ l else l
           IO.println (if l.startsWith " " then l else "  " ++ l)
       | st => IO.println s!"{st} test \"{r.name}\": {"; ".intercalate r.lines}"
-    for c in skipped do IO.println s!"proven law {c.name} (skipped; --all runs it)"
+    for c in skipped do IO.println s!"skipped law {c.name} (the manifest says proven; not checked here)"
     for r in results do
       for l in r.lines file n seed do IO.println l
   tot := { tot with tests := tres.length, laws := results.length, proven := skipped.length,
                     lawsOk := (results.filter (·.status == "ok")).length,
                     failed := (tres.filter (·.status == "fail")).length + (results.filter (·.status == "fail")).length,
                     errors := (tres.filter (·.status == "error")).length + (results.filter (·.status == "error")).length,
-                    untested := (tres.filter (·.status == "untested")).length + (results.filter (·.status == "untested")).length }
+                    untested := (tres.filter (·.status == "untested")).length + (results.filter (·.status == "untested")).length
+                    cached := (tres.filter (·.cached)).length + (results.filter (·.cached)).length
+                    passed := (tres.filter fun r => r.status == "ok" && !r.cached).length +
+                      (results.filter fun r => r.status == "ok" && !r.cached).length }
   return some tot
 
-/-- `clever test [F | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--all]`: the tests
+/-- `clever test [F | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--skip-proven] [--no-cache]`: the tests
 and laws of one file, or of every source file of the package in `DIR` (each file as the entry,
 so each module's tests and laws, SPEC-v3 §8.1). Exit 0 if nothing fails, 4 if something does,
-2 if something could not be run (1: a compile error). -/
-def cmdTest (path : String) (law : Option String) (n seed : Nat) (json : Bool) (all : Bool := false) :
-    IO UInt32 := do
+2 if something could not be run (1: a compile error). `cached`: do not run again what passed and
+depends on nothing that changed. -/
+def cmdTest (path : String) (law : Option String) (n seed : Nat) (json : Bool) (all : Bool := true)
+    (cached : Bool := false) : IO UInt32 := do
+  let cache ← if cached then some <$> Build.TestCache.dir else pure none
   let files ← if ← System.FilePath.isDir path then
       let dir : System.FilePath := path
       unless ← (dir / Pkg.manifestFile).pathExists do
@@ -593,12 +708,13 @@ def cmdTest (path : String) (law : Option String) (n seed : Nat) (json : Bool) (
   let mut compileErr := false
   for f in files do
     if files.length > 1 && !json then IO.println s!"== {f}"
-    match ← testFile f law n seed json all with
+    match ← testFile f law n seed json all cache (front := files.length == 1) with
     | none => return 2
     | some t =>
       if t.errors > 0 && t.tests + t.laws == 0 then compileErr := true
       tot := { tot with laws := tot.laws + t.laws, lawsOk := tot.lawsOk + t.lawsOk, proven := tot.proven + t.proven, tests := tot.tests + t.tests,
-                        failed := tot.failed + t.failed, errors := tot.errors + t.errors, untested := tot.untested + t.untested }
+                        failed := tot.failed + t.failed, errors := tot.errors + t.errors, untested := tot.untested + t.untested
+                        cached := tot.cached + t.cached, passed := tot.passed + t.passed }
   unless json do
     if tot.tests == 0 && tot.proven == 0 then
       -- a file of laws only: the summary as before tests
@@ -607,9 +723,11 @@ def cmdTest (path : String) (law : Option String) (n seed : Nat) (json : Bool) (
         (if tot.errors > 0 then s!", {tot.errors} could not be run" else "") ++
         " (tested, not proven)")
     else
-    IO.println (s!"{tot.tests} tests, {tot.laws} laws tested, {tot.proven} proven laws skipped: {tot.failed} failed" ++
-      (if tot.untested > 0 then s!", {tot.untested} untested" else "") ++
-      (if tot.errors > 0 then s!", {tot.errors} could not be run" else "") ++ " (tested, not proven)")
+      IO.println (s!"{tot.tests} tests, {tot.laws} laws tested, {tot.proven} proven laws skipped: {tot.failed} failed" ++
+        (if tot.untested > 0 then s!", {tot.untested} untested" else "") ++
+        (if tot.errors > 0 then s!", {tot.errors} could not be run" else "") ++ " (tested, not proven)")
+    IO.println (s!"{tot.cached + tot.passed} passed ({tot.cached} cached, {tot.passed} ran)" ++
+      (if tot.failed > 0 then s!", {tot.failed} failed" else ""))
   if tot.failed > 0 then return 4
   if compileErr then return 1
   if tot.errors > 0 then return 2

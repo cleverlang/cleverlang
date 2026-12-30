@@ -1,0 +1,89 @@
+package cleverc
+
+partial fun LL.call(&mut this, m: &FModule, u: &LUnit, c: &mut LFunc,
+    direct: Bool, ds: &Buf<U64>, name: &Bytes, args: &Buf<FOp>) {
+  val fn = u.names.find(name)
+  if (direct && fn == 0u64) { this.fail(); return }
+  val im = if (direct) 0u64 else u.imports.find(name)
+  val os = if (u.system && im != 0u64) this.foreign(m.imports[im-1u64]) else LForeign(Bytes(),0u64)
+  val platform = os.name.len != 0u64
+  if (u.system && !direct && !platform) {
+    var values = Buf<Bytes>()
+    for (j in 0u64 until args.len) { values.push(this.value(c,args[j])) }
+    val x = this.privileged(m,u,name,values)
+    if (ds.len == 1u64) { this.assign(c,ds[0],x) }
+    return
+  }
+  val fixed = if (platform) os.fixed else if (im == 0u64 || this.bare) 0u64 else m.imports[im-1u64].fixed
+  val sym = if (platform) ll2(b"@",os.name) else if (direct) (if (c.hw && u.leaves[fn-1u64] != 0u8) ll2(u.symbols[fn-1u64],b".hw") else lcopy(u.symbols[fn-1u64]))
+    else if (this.bare) lsym(name) else if (fixed != 0u64) ll2(b"@",name) else lshim(name)
+  val cc = if (direct) lcopy(u.cc[fn-1u64]) else Bytes()
+  var results = Buf<FTy>()
+  if (platform) { results.append(m.imports[im-1u64].results) } else { for (j in 0u64 until ds.len) { results.push(c.types[ds[j]]) } }
+  val r = lresult(results)
+  val sig = if (fixed == 0u64) Bytes() else ll2(lprototype(m.imports[im-1u64],fixed), b" ")
+  var vs = Bytes()
+  for (j in 0u64 until args.len) {
+    lcomma(vs)
+    val w = c.operandTy(args[j])
+    if (fixed > 0u64 && j+1u64 >= fixed && w.w != 0u64 && w.w < 32u64 && w.lanes == 0u64) {
+      val i = j+1u64-fixed
+      val sg = i < m.imports[im-1u64].varSigned.len && m.imports[im-1u64].varSigned[i]
+      val a = this.value(c,args[j])
+      val x = this.cast(if (sg) b"sext" else b"zext",lint(w.w),b"i32",a)
+      vs.append(ll2(b"i32 ", x))
+    } else if (platform || fixed > 0u64) {
+      val a = this.value(c,args[j])
+      vs.append(ll4(lty(w), b" ", lzeroext(w), a))
+    } else { vs.append(this.typed(c,args[j])) }
+  }
+  if (direct && u.limited[fn-1u64] != 0u8) {
+    val limit = this.stackLimitArg(c)
+    lcomma(vs)
+    vs.append(ll2(b"i64 ", limit))
+  }
+  val after = if (!platform && !this.bare && fixed != 0u64) b") nobuiltin" else b")"
+  val instr = ll9(b"call ", cc, r, b" ", sig, sym, b"(", vs, after)
+  if (direct && u.tail(m,c.index,name)) {
+    this.wipe(c)
+    if (ds.len == 0u64) { this.emit(ll2(b"musttail ", instr)); this.endBlock(b"ret void") }
+    else {
+      val x = this.bind(ll2(b"musttail ", instr))
+      this.endBlock(ll4(b"ret ", r, b" ", x))
+    }
+    return
+  }
+  if (ds.len == 0u64) { this.emit(instr); return }
+  val x = this.bind(instr)
+  if (ds.len == 1u64) { this.assign(c,ds[0],x); return }
+  for (j in 0u64 until ds.len) {
+    val y = this.bind(ll6(b"extractvalue ", r, b" ", x, b", ", lnum(j)))
+    this.assign(c,ds[j],y)
+  }
+}
+
+partial fun LL.ret(&mut this,c: &LFunc,args: &Buf<FOp>) {
+  var ts = Buf<FTy>()
+  var vs = Buf<Bytes>()
+  for (j in 0u64 until args.len) {
+    ts.push(c.operandTy(args[j]))
+    vs.push(this.typed(c,args[j]))
+  }
+  this.wipe(c)
+  if (vs.len == 0u64) { this.endBlock(b"ret void"); return }
+  if (vs.len == 1u64) { this.endBlock(ll2(b"ret ", vs[0])); return }
+  val t = lresult(ts)
+  var x = lcopy(b"poison")
+  for (j in 0u64 until vs.len) { x = this.bind(ll8(b"insertvalue ", t, b" ", x, b", ", vs[j], b", ", lnum(j))) }
+  this.endBlock(ll4(b"ret ", t, b" ", x))
+}
+
+partial fun lcontains(s: &Bytes, sub: &Bytes): Bool {
+  if (s.len < sub.len) { return false }
+  for (j in 0u64 until s.len-sub.len+1u64) {
+    var k = 0u64
+    while (k < sub.len && s[j+k] == sub[k]) { k = k+1u64 }
+    if (k == sub.len) { return true }
+  }
+  false
+}

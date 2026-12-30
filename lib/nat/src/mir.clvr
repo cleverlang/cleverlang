@@ -1,0 +1,1001 @@
+package nat
+import isa.*
+
+// =============================================================================================
+// MIR: target machine instructions over virtual registers, and the register allocator.
+//
+// Registers: 0..31 general-purpose physical, 32..63 floating-point / vector physical, 64.. virtual.
+// Each instruction carries a target opcode (mOp), operand registers (mD def, mA/mB/mC uses), an
+// immediate, an auxiliary word, and a *shape* telling the allocator which fields are defs and
+// uses — so the allocator is target-independent (AArch64 and x86-64 share it).
+//
+// Allocation: Chaitin-Briggs graph coloring. Precise liveness (backward dataflow over blocks,
+// then per instruction) builds an interference bit matrix; copies are coalesced conservatively
+// (Briggs for virtual pairs, George for virtual/physical pairs); simplify/select with optimistic
+// coloring, biased toward copy partners; actual spills get stack slots and are rewritten into
+// short live ranges (load before use, store after def, or rematerialized constants), then the
+// whole process repeats. Functions with more than LS_VREGS virtual registers use the linear scan
+// of regalloc_fast.clvr instead (O(N log N) time, memory proportional to the live sets).
+// =============================================================================================
+
+const SH_DEF: U8 = 1u8     // def mD; uses mA, mB, mC
+const SH_USE: U8 = 2u8     // uses mA, mB, mC
+const SH_MOV: U8 = 3u8     // copy mD <- mA (same class)
+const SH_CALL: U8 = 4u8    // uses arg registers (aux: int count | float count << 8 | CALL_KEEP); defs the caller-saved registers
+const SH_RET: U8 = 5u8     // uses return registers (aux: int count | float count << 8)
+const SH_SYS: U8 = 6u8     // system call: uses tSys[0 .. aux]; defs tSysDef
+const SH_DU: U8 = 7u8      // mD is used and defined; uses mA, mB, mC
+const SH_BR: U8 = 8u8      // a branch to block mImm (uses mA, mB if not NONE)
+const SH_DEF2: U8 = 9u8    // defs mD and mC (two results, e.g. x86 mul/div); uses mA, mB
+const SH_NONE: U8 = 10u8
+const SH_DEF2U: U8 = 11u8   // defs mD and mC; uses mA, mB and mC (x86 div: rdx is the dividend's high half)
+// SH_CALL of a function that keeps so many registers that values stay in them: the allocator does not cut
+// the ranges it splits here, as it does at a call that takes every caller-saved register
+const SH_KEEP: U8 = 12u8
+fun isCallShape(sh: U8): Bool = sh == SH_CALL || sh == SH_KEEP
+
+const RG_FIRSTV: U32 = 64u32
+
+data Mf(
+  val regs: Buf<U64>,
+  val mOp: Buf<U8>,
+  val mShape: Buf<U8>,
+  val mD: Buf<U32>,
+  val mA: Buf<U32>,
+  val mB: Buf<U32>,
+  val mC: Buf<U32>,
+  val mImm: Buf<U64>,
+  val mAux: Buf<U64>,
+  val bStart: Buf<U32>,
+  val bEnd: Buf<U32>,
+  val bDepth: Buf<U32>,     // loop depth (spill costs)
+  val vClass: Buf<U8>,      // per register (physical included): 0 general, 1 float/vector
+  val vNoSpill: Buf<U8>,
+  val vRemat: Buf<U8>,      // defined only by a constant move: rematerialize instead of spilling
+  val vRematOp: Buf<U8>,
+  val vRematImm: Buf<U64>,
+  val color: Buf<U32>,      // assigned physical register per virtual
+  val spillSlot: Buf<U32>,
+  val tOrderG: Buf<U32>,    // allocation order (general)
+  val tOrderF: Buf<U32>,
+  val tCaller: Buf<U32>,    // caller-saved (clobbered by calls), both classes
+  val tArgG: Buf<U32>,
+  val tArgF: Buf<U32>,
+  val tRetG: Buf<U32>,
+  val tRetF: Buf<U32>,
+  val tSys: Buf<U32>,
+  val tSysDef: Buf<U32>,
+  val usedPhys: Buf<U8>,
+  val slotOff: Buf<U64>,    // frame offset of each IR stack slot of the function
+  val slotIr: Buf<U32>,
+  val spillClass: Buf<U8>
+)
+
+// registers of Mf
+const MR_NSPILL: U64 = 0u64       // spill slots allocated (8 or 16 bytes)
+const MR_HASCALL: U64 = 1u64
+const MR_ROUNDS: U64 = 2u64
+const MR_SPILLED: U64 = 3u64
+const MR_MOVES_ELIM: U64 = 4u64
+const MR_SLOTBYTES: U64 = 5u64
+const MR_LOADOP: U64 = 6u64      // the target's spill load / store / rematerialize opcodes
+const MR_STOREOP: U64 = 7u64
+const MR_FLOADOP: U64 = 8u64
+const MR_FSTOREOP: U64 = 9u64
+const MR_MOVOP: U64 = 10u64
+const MR_FMOVOP: U64 = 11u64
+const MR_FORCEFRAME: U64 = 12u64  // needs a frame pointer (parameters passed on the stack)
+const MR_OUTARGS: U64 = 13u64     // bytes of the outgoing argument area at the bottom of the frame
+// 14: x86-64 carry chains fused (isel_x64), 15: instruction selection failure code
+const MR_LINEAR: U64 = 17u64      // allocated by the linear scan (regalloc_fast.clvr)
+const MR_MAXV: U64 = 18u64        // virtual registers before allocation
+const MR_FORCELS: U64 = 19u64     // RA_AUTO, RA_LINEAR or RA_GRAPH
+const MR_LSVREGS: U64 = 20u64     // --ls-vregs N (0: LS_VREGS)
+const MR_COUNT: U64 = 21u64
+
+partial fun newMf(): Mf {
+  var regs = Buf<U64>()
+  for (i in 0u64 until MR_COUNT) { regs.push(0u64) }
+  var mf = Mf(regs, Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U64>(), Buf<U32>(),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+    Buf<U32>(), Buf<U8>(), Buf<U64>(), Buf<U32>(), Buf<U8>())
+  for (r in 0u64 until 64u64) {
+    mf.vClass.push(if (r < 32u64) 0u8 else 1u8)
+    mf.vNoSpill.push(1u8)
+    mf.vRemat.push(0u8)
+    mf.vRematOp.push(0u8)
+    mf.vRematImm.push(0u64)
+  }
+  for (r in 0u64 until 64u64) { mf.usedPhys.push(0u8) }
+  mf
+}
+
+partial fun Mf.newVreg(&mut this, cls: U8): U32 {
+  val v = this.vClass.len.truncU32()
+  this.vClass.push(cls)
+  this.vNoSpill.push(0u8)
+  this.vRemat.push(0u8)
+  this.vRematOp.push(0u8)
+  this.vRematImm.push(0u64)
+  v
+}
+
+partial fun Mf.add(&mut this, op: U8, shape: U8, d: U32, a: U32, b: U32, c: U32, imm: U64, aux: U64): U32 {
+  val i = this.mOp.len.truncU32()
+  this.mOp.push(op)
+  this.mShape.push(shape)
+  this.mD.push(d)
+  this.mA.push(a)
+  this.mB.push(b)
+  this.mC.push(c)
+  this.mImm.push(imm)
+  this.mAux.push(aux)
+  i
+}
+
+// ---- the caller-saved registers that a call leaves alone (arm64) ----
+// A keep set names registers that a function hands back as it got them, though the calling convention
+// lets it change them: bits 0..17 are x0..x17, 18..25 v0..v7, and 26..29 v16..v31, four in each. 0, the
+// convention, promises nothing. x30 has no bit: every bl writes it. A keep set is in the flags of a
+// function (FF_KEEP_AT) and in the aux word of a call (CALL_KEEP).
+const KEEP_BITS: U64 = 0x3FFFFFFFu64
+const KEEP_VECS: U64 = 0x3FFC0000u64
+const FF_KEEP_AT: U64 = 34u64       // above FF_SCRUB and FF_DIT
+const CALL_KEEP: U64 = 17u64        // above the argument counts and the bit of FF_PRESERVE
+// what FF_PRESERVE promises: x3..x15 and the vector registers
+const KEEP_MOST: U64 = 0x3FFCFFF8u64
+
+// the registers of keep set k, a bit each
+fun keepRegs(k: U64): U64 {
+  var s = (k & 0x3FFFFu64) | (((k >> 18u64) & 0xFFu64) << 32u64)
+  for (q in 0u64 until 4u64) { if (((k >> (26u64 +% q)) & 1u64) == 1u64) { s = s | (0xFu64 << ((48u64 +% 4u64 *% q) & 63u64)) } }
+  s
+}
+// the keep set of a function that may change the registers `clob`
+fun keepOutside(clob: U64): U64 {
+  var k = (~clob & 0x3FFFFu64) | (((~clob >> 32u64) & 0xFFu64) << 18u64)
+  for (q in 0u64 until 4u64) { if (((clob >> ((48u64 +% 4u64 *% q) & 63u64)) & 0xFu64) == 0u64) { k = k | (1u64 << (26u64 +% q)) } }
+  k
+}
+// the shape of a call with keep set k: do at least four of x3..x15 stay?
+fun callShape(k: U64): U8 {
+  var n = 0u64
+  for (r in 3u64 until 16u64) { n = n +% ((k >> r) & 1u64) }
+  if (n >= 4u64) SH_KEEP else SH_CALL
+}
+
+partial fun Mf.beginBlock(&mut this, depth: U32): U32 {
+  val b = this.bStart.len.truncU32()
+  this.bStart.push(this.mOp.len.truncU32())
+  this.bEnd.push(this.mOp.len.truncU32())
+  this.bDepth.push(depth)
+  b
+}
+partial fun Mf.endBlock(&mut this, b: U32) { this.bEnd[b.toU64()] = this.mOp.len.truncU32() }
+
+// the registers instruction i defines / uses
+partial fun Mf.defsOf(&this, i: U64, out: &mut Buf<U32>) {
+  out.clear()
+  val sh = this.mShape[i]
+  if (sh == SH_DEF || sh == SH_MOV || sh == SH_DU) {
+    if (this.mD[i] != NONE) { out.push(this.mD[i]) }
+  } else if (sh == SH_DEF2 || sh == SH_DEF2U) {
+    if (this.mD[i] != NONE) { out.push(this.mD[i]) }
+    if (this.mC[i] != NONE) { out.push(this.mC[i]) }
+  } else if (isCallShape(sh)) {
+    if ((this.mAux[i] & (1u64 << 16u64)) != 0u64) {
+      // preserve_most cold arm64 runtime call: only x0..x2, x16, x17, x30 are clobbered
+      out.push(0u32); out.push(1u32); out.push(2u32)
+      out.push(16u32); out.push(17u32); out.push(30u32)
+    } else {
+      val kept = keepRegs((this.mAux[i] >> CALL_KEEP) & KEEP_BITS)
+      for (k in 0u64 until this.tCaller.len) {
+        val r = this.tCaller[k]
+        if (((kept >> r.toU64()) & 1u64) == 0u64) { out.push(r) }
+      }
+    }
+  } else if (sh == SH_SYS) {
+    for (k in 0u64 until this.tSysDef.len) { out.push(this.tSysDef[k]) }
+  }
+}
+
+partial fun Mf.usesOf(&this, i: U64, out: &mut Buf<U32>) {
+  out.clear()
+  val sh = this.mShape[i]
+  val call = isCallShape(sh)
+  if (call && this.mA[i] != NONE) { out.push(this.mA[i]) }
+  if (call || sh == SH_RET) {
+    val ni = this.mAux[i] & 255u64
+    val nf = (this.mAux[i] >> 8u64) & 255u64
+    for (k in 0u64 until ni) { out.push(if (call) this.tArgG[k] else this.tRetG[k]) }
+    for (k in 0u64 until nf) { out.push(if (call) this.tArgF[k] else this.tRetF[k]) }
+    return
+  }
+  if (sh == SH_SYS) {
+    for (k in 0u64 until this.mAux[i]) { out.push(this.tSys[k]) }
+    return
+  }
+  if (sh == SH_MOV) {
+    out.push(this.mA[i])
+    return
+  }
+  if (sh == SH_DU && this.mD[i] != NONE) { out.push(this.mD[i]) }
+  if (sh == SH_DEF2 || sh == SH_DEF2U) {
+    if (this.mA[i] != NONE) { out.push(this.mA[i]) }
+    if (this.mB[i] != NONE) { out.push(this.mB[i]) }
+    if (sh == SH_DEF2U && this.mC[i] != NONE) { out.push(this.mC[i]) }
+    return
+  }
+  if (sh == SH_NONE) { return }
+  if (this.mA[i] != NONE) { out.push(this.mA[i]) }
+  if (this.mB[i] != NONE) { out.push(this.mB[i]) }
+  if (sh != SH_BR && this.mC[i] != NONE) { out.push(this.mC[i]) }
+}
+
+// successor blocks of b: the targets of its branches, and the next block when it falls through
+partial fun Mf.succsOf(&this, b: U64, out: &mut Buf<U32>) {
+  out.clear()
+  val s = this.bStart[b].toU64()
+  val e = this.bEnd[b].toU64()
+  var falls = true
+  for (i in s until e) {
+    if (this.mShape[i] == SH_BR) {
+      out.push(this.mImm[i].truncU32())
+      if (this.mAux[i] == 0u64) { falls = false }   // aux 0: unconditional
+    }
+    if (this.mShape[i] == SH_RET || (this.mShape[i] == SH_NONE && this.mAux[i] == 1u64)) { falls = false }
+  }
+  if (falls && b + 1u64 < this.bStart.len) { out.push((b + 1u64).truncU32()) }
+}
+
+// ---- bit sets ----
+// (word operations: the proven helpers of lib/isa/src/bits.clvr)
+partial fun bsHas(s: &Buf<U64>, base: U64, x: U64): Bool = bitIn(s[base + x / 64u64], x)
+partial fun bsSet(s: &mut Buf<U64>, base: U64, x: U64) { s[base + x / 64u64] = bitSet(s[base + x / 64u64], x) }
+partial fun bsClr(s: &mut Buf<U64>, base: U64, x: U64) { s[base + x / 64u64] = bitClr(s[base + x / 64u64], x) }
+
+// live-out sets of every block (each a bit set of `words` words in `liveOut`)
+partial fun Mf.liveness(&this, liveOut: &mut Buf<U64>, words: U64) {
+  val nb = this.bStart.len
+  val nv = this.vClass.len
+  var use = Buf<U64>.zeros(nb * words)
+  var def = Buf<U64>.zeros(nb * words)
+  liveOut.clear()
+  for (k in 0u64 until nb * words) { liveOut.push(0u64) }
+  var liveIn = Buf<U64>.zeros(nb * words)
+  var ds = Buf<U32>()
+  var us = Buf<U32>()
+  for (b in 0u64 until nb) {
+    val base = b * words
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      this.usesOf(i, us)
+      for (k in 0u64 until us.len) {
+        val r = us[k].toU64()
+        if (r < nv && !bsHas(def, base, r)) { bsSet(use, base, r) }
+      }
+      this.defsOf(i, ds)
+      for (k in 0u64 until ds.len) {
+        if (ds[k].toU64() < nv) { bsSet(def, base, ds[k].toU64()) }
+      }
+    }
+  }
+  var succ = Buf<U32>()
+  var changed = true
+  while (changed) {
+    changed = false
+    var bb = nb
+    while (bb > 0u64) {
+      bb = bb - 1u64
+      val base = bb * words
+      this.succsOf(bb, succ)
+      for (w in 0u64 until words) {
+        var o = 0u64
+        for (k in 0u64 until succ.len) { o = o | liveIn[succ[k].toU64() * words + w] }
+        liveOut[base + w] = o
+        val ni = use[base + w] | (o & ~def[base + w])
+        if (ni != liveIn[base + w]) {
+          liveIn[base + w] = ni
+          changed = true
+        }
+      }
+    }
+  }
+}
+
+// ---- the interference graph ----
+data Ig(
+  val n: Buf<U64>,          // [0] = node count, [1] = words per row
+  val adj: Buf<U64>,        // bit matrix
+  val deg: Buf<U32>,
+  val alias: Buf<U32>,
+  val mvA: Buf<U32>,
+  val mvB: Buf<U32>,
+  val mvW: Buf<U64>,        // move weights
+  val cost: Buf<U64>,
+  val acrossCall: Buf<U8>
+)
+
+partial fun Ig.has(&this, a: U64, b: U64): Bool = bsHas(this.adj, a * this.n[1], b)
+partial fun Ig.addEdge(&mut this, a: U32, b: U32, cls: &Buf<U8>) {
+  if (a == b) { return }
+  val ai = a.toU64()
+  val bi = b.toU64()
+  if (cls[ai] != cls[bi]) { return }
+  if (this.has(ai, bi)) { return }
+  val w = this.n[1]
+  bsSet(this.adj, ai * w, bi)
+  bsSet(this.adj, bi * w, ai)
+  this.deg[ai] = this.deg[ai] + 1u32
+  this.deg[bi] = this.deg[bi] + 1u32
+}
+
+partial fun Ig.find(&this, x: U32): U32 {
+  var r = x
+  while (this.alias[r.toU64()] != r) { r = this.alias[r.toU64()] }
+  r
+}
+
+partial fun Mf.buildGraph(&this, g: &mut Ig) {
+  val nv = this.vClass.len
+  val words = (nv + 63u64) / 64u64
+  g.n.clear()
+  g.n.push(nv)
+  g.n.push(words)
+  g.adj = Buf<U64>.zeros(nv * words)
+  g.deg.clear()
+  g.alias.clear()
+  g.cost.clear()
+  g.acrossCall.clear()
+  for (v in 0u64 until nv) {
+    g.deg.push(0u32)
+    g.alias.push(v.truncU32())
+    g.cost.push(0u64)
+    g.acrossCall.push(0u8)
+  }
+  g.mvA.clear()
+  g.mvB.clear()
+  g.mvW.clear()
+  var liveOut = Buf<U64>()
+  this.liveness(liveOut, words)
+  // the registers of class 1 (floating point / vector), as a bit set: edges join one class
+  var fcls = Buf<U64>.zeros(words)
+  for (v in 0u64 until nv) { if (this.vClass[v] == 1u8) { bsSet(fcls, 0u64, v) } }
+  var live = Buf<U64>.zeros(words)
+  var ds = Buf<U32>()
+  var us = Buf<U32>()
+  for (b in 0u64 until this.bStart.len) {
+    for (w in 0u64 until words) { live[w] = liveOut[b * words + w] }
+    var wgt = 1u64
+    for (d in 0u64 until this.bDepth[b].toU64()) { if (wgt < 1000000u64) { wgt = wgt * 8u64 } }
+    var i = this.bEnd[b].toU64()
+    while (i > this.bStart[b].toU64()) {
+      i = i - 1u64
+      this.defsOf(i, ds)
+      this.usesOf(i, us)
+      val isMove = this.mShape[i] == SH_MOV
+      if (isMove) {
+        // the source does not interfere with the destination of a copy
+        bsClr(live, 0u64, this.mA[i].toU64())
+        g.mvA.push(this.mD[i])
+        g.mvB.push(this.mA[i])
+        g.mvW.push(wgt)
+      }
+      if (this.mShape[i] == SH_CALL && (this.mAux[i] >> 16u64) == 0u64) {
+        for (w in 0u64 until words) {
+          var x = live[w]
+          while (x != 0u64) {
+            val bit = ctz(x)
+            x = dropLowest(x)
+            val v = w * 64u64 + bit
+            if (v >= 64u64) { g.acrossCall[v] = 1u8 }
+          }
+        }
+      }
+      // defs interfere with everything live (and with each other)
+      for (k in 0u64 until ds.len) {
+        val d = ds[k]
+        bsSet(live, 0u64, d.toU64())
+        g.cost[d.toU64()] = g.cost[d.toU64()] +% wgt
+      }
+      // (word at a time, skipping empty words: the live registers of d's class not yet adjacent
+      // to d; the same edges as Ig.addEdge for every live register)
+      for (w in 0u64 until words) {
+        val lw = live[w]
+        if (lw != 0u64) {
+          for (k in 0u64 until ds.len) {
+            val d = ds[k].toU64()
+            val dRow = d * words
+            val dw = d / 64u64
+            val dBit = 1u64 << (d % 64u64)
+            var x = lw & (if (this.vClass[d] == 1u8) fcls[w] else ~fcls[w]) & ~g.adj[dRow + w]
+            if (w == dw) { x = x & ~dBit }
+            if (x != 0u64) {
+              g.adj[dRow + w] = g.adj[dRow + w] | x
+              while (x != 0u64) {
+                val v = w * 64u64 + ctz(x)
+                x = dropLowest(x)
+                g.adj[v * words + dw] = g.adj[v * words + dw] | dBit
+                g.deg[d] = g.deg[d] + 1u32
+                g.deg[v] = g.deg[v] + 1u32
+              }
+            }
+          }
+        }
+      }
+      for (k in 0u64 until ds.len) { bsClr(live, 0u64, ds[k].toU64()) }
+      for (k in 0u64 until us.len) {
+        bsSet(live, 0u64, us[k].toU64())
+        g.cost[us[k].toU64()] = g.cost[us[k].toU64()] +% wgt
+      }
+    }
+  }
+}
+
+partial fun Mf.kOf(&this, cls: U8): U64 = if (cls == 0u8) this.tOrderG.len else this.tOrderF.len
+
+partial fun Mf.ordLen(&this, cls: U8): U64 = if (cls == 0u8) this.tOrderG.len else this.tOrderF.len
+partial fun Mf.ordAt(&this, cls: U8, k: U64): U32 = if (cls == 0u8) this.tOrderG[k] else this.tOrderF[k]
+
+partial fun Mf.isAllocatable(&this, r: U32): Bool {
+  val cls = if (r < 32u32) 0u8 else 1u8
+  for (k in 0u64 until this.ordLen(cls)) { if (this.ordAt(cls, k) == r) { return true } }
+  false
+}
+
+// a binary min-heap of U32
+partial fun heapPush(h: &mut Buf<U32>, x: U32) {
+  h.push(x)
+  var i = h.len - 1u64
+  while (i > 0u64) {
+    val p = (i - 1u64) / 2u64
+    if (h[p] <= h[i]) { return }
+    val t = h[p]
+    h[p] = h[i]
+    h[i] = t
+    i = p
+  }
+}
+partial fun heapPop(h: &mut Buf<U32>): U32 {
+  val top = h[0u64]
+  val last = h[h.len - 1u64]
+  h.pop()
+  if (h.len == 0u64) { return top }
+  h[0u64] = last
+  var i = 0u64
+  var go = true
+  while (go) {
+    val l = 2u64 * i + 1u64
+    val r = l + 1u64
+    var m = i
+    if (l < h.len && h[l] < h[m]) { m = l }
+    if (r < h.len && h[r] < h[m]) { m = r }
+    if (m == i) { go = false } else {
+      val t = h[m]
+      h[m] = h[i]
+      h[i] = t
+      i = m
+    }
+  }
+  top
+}
+
+// conservative coalescing; returns moves eliminated
+partial fun Mf.coalesce(&mut this, g: &mut Ig): U64 {
+  val nv = g.n[0]
+  val w = g.n[1]
+  var merged = 0u64
+  var changed = true
+  while (changed) {
+    changed = false
+    for (k in 0u64 until g.mvA.len) {
+      var a = g.find(g.mvA[k])
+      var b = g.find(g.mvB[k])
+      if (!(a == b)) {
+      if (b < RG_FIRSTV) {
+        val t = a
+        a = b
+        b = t
+      }
+      // a may be physical; b is virtual (two physicals never coalesce)
+      if (!(b < RG_FIRSTV)) {
+      if (!(a < RG_FIRSTV && !this.isAllocatable(a))) {
+      if (!(this.vClass[a.toU64()] != this.vClass[b.toU64()])) {
+      if (!(g.has(a.toU64(), b.toU64()))) {
+      val kk = this.kOf(this.vClass[b.toU64()])
+      var ok = false
+      if (a < RG_FIRSTV) {
+        // George: every neighbor t of b is physical, has low degree, or already interferes with a
+        ok = true
+        for (ww in 0u64 until w) {
+          var x = g.adj[b.toU64() * w + ww]
+          while (x != 0u64 && ok) {
+            val bit = ctz(x)
+            x = dropLowest(x)
+            val t = ww * 64u64 + bit
+            if (g.alias[t] == t.truncU32()) {
+              if (!(t < 64u64 || g.deg[t].toU64() < kk || g.has(t, a.toU64()))) { ok = false }
+            }
+          }
+        }
+        // a value living across a call cannot take a caller-saved register
+        if (ok && g.acrossCall[b.toU64()] == 1u8) {
+          for (q in 0u64 until this.tCaller.len) { if (this.tCaller[q] == a) { ok = false } }
+        }
+      } else {
+        // Briggs: the merged node has fewer than K neighbors of significant degree
+        var sig = 0u64
+        for (ww in 0u64 until w) {
+          val x0 = g.adj[a.toU64() * w + ww] | g.adj[b.toU64() * w + ww]
+          var x = x0
+          while (x != 0u64) {
+            val bit = ctz(x)
+            x = dropLowest(x)
+            val t = ww * 64u64 + bit
+            if (g.alias[t] == t.truncU32() && (t < 64u64 || g.deg[t].toU64() >= kk)) { sig = sig + 1u64 }
+          }
+        }
+        ok = sig < kk
+      }
+      if (ok) {
+        // merge b into a
+        g.alias[b.toU64()] = a
+        for (ww in 0u64 until w) {
+          var x = g.adj[b.toU64() * w + ww]
+          while (x != 0u64) {
+            val bit = ctz(x)
+            x = dropLowest(x)
+            val t = (ww * 64u64 + bit).truncU32()
+            if (g.alias[t.toU64()] == t) {
+              g.addEdge(a, t, this.vClass)
+              if (g.deg[t.toU64()] > 0u32) { g.deg[t.toU64()] = g.deg[t.toU64()] - 1u32 }
+            }
+          }
+        }
+        g.cost[a.toU64()] = g.cost[a.toU64()] +% g.cost[b.toU64()]
+        if (g.acrossCall[b.toU64()] == 1u8) { g.acrossCall[a.toU64()] = 1u8 }
+        if (this.vNoSpill[b.toU64()] == 1u8 && a >= RG_FIRSTV) { this.vNoSpill[a.toU64()] = 1u8 }
+        // a remat value merged with something else is no longer a plain constant
+        this.vRemat[a.toU64()] = 0u8
+        this.vRemat[b.toU64()] = 0u8
+        merged = merged + 1u64
+        changed = true
+      }
+      }
+      }
+      }
+      }
+      }
+    }
+  }
+  merged
+}
+
+// color the graph; returns the number of spilled registers (spillSlot set for them)
+partial fun Mf.colorGraph(&mut this, g: &mut Ig, spilled: &mut Buf<U32>): U64 {
+  val nv = g.n[0]
+  val w = g.n[1]
+  var removed = Buf<U8>.zeros(nv)
+  var deg = Buf<U32>.zeros(nv)
+  // degrees among live nodes (representatives)
+  for (v in 64u64 until nv) {
+    if (g.alias[v] == v.truncU32()) {
+      var d = 0u32
+      for (ww in 0u64 until w) {
+        var x = g.adj[v * w + ww]
+        while (x != 0u64) {
+          val bit = ctz(x)
+          x = dropLowest(x)
+          val t = ww * 64u64 + bit
+          if (g.alias[t] == t.truncU32()) { d = d + 1u32 }
+        }
+      }
+      deg[v] = d
+    } else { removed[v] = 1u8 }
+  }
+  var stack = Buf<U32>()
+  var remaining = 0u64
+  for (v in 64u64 until nv) { if (removed[v] == 0u8) { remaining = remaining + 1u64 } }
+  // the nodes of insignificant degree (< K), smallest number first: a min-heap. Degrees only
+  // fall, so a node stays a candidate until it is removed; the pick order is the one of a scan
+  // from the lowest number, without the scan per pick
+  var low = Buf<U32>()
+  for (v in 64u64 until nv) {
+    if (removed[v] == 0u8 && deg[v].toU64() < this.kOf(this.vClass[v])) { heapPush(low, v.truncU32()) }
+  }
+  while (remaining > 0u64) {
+    var pick = NONE
+    while (pick == NONE && low.len > 0u64) {
+      val v = heapPop(low)
+      if (removed[v.toU64()] == 0u8) { pick = v }
+    }
+    if (pick == NONE) {
+      // a spill candidate: lowest cost / degree, never an unspillable one
+      var best = NONE
+      var bestScore = 0xFFFFFFFFFFFFFFFFu64
+      for (v in 64u64 until nv) {
+        if (removed[v] == 0u8) {
+          var score = 0xFFFFFFFFFFFFFFF0u64
+          if (this.vNoSpill[v] == 0u8) {
+            val c = if (this.vRemat[v] == 1u8) g.cost[v] / 4u64 else g.cost[v]
+            score = (c *% 1024u64) / (deg[v].toU64() + 1u64)
+          }
+          if (score < bestScore || best == NONE) {
+            bestScore = score
+            best = v.truncU32()
+          }
+        }
+      }
+      pick = best
+    }
+    removed[pick.toU64()] = 1u8
+    remaining = remaining - 1u64
+    stack.push(pick)
+    for (ww in 0u64 until w) {
+      var x = g.adj[pick.toU64() * w + ww]
+      while (x != 0u64) {
+        val bit = ctz(x)
+        x = dropLowest(x)
+        val t = ww * 64u64 + bit
+        if (t >= 64u64 && removed[t] == 0u8 && deg[t] > 0u32) {
+          deg[t] = deg[t] - 1u32
+          if (deg[t].toU64() + 1u64 == this.kOf(this.vClass[t])) { heapPush(low, t.truncU32()) }
+        }
+      }
+    }
+  }
+  // select
+  this.color.clear()
+  for (v in 0u64 until nv) { this.color.push(if (v < 64u64) v.truncU32() else NONE) }
+  var nspill = 0u64
+  var taken = Buf<U8>.zeros(64u64)
+  // the copies of each representative (ascending move number), for the biased choice
+  var mk = Buf<U32>()
+  var mv = Buf<U32>()
+  for (k in 0u64 until g.mvA.len) {
+    val a = g.find(g.mvA[k])
+    val b = g.find(g.mvB[k])
+    if (a != b) {
+      mk.push(a)
+      mv.push(k.truncU32())
+      mk.push(b)
+      mv.push(k.truncU32())
+    }
+  }
+  var mStart = Buf<U32>()
+  var mList = Buf<U32>()
+  csrGroup(mk, mv, nv, mStart, mList)
+  while (stack.len > 0u64) {
+    val v = stack[stack.len - 1u64]
+    stack.pop()
+    val vi = v.toU64()
+    for (q in 0u64 until 64u64) { taken[q] = 0u8 }
+    for (ww in 0u64 until w) {
+      var x = g.adj[vi * w + ww]
+      while (x != 0u64) {
+        val bit = ctz(x)
+        x = dropLowest(x)
+        val t = ww * 64u64 + bit
+        val tr = g.alias[t]
+        if (tr.toU64() == t) {
+          val c = this.color[t]
+          if (c != NONE) { taken[c.toU64()] = 1u8 }
+        }
+      }
+    }
+    // biased choice: a color of a copy partner
+    var chosen = NONE
+    for (mq in mStart[vi].toU64() until mStart[vi + 1u64].toU64()) {
+      val k = mList[mq].toU64()
+      if (chosen == NONE) {
+        val a = g.find(g.mvA[k])
+        val b = g.find(g.mvB[k])
+        var other = NONE
+        if (a == v) { other = b } else if (b == v) { other = a }
+        if (other != NONE && this.color[other.toU64()] != NONE) {
+          val c = this.color[other.toU64()]
+          if (taken[c.toU64()] == 0u8 && this.isAllocatable(c)) {
+            if (!(g.acrossCall[vi] == 1u8 && this.isCaller(c))) { chosen = c }
+          }
+        }
+      }
+    }
+    if (chosen == NONE) {
+      val cls = this.vClass[vi]
+      // values living across calls prefer callee-saved registers
+      if (g.acrossCall[vi] == 1u8) {
+        for (k in 0u64 until this.ordLen(cls)) {
+          val r = this.ordAt(cls, k)
+          if (chosen == NONE && taken[r.toU64()] == 0u8 && !this.isCaller(r)) { chosen = r }
+        }
+      }
+      for (k in 0u64 until this.ordLen(cls)) {
+        val r = this.ordAt(cls, k)
+        if (chosen == NONE && taken[r.toU64()] == 0u8) { chosen = r }
+      }
+    }
+    if (chosen == NONE) {
+      spilled.push(v)
+      nspill = nspill + 1u64
+    } else {
+      this.color[vi] = chosen
+    }
+  }
+  // aliases take their representative's color
+  for (v in 64u64 until nv) {
+    val r = g.find(v.truncU32())
+    this.color[v] = this.color[r.toU64()]
+  }
+  nspill
+}
+
+partial fun Mf.isCaller(&this, r: U32): Bool {
+  for (k in 0u64 until this.tCaller.len) { if (this.tCaller[k] == r) { return true } }
+  false
+}
+
+// rewrite spilled registers into short ranges: load before each use, store after each def
+// (alias: the representative of every register after coalescing; one pass over the registers)
+partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
+  val nv0 = this.vClass.len
+  var isSp = Buf<U8>.zeros(nv0)
+  var slotOf = Buf<U32>.zeros(nv0)
+  var repSlot = Buf<U32>()
+  for (v in 0u64 until nv0) { repSlot.push(NONE) }
+  for (k in 0u64 until spilled.len) {
+    val sr = spilled[k].toU64()
+    if (this.vRemat[sr] == 1u8) { repSlot[sr] = 0xFFFFFFFEu32 } else {
+      repSlot[sr] = this.spillClass.len.truncU32()
+      this.spillClass.push(this.vClass[sr])
+      this.regs[MR_NSPILL] = this.spillClass.len
+    }
+  }
+  // every register coalesced into a spilled representative spills with it
+  for (v in 64u64 until nv0) {
+    var r = v.truncU32()
+    while (alias[r.toU64()] != r) { r = alias[r.toU64()] }
+    if (repSlot[r.toU64()] != NONE) {
+      isSp[v] = 1u8
+      slotOf[v] = repSlot[r.toU64()]
+    }
+  }
+  // rebuild the instruction arrays
+  val n = this.mOp.len
+  var op = Buf<U8>()
+  var sh = Buf<U8>()
+  var d = Buf<U32>()
+  var a = Buf<U32>()
+  var b = Buf<U32>()
+  var c = Buf<U32>()
+  var im = Buf<U64>()
+  var ax = Buf<U64>()
+  var nbS = Buf<U32>()
+  var nbE = Buf<U32>()
+  for (bb in 0u64 until this.bStart.len) {
+    nbS.push(op.len.truncU32())
+    for (i in this.bStart[bb].toU64() until this.bEnd[bb].toU64()) {
+      var ra = this.mA[i]
+      var rb = this.mB[i]
+      var rc = this.mC[i]
+      var rd = this.mD[i]
+      val s = this.mShape[i]
+      // uses
+      var storeD = NONE
+      var storeOrig = NONE
+      var usesD = s == SH_DU
+      if (ra != NONE && ra.toU64() < nv0 && isSp[ra.toU64()] == 1u8 && s != SH_RET && s != SH_SYS) {
+        val t = this.reload(ra, slotOf[ra.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
+        if (rb == ra) { rb = t }
+        if (rc == ra) { rc = t }
+        if (rd == ra && usesD) { storeOrig = rd; rd = t; storeD = t }
+        ra = t
+      }
+      if (rb != NONE && rb.toU64() < nv0 && isSp[rb.toU64()] == 1u8 && s != SH_CALL && s != SH_RET && s != SH_SYS && s != SH_BR || (rb != NONE && s == SH_BR && rb.toU64() < nv0 && isSp[rb.toU64()] == 1u8)) {
+        val t = this.reload(rb, slotOf[rb.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
+        if (rc == rb) { rc = t }
+        if (rd == rb && usesD) { storeOrig = rd; rd = t; storeD = t }
+        rb = t
+      }
+      if (rc != NONE && rc.toU64() < nv0 && isSp[rc.toU64()] == 1u8 && s != SH_CALL && s != SH_RET && s != SH_SYS && s != SH_DEF2 && s != SH_DEF2U) {
+        val t = this.reload(rc, slotOf[rc.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
+        if (rd == rc && usesD) { storeOrig = rd; rd = t; storeD = t }
+        rc = t
+      }
+      var skipRematDef = false
+      if (rd != NONE && rd.toU64() < nv0 && isSp[rd.toU64()] == 1u8) {
+        if (this.vRemat[rd.toU64()] == 1u8 && s == SH_DEF && this.mOp[i] == this.vRematOp[rd.toU64()] && ra == NONE && rb == NONE && rc == NONE) {
+          skipRematDef = true
+        } else if (usesD) {
+          val t = this.reload(rd, slotOf[rd.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
+          storeOrig = rd
+          rd = t
+          storeD = t
+        } else {
+          val t = this.newVreg(this.vClass[rd.toU64()])
+          this.vNoSpill[t.toU64()] = 1u8
+          storeOrig = rd
+          rd = t
+          storeD = t
+        }
+      }
+      var storeC = NONE
+      var storeCOrig = NONE
+      if ((s == SH_DEF2 || s == SH_DEF2U) && rc != NONE && rc.toU64() < nv0 && isSp[rc.toU64()] == 1u8) {
+        val t = this.newVreg(this.vClass[rc.toU64()])
+        this.vNoSpill[t.toU64()] = 1u8
+        storeCOrig = rc
+        rc = t
+        storeC = t
+      }
+      if (!skipRematDef) {
+        op.push(this.mOp[i])
+        sh.push(s)
+        d.push(rd)
+        a.push(ra)
+        b.push(rb)
+        c.push(rc)
+        im.push(this.mImm[i])
+        ax.push(this.mAux[i])
+      }
+      if (storeD != NONE) {
+        val cl = this.vClass[storeD.toU64()]
+        op.push((if (cl == 0u8) this.regs[MR_STOREOP] else this.regs[MR_FSTOREOP]).truncU8())
+        sh.push(SH_USE)
+        d.push(NONE)
+        a.push(storeD)
+        b.push(NONE)
+        c.push(NONE)
+        im.push(slotOf[storeOrig.toU64()].toU64())
+        ax.push(0xFFFFu64)    // aux 0xFFFF: a spill-slot access
+      }
+      if (storeC != NONE) {
+        val cl = this.vClass[storeC.toU64()]
+        op.push((if (cl == 0u8) this.regs[MR_STOREOP] else this.regs[MR_FSTOREOP]).truncU8())
+        sh.push(SH_USE)
+        d.push(NONE)
+        a.push(storeC)
+        b.push(NONE)
+        c.push(NONE)
+        im.push(slotOf[storeCOrig.toU64()].toU64())
+        ax.push(0xFFFFu64)
+      }
+    }
+    nbE.push(op.len.truncU32())
+  }
+  this.mOp = op
+  this.mShape = sh
+  this.mD = d
+  this.mA = a
+  this.mB = b
+  this.mC = c
+  this.mImm = im
+  this.mAux = ax
+  for (bb in 0u64 until this.bStart.len) {
+    this.bStart[bb] = nbS[bb]
+    this.bEnd[bb] = nbE[bb]
+  }
+}
+
+// a fresh short-lived register holding spilled register r (reloaded or rematerialized)
+partial fun Mf.reload(&mut this, r: U32, slot: U64, op: &mut Buf<U8>, sh: &mut Buf<U8>, d: &mut Buf<U32>, a: &mut Buf<U32>,
+    b: &mut Buf<U32>, c: &mut Buf<U32>, im: &mut Buf<U64>, ax: &mut Buf<U64>): U32 {
+  val cl = this.vClass[r.toU64()]
+  val t = this.newVreg(cl)
+  this.vNoSpill[t.toU64()] = 1u8
+  if (this.vRemat[r.toU64()] == 1u8) {
+    op.push(this.vRematOp[r.toU64()])
+    sh.push(SH_DEF)
+    d.push(t)
+    a.push(NONE)
+    b.push(NONE)
+    c.push(NONE)
+    im.push(this.vRematImm[r.toU64()])
+    ax.push(0u64)
+    return t
+  }
+  op.push((if (cl == 0u8) this.regs[MR_LOADOP] else this.regs[MR_FLOADOP]).truncU8())
+  sh.push(SH_DEF)
+  d.push(t)
+  a.push(NONE)
+  b.push(NONE)
+  c.push(NONE)
+  im.push(slot)
+  ax.push(0xFFFFu64)
+  t
+}
+
+// remove definitions of virtual registers nobody reads (dead csets / copies left by fusion);
+// only pure shapes (SH_DEF, SH_MOV) of opcodes without side effects
+partial fun Mf.deadDefs(&mut this, sideEffectOps: &Buf<U8>): U64 {
+  var removed = 0u64
+  var again = true
+  while (again) {
+    again = false
+    val nv = this.vClass.len
+    var uses = Buf<U32>.zeros(nv)
+    var us = Buf<U32>()
+    for (i in 0u64 until this.mOp.len) {
+      this.usesOf(i, us)
+      for (k in 0u64 until us.len) { if (us[k].toU64() < nv) { uses[us[k].toU64()] = uses[us[k].toU64()] + 1u32 } }
+    }
+    for (i in 0u64 until this.mOp.len) {
+      val sh = this.mShape[i]
+      val d = this.mD[i]
+      if ((sh == SH_DEF || sh == SH_MOV) && d != NONE && d >= RG_FIRSTV && uses[d.toU64()] == 0u32) {
+        var se = false
+        for (k in 0u64 until sideEffectOps.len) { if (sideEffectOps[k] == this.mOp[i]) { se = true } }
+        if (!se) {
+          // becomes a no-op: no def, no uses
+          this.mShape[i] = SH_NONE
+          this.mD[i] = NONE
+          this.mA[i] = NONE
+          this.mB[i] = NONE
+          this.mC[i] = NONE
+          this.mOp[i] = 0u8
+          this.mAux[i] = 0u64
+          removed = removed + 1u64
+          again = true
+        }
+      }
+    }
+  }
+  removed
+}
+
+// replace every register by its color; record the physical registers written
+partial fun Mf.applyColors(&mut this) {
+  val nv = this.vClass.len
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mD[i] != NONE && this.mD[i].toU64() < nv) { this.mD[i] = this.color[this.mD[i].toU64()] }
+    if (this.mA[i] != NONE && this.mA[i].toU64() < nv) { this.mA[i] = this.color[this.mA[i].toU64()] }
+    if (this.mB[i] != NONE && this.mB[i].toU64() < nv) { this.mB[i] = this.color[this.mB[i].toU64()] }
+    if (this.mC[i] != NONE && this.mC[i].toU64() < nv) { this.mC[i] = this.color[this.mC[i].toU64()] }
+  }
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mD[i] != NONE && this.mD[i] < 64u32) { this.usedPhys[this.mD[i].toU64()] = 1u8 }
+    if (this.mC[i] != NONE && this.mC[i] < 64u32 && (this.mShape[i] == SH_DEF2 || this.mShape[i] == SH_DEF2U)) { this.usedPhys[this.mC[i].toU64()] = 1u8 }
+  }
+}
+
+// Only vregs defined by a single pure SH_DEF of their vRematOp (no SH_DU / multi-def PHI)
+// may be rematerialized; clear vRemat on any other vreg so spilling allocates a real stack slot.
+partial fun Mf.sanitizeRemat(&mut this) {
+  val nv = this.vClass.len
+  var defs = Buf<U32>.zeros(nv)
+  for (i in 0u64 until this.mOp.len) {
+    val s = this.mShape[i]
+    val d = this.mD[i]
+    if (d != NONE && d.toU64() < nv && (s == SH_DEF || s == SH_MOV || s == SH_DU || s == SH_DEF2 || s == SH_DEF2U)) {
+      val di = d.toU64()
+      defs[di] = defs[di] + 1u32
+      if (this.vRemat[di] == 1u8 && (s != SH_DEF || this.mOp[i] != this.vRematOp[di] || this.mA[i] != NONE || this.mB[i] != NONE || this.mC[i] != NONE)) {
+        this.vRemat[di] = 0u8
+      }
+    }
+    val c = this.mC[i]
+    if (c != NONE && c.toU64() < nv && (s == SH_DEF2 || s == SH_DEF2U)) { this.vRemat[c.toU64()] = 0u8 }
+  }
+  for (v in RG_FIRSTV.toU64() until nv) {
+    if (this.vRemat[v] == 1u8 && defs[v] != 1u32) { this.vRemat[v] = 0u8 }
+  }
+}
+
+partial fun Mf.allocateGraph(&mut this): Bool {
+  var rounds = 0u64
+  while (rounds < 12u64) {
+    rounds = rounds + 1u64
+    var g = Ig(Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U8>())
+    this.buildGraph(g)
+    val merged = this.coalesce(g)
+    var spilled = Buf<U32>()
+    val ns = this.colorGraph(g, spilled)
+    this.regs[MR_ROUNDS] = rounds
+    if (ns == 0u64) {
+      this.applyColors()
+      return true
+    }
+    this.regs[MR_SPILLED] = this.regs[MR_SPILLED] + ns
+    this.rewriteSpills(spilled, g.alias)
+  }
+  false
+}

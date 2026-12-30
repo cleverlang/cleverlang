@@ -1,0 +1,342 @@
+package cleverc
+
+partial fun mrSymbol(op: &String): String {
+  if (op == "addChecked" || op == "saddChecked") { return "+" }
+  if (op == "subChecked" || op == "ssubChecked") { return "-" }
+  if (op == "mulChecked" || op == "smulChecked") { return "*" }
+  if (op == "udivChecked" || op == "sdivChecked") { return "/" }
+  if (op == "uremChecked" || op == "sremChecked") { return "%" }
+  if (op == "shlChecked") "<<" else ">>"
+}
+partial fun mpMeasureProblem(ir: &MpIR, ps: &Buf<MpParam>, id: U64): String {
+  val x = ir.node(id)
+  val f = x.form.share()
+  when (f) {
+    is MpForm.Lit -> { return "" }
+    is MpForm.BoolLit -> { return "" }
+    is MpForm.Const -> { return "" }
+    is MpForm.Var -> {
+      val n = f.name.share()
+      for (i in 0u64 until ps.len) {
+        val q = ps[i].share()
+        if (q.name == n) {
+          if (q.mode != "own") { return "parameter `${n}` is borrowed; a measure may only use parameters passed by value" }
+          val t = ir.ty(q.ty)
+          if (t.kind != "uint" && t.kind != "sint" && t.kind != "bool") {
+            val ty = mpTyText(ir, q.ty)
+            return "parameter `${n}` has type ${ty}; a measure may only use integer and Bool parameters"
+          }
+          if (q.labels != 0) { return "parameter `${n}` is secret; the measure check would trap on secret data" }
+          return ""
+        }
+      }
+      return "`${n}` is not a parameter"
+    }
+    is MpForm.Unary -> {}
+    is MpForm.Binary -> {
+      if (mpCanTrap(f.op)) {
+        val sym = mrSymbol(f.op)
+        return "`${sym}` can trap; a measure must not (use `+%`, `-%`, `*%`, or compare first)"
+      }
+    }
+    is MpForm.Cast -> { if (f.kind == "checked") { return "a checked conversion can trap; a measure must not" } }
+    MpForm.Ite -> {}
+    is MpForm.Call -> { return "a measure cannot call a function (`${f.callee}`)" }
+    else -> { return "a measure may only use literals, constants, by-value parameters and operations that cannot trap" }
+  }
+  for (i in 0u64 until x.kids.len) {
+    val msg = mpMeasureProblem(ir, ps, x.kids[i])
+    if (msg != "") { return msg }
+  }
+  ""
+}
+partial fun mrParStmt(ir: &MpIR, id: U64, out: &mut Buf<U64>) {
+  val x = ir.node(id)
+  val f = x.form.share()
+  var start = 0u64
+  var gpu = false
+  when (f) {
+    is MpForm.ForChunks -> { start = mpChunkCount(ir, x)
+      gpu = f.par == "gpu" }
+    is MpForm.ForRange -> { start = 2 }
+    is MpForm.While -> { start = if (f.hasMeasure) 2u64 else 1u64 }
+    MpForm.Brk -> { return }
+    else -> { mrParExpr(ir, x.kids[x.kids.len - 1], out)
+      return }
+  }
+  for (i in start until x.kids.len) {
+    if (gpu) { mrCalls(ir, x.kids[i], out) } else { mrParStmt(ir, x.kids[i], out) }
+  }
+}
+partial fun mrParExpr(ir: &MpIR, id: U64, out: &mut Buf<U64>) {
+  if (id == 0) { return }
+  var ids = Buf<U64>()
+  mpWalk(ir, id, ids)
+  for (i in 0u64 until ids.len) {
+    val x = ir.node(ids[i])
+    if (x.form is MpForm.Block) {
+      for (j in 0u64 until x.kids.len - 1) { mrParStmt(ir, x.kids[j], out) }
+    }
+  }
+}
+partial fun mrField(ir: &MpIR, id: U64, n: &String): Bool {
+  val x = ir.node(id)
+  if (x.form is MpForm.PVariantField) {
+    val v = ir.node(x.kids[0]).form.share()
+    if (v is MpForm.PVar) { return v.name == n }
+  }
+  false
+}
+partial fun mrSub(ir: &MpIR, n: &String, id: U64): Bool {
+  val a = ir.node(id)
+  val y = a.kids[0]
+  if (a.form is MpForm.RefArg || a.form is MpForm.RefMutArg) { return mrField(ir, y, n) }
+  val x = ir.node(y)
+  val f = x.form.share()
+  if (f is MpForm.SliceOp) { return f.ops[0].kind == "bufShare" && mpSlicePlaces(ir, x) == 1 && mrField(
+    ir,
+    x.kids[0],
+    n
+  ) }
+  if (f is MpForm.VariantField) {
+    val v = ir.node(x.kids[0]).form.share()
+    if (v is MpForm.Var) { return v.name == n }
+  }
+  false
+}
+// None of the parameters is eligible (0), successful (1), or the
+// first offending call id plus one.
+partial fun mrStructural(p: &MpProgram, graph: &MrGraph, comp: &Buf<U64>, i: U64): U64 {
+  var ir = p.ir.share()
+  for (j in 0u64 until comp.len) {
+    val f = p.funcs[graph.first[comp[j]]].share()
+    if (i >= f.params.len) { return 0 }
+    val t = ir.ty(f.params[i].ty)
+    val d = mpEnum(ir, p.datas, t)
+    if (d == null) { return 0 }
+  }
+  for (j in 0u64 until comp.len) {
+    val k = graph.first[comp[j]]
+    val n = p.funcs[k].params[i].name.share()
+    for (h in 0u64 until graph.calls[k].len) {
+      if (mrHas(comp, graph.edges[k][h])) {
+        val id = graph.calls[k][h]
+        val x = ir.node(id)
+        if (i >= x.kids.len || !mrSub(ir, n, x.kids[i])) { return id + 1 }
+      }
+    }
+  }
+  1
+}
+partial fun mpPathTo(graph: &MrGraph, within: &Buf<U64>, src: U64, dst: U64): Buf<U64> {
+  var queue = Buf<Buf<U64>>()
+  queue.push(mpOne(src))
+  var seen = mpOne(src)
+  var i = 0u64
+  while (i < queue.len) {
+    val path = queue[i].share()
+    val v = path[path.len - 1]
+    if (v == dst) { return path }
+    for (j in 0u64 until graph.edges[v].len) {
+      val w = graph.edges[v][j]
+      if (mrHas(within, w) && !mrHas(seen, w)) {
+        seen.push(w)
+        var next = path.share()
+        next.push(w)
+        queue.push(next)
+      }
+    }
+    i = i + 1
+  }
+  mpTwo(src, dst)
+}
+partial fun mrShape(ir: &MpIR, f: &MpFunc): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in 0u64 until f.decreasesList.len) { out.push(ir.node(f.decreasesList[i]).ty) }
+  out
+}
+partial fun mrShapeEq(ir: &MpIR, x: &Buf<U64>, y: &Buf<U64>): Bool {
+  if (x.len != y.len) { return false }
+  for (i in 0u64 until x.len) { if (!mpTyEq(ir, x[i], y[i])) { return false } }
+  true
+}
+partial fun mrCallIn(
+  p: &MpProgram,
+  graph: &MrGraph,
+  comp: &Buf<U64>,
+  k: U64,
+  preferPartial: Bool
+): U64 {
+  var first = 0u64
+  for (i in 0u64 until graph.edges[k].len) {
+    val j = graph.edges[k][i]
+    if (mrHas(comp, j)) {
+      if (!preferPartial || p.funcs[j].flags.isPartial) { return i + 1 }
+      if (first == 0) { first = i + 1 }
+    }
+  }
+  first
+}
+partial fun mrGroup(
+  p: &MpProgram,
+  norm: &Buf<MpPair>,
+  graph: &MrGraph,
+  comp: &Buf<U64>,
+  names: &Buf<String>
+): String {
+  val fs = p.funcs.share()
+  val first = fs[graph.first[comp[0]]].share()
+  var arity = first.params.len
+  var empty = true
+  var missing = fs.len
+  var anyPartial = false
+  var logic = fs.len
+  for (j in 0u64 until comp.len) {
+    val k = graph.first[comp[j]]
+    val f = fs[k].share()
+    if (f.params.len < arity) { arity = f.params.len }
+    if (f.decreasesList.len != 0) { empty = false } else if (missing == fs.len) { missing = k }
+    if (f.flags.isPartial) { anyPartial = true } else if (logic == fs.len) { logic = k }
+  }
+  // a `requires` clause runs in the callee, after the caller's measure check: nothing guards a
+  // call in it (a group of `partial fun`s may diverge anyway)
+  if (logic != fs.len) {
+    for (j in 0u64 until comp.len) {
+      val f = fs[graph.first[comp[j]]].share()
+      for (h in 0u64 until f.pres.len) {
+        var cs = Buf<U64>()
+        mrCalls(p.ir, f.pres[h].clause, cs)
+        for (k in 0u64 until cs.len) {
+          val c = mpReplaceName(norm, mrCallee(p.ir, cs[k]))
+          if (mpHas(names, c)) {
+            return mpError(
+              p.ir.node(cs[k]).pos,
+              "the `requires` clause of `${f.name}` calls `${c}`, which is in its own recursive group: a `requires` clause runs at every call, so the recursion would not end (SPEC-v3 §3.7)"
+            )
+          }
+        }
+      }
+    }
+  }
+  var structural = false
+  var bad = 0u64
+  if (empty) {
+    for (i in 0u64 until arity) {
+      val r = mrStructural(p, graph, comp, i)
+      if (r == 1) { structural = true
+        break }
+      if (r > 1 && bad == 0) { bad = r - 1 }
+    }
+  }
+  if (!structural && anyPartial && logic != fs.len) {
+    val f = fs[logic].share()
+    val j = mrCallIn(p, graph, comp, logic, true)
+    val c = if (j == 0) f.name.share() else fs[graph.edges[logic][j - 1]].name.share()
+    val pos = if (j == 0) f.pos else p.ir.node(graph.calls[logic][j - 1]).pos
+    return mpError(pos, "fun ${f.name} is logic and cannot call partial fun ${c}")
+  }
+  val measured = !(structural || (anyPartial && empty))
+  if (measured && missing < fs.len) {
+    val f = fs[missing].share()
+    if (bad != 0 && empty) {
+      return mpError(
+        p.ir.node(bad).pos,
+        "structural recursion: this call's argument must be a field of a smart-cast variant of the parameter it recurses on (`&x.tail` or `x.tail.share()`), or give every function of the group `decreases (..)` (SPEC-v3 §3.7)"
+      )
+    }
+    val j = mrCallIn(p, graph, comp, missing, false)
+    if (j == 0) { return "internal error: `${f.name}` makes no recursive call" }
+    val next = graph.edges[missing][j - 1]
+    val c = fs[next].name.share()
+    val pos = p.ir.node(graph.calls[missing][j - 1]).pos
+    val hint =
+      "a recursive function needs a structural argument or `decreases (..)`, or must be a `partial fun` (SPEC-v3 §3.7)"
+    if (c == f.name) { return mpError(pos, "`${f.name}` calls itself; ${hint}") }
+    var cyc = mpOne(missing)
+    cyc.append(mpPathTo(graph, comp, next, missing))
+    val shown = mpJoin(mrNames(fs, cyc), " → ", true)
+    return mpError(
+      pos,
+      "call from `${f.name}` to `${c}` is part of a recursive cycle (${shown}); ${hint}"
+    )
+  }
+  val shape = mrShape(p.ir, first)
+  for (j in 0u64 until comp.len) {
+    val f = fs[graph.first[comp[j]]].share()
+    if (measured) {
+      val actual = mrShape(p.ir, f)
+      if (!mrShapeEq(p.ir, actual, shape)) {
+        val got = mpTyList(p.ir, actual)
+        val want = mpTyList(p.ir, shape)
+        return mpError(
+          f.pos,
+          "`decreases` of `${f.name}` has type (${got}) but `${first.name}`, in the same recursive group, has (${want}); measures of mutually recursive functions are compared, so they need the same components"
+        )
+      }
+    }
+    if (f.flags.isInline) { return mpError(
+      f.pos,
+      "`inline fun ${f.name}` is recursive; an inline function cannot be"
+    ) }
+    val hw = f.flags.hw.share()
+    if (hw != null) { return mpError(
+      f.pos,
+      "`@hw fun ${f.name}` is recursive; an intrinsic cannot be"
+    ) }
+    if (measured) {
+      for (h in 0u64 until f.pres.len) {
+        var cs = Buf<U64>()
+        mrCalls(p.ir, f.pres[h].clause, cs)
+        for (k in 0u64 until cs.len) {
+          val c = mrCallee(p.ir, cs[k])
+          if (mpHas(names, mpReplaceName(norm, c))) {
+            return mpError(
+              p.ir.node(cs[k]).pos,
+              "the `requires` clause of `${f.name}` calls `${c}`, which is in its own recursive group"
+            )
+          }
+        }
+      }
+    }
+    var calls = Buf<U64>()
+    if (graph.gpu[graph.first[comp[j]]]) { mrParExpr(p.ir, f.body, calls) }
+    for (h in 0u64 until calls.len) {
+      val c = mrCallee(p.ir, calls[h])
+      if (mpHas(names, mpReplaceName(norm, c))) {
+        return mpError(
+          p.ir.node(calls[h]).pos,
+          "a recursive call (`${c}`) cannot be inside a `par(gpu) for` body"
+        )
+      }
+    }
+  }
+  ""
+}
+// graph: with the calls of `requires`, which are checked at every call
+partial fun mpRecursionCheck(p: &MpProgram, norm: &Buf<MpPair>, graph: &MrGraph): Result<Buf<MpFunc>, String> {
+  val comps = mpSccs(graph)
+  var groups = Buf<Buf<String>>()
+  for (i in 0u64 until p.funcs.len) { groups.push(Buf<String>()) }
+  for (i in 0u64 until comps.len) {
+    val comp = comps[i].share()
+    if (mrCycle(graph, comp)) {
+      val names = mrNames(p.funcs, comp)
+      val err = mrGroup(p, norm, graph, comp, names)
+      if (err != "") { return Err(err) }
+      for (j in 0u64 until comp.len) { groups[comp[j]] = names.share() }
+    }
+  }
+  var out = Buf<MpFunc>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val group = groups[i].share()
+    if (f.decreasesList.len != 0 && group.len == 0) {
+      return Err(mpError(
+        f.pos,
+        "`${f.name}` has a `decreases` measure but is not recursive; remove it"
+      ))
+    }
+    if (group.len == 0 && f.recGroup.len == 0) { out.push(f) } else { out.push(f.withGroup(group)) }
+  }
+  Ok(out)
+}

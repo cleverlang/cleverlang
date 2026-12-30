@@ -3,7 +3,8 @@
 -- after minutes of proofs. They are checked by the library target, which `lake build` (without
 -- `clever`) builds too (`defaultTargets` in lakefile.toml).
 import Clever.Build.FrontCache
-import Clever.Backend.NatIR
+import Clever.Build.Region
+import Clever.Cli.NatIR
 import Clever.Driver
 import Clever.Build.Cache
 import Clever.Pkg.Build
@@ -23,6 +24,7 @@ import Clever.Cli.Script
 import Clever.Cli.Sim
 import Clever.Cli.Kernel
 import Clever.Cli.Tools
+import Clever.Cli.Cache
 import Clever.Cli.Vector
 import Clever.Cli.Safety
 import Clever.Cli.Metal
@@ -43,6 +45,10 @@ clever run ... --interp=spec   run it in the reference interpreter (default: the
 clever run F --calls CALLS     every `fn args...` line of CALLS, the program compiled once; per
                                call a header `>>> CODE NOUT NERR` then the lines `clever run F fn
                                args...` prints on stdout and stderr (CODE: its exit code)
+clever run --native F [--dev|--release] [--sandbox] [-- ARGS]
+                               the executable `clever c F --exe` makes, built once, kept in the
+                               build cache and run in place of this process; an unchanged
+                               program starts without the compiler (Clever/Pkg/Direct.lean)
 clever run F fn args... --target c|wasm|js [--no-opt]
                                interpret the Flow that target's backend prints instead
                                (`js`: the module legalized for `w32`, SPEC-v3 §11.1)
@@ -109,15 +115,18 @@ def usage : String :=
   clever run F fn args... [--target c|wasm|js [--no-opt]] [--interp=fast|spec] [--stats]
   clever run F --calls CALLS [--target c|wasm|js [--no-opt]] [--interp=fast|spec]
   clever c F [-o out.c] [--no-opt] [--opt-off P1,P2,...] [--count-checks] [--freestanding]
+  clever c F --opt-notes PATH                   write JSONL v1 bounds, copy-on-write, alias and noabort decisions
   clever c F --check-stack                      the stack cost of every export and recursive function; exit 1 above @limits(stack = ..)
   clever wasm F -o out.wasm [--no-opt] [--opt-off P1,P2,...] [--via-c | --direct]
     wasm (C route), build --target wasm: [--wasm-features=mvp|modern]  modern: SIMD, bulk memory, sign extension, saturating conversions
+  clever wasm F --nat -o out.wasm [--dev|--no-opt] [--keep-natir]
+      through NatIR and Clever's own wasm32 backend (lib/nat/src/wasm), no clang; floats and SIMD
   clever wasm-c F [-o out.c] [--no-opt]
     c, wasm, wasm-c: [--caps=host] [--trap=return] [--heap=host (wasm)]
     c, wasm, wasm-c: [--no-zeroize-secrets]  keep the stack of secret computations (erased by default, SPEC-v1 §9.7)
     c: [--dit]  exports that handle Secret<..> data run with the ARMv8.4 DIT bit set
     c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
-  clever c F --natir | --backend natir [--exe -o prog [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
+  clever c F --natir | --backend natir [--exe -o prog [--dev|--release] [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
   clever c F --exe -o prog [--dev|--release] [--cgu N] [--keep-ll]
       a native executable of main(io: Io), by direct LLVM and cleverlibc (the default; needs LLVM's opt and llc)
       --cpu x86-64-v2|x86-64-v3|x86-64-v4  an x86-64 program that needs a CPU of that level (v3: AVX2, BMI2); default x86-64
@@ -132,6 +141,8 @@ def usage : String :=
   clever c F --exe --via-c --cleverlibc [--platform P] [--keep-c] -o prog      through C, with cleverlibc for a runtime
   clever c F --backend llvm [-o module.ll]          emit LLVM IR, not C (--llvm is equivalent)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
+  clever run --native F [--dev|--release] [--sandbox] [-- ARGS]
+      the executable of `clever c F --exe`, built once, kept in the cache and run: no compiler starts for an unchanged program
   clever run --jit|--natir|--clang F [--calls FILE] [--jit-bench N] [-- ARGS]
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
       [--root DIR] [--net FILE] [-- ARGS...]       its file system, network oracle, arguments
@@ -140,6 +151,7 @@ def usage : String :=
   clever js F [-o out.mjs] [--no-opt] [--opt-off P1,P2,...]
   clever spirv F -o out.spv [--emit-reflection FILE]
   clever wgsl F [-o out.wgsl] [--emit-reflection FILE] [--no-opt] [--use-proofs M]
+    --use-proofs M: the manifest is proven again first, whatever the command; --no-verify believes it
   clever ast F | clever core F | clever flow F [--target c|wasm|w32|interp] [--no-opt]
   clever expand [--derive] F
     --opt-off phases: switch, inline, fold, facts, linear, decide, promote, shadow, expand, sched (SPEC-v2 §7.2)"
@@ -183,9 +195,9 @@ def emitWith (file : String) (out : Option String) (k : String → Except String
 /-- The `ensures` clauses a `--use-proofs` manifest proves for this source: entries with
 `status: proven` whose key matches the code being compiled, and the kernel's verdicts
 (`ensures` and loop invariants) when the manifest was written for exactly this source
-(`Proof.accepted`). `verify` (`--verify`): first prove everything again, without the cache,
-and fail on any difference (`Proof.verifyManifest`). -/
-def provenOf (file : String) (src : String) (manifest : Option String) (verify : Bool := false) :
+(`Proof.accepted`). `verify` (the default; `--no-verify` turns it off): first prove everything
+again, without the cache, and fail on any difference (`Proof.verifyManifest`). -/
+def provenOf (file : String) (src : String) (manifest : Option String) (verify : Bool) :
     IO (Except String (List (String × Nat × String))) := do
   match manifest with
   | none => pure (.ok [])
@@ -196,7 +208,7 @@ def provenOf (file : String) (src : String) (manifest : Option String) (verify :
       try
         if verify then
           if let some why ← Proof.verifyManifest file src core m then
-            return .error s!"clever: --verify: {why}"
+            return .error s!"clever: --use-proofs: {why}"
         pure (.ok (← Proof.loadProven core m src).1)
       catch e => pure (.error s!"clever: cannot use {m}: {e}")
 
@@ -222,14 +234,18 @@ def finish {α : Type} (code : UInt32) (keep : α) : IO UInt32 := do
   if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then fastExit code keep
   return code
 
-def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt32 :=
+def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt32 := do
+  let phase ← Build.FrontCache.phases
   withSource file fun src => do
+    phase "load"
     -- the content-hash cache (`$CLEVER_CACHE`, `Build.Cache`): this exact source checked before
-    if let some d := cache? then
-      if let some (line, ws) ← Build.Cache.checkHit? d file src then
+    let entry? ← cache?.mapM (Build.Cache.checkEntry · file src)
+    if let some entry := entry? then
+      if let some (line, ws) ← Build.Cache.checkHit? entry then
         for w in ws do IO.eprintln w
         IO.println line
         return 0
+    phase "check key"
     -- one thread unless `CLEVER_CHECK_JOBS` says more: the passes share the whole program, and
     -- tasks cost more CPU in atomic reference counts and waking than they save in time
     Par.widthRef.set (((← IO.getEnv "CLEVER_CHECK_JOBS").bind (·.toNat?)).getD 1)
@@ -239,15 +255,20 @@ def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt
       | some d =>
         Build.FrontCache.load d (← Pkg.Build.compilerId (← Pkg.Build.cacheRoot)) Core.Platform.host src
       | none => pure {}
-    match Driver.checkSource src front.parsed front.snap front.snapPath.isSome with
+    phase "front load"
+    match ← front.check src with
     | .ok (core, snap) =>
+      phase "front check"
       front.keep snap
+      phase "keep"
       let shaders := if core.shaders.funcs.isEmpty then "" else s!", {core.shaders.funcs.length} shader functions"
-      let ws := Driver.frontWarnings file src core
+      let ws := front.warnings file src core
       for w in ws do IO.eprintln w
+      phase "warnings"
       let line := s!"ok: {core.funcs.length} functions, {core.laws.length} laws{shaders}"
       IO.println line
-      if let some d := cache? then Build.Cache.checkStore d file src line ws
+      if let some entry := entry? then Build.Cache.checkStore entry line ws
+      phase "store"
       finish 0 core
     | .error e => reportError file e
 
@@ -274,13 +295,13 @@ this machine: it is used when the target answers `targetOs()` the same way. -/
 def cmdRunSrc (file src fnName : String) (args : List String) (target : Option String)
     (optimize : Bool) (manifest : Option String := none)
     (opts : Flow.Optimize.Options := {}) (engine : Flow.InterpFast.Engine := .fast)
-    (stats : Bool := false) (core? : Option Core.Program := none) : IO UInt32 := do
+    (stats : Bool := false) (core? : Option Core.Program := none) (verify : Bool := true) : IO UInt32 := do
   let t ← match target with
     | none => pure Flow.Target.interp
     | some s => match Flow.Target.ofString? (if s == "js" then "w32" else s) with
       | some t => pure t
       | none => IO.eprintln s!"clever run: unknown target {s}"; return 2
-  let proven ← match ← provenOf file src manifest with
+  let proven ← match ← provenOf file src manifest verify with
     | .ok p => pure p
     | .error e => IO.eprintln e; return 1
   let host := Core.Platform.host
@@ -316,9 +337,9 @@ def cmdRunSrc (file src fnName : String) (args : List String) (target : Option S
 def cmdRun (file fnName : String) (args : List String) (target : Option String)
     (optimize : Bool) (manifest : Option String := none)
     (opts : Flow.Optimize.Options := {}) (engine : Flow.InterpFast.Engine := .fast)
-    (stats : Bool := false) : IO UInt32 :=
+    (stats : Bool := false) (verify : Bool := true) : IO UInt32 :=
   withSource file fun src =>
-    cmdRunSrc file src fnName args target optimize manifest opts engine stats
+    cmdRunSrc file src fnName args target optimize manifest opts engine stats (verify := verify)
 
 /-- `clever run F main`: `main(io: Io)` (SPEC-v3 §4.5; `[--clock T] [--seed S] [--root DIR]
 [--net FILE] [-- ARGS]`) runs with the world in the reference interpreter (`Driver.runWorld`); a
@@ -330,7 +351,7 @@ def cmdRunMain (file : String) (o : Opts) (opts : Flow.Optimize.Options)
     | .error e => reportError file e
     | .ok core =>
       if (core.findFunc? "clever_main").isNone then
-        return ← cmdRunSrc file src "main" [] o.target o.optimizes o.useProofs opts engine o.stats (some core)
+        return ← cmdRunSrc file src "main" [] o.target o.optimizes o.useProofs opts engine o.stats (some core) o.verify
       match ← Driver.runWorld core o.clock o.seed engine o.root o.net o.progArgs o.env with
       | .ok code => return code
       | .error e => reportError file e
@@ -344,7 +365,7 @@ time in milliseconds (so a test runner can keep a per-call time limit). Exits 0 
 was answered (traps included). -/
 def cmdRunCalls (file callsFile : String) (target : Option String) (optimize : Bool)
     (manifest : Option String := none) (opts : Flow.Optimize.Options := {})
-    (engine : Flow.InterpFast.Engine := .fast) : IO UInt32 :=
+    (engine : Flow.InterpFast.Engine := .fast) (verify : Bool := true) : IO UInt32 :=
   withSource file fun src => do
     let some text ← readSource callsFile | return 2
     let calls := (text.splitOn "\n").filterMap fun line =>
@@ -356,7 +377,7 @@ def cmdRunCalls (file callsFile : String) (target : Option String) (optimize : B
       | some s => match Flow.Target.ofString? (if s == "js" then "w32" else s) with
         | some t => pure t
         | none => IO.eprintln s!"clever run: unknown target {s}"; return 2
-    let proven ← match ← provenOf file src manifest with
+    let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
     let lines (s : String) : List String := if s.isEmpty then [] else s.splitOn "\n"
@@ -389,27 +410,11 @@ def cmdRunCalls (file callsFile : String) (target : Option String) (optimize : B
         start ← IO.monoMsNow
     return 0
 
-/-- Does `cc --print-targets` list wasm32? -/
-def hasWasm32 (cc : String) : IO Bool := do
-  try
-    let o ← IO.Process.output { cmd := cc, args := #["--print-targets"] }
-    return o.exitCode == 0 && (o.stdout.splitOn "wasm32").length > 1
-  catch _ => return false
-
-/-- clang for the LLVM wasm route: `CLEVER_CC` if set, else the first candidate whose
-`--print-targets` lists wasm32 (Homebrew's LLVM first, which ships wasm-ld). -/
-def findWasmCC : IO (Option String) := do
-  if let some cc ← IO.getEnv "CLEVER_CC" then
-    if cc != "" then return some cc
-  for cc in ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "clang"] do
-    if ← hasWasm32 cc then return some cc
-  return none
-
 /-- `clever wasm --direct`: the direct Wasm 2.0 emitter (`Driver.compileWasmDirect`).
 `CLEVER_WASM_DIRECT_PASSES=0` skips its stackification, coalescing and peephole passes. -/
 def cmdWasmDirect (file : String) (out : Option String) (optimize : Bool)
     (manifest : Option String := none) (opts : Flow.Optimize.Options := {})
-    (noabort verify : Bool := false) : IO UInt32 :=
+    (noabort : Bool := false) (verify : Bool := true) : IO UInt32 :=
   withSource file fun src => do
     let some p := out
       | IO.eprintln "clever wasm: -o out.wasm is required"; return 2
@@ -432,10 +437,11 @@ def cmdWasmDirect (file : String) (out : Option String) (optimize : Bool)
     | .error e => reportError file e
 
 /-- `clever wasm` (the default route, also `--via-c`): wasm32 C (`Driver.compileWasmC`)
-written to a temporary file and linked by clang with `Driver.wasmCFlags`. -/
+compiled and linked by clang with `Driver.wasmCFlags`, or from the cache (`Cli.LLVM.wasmFromC`). -/
 def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
     (manifest : Option String := none) (opts : Flow.Optimize.Options := {})
-    (host : Backend.C.HostOpts := {}) (noabort verify : Bool := false) : IO UInt32 :=
+    (host : Backend.C.HostOpts := {}) (noabort : Bool := false) (verify : Bool := true)
+    (useCache : Bool := true) : IO UInt32 :=
   withSource file fun src => do
     let some p := out
       | IO.eprintln "clever wasm: -o out.wasm is required"; return 2
@@ -445,36 +451,29 @@ def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
     match Driver.compileWasmC src optimize proven opts host noabort with
     | .error e => reportError file e
     | .ok csrc =>
-      let some cc ← findWasmCC
-        | IO.eprintln "clever wasm: no clang with the wasm32 target found; set CLEVER_CC"
-          return 2
       let opt := match ← IO.getEnv "CLEVER_WASM_CFLAGS" with
         | some s => (s.splitOn " ").filter (· != "")
         | none => if host.debugFile.isSome then ["-g", "-O1", "-w"] else Driver.wasmCOptFlags
-      let (h, tmp) ← IO.FS.createTempFile
+      let flags := Driver.wasmCFlags ++ (← Driver.wasmFeatureFlags) ++ Driver.wasmCExtraFlags csrc ++ opt
       try
-        h.putStr csrc
-        h.flush
-        let args := Driver.wasmCFlags ++ (← Driver.wasmFeatureFlags) ++ Driver.wasmCExtraFlags csrc ++ opt ++
-          ["-x", "c", tmp.toString, "-o", p]
-        let r ← IO.Process.output { cmd := cc, args := args.toArray }
-        unless r.stderr.isEmpty do IO.eprint r.stderr
-        if r.exitCode != 0 then
-          IO.eprintln s!"clever wasm: {cc} failed (exit {r.exitCode})"
+        if let .error e ← Cli.LLVM.wasmFromC csrc flags p useCache then
+          IO.eprintln s!"clever wasm: {e}"
           return 2
-        return 0
       catch e =>
-        IO.eprintln s!"clever wasm: cannot run {cc}: {e}"
+        IO.eprintln s!"clever wasm: cannot run clang: {e}"
         return 2
-      finally
-        try IO.FS.removeFile tmp catch _ => pure ()
+      if manifest.isNone && useCache then
+        Pkg.Direct.program file src
+        Pkg.Direct.output p
+        Pkg.Direct.commit
+      return 0
 
 /-- `clever c F --exe -o prog` (SPEC-v3 §4.5): the program with its `main(io: Io)` entry and
 the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `-O3`. The C
 source is an intermediate file, removed after `$CC` runs, unless `keepC` (`--keep-c`) or `-g`. -/
 def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
-    (noabort verify : Bool := false) (platform : Option String := none) (keepC cleverlibc release : Bool := false) :
+    (noabort : Bool := false) (verify : Bool := true) (platform : Option String := none) (keepC cleverlibc release : Bool := false) :
     IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
@@ -519,6 +518,7 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
           else Pkg.Build.deadStrip pf.os
         let ccArgs := #["-std=c11"] ++ opt ++ stripCc.toArray ++ stripLd.toArray ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p] ++
           (if cleverlibc then (if release && pf.os == "linux" then #["-Wl,-s"] else #[]) else #["-lpthread"])
+        let ccArgs := if csrc.contains "clever_addon_open(" then ccArgs ++ (Driver.addonLink pf).toArray else ccArgs
         let ccArgs := match target with
           | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
           | none => ccArgs
@@ -607,7 +607,12 @@ def cmdExeLLVM (file : String) (o : Opts) (opts : Flow.Optimize.Options) (viaC :
         extraKey := s!"clever c --exe --llvm {file}" }
       try
         match ← Pkg.Build.buildBy rq with
-        | .ok _ => return 0
+        | .ok _ =>
+          if o.useProofs.isNone && !o.keepLL then
+            Pkg.Direct.program file src
+            Pkg.Direct.output path
+            Pkg.Direct.commit
+          return 0
         | .error why => return ← limit why
       catch e =>
         return ← reportError file (toString e)
@@ -627,7 +632,7 @@ def cmdLean (file : String) (out calls : Option String) : IO UInt32 := do
 @[extern "clever_nat_run"]
 opaque runNatJit (ir : @& String) (args : @& Array String) (repeatCount rows : UInt32) : BaseIO UInt32
 
-/-- Direct native compilation. The only subprocess is the NatIR image writer. -/
+/-- `clever c --natir`, and `clever run --jit` (`Cli.NatIR`). -/
 def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
     (jit : Option (Array String × UInt32 × Bool) := none) : IO UInt32 :=
   withSource file fun src => do
@@ -645,12 +650,7 @@ def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
       | some f => do
         let some text ← readSource f | return 2
         pure (some (text.splitOn "\n"))
-    let build := do
-      let core ← Driver.frontend src (platform := (Core.Platform.ofCross? target).getD host)
-      let m ← Driver.toFlow core .c o.optimizes proven opts
-      if o.requireNoabort then Driver.checkNoAbortBuild core m
-      Backend.NatIR.emit core m calls o.exe
-    match build with
+    match ← Cli.NatIR.compile src target o proven opts calls with
     | .error e => reportError file e
     | .ok ir =>
       if let some (args, count, allRows) := jit then
@@ -665,32 +665,38 @@ def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
         return rc
       unless o.exe do return ← writeText o.out ir
       let some out := o.out | IO.eprintln "clever c --exe: -o prog is required"; return 2
-      let compile (path : String) : IO UInt32 := do
-        IO.FS.writeFile path ir
-        -- A local paired checkout can run without modifying the user's PATH.
-        let bin ← IO.appDir
-        let sibling := bin / "../../../.." / "clever-nat-04/bin/clever-nat"
-        let cmd ← match ← IO.getEnv "CLEVER_NAT" with
-          | some path => pure path
-          | none => do
-            if ← sibling.pathExists then pure sibling.toString else pure "clever-nat"
-        let args := #["compile-ir", path, "-o", out, "--target", target, if o.optimizes then "-O2" else "-O0"]
-        try
-          let r ← IO.Process.output { cmd, args }
-          IO.eprint r.stderr
-          IO.print r.stdout
-          return r.exitCode
-        catch e =>
-          IO.eprintln s!"clever: cannot run {cmd} (set CLEVER_NAT): {e}"
-          return 2
-      if o.keepNatir then compile (out ++ ".natir")
-      else IO.FS.withTempDir fun d => compile (d / "program.natir").toString
+      Cli.NatIR.link ir (if o.keepNatir then some (out ++ ".natir" : String) else none) out target
+        (Cli.NatIR.level o)
+
+/-- `clever wasm --nat` (`Cli.NatIR.wasm`). -/
+def cmdWasmNat (file : String) (o : Opts) (opts : Flow.Optimize.Options) : IO UInt32 :=
+  withSource file fun src => do
+    let some out := o.out | IO.eprintln "clever wasm: -o out.wasm is required"; return 2
+    match ← provenOf file src o.useProofs o.verify with
+    | .error e => IO.eprintln e; return 1
+    | .ok proven => match ← Cli.NatIR.wasm src o out proven opts with
+      | .ok rc => return rc
+      | .error e => reportError file e
 
 def mainCompiler (argv : List String) : IO UInt32 := do
   let (pos, o) := parseOpts argv
   if let some b := o.badBackend then
     IO.eprintln s!"clever: --backend {b}: expected llvm, c or natir"
     return 2
+  let { out, target, calls, useProofs, .. } := o
+  if let some path := o.optNotes then
+    if pos.head? != some "c" || o.exe || o.llvm || o.natir || o.checkStack then
+      IO.eprintln "clever: --opt-notes PATH requires `clever c FILE` emitting C source"
+      return 2
+    let canonical (p : String) : IO System.FilePath := do
+      let file := (← IO.currentDir) / p
+      if ← file.pathExists then return ← IO.FS.realPath file
+      return file.normalize
+    let dest ← canonical path
+    let inputs ← (pos[1]?.toList ++ out.toList).mapM canonical
+    if path.startsWith "-" || path.isEmpty || inputs.contains dest then
+      IO.eprintln "clever c: --opt-notes needs a file distinct from the input and C output"
+      return 2
   if o.natir && o.llvm then
     IO.eprintln "clever: choose one backend (--llvm or --natir)"
     return 2
@@ -711,15 +717,13 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   let o := if exeC && !llvmExe && o.cleverlibc && o.platform.isNone then
       { o with platform := some Cross.hostPlatform } else o
   let { out, target, calls, useProofs, .. } := o
-  if o.keepNatir && !(o.natir && o.exe) then
-    IO.eprintln "clever: --keep-natir requires --natir --exe"
+  if o.keepNatir && !(o.natir && (o.exe || pos.head? == some "wasm")) then
+    IO.eprintln "clever: --keep-natir requires --natir --exe or clever wasm --nat"
     return 2
-  if o.natir && (pos.head? != some "c" || o.keepC || o.debug || o.splitUnits || o.cache ||
-      o.profile.any (· != "release") || o.cleverlibc || !o.links.isEmpty || o.host.caps ||
-      o.host.trapReturn || o.host.heapHost || o.host.freestanding || o.host.sandbox || o.host.dit ||
-      o.printSandbox || o.countChecks || o.checkStack || (o.target.isSome && o.platform.isSome)) then
-    IO.eprintln "use clever c FILE --natir [--exe -o OUT] with one target and no C runtime, linking, debug or cache options"
-    return 2
+  if o.natir then
+    if let some why := Cli.NatIR.conflict? (pos.headD "") o then
+      IO.eprintln why
+      return 2
   let countChecks := o.countChecks
   let optOff := o.optOff
   if let some p := optOff.find? (!Flow.Optimize.phases.contains ·) then
@@ -734,8 +738,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.reflection.isSome && !["wgsl", "metal", "spirv"].contains (pos.headD "") then
     IO.eprintln "clever: --emit-reflection is available on spirv, wgsl and metal --msl"
     return 2
-  if o.verify && (useProofs.isNone || !["c", "wasm", "wasm-c", "js", "wgsl"].contains (pos.headD "")) then
-    IO.eprintln "clever: --verify re-proves the manifest of `--use-proofs M` (clever c, wasm, wasm-c, js, wgsl)"
+  if o.verifyGiven && (useProofs.isNone || !["run", "c", "wasm", "wasm-c", "js", "wgsl"].contains (pos.headD "")) then
+    IO.eprintln "clever: --verify re-proves the manifest of `--use-proofs M` (clever run, c, wasm, wasm-c, js, wgsl)"
     return 2
   if o.debug && !["c", "wasm", "wasm-c", "js"].contains (pos.headD "") then
     IO.eprintln "clever: -g is an option of `clever c`, `clever wasm`, `clever wasm-c` and `clever js` (SPEC-v3 §6.6)"
@@ -835,10 +839,10 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   | ["run", file, "main"] => cmdRunMain file o opts engine
   | ["run", file] =>
     match calls with
-    | some cf => cmdRunCalls file cf target optimize useProofs opts engine
+    | some cf => cmdRunCalls file cf target optimize useProofs opts engine o.verify
     | none => do IO.eprintln usage; return 2
   | "run" :: file :: fnName :: args =>
-    cmdRun file fnName args target optimize useProofs opts engine o.stats
+    cmdRun file fnName args target optimize useProofs opts engine o.stats o.verify
   | ["c", file] =>
     let exeViaC : IO UInt32 := do
       if !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
@@ -864,6 +868,26 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1
       | .ok proven =>
+        -- A cached C string has no optimization evidence. Build once, using the
+        -- same Flow for the report, obligations, warnings and emitted C.
+        if let some path := o.optNotes then
+          let core ← match Driver.frontend src host.caps with
+            | .ok c => pure c
+            | .error e => return ← reportError file e
+          let b ← match Driver.buildFlow core .c optimize proven opts with
+            | .ok b => pure b
+            | .error e => return ← reportError file e
+          try Cli.Checks.writeOptNotes path core b optimize opts
+          catch e => IO.eprintln s!"clever: cannot write {path}: {e}"; return 2
+          let result := do
+            if host.freestanding then Driver.checkFreestandingBuild core b.module
+            else if o.requireNoabort then Driver.checkNoAbortBuild core b.module
+            Backend.C.emitCWith .native b.module countChecks host
+          match result with
+          | .error e => return ← reportError file e
+          | .ok c =>
+            for w in Driver.frontWarnings file src core ++ b.warnings file do IO.eprintln w
+            return ← writeText out c
         -- the content-hash cache (`$CLEVER_CACHE` or `--cache`, `Build.Cache`); not with `-g`,
         -- whose `#line` directives hold source positions
         let cache? ← if host.debugFile.isSome then pure none else Build.Cache.dir? o.cache o.noCache
@@ -876,7 +900,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
           writeText out c
         | .error e => reportError file e
   | ["wasm", file] =>
-    if o.direct && o.viaC then do
+    if o.natir then cmdWasmNat file o opts
+    else if o.direct && o.viaC then do
       IO.eprintln "clever wasm: --via-c and --direct are mutually exclusive"
       return 2
     else if o.direct then
@@ -884,7 +909,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
         IO.eprintln "clever wasm --direct: --caps=host, --trap=return, --heap=host and -g need the C route"
         return 2
       else cmdWasmDirect file out optimize useProofs opts o.requireNoabort o.verify
-    else cmdWasmViaC file out optimize useProofs opts host o.requireNoabort o.verify
+    else cmdWasmViaC file out optimize useProofs opts host o.requireNoabort o.verify (!o.noCache)
   | ["wasm-c", file] => emitProven file out useProofs o.verify fun src proven =>
       Driver.compileWasmC src optimize proven opts host
   | ["lean", file] => cmdLean file out calls
@@ -954,7 +979,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
           | some act => act
           | none => do
             IO.eprintln usage
-            for l in Cli.Core.usage ++ Cli.Checks.usage ++ Cli.Measure.usage ++ Cli.Tools.usage ++ Cli.Vector.usage ++ Cli.Safety.usage ++ Cli.Metal.usage ++ Cli.Cuda.usage ++ Cli.Runtime.usage ++ Cli.Effects.usage ++ Cli.Interop.usage ++ Cli.Pkg.usage ++ Cli.Script.usage ++ Cli.Trust.usage ++ Cli.Gate.usage ++ Cli.Sim.usage ++ Cli.Kernel.usage do
+            for l in Cli.Core.usage ++ Cli.Checks.usage ++ Cli.Measure.usage ++ Cli.Tools.usage ++ [Cli.Cache.usage] ++ Cli.Vector.usage ++ Cli.Safety.usage ++ Cli.Metal.usage ++ Cli.Cuda.usage ++ Cli.Runtime.usage ++ Cli.Effects.usage ++ Cli.Interop.usage ++ Cli.Pkg.usage ++ Cli.Script.usage ++ Cli.Trust.usage ++ Cli.Gate.usage ++ Cli.Sim.usage ++ Cli.Kernel.usage do
               IO.eprintln ("  " ++ l)
             return 2
 
@@ -1006,6 +1031,7 @@ def runCommand (argv0 : List String) : IO UInt32 := do
   if let "run" :: mode :: file :: rest := argv0 then
     if ["--jit", "--natir", "--clang"].contains mode then
       return ← runNative mode file rest
+    if mode == "--native" then return ← Cli.Pkg.cmdRunNative file rest
   if argv0 == ["--version"] || argv0 == ["version"] || argv0 == ["-V"] then
     IO.println (← Toolchain.versionLine)
     return 0
@@ -1035,6 +1061,15 @@ def runCommand (argv0 : List String) : IO UInt32 := do
       IO.eprintln "clever: --wasm-features is an option of `clever wasm` by the C route and of `clever build --target wasm`: clang chooses the instructions there"
       return 2
     Driver.wasmFeatures.set set
+  -- the parsed preludes of this compiler, beside the build caches; named by what the file system
+  -- knows of its file, as `Pkg.Build.digestOnce` does (hashing its bytes takes longer than parsing)
+  unless own.contains "--no-cache" do
+    Driver.preludeStore.set do
+      let root ← Pkg.Build.cacheRoot
+      let some ident ← Pkg.Build.fileIdentity (← IO.appPath) | return none
+      let dir := root / "prelude" / Hash.Fast.hexStr ident
+      return some { read? := fun file => Build.Region.read? Driver.ParsedPrelude (dir / (file ++ ".ast"))
+                    write := fun file p => Build.Region.write (dir / (file ++ ".ast")) file p }
   -- the one-shot compile commands read their program once (`Driver.loadSource`)
   if ["c", "wasm"].contains ((parseOpts argv).1.headD "") then Driver.loadMemoOn.set true
   -- `--require-noabort` (SPEC-v3 §4.3) with a command that does not check it is an error, not
@@ -1049,6 +1084,9 @@ def runCommand (argv0 : List String) : IO UInt32 := do
   | some act => act
   | none =>
   match Cli.Gate.dispatch argv with
+  | some act => act
+  | none =>
+  match Cli.Cache.dispatch argv with
   | some act => act
   | none =>
   match Cli.Core.dispatch argv with
@@ -1093,6 +1131,7 @@ def main (argv : List String) : IO UInt32 := do
   let code ← runCommand argv
   try
     (← IO.getStdout).flush
+    if argv.head? == some "prove" then return ← finish code ()
     return code
   catch e =>
     -- nobody reads the pipe any more: quiet, as for other command-line tools

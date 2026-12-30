@@ -1,0 +1,151 @@
+package cleverc
+
+import self.syntax.*
+import self.pkg.*
+import self.flow.{flowIndex, cguSortDesc}
+
+// Lexing and parsing the files of a combined source on several threads. A task hands back flat
+// data only, so a worker writes each parsed file as a relocatable image (prelude_codec.clvr). The
+// parent reads the images in the order of the files and reports the error of the first file that has
+// one. It takes only the heads of the declarations; resolve_files.clvr has the rest of an image.
+
+// source bytes that are worth another thread
+const PF_GRAIN: U64 = 65536u64
+
+partial fun pfText(x: &String): String = "${x}"
+// tasks may not share what they borrow
+partial fun pfSeg(s: &Seg): Seg {
+  var deps = Buf<String>()
+  for (i in 0u64 until s.deps.len) { deps.push(pfText(s.deps[i])) }
+  Seg(
+    pfText(s.path),
+    pfText(s.pkg),
+    pfText(s.mod),
+    deps,
+    s.start,
+    pfText(s.text),
+    s.isEntry,
+    pfText(s.hash)
+  )
+}
+partial fun pfInType(t: &Tok): Bool =
+  t is Tok.Ident || (t is Tok.IntLit && t.suffix == null) || t is Tok.Lt || t is Tok.Gt ||
+  t is Tok.Shr ||
+  t is Tok.Comma || t is Tok.Question
+// What wirePreludes reads of a file's tokens: each name once, one template, the `derive` attributes
+// and the instances of Map and Set. A Newline stands for the tokens left out between two others.
+partial fun pfTokens(ts: &Buf<Token>): Buf<Token> {
+  var out = Buf<Token>()
+  var seen = flowIndex(ts.len / 8)
+  var template = false
+  var run = 0u64
+  var last = 0u64
+  for (j in 0u64 until ts.len) {
+    val t = ts[j].tok.share()
+    if (t is Tok.Ident && j >= run && (t.name == "Map" || t.name == "Set")) {
+      run = j
+      while (run < ts.len && pfInType(ts[run].tok)) { run += 1 }
+    }
+    var keep = j < run
+    if (t is Tok.Ident && seen.find(t.name.utf8) == 0) { seen.add(t.name.utf8); keep = true }
+    if (t is Tok.StrLit && t.codes.len != 0 && !template) { template = true; keep = true }
+    if (t is Tok.Attr && t.name == "derive") { keep = true }
+    if (keep) {
+      if (last != j) { out.push(Token(Tok.Newline, ts[j].pos, ts[j].pos)) }
+      out.push(ts[j].share())
+      last = j + 1
+    }
+  }
+  out
+}
+// The file's number, then an error, or the parsed file: what is needed of it at once, with only the
+// heads of its declarations, and at the end the declarations, whose length comes first.
+partial fun pfEncode(s: &Seg, i: U64): Bytes {
+  var o = imageOut()
+  saveU64(o, i)
+  var one = ParsedFiles(Buf<PFile>(), Buf<Token>(), syntaxArena())
+  val r = parseFile(s, i, one)
+  when (r) {
+    is Err -> { saveBool(o, false); saveString(o, r.error) }
+    is Ok -> {
+      saveBool(o, true)
+      savePos(o, r.value)
+      saveHeader(o, one.files[0].hdr)
+      saveBufLocatedModifier(o, one.files[0].mods)
+      saveBufToken(o, pfTokens(one.toks))
+      rfSaveHeads(o, one.arena, one.files[0].decls)
+      var body = imageOut()
+      saveArena(body, one.arena)
+      saveBufU64decls(body, one.files[0].decls)
+      saveBytes(o, body.finish())
+    }
+  }
+  o.finish()
+}
+suspend fun pfWork(segs: &Buf<Seg>, order: &Buf<U64>, next: &Atomic<U64>, done: &Channel<Bytes>) {
+  while (true) {
+    val k = next.fetchAdd(1u64)
+    if (k >= order.len) { return }
+    val i = order[k]
+    done.send(pfEncode(pfSeg(segs[i]), i))
+  }
+}
+// Adds the file to `all`, and the image of its declarations to `bodies`.
+partial fun pfLoad(all: &mut ParsedFiles, bodies: &mut Buf<Bytes>, segs: &Buf<Seg>, b: Bytes): Result<Pos, String> {
+  var r = imageIn(b)
+  val i = r.next()
+  if (r.next() == 0) { return Err(r.loadString()) }
+  val last = r.loadPos()
+  val hdr = r.loadHeader()
+  val mods = r.loadBufLocatedModifier()
+  val ts = r.loadBufToken()
+  r.loadArena(all.arena)
+  val decls = r.loadBufU64decls()
+  bodies.push(r.loadBytes())
+  all.files.push(PFile(segs[i].share(), i, hdr, decls, mods))
+  all.toks.append(ts)
+  Ok(last)
+}
+partial fun pfWidth(segs: &Buf<Seg>, jobs: U64): U64 {
+  var total = 0u64
+  for (i in 0u64 until segs.len) { total += segs[i].text.len }
+  var width = 1 + total / PF_GRAIN
+  if (width > jobs) { width = jobs }
+  if (width > segs.len) { width = segs.len }
+  width
+}
+// `toks` of the result are only those pfTokens keeps, and its declarations are heads
+suspend fun parseFilesJobs(segs: &Buf<Seg>, width: U64, bodies: &mut Buf<Bytes>): Result<ParsedFiles, String> {
+  val n = segs.len
+  var sizes = Buf<U64>()
+  for (i in 0u64 until n) { sizes.push(segs[i].text.len) }
+  // largest first: the queue never ends on a long file
+  val order = cguSortDesc(sizes)
+  var all = ParsedFiles(Buf<PFile>(), Buf<Token>(), syntaxArena())
+  var images = Buf<Bytes>()
+  for (i in 0u64 until n) { images.push(Bytes()) }
+  var last = Pos(1, 1)
+  var failed = false
+  var err = ""
+  val next = Atomic<U64>(0u64)
+  scope {
+    val done = Channel<Bytes>(n)
+    for (j in 0u64 until width) { spawn { pfWork(segs, order, next, done) } }
+    var at = 0u64
+    for (k in 0u64 until n) {
+      val b = done.receive()
+      images[b.loadLe32(4).toU64()] = b
+      while (at < n && images[at].len != 0) {
+        if (!failed) {
+          val r = pfLoad(all, bodies, segs, images[at].share())
+          if (r is Ok) { last = r.value } else if (r is Err) { failed = true; err = r.error.share() }
+        }
+        images[at] = Bytes()
+        at += 1
+      }
+    }
+  }
+  if (failed) { return Err(err) }
+  all.toks.push(Token(Tok.Eof, last, last))
+  Ok(all)
+}

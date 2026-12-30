@@ -1,0 +1,183 @@
+package cleverc
+
+import self.core.{CoreArena,Expr}
+
+// A private copy of what lowering reads, for one worker (lower_par.clvr). A task may read its
+// parent's MfEnv but not share what is in it (SPEC-v3 10.2), and lowering shares all the time.
+// The tables are copied once. Of the code only the clauses other functions can ask for
+// (`requires` and `decreases`) are kept, and one body at a time (lower_take.clvr).
+
+partial fun ownIds(xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>.withCapacity(xs.len)
+  r.append(xs)
+  r
+}
+partial fun ownNames(xs: &Buf<Bytes>): Buf<Bytes> {
+  var r = Buf<Bytes>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(lcopy(xs[j])) }
+  r
+}
+partial fun ownKeys(xs: &Buf<Buf<Bytes>>): Buf<Buf<Bytes>> {
+  var r = Buf<Buf<Bytes>>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(ownNames(xs[j])) }
+  r
+}
+partial fun ownIndex(x: &FlowIndex): FlowIndex = FlowIndex(ownNames(x.keys),ownIds(x.slots))
+partial fun ownText(x: &FOptStr): FOptStr = FOptStr(x.present,lcopy(x.text))
+partial fun ownTy(t: &MfTy): MfTy = when (t) {
+  is MfTy.Bool -> MfTy.Bool
+  is MfTy.Uint -> MfTy.Uint(t.w)
+  is MfTy.Sint -> MfTy.Sint(t.w)
+  is MfTy.Float -> MfTy.Float(t.w,t.fast)
+  is MfTy.Unit -> MfTy.Unit
+  is MfTy.Array -> MfTy.Array(t.elem,t.len)
+  is MfTy.Record -> MfTy.Record(lcopy(t.name))
+  is MfTy.Vec -> MfTy.Vec(t.lane,t.n)
+  is MfTy.Slice -> MfTy.Slice(t.elem)
+  is MfTy.Tuple -> MfTy.Tuple(ownIds(t.elems))
+  is MfTy.Adt -> MfTy.Adt(lcopy(t.name),ownIds(t.args))
+  is MfTy.Buf -> MfTy.Buf(t.elem)
+  is MfTy.Tvar -> MfTy.Tvar(lcopy(t.name))
+  is MfTy.Str -> MfTy.Str
+  is MfTy.RawPtr -> MfTy.RawPtr
+}
+partial fun ownLabels(l: &MfLabels): MfLabels = when (l) {
+  is MfLabels.Leaf -> MfLabels.Leaf(l.secret)
+  is MfLabels.Elems -> MfLabels.Elems(l.elem)
+  is MfLabels.Tuple -> MfLabels.Tuple(ownIds(l.elems))
+}
+// Lowering reads the value of a scalar constant only. The others are data of the module.
+partial fun ownValue(v: &MfValue): MfValue = when (v) {
+  is MfValue.Bool -> MfValue.Bool(v.b)
+  is MfValue.Uint -> MfValue.Uint(v.w,v.n)
+  is MfValue.Sint -> MfValue.Sint(v.w,v.n)
+  is MfValue.Float -> MfValue.Float(v.w,v.bits)
+  is MfValue.Unit -> MfValue.Unit
+  else -> MfValue.Array(0,Buf<U64>())
+}
+partial fun ownFields(xs: &Buf<MfFieldDef>): Buf<MfFieldDef> {
+  var r = Buf<MfFieldDef>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    r.push(MfFieldDef(lcopy(xs[j].name),xs[j].ty,xs[j].labels,xs[j].boxed,xs[j].priv,xs[j].privLines))
+  }
+  r
+}
+partial fun ownItems(xs: &Buf<MfDropItem>): Buf<MfDropItem> {
+  var r = Buf<MfDropItem>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(xs[j]) }
+  r
+}
+partial fun ownLayout(l: &MfLayout): MfLayout {
+  var vs = Buf<MfVariantLayout>.withCapacity(l.variants.len)
+  for (j in 0u64 until l.variants.len) {
+    val d = MfVariantDef(lcopy(l.variants[j].defn.name),ownFields(l.variants[j].defn.fields),l.variants[j].defn.discr)
+    vs.push(MfVariantLayout(d,ownIds(l.variants[j].offsets),ownItems(l.variants[j].items)))
+  }
+  MfLayout(l.size,l.align,ownFields(l.fields),ownIds(l.offsets),l.tagWidth,vs,ownItems(l.items),ownIds(l.reset),
+    l.heapEnum,l.heapBuf,l.holdsHeap)
+}
+
+// A function as its callers see it: without the body, the proofs and what only the front end reads.
+partial fun MfCore.ownFunc(&mut this,s: &CoreArena,f: &MfFunc): MfFunc {
+  var ps = Buf<MfParam>.withCapacity(f.params.len)
+  for (j in 0u64 until f.params.len) {
+    ps.push(MfParam(f.params[j].pos,lcopy(f.params[j].name),f.params[j].ty,f.params[j].mode,f.params[j].labels))
+  }
+  var rs = Buf<MfRequires>.withCapacity(f.requires.len)
+  for (j in 0u64 until f.requires.len) {
+    val e = this.takeExpr(s,f.requires[j].clause)
+    rs.push(MfRequires(f.requires[j].pos,e,lcopy(f.requires[j].text),f.requires[j].boundary))
+  }
+  var bs = Buf<MfBindLabel>.withCapacity(f.bindLabels.len)
+  for (j in 0u64 until f.bindLabels.len) { bs.push(MfBindLabel(lcopy(f.bindLabels[j].name),f.bindLabels[j].labels)) }
+  val none = FOptStr(false,Bytes())
+  val from = if (f.origin is MfModuleOrigin.System) MfModuleOrigin.System(Bytes()) else MfModuleOrigin.User
+  MfFunc(from,f.pos,lcopy(f.name),ps,f.ret,MfOption(false,0),f.isExport,f.isExtern,f.isInline,
+    ownText(f.hw),ownText(f.native),rs,Buf<MfEnsures>(),Buf<MfLoopInv>(),f.retLabels,bs,
+    this.takeExprs(s,f.decreases),ownNames(f.recGroup),f.eff,f.isPartial,f.isSuspend,f.isKernel,f.comptime,
+    f.noabort,f.noabortStrict,f.cold,f.inlineAlways,f.musttail,f.preserveNone,f.isPure,none.share(),none.share(),
+    ownText(f.hostSymbol),f.varArgs,Buf<Bytes>(),MfInstance(false,Bytes(),Buf<U64>()),f.genericBody,Buf<MfBound>(),
+    MfHostSig(f.hostSig.present,ownIds(f.hostSig.params),f.hostSig.ret))
+}
+// A function in the place of one that no code of this worker names: it has no name.
+partial fun ownNoFunc(): MfFunc {
+  val none = FOptStr(false,Bytes())
+  MfFunc(MfModuleOrigin.User,MfPosCore(0,0),Bytes(),Buf<MfParam>(),0,MfOption(false,0),false,false,false,
+    none.share(),none.share(),Buf<MfRequires>(),Buf<MfEnsures>(),Buf<MfLoopInv>(),0,Buf<MfBindLabel>(),
+    Buf<U64>(),Buf<Bytes>(),MfEff(false,false,false),false,false,false,false,
+    false,false,false,false,false,false,false,none.share(),none.share(),
+    none.share(),MfOption(false,0),Buf<Bytes>(),MfInstance(false,Bytes(),Buf<U64>()),false,Buf<MfBound>(),
+    MfHostSig(false,Buf<U64>(),0))
+}
+// Copies the declarations that code of function j needs: its own and those of the functions that its
+// body calls, with what their clauses call.
+partial fun MfEnv.ownNeeded(&mut this,s: &MfEnv,j: U64,w: &mut SeedWalk) {
+  w.calls.clear()
+  this.ownDecl(s,j,w)
+  if (s.core.program.funcs[j].body.present) { w.expr(s.src,s.core.program.funcs[j].body.id) }
+  var at = 0u64
+  while (at < w.calls.len) {
+    val k = s.callee(w.calls[at])
+    if (k != 0) { this.ownDecl(s,k-1,w) }
+    at += 1
+  }
+}
+partial fun MfEnv.callee(&this,id: U64): U64 = mfCallee(this.src.exprs[id],this.funcs)
+partial fun mfCallee(e: &Expr,names: &FlowIndex): U64 {
+  if (e is Expr.Call) { return names.find(e.callee) }
+  0
+}
+partial fun MfEnv.ownDecl(&mut this,s: &MfEnv,j: U64,w: &mut SeedWalk) {
+  if (this.core.program.funcs[j].name.len != 0) { return }
+  val f = this.core.ownFunc(s.src,s.core.program.funcs[j])
+  this.core.program.funcs[j] = f
+  for (k in 0u64 until s.core.program.funcs[j].requires.len) { w.expr(s.src,s.core.program.funcs[j].requires[k].clause) }
+  w.exprs(s.src,s.core.program.funcs[j].decreases)
+}
+partial fun ownProgram(): MfProgram = MfProgram(Buf<Bytes>(),Buf<MfConst>(),Buf<MfDataDef>(),Buf<MfFunc>(),Buf<MfLaw>(),
+  Buf<MfCtFunc>(),MfOption(false,0),MfOption(false,0),Buf<MfStackPoint>(),0,MfOption(false,0),
+  MfNetwork(false,MfNetPolicy(Buf<U64>(),Buf<U64>(),Buf<Bytes>())),Buf<MfHint>(),Buf<MfNames>(),Buf<Bytes>(),Buf<MfNames>(),
+  Buf<MfFunc>(),Buf<MfImpl>(),Buf<MfTrait>(),Buf<MfNamedTy>(),Buf<MfGenericImpl>(),Buf<MfText>(),Buf<Bytes>())
+// lazy: the functions are ownNoFunc until ownNeeded, but those that lowering finds by a type
+partial fun ownEnv(c: &MfEnv): MfEnv {
+  var core = MfCore(ownProgram(),Buf<MfTy>(),Buf<MfLabels>(),Buf<MfValue>(),Buf<MfExpr>(),Buf<MfPlace>(),Buf<MfStmt>())
+  for (j in 0u64 until c.core.types.len) { core.types.push(ownTy(c.core.types[j])) }
+  for (j in 0u64 until c.core.labels.len) { core.labels.push(ownLabels(c.core.labels[j])) }
+  for (j in 0u64 until c.core.program.consts.len) {
+    core.values.push(ownValue(c.core.values[c.core.program.consts[j].value]))
+    core.program.consts.push(MfConst(c.core.program.consts[j].pos,lcopy(c.core.program.consts[j].name),c.core.program.consts[j].ty,0,j))
+  }
+  // of the records only the locked classes are looked up by name
+  for (j in 0u64 until c.core.program.datas.len) {
+    if (lprefix(c.core.program.datas[j].name,b"Locked$")) {
+      core.program.datas.push(MfDataDef(lcopy(c.core.program.datas[j].name),Buf<MfFieldDef>(),false,Buf<MfVariantDef>(),
+        MfOption(false,0),Buf<Bytes>(),MfInstance(false,Bytes(),Buf<U64>()),0))
+    }
+  }
+  for (j in 0u64 until c.core.program.loopHints.len) { core.program.loopHints.push(c.core.program.loopHints[j]) }
+  if (c.lazy) {
+    val none = ownNoFunc()
+    for (j in 0u64 until c.core.program.funcs.len) { core.program.funcs.push(none.share()) }
+  } else {
+    for (j in 0u64 until c.core.program.funcs.len) {
+      val f = core.ownFunc(c.src,c.core.program.funcs[j])
+      core.program.funcs.push(f)
+    }
+  }
+  var layout = Buf<MfLayout>.withCapacity(c.layout.len)
+  for (j in 0u64 until c.layout.len) { layout.push(ownLayout(c.layout[j])) }
+  var sums = Buf<MfCowSum>.withCapacity(c.cowSums.len)
+  for (j in 0u64 until c.cowSums.len) { sums.push(MfCowSum(c.cowSums[j].top,ownKeys(c.cowSums[j].kills),ownKeys(c.cowSums[j].est))) }
+  val opts = MfLowerOptions(c.opts.unroll,c.opts.innermost,c.opts.assumes,Buf<MfProven>(),c.opts.debugLines,c.opts.raw)
+  var own = MfEnv(core,layout,MfTables(ownIds(c.heapTb.heap),ownIds(c.heapTb.cells),ownNames(c.heapTb.names),ownIds(c.heapTb.listed)),ownNames(c.lits),ownIndex(c.funcs),
+    ownIndex(c.consts),opts,sums,ownIds(c.callCost))
+  if (c.lazy) {
+    var w = SeedWalk(false,Buf<U64>(),flowIndex(0),Buf<U64>())
+    for (j in 0u64 until c.core.program.funcs.len) {
+      if (mfSuffix(c.core.program.funcs[j].name,b"$new") || mfSuffix(c.core.program.funcs[j].name,b"$$ok")) {
+        own.ownNeeded(c,j,w)
+      }
+    }
+  }
+  own
+}

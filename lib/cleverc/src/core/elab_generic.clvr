@@ -1,0 +1,132 @@
+package cleverc
+
+// Elab.lean 5747–5877.
+data GenericArg(val arg: CallArg,val sigma: Buf<NamedTy>)
+partial fun ElabContext.elabGenericArg(&mut this,h: &ResolveHooks,f: &Bytes,vars: &Buf<Bytes>,sigma: &Buf<NamedTy>,
+    prm: &Param,a: &SyntaxArg): Result<GenericArg,Bytes> {
+  val closed = this.a.types.closedTy(prm.ty,vars,sigma)
+  val arg = if (closed) {
+    var q = prm.share()
+    q.ty = this.a.types.subst(prm.ty,sigma)
+    this.elabCallArg(h,f,q,a)?
+  } else this.elabCallArgOpen(h,f,prm,a)?
+  var pat = prm.ty
+  var actual = this.a.argType(arg)
+  val lhs = this.a.types.ts[pat].share()
+  val rhs = this.a.types.ts[actual].share()
+  if (lhs is Ty.Slice) {
+    if (rhs is Ty.Array) { pat = lhs.elem; actual = rhs.elem }
+    if (rhs is Ty.Buf) { pat = lhs.elem; actual = rhs.elem }
+  }
+  val next = this.a.types.matchTy(vars,sigma,pat,actual)
+  if (next != null) { return Ok(GenericArg(arg,next)) }
+  val expected = this.a.types.subst(prm.ty,sigma)
+  Err(a.pos.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: argument `",prm.name,b"` of `"),f,b"` expects "),this.a.types.render(expected),b", found "),this.a.types.render(actual))))
+}
+fun boundNames(bs: &Buf<Bounds>,v: &Bytes): Buf<Bytes> {
+  for (i in 0u64 until bs.len) { if (coreEq(bs[i].name,v)) { return bs[i].traits.share() } }
+  Buf<Bytes>()
+}
+partial fun ElabContext.inferredArgs(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,vars: &Buf<Bytes>,sigma: &Buf<NamedTy>): Result<Buf<U64>,Bytes> {
+  var ts = Buf<U64>()
+  for (i in 0u64 until vars.len) {
+    val v = vars[i].share()
+    val t = lookupTy(sigma,v)
+    if (t == null) {
+      val params = coreJoin(vars,b", ")
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot infer ",v,b" in "),d.name,b": write "),d.name,b"<"),params,b">(..)")))
+    }
+    val err = this.a.types.checkTyArg(p,d.name,v,t)
+    if (err != null) { return Err(err) }
+    ts.push(t)
+  }
+  for (i in 0u64 until vars.len) {
+    val v = vars[i].share()
+    val bs = boundNames(d.bounds,v)
+    for (j in 0u64 until bs.len) {
+      val tr = bs[j].share()
+      if (!this.implements(h,ts[i],tr)?) {
+        return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(coreEnclose(this.a.types.render(ts[i]),b" does not implement trait `",tr),b"` (needed by `",v),b": ",tr),b"` of `",d.name),b"`)")))
+      }
+    }
+  }
+  Ok(ts)
+}
+fun St.addInstance(&mut this,n: &Bytes,base: &Bytes,ts: Buf<U64>) {
+  if (this.t.instIx.has(n)) { return }
+  this.t.instIx.add(corePart(n,0u64,n.len))
+  this.t.instances.push(Instance(corePart(n,0u64,n.len),corePart(base,0u64,base.len),ts))
+}
+partial fun ElabContext.elabGenericCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,sg: &FunSig,
+    args: &Buf<SyntaxArg>,exp: U64?,tas: Buf<U64>?,preset: Buf<NamedTy>): Result<U64,Bytes> {
+  val vars = sg.tparams.share()
+  var sigma = preset
+  if (tas != null) {
+    if (tas.len != vars.len) {
+      return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`",d.name,b"` takes "),coreNat(vars.len),b" type argument(s), found "),coreNat(tas.len))))
+    }
+    for (i in 0u64 until vars.len) {
+      val t = this.resolveTy(h,tas[i])?
+      val pos = this.sx.types[tas[i]].position()
+      val err = this.a.types.checkTyArg(pos,d.name,vars[i],t)
+      if (err != null) { return Err(err) }
+      sigma.push(NamedTy(vars[i].share(),t))
+    }
+  }
+  val order = this.callOrder(p,d,sg.params,args)?
+  val ordered = isStrictlyIncreasing(order)
+  if (!ordered && hasBorrow(sg.params)) { return Err(argOrderError(p,d.name)) }
+  var cargs = missingArgs(sg.params.len)
+  var deferred = Buf<U64>()
+  for (i in 0u64 until order.len) {
+    val k = order[i]
+    val prm = sg.params[k].share()
+    val a = args[i].share()
+    if (!this.a.types.closedTy(prm.ty,vars,sigma) && prm.mode == BorrowMode.Own && this.sx.needsContext(a.value)) {
+      deferred.push(i)
+    } else {
+      val carg = this.elabGenericArg(h,d.name,vars,sigma,prm,a)?
+      sigma = carg.sigma.share()
+      cargs[k] = Some(carg.arg)
+    }
+  }
+  if (exp != null) {
+    val next = this.a.types.matchTy(vars,sigma,sg.ret,exp)
+    if (next != null) { sigma = next }
+  }
+  for (j in 0u64 until deferred.len) {
+    val i = deferred[j]
+    val k = order[i]
+    val prm = sg.params[k].share()
+    val a = args[i].share()
+    if (!this.a.types.closedTy(prm.ty,vars,sigma)) {
+      val pos = this.sx.exprs[a.value].position()
+      val tyNames = coreJoin(vars,b", ")
+      return Err(pos.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot infer the type of this argument of `",d.name,b"` (parameter `"),prm.name,b"`): add a suffix (e.g. `5u64`) or write "),d.name,b"<"),tyNames,b">(..)")))
+    }
+    val carg = this.elabGenericArg(h,d.name,vars,sigma,prm,a)?
+    sigma = carg.sigma.share()
+    cargs[k] = Some(carg.arg)
+  }
+  var lets = Buf<U64>()
+  var finalArgs = Buf<CallArg>()
+  if (order.len < sg.params.len || !ordered) {
+    val given = this.settleArgs(p,d.name,order,args,cargs,lets)?
+    val setup = this.completeDefaults(h,p,d.name,d.paramDefaults(),sg,given,lets,sigma)?
+    finalArgs = setup.args.share()
+    lets = setup.lets.share()
+    sigma = setup.sigma.share()
+  } else {
+    for (i in 0u64 until cargs.len) {
+      val c = cargs[i]
+      if (c != null) { finalArgs.push(c) }
+    }
+  }
+  val ts = this.inferredArgs(h,p,d,vars,sigma)?
+  val ret = this.a.types.subst(sg.ret,sigma)
+  val inst = this.a.types.instName(d.name,ts)
+  this.s.addInstance(inst,d.name,ts)
+  val r = this.overlapCall(ret,p,inst,finalArgs)?
+  val ok = this.expect(p,exp,ret)?
+  Ok(this.a.withLets(lets,r))
+}

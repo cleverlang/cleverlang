@@ -243,6 +243,13 @@ def sameTerm : Kernel.FromCore.KT → Kernel.FromCore.KT → Option (Kernel.Tm .
     else none
   | _, _ => none
 
+/-- `sameTerm` of every scalar of two values. -/
+def sameValue (a b : Kernel.FromCore.KVal) : Option (Kernel.Tm .bool) := do
+  guard (a.leaves.length == b.leaves.length)
+  match ← (a.leaves.zip b.leaves).mapM fun (x, y) => sameTerm x y with
+  | [] => none
+  | t :: ts => pure (ts.foldl .band t)
+
 inductive Same where
   /-- Equal on every input; the refutation of a difference was checked by the kernel. -/
   | proved
@@ -250,12 +257,12 @@ inductive Same where
   | differ (inputs : String)
   | unknown
 
-/-- Are the two versions of function `f` equal? (word fragment only) -/
+/-- Are the two versions of function `f` equal? (word kernel only) -/
 def sameFunction (core core' : Core.Program) (f : String) (timeout : Nat) : IO Same := do
   match Kernel.FromCore.func core f, Kernel.FromCore.func core' f with
   | .ok (ps, some a), .ok (_, some b) =>
-    let some claim := sameTerm a b | return .unknown
-    match ← Proof.Tactic.searchCex claim (Laws.widthsOf ps) timeout with
+    let some claim := sameValue a b | return .unknown
+    match ← Proof.Tactic.searchCex claim (Laws.widthsOf (Kernel.FromCore.scalarsOf ps)) timeout with
     | .none cert =>
       if (Kernel.checkLaw [] claim (.bv claim cert)).isOk then return .proved else return .unknown
     | .found vals => return .differ (Laws.inputsText ps vals)
@@ -315,7 +322,7 @@ def whyNot (core' : Core.Program) (e : Entry) (timeout : Nat) : IO LawFate := do
       | .found vals =>
         let how := if Kernel.den (Proof.Tactic.envOf vals) kl.claim == none then "traps" else "is false"
         return .disproved (if kl.params.isEmpty then s!"the claim {how}"
-          else s!"the claim {how} at {Laws.inputsText kl.params vals}")
+          else s!"the claim {how} at {Laws.inputsText kl.shapes vals}")
       | .none cert =>
         if (Kernel.checkLaw [] kl.claim (.bv kl.claim cert)).isOk then return .holds
         pure LawFate.holds

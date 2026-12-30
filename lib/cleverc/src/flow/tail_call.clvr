@@ -1,0 +1,101 @@
+package cleverc
+
+
+data MfBad(val func: Bytes,val callee: Bytes,val why: Bytes)
+data MfTail(val selfOnly: Bool,val group: Buf<Bytes>,val frame: Bytes,val st: MfTre,
+  val env: Buf<MfEnvCont>,val bad: Buf<MfBad>)
+partial fun mfTail(f: &FFunc,selfOnly: Bool): MfTail =
+  MfTail(selfOnly,Buf<Bytes>(),Bytes(),MfTre(mfNext(f),Buf<FLocal>(),false),Buf<MfEnvCont>(),Buf<MfBad>())
+
+partial fun mfReaches(e: &MfEdges,target: U64,start: U64): Bool {
+  var work = mfOne(start)
+  var seen = Buf<U8>.zeros(e.succ.len)
+  while (work.len > 0) {
+    val v = work[work.len-1]
+    work.truncate(work.len-1)
+    if (v == target) { return true }
+    if (seen[v] == 0) {
+      seen[v] = 1
+      for (j in 0u64 until e.succ[v].len) { work.push(e.succ[v][e.succ[v].len-1-j]) }
+    }
+  }
+  false
+}
+partial fun mfGroup(e: &MfEdges,v: U64): Buf<U64> {
+  var gs = Buf<U64>()
+  var seen = Buf<U8>.zeros(e.succ.len)
+  for (j in 0u64 until e.succ[v].len) {
+    val w = e.succ[v][j]
+    if (seen[w] == 0 && mfReaches(e,v,w)) { gs.push(w) }
+    seen[w] = 1
+  }
+  gs
+}
+partial fun mfMarked(s: &Bytes,o: FOp): Bool = o.w == 0 && s[o.v.truncU64()] != 0
+partial fun mfAnyFrame(s: &Bytes,args: &Buf<FOp>): Bool {
+  for (j in 0u64 until args.len) { if (mfMarked(s,args[j])) { return true } }
+  false
+}
+partial fun mfFrameLocals(bs: &Buf<Buf<FI>>,f: &FFunc): Bytes {
+  val n = mfNext(f)
+  var s = Buf<U8>.zeros(n)
+  val xs = mfAll(bs,f.body)
+  var changed = true
+  while (changed) {
+    changed = false
+    for (j in 0u64 until xs.len) {
+      val i = bs[xs[j].id][xs[j].index].share()
+      var d = n
+      if (i is FI.Alloca) { d = i.d }
+      if (i is FI.Mov && mfMarked(s,i.a)) { d = i.d }
+      if (i is FI.Addr && mfMarked(s,i.addr.base)) { d = i.d }
+      if (i is FI.Select && i.t.w == 0 && (mfMarked(s,i.a) || mfMarked(s,i.b))) { d = i.d }
+      if (d != n && s[d] == 0) { s[d] = 1; changed = true }
+    }
+  }
+  s
+}
+partial fun mfTyList(ts: &Buf<FTy>): Bytes {
+  var r = Bytes()
+  for (j in 0u64 until ts.len) { lcomma(r); r.append(mfTy(ts[j])) }
+  r
+}
+partial fun mfProtoProblem(f: &FFunc,g: &FFunc): Bytes {
+  if (f.sret || g.sret) { return b"an aggregate result is written through the caller's memory" }
+  val fp = mfParams(f)
+  val a = mfTyList(fp)
+  val b = mfTyList(mfParams(g))
+  if (!feq(a,b)) { return ll5(b"its parameters (",b,b") are not the caller's (",a,b")") }
+  val x = mfTyList(f.results)
+  val y = mfTyList(g.results)
+  if (!feq(x,y)) { return ll5(b"its result (",y,b") is not the caller's (",x,b")") }
+  for (k in 0u64 until fp.len) { if (fp[k].lanes != 0) { return b"`Vec` parameters and results are passed inline" } }
+  for (k in 0u64 until f.results.len) { if (f.results[k].lanes != 0) { return b"`Vec` parameters and results are passed inline" } }
+  if (f.preserveNone != g.preserveNone) { return b"one of the two is `@preserve_none` and the other is not" }
+  Bytes()
+}
+partial fun mfNormalize(m: &mut FModule,e: &MfEdges,v: U64,apply: Bool,bad: &mut Buf<MfBad>) {
+  val gs = mfGroup(e,v)
+  if (gs.len == 0) { return }
+  val f = m.funcs[v].share()
+  var t = mfTail(f,false)
+  val prior = bad.len
+  for (j in 0u64 until gs.len) {
+    val g = m.funcs[gs[j]].share()
+    val why = mfProtoProblem(f,g)
+    if (why.len != 0) { bad.push(MfBad(f.name.share(),g.name.share(),why)) }
+    t.group.push(g.name.share())
+  }
+  if (bad.len != prior) { return }
+  t.frame = mfFrameLocals(m.bodies,f)
+  val saved = m.bodies.len
+  val r = t.rwL(m.bodies,f,f.body,MfCont(f.results.len == 0,Buf<FOp>()))
+  if (apply && t.bad.len == 0) { m.funcs[v].body = r.id } else { m.bodies.truncate(saved) }
+  for (j in 0u64 until t.bad.len) { bad.push(t.bad[t.bad.len-j-1].share()) }
+}
+partial fun mfTailCheck(m: &mut FModule): Buf<MfBad> {
+  val e = mfEdges(m)
+  var bad = Buf<MfBad>()
+  for (v in 0u64 until m.funcs.len) { if (m.funcs[v].musttail) { mfNormalize(m,e,v,false,bad) } }
+  bad
+}

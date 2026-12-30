@@ -1,0 +1,282 @@
+package weave
+
+import isa.*
+
+// =============================================================================================
+// Machine-checked BV laws for lib/weave (tables.clvr, checker.clvr). Every law quantifies over
+// full words; laws of the form `G || C` have a guard that is false on most inputs (checked with
+// `clever laws src/weave_laws.clvr --vacuity`), so none holds vacuously.
+// =============================================================================================
+
+// ---- 1. packed descriptors are bijections --------------------------------------------------------
+
+// WeaveView tail word (rank, elem, alignLog2, perms)
+law view_tail_roundtrip(rank: U8, elem: U8, al: U8, perms: U8): {
+  val t = wvPackTail(rank, elem, al, perms)
+  wvRank(t) == rank && wvElem(t) == elem && wvAlignLog2(t) == al && wvPerms(t) == perms
+}
+  proof by bv
+law view_tail_onto(t: U32): wvPackTail(wvRank(t), wvElem(t), wvAlignLog2(t), wvPerms(t)) == t
+  proof by bv
+
+// WeaveEffect tail word (width, kind, mode)
+law effect_tail_roundtrip(width: U16, kind: U8, mode: U8): {
+  val t = wePackTail(width, kind, mode)
+  weWidth(t) == width && weKind(t) == kind && weMode(t) == mode
+}
+  proof by bv
+law effect_tail_onto(t: U32): wePackTail(weWidth(t), weKind(t), weMode(t)) == t
+  proof by bv
+
+// WeaveCert tail word (argc, rule, sort)
+law cert_tail_roundtrip(argc: U16, rule: U8, sort: U8): {
+  val t = wcPackTail(argc, rule, sort)
+  wcArgc(t) == argc && wcRule(t) == rule && wcSort(t) == sort
+}
+  proof by bv
+law cert_tail_onto(t: U32): wcPackTail(wcArgc(t), wcRule(t), wcSort(t)) == t
+  proof by bv
+
+// a 16-byte descriptor (WeaveEffect, WeaveCert, WeaveEdge, the first 16 B of a View/Block) is one U128
+law desc128_roundtrip(w0: U32, w1: U32, w2: U32, w3: U32): {
+  val x = wPack128(w0, w1, w2, w3)
+  wWord128(x, 0u64) == w0 && wWord128(x, 1u64) == w1 && wWord128(x, 2u64) == w2 && wWord128(x, 3u64) == w3
+}
+  proof by bv
+law desc128_onto(x: U128): wPack128(wWord128(x, 0u64), wWord128(x, 1u64), wWord128(x, 2u64), wWord128(x, 3u64)) == x
+  proof by bv
+
+// an 8-byte descriptor (WeaveAxis, WeaveBind, WeaveStep, the tail of a View/Block) is one U64
+law desc64_roundtrip(w0: U32, w1: U32): wLo64(wPack64(w0, w1)) == w0 && wHi64(wPack64(w0, w1)) == w1
+  proof by bv
+law desc64_onto(x: U64): wPack64(wLo64(x), wHi64(x)) == x
+  proof by bv
+
+// WeaveBlock (nBind | nSucc << 16)
+law block_counts_roundtrip(nBind: U16, nSucc: U16):
+  wbNBind(wbPackCounts(nBind, nSucc)) == nBind && wbNSucc(wbPackCounts(nBind, nSucc)) == nSucc
+  proof by bv
+law block_counts_onto(x: U32): wbPackCounts(wbNBind(x), wbNSucc(x)) == x
+  proof by bv
+
+// WeaveBind (loc | kind << 16 | size << 24)
+law bind_roundtrip(loc: U16, kind: U8, size: U8): {
+  val x = wbiPack(loc, kind, size)
+  wbiLoc(x) == loc && wbiKind(x) == kind && wbiSize(x) == size
+}
+  proof by bv
+law bind_onto(x: U32): wbiPack(wbiLoc(x), wbiKind(x), wbiSize(x)) == x
+  proof by bv
+
+// WeaveEdge (nActual | flags << 16)
+law edge_tail_roundtrip(n: U16, flags: U16): wedNActual(wedPack(n, flags)) == n && wedFlags(wedPack(n, flags)) == flags
+  proof by bv
+law edge_tail_onto(x: U32): wedPack(wedNActual(x), wedFlags(x)) == x
+  proof by bv
+
+// WeaveStep (template | byteCount << 16 | planCount << 24)
+law step_roundtrip(tpl: U16, bytes: U8, plan: U8): {
+  val x = wstPack(tpl, bytes, plan)
+  wstTpl(x) == tpl && wstBytes(x) == bytes && wstPlanCount(x) == plan
+}
+  proof by bv
+law step_onto(x: U32): wstPack(wstTpl(x), wstBytes(x), wstPlanCount(x)) == x
+  proof by bv
+
+// ---- 2. closed certificate rules: there is no Assume ---------------------------------------------
+
+law cert_rules_closed(argc: U16, rule: U8, sort: U8):
+  rule <= WC_RULE_LAST || !wcAdmissible(wcPackTail(argc, rule, sort))
+  proof by bv
+law cert_sorts_closed(argc: U16, rule: U8, sort: U8):
+  sort <= WS_SORT_LAST || !wcAdmissible(wcPackTail(argc, rule, sort))
+  proof by bv
+
+// ---- 3. the disjoint span guard is exactly interval non-overlap ------------------------------------
+
+// for non-empty spans the one-comparison guard IS interval non-overlap ...
+law disjoint_guard_iff_nonoverlap(a: U32, lenA: U32, b: U32, lenB: U32):
+  lenA == 0u32 || lenB == 0u32 ||
+  wDisjointGuard(a, lenA, b, lenB) ==
+    (a.toU64() + lenA.toU64() <= b.toU64() || b.toU64() + lenB.toU64() <= a.toU64())
+  proof by bv
+// ... and for every span (empty ones included) an accepted guard means non-overlap
+law disjoint_guard_sound(a: U32, lenA: U32, b: U32, lenB: U32):
+  !wDisjointGuard(a, lenA, b, lenB) ||
+    (a.toU64() + lenA.toU64() <= b.toU64() || b.toU64() + lenB.toU64() <= a.toU64())
+  proof by bv
+law disjoint_guard_symmetric(a: U32, lenA: U32, b: U32, lenB: U32):
+  lenA == 0u32 || lenB == 0u32 || wDisjointGuard(a, lenA, b, lenB) == wDisjointGuard(b, lenB, a, lenA)
+  proof by bv
+// two non-empty spans at the same start always overlap
+law disjoint_guard_rejects_same_start(a: U32, lenA: U32, lenB: U32):
+  lenA == 0u32 || lenB == 0u32 || !wDisjointGuard(a, lenA, a, lenB)
+  proof by bv
+// LoadBound: an accepted access never wraps and ends inside its view
+law in_bounds_no_wrap(off: U32, width: U32, bytes: U32):
+  !wInBounds(off, width, bytes) || off.toU64() + width.toU64() <= bytes.toU64()
+  proof by bv
+law in_bounds_complete(off: U32, width: U32, bytes: U32):
+  off.toU64() + width.toU64() > bytes.toU64() || wInBounds(off, width, bytes)
+  proof by bv
+
+// ---- 4. per-bit flags: carry tokens --------------------------------------------------------------
+
+// ADDS then ADCS: the carry ADCS consumes is the ADDS's
+law adds_then_adcs_accepted(old: U32, adds: U32):
+  !wIsValue(adds) || wCarryOk(wNextFlag(T_ADDS, WF_C, old, adds), adds)
+  proof by bv
+// a CMP between them invalidates the carry token: the ADCS is rejected
+law cmp_between_adds_adcs_rejected(old: U32, adds: U32, cmp: U32):
+  cmp == adds || !wCarryOk(wNextFlag(T_CMP, WF_C, wNextFlag(T_ADDS, WF_C, old, adds), cmp), adds)
+  proof by bv
+// a template that does not write flags leaves every flag token alone
+law non_flag_template_preserves(t: U32, f: U32, old: U32, v: U32):
+  wWritesFlags(t) || wNextFlag(t, f, old, v) == old
+  proof by bv
+// BICS clears C and V: no ADCS can consume a carry after a BICS
+law bics_kills_carry(old: U32, v: U32, producer: U32):
+  !wCarryOk(wNextFlag(T_BICS, WF_C, old, v), producer)
+  proof by bv
+// a condition and its inverse read the same flags, and AL reads none
+law cond_inverse_same_flags(c: U32): wCondFlags(c) == wCondFlags(c ^ 1u32) && wCondFlags(14u32) == 0u32
+  proof by bv
+// every condition but AL/NV reads at least one flag, and only N Z C V
+law cond_reads_some_flag(c: U32): (c & 15u32) >= 14u32 || (wCondFlags(c & 15u32) != 0u32 && wCondFlags(c & 15u32) <= 15u32)
+  proof by bv
+
+// ---- 5. Cleave receipts: Seen is epoch- and phase-scoped -----------------------------------------
+
+law seen_epoch_scoped(subject: U32, phase: U32, epoch: U32, target: U32, atPhase: U32, atEpoch: U32):
+  epoch == atEpoch || !wSeenCovers(subject, phase, epoch, target, atPhase, atEpoch)
+  proof by bv
+law seen_phase_scoped(subject: U32, phase: U32, epoch: U32, target: U32, atPhase: U32, atEpoch: U32):
+  phase == atPhase || !wSeenCovers(subject, phase, epoch, target, atPhase, atEpoch)
+  proof by bv
+law seen_target_scoped(subject: U32, phase: U32, epoch: U32, target: U32):
+  subject == target || !wSeenCovers(subject, phase, epoch, target, phase, epoch)
+  proof by bv
+// Witness16 covers exactly the masked targets of its window, and nothing outside it
+law witness16_exact(first: U32, mask: U16, i: U32):
+  i >= 16u32 || first > 0xFFFFFFF0u32 ||
+  wWitness16Covers(first, mask, first + i) == (((mask.toU32() >> i) & 1u32) == 1u32)
+  proof by bv
+law witness16_window(first: U32, mask: U16, t: U32):
+  (t >= first && t - first < 16u32) || !wWitness16Covers(first, mask, t)
+  proof by bv
+
+// ---- 6. ParkCut: the 344-byte packet, its slots and root mask --------------------------------------
+
+law park_layout(i: U32):
+  i >= WP_SLOTS || (wpSlotOffset(i) >= WP_HDR && wpSlotOffset(i) + 16u32 <= WP_TAIL &&
+                    WP_TAIL + 40u32 == WP_BYTES && wpSlotOffset(17u32) + 16u32 == WP_TAIL)
+  proof by bv
+law park_slot_bijection(i: U32):
+  i >= WP_SLOTS || (wpSlotValid(wpSlotOffset(i)) && wpSlotOf(wpSlotOffset(i)) == i)
+  proof by bv
+law park_offset_bijection(off: U32):
+  !wpSlotValid(off) || (wpSlotOf(off) < WP_SLOTS && wpSlotOffset(wpSlotOf(off)) == off)
+  proof by bv
+law park_slots_disjoint(i: U32, j: U32):
+  i >= WP_SLOTS || j >= WP_SLOTS || i == j || wDisjointGuard(wpSlotOffset(i), 16u32, wpSlotOffset(j), 16u32)
+  proof by bv
+// parking keeps the parked set inside the root mask (the inductive invariant). Every parked set
+// inside a valid root is `s0 & root` for some s0, so quantifying over s0 loses nothing.
+law park_within_root(s0: U32, r: U32, slot: U32):
+  (r & 0x3FFFFu32) == 0u32 ||
+  (wpPark(s0 & r & 0x3FFFFu32, r & 0x3FFFFu32, slot) & 0x80000000u32) != 0u32 ||
+  (wpPark(s0 & r & 0x3FFFFu32, r & 0x3FFFFu32, slot) & ~(r & 0x3FFFFu32)) == 0u32
+  proof by bv
+// each accepted park adds exactly the one new slot bit
+law park_adds_one(stored: U32, root: U32, slot: U32):
+  (wpPark(stored, root, slot) & 0x80000000u32) != 0u32 || (wpPark(stored, root, slot) ^ stored) == (1u32 << slot)
+  proof by bv
+// a slot is parked at most once, and only if it is a root
+law park_no_double(stored: U32, root: U32, slot: U32):
+  slot >= WP_SLOTS || (((stored >> slot) & 1u32) == 0u32 && ((root >> slot) & 1u32) == 1u32) ||
+  (wpPark(stored, root, slot) & 0x80000000u32) != 0u32
+  proof by bv
+law park_root_mask_fits(m: U32): !wpRootValid(m) || (m != 0u32 && m <= 0x3FFFFu32)
+  proof by bv
+
+// ---- 7. templates: each decoder is inverse to its lib/isa encoder ---------------------------------
+// image: every encoding is an instance of the template; decode: every instance re-encodes to itself
+
+law tpl_add_image(rd: U32, rn: U32, rm: U32): wTplIs(T_ADD, encAddReg(1u32, rd, rn, rm))
+  proof by bv
+law tpl_add_decode(w: U32): !wTplIs(T_ADD, w) || encAddReg(1u32, wfRd(w), wfRn(w), wfRm(w)) == w
+  proof by bv
+law tpl_sub_image(rd: U32, rn: U32, rm: U32): wTplIs(T_SUB, encSubReg(1u32, rd, rn, rm))
+  proof by bv
+law tpl_sub_decode(w: U32): !wTplIs(T_SUB, w) || encSubReg(1u32, wfRd(w), wfRn(w), wfRm(w)) == w
+  proof by bv
+law tpl_adds_image(rd: U32, rn: U32, rm: U32): wTplIs(T_ADDS, encAddsReg(1u32, rd, rn, rm))
+  proof by bv
+law tpl_adds_decode(w: U32): !wTplIs(T_ADDS, w) || encAddsReg(1u32, wfRd(w), wfRn(w), wfRm(w)) == w
+  proof by bv
+law tpl_adcs_image(rd: U32, rn: U32, rm: U32): wTplIs(T_ADCS, encAdcs(1u32, rd, rn, rm))
+  proof by bv
+law tpl_adcs_decode(w: U32): !wTplIs(T_ADCS, w) || encAdcs(1u32, wfRd(w), wfRn(w), wfRm(w)) == w
+  proof by bv
+law tpl_cmp_image(rn: U32, rm: U32): wTplIs(T_CMP, encSubsReg(1u32, 31u32, rn, rm))
+  proof by bv
+law tpl_cmp_decode(w: U32): !wTplIs(T_CMP, w) || encSubsReg(1u32, 31u32, wfRn(w), wfRm(w)) == w
+  proof by bv
+law tpl_bics_image(rd: U32, rn: U32, rm: U32): wTplIs(T_BICS, wEncBics(rd, rn, rm)) && (wEncBics(rd, rn, rm) & 0x9F200000u32) == 0x8A200000u32
+  proof by bv
+law tpl_bics_decode(w: U32): !wTplIs(T_BICS, w) || wEncBics(wfRd(w), wfRn(w), wfRm(w)) == w
+  proof by bv
+law tpl_csel_image(rd: U32, rn: U32, rm: U32, c: U32): wTplIs(T_CSEL, encCsel(1u32, rd, rn, rm, c)) && wCselCond(encCsel(1u32, rd, rn, rm, c)) == (c & 15u32)
+  proof by bv
+law tpl_csel_decode(w: U32): !wTplIs(T_CSEL, w) || encCsel(1u32, wfRd(w), wfRn(w), wfRm(w), wCselCond(w)) == w
+  proof by bv
+law tpl_addi_image(rd: U32, rn: U32, imm: U32): wTplIs(T_ADDI, encAddImm(1u32, rd, rn, imm, 0u32)) && wImm12(encAddImm(1u32, rd, rn, imm, 0u32)) == (imm & 4095u32)
+  proof by bv
+law tpl_movz_decode(w: U32): !wTplIs(T_MOVZ, w) || encMovz(1u32, wfRd(w), wImm16(w), 0u32) == w
+  proof by bv
+law tpl_movk_decode(w: U32): !wTplIs(T_MOVK, w) || encMovk(1u32, wfRd(w), wImm16(w), 1u32) == w
+  proof by bv
+law tpl_movz_movk_distinct(w: U32): !(wTplIs(T_MOVZ, w) && wTplIs(T_MOVK, w))
+  proof by bv
+law tpl_mov_decode(w: U32): !wTplIs(T_MOV, w) || encMovReg(1u32, wfRd(w), wfRm(w)) == w
+  proof by bv
+law tpl_ldr_image(rt: U32, rn: U32, imm: U32): wTplIs(T_LDR, encLdrImm(3u32, rt, rn, imm)) && !wTplIs(T_STR, encLdrImm(3u32, rt, rn, imm))
+  proof by bv
+law tpl_ldr_decode(w: U32): !wTplIs(T_LDR, w) || encLdrImm(3u32, wfRd(w), wfRn(w), wImm12(w)) == w
+  proof by bv
+law tpl_str_decode(w: U32): !wTplIs(T_STR, w) || encStrImm(3u32, wfRd(w), wfRn(w), wImm12(w)) == w
+  proof by bv
+law tpl_ldrq_decode(w: U32): !wTplIs(T_LDRQ, w) || encLdrQImm(wfRd(w), wfRn(w), wImm12(w)) == w
+  proof by bv
+law tpl_strq_decode(w: U32): !wTplIs(T_STRQ, w) || encStrQImm(wfRd(w), wfRn(w), wImm12(w)) == w
+  proof by bv
+// spills are exactly the SP-based instances
+law tpl_spill_is_sp(w: U32): !wTplIs(T_SPILL, w) || (wTplIs(T_STR, w) && wfRn(w) == 31u32)
+  proof by bv
+law tpl_ld1r_image(rt: U32, rn: U32): {
+  val w = wEncLd1r2d(rt, rn)
+  // LD1R {Vt.2D}, [Xn]: Q = 1, L = 1, opcode 110, S = 0, size = 11
+  wTplIs(T_LD1R, w) && ((w >> 30u32) & 1u32) == 1u32 && ((w >> 10u32) & 3u32) == 3u32 && ((w >> 13u32) & 7u32) == 6u32
+}
+  proof by bv
+law tpl_ld1r_decode(w: U32): !wTplIs(T_LD1R, w) || wEncLd1r2d(wfRd(w), wfRn(w)) == w
+  proof by bv
+law tpl_fmul2d_decode(w: U32): !wTplIs(T_FMUL2D, w) || encVFmul(1u32, wfRd(w), wfRn(w), wfRm(w)) == w
+  proof by bv
+law tpl_fadd2d_decode(w: U32): !wTplIs(T_FADD2D, w) || encVFadd(1u32, wfRd(w), wfRn(w), wfRm(w)) == w
+  proof by bv
+law tpl_fmul_fadd_distinct(w: U32): !(wTplIs(T_FMUL2D, w) && wTplIs(T_FADD2D, w))
+  proof by bv
+law tpl_bcond_decode(w: U32): !wTplIs(T_BCOND, w) || encBcond((w >> 5u32) & 0x7FFFFu32, w & 15u32) == w
+  proof by bv
+law tpl_cbz_decode(w: U32): !wTplIs(T_CBZ, w) || encCbz(1u32, wfRd(w), (w >> 5u32) & 0x7FFFFu32) == w
+  proof by bv
+law tpl_b_decode(w: U32): !wTplIs(T_B, w) || encB(w & 0x3FFFFFFu32) == w
+  proof by bv
+law tpl_ret_exact(w: U32): wTplIs(T_RET, w) == (w == encRet())
+  proof by bv
+law tpl_frame_decode(w: U32): !wTplIs(T_FRAME, w) || encSubImm(1u32, 31u32, 31u32, wImm12(w), (w >> 22u32) & 1u32) == w
+  proof by bv
+// templates outside 1..T_LAST match nothing
+law tpl_unknown_rejected(t: U32, w: U32): (t >= 1u32 && t <= T_LAST) || !wTplIs(t, w)
+  proof by bv

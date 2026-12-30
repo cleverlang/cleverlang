@@ -31,7 +31,7 @@ structure Import where
   /-- `x as y`: the name `x` of the target is `y` in this file (and, for `public import`, in
   this module's exports): (source name, local name). -/
   aliases : List (String × String) := []
-  deriving Repr, Inhabited
+  deriving Repr, BEq, Inhabited
 
 /-- The name an import's declaration `n` has in the importing file. -/
 def Import.localName (im : Import) (n : String) : String :=
@@ -41,7 +41,7 @@ structure Header where
   /-- `package a.b`, with the position of the keyword. -/
   pkg : Option (Pos × String) := none
   imports : List Import := []
-  deriving Repr, Inhabited
+  deriving Repr, BEq, Inhabited
 
 /-- `private`, `internal` or `transparent`. -/
 inductive Modifier where
@@ -200,9 +200,13 @@ def stripModifiers (ts : Array Token) : Except String (Array Token × List (Pos 
     j := j + 1
   return (out, mods)
 
-/-- `t` with its positions moved down by `dl` lines (a file inside a combined source). -/
+/-- `t` with its positions moved down by `dl` lines (a file inside a combined source), those of
+the code in a string's templates too. -/
 def shiftTok (dl : Nat) (t : Token) : Token :=
-  { t with pos := { t.pos with line := t.pos.line + dl },
+  { t with tok := match t.tok with
+             | .strLit texts codes => .strLit texts (codes.map fun (c, l, k) => (c, l + dl, k))
+             | x => x
+           pos := { t.pos with line := t.pos.line + dl },
            stop := { t.stop with line := t.stop.line + dl } }
 
 end Clever.Syntax.Parse.Packages

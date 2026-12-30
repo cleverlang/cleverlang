@@ -1136,6 +1136,9 @@ is the first variable named.
 | `crc32cu32(crc, data)` | `(U32, U32) → U32` | CRC-32C update with 4 little-endian bytes; x86: `_mm_crc32_u32` | `__crc32cw(crc, data)` | `__ARM_FEATURE_CRC32` |
 | `crc32cu64(crc, data)` | `(U32, U64) → U32` | CRC-32C update with 8 little-endian bytes; x86-64: `_mm_crc32_u64` (32-bit x86: two `_mm_crc32_u32`, low word first) | `__crc32cd(crc, data)` | `__ARM_FEATURE_CRC32` |
 | `udotU8(acc, a, b)` | `(Vec<U32,4>, Vec<U8,16>, Vec<U8,16>) → Vec<U32,4>` | 4-way unsigned byte dot product per `U32` lane, wrapping accumulate | `vdotq_u32(acc, a, b)` | `__ARM_FEATURE_DOTPROD` |
+| `sdotI8(acc, a, b)` | same | 4-way **signed** byte dot product per lane, wrapping accumulate; unsigned vectors carry two's-complement bits | `vdotq_s32(acc, a, b)` | `__ARM_FEATURE_DOTPROD` |
+| `smmlaI8(acc, a, b)` | same | signed 2×8 by 8×2 tile, wrapping 32-bit accumulate; lane `2*r+c = acc[2*r+c] + sum(k=0..7, signed(a[8*r+k])*signed(b[8*c+k]))`; `b` holds two contiguous columns | `vmmlaq_s32(acc, a, b)` | `__ARM_FEATURE_MATMUL_INT8` |
+| `smeGemmI8(out, lhs, rhs)` | `(&mut Array<U32,256>, &Bytes, &Bytes) → ()` | signed 16×16 tile over `P` complete 64-byte panels: `out[16*r+c] = sum(q<P, t<4, signed(lhs[64*q+4*r+t])*signed(rhs[64*q+4*c+t]))` mod 2³²; overwrites `out`; partial panels are ignored; unequal panel counts, or none, give zeros | `svmopa_za32_s8_m` in a streaming region (`runtime/clever_sme.h`) | `__ARM_FEATURE_SME` |
 | `sha256Rounds4(abcd, efgh, wk)` | `(Vec<U32,4>)³ → (Vec<U32,4>, Vec<U32,4>)` | four rounds of FIPS 180-4 §6.2.2 step 3 with `wk` lane `i` = `W[t+i] + K[t+i]`; returns the new `(abcd, efgh)` | `vsha256hq_u32(abcd, efgh, wk)`, `vsha256h2q_u32(efgh, abcd, wk)` | `__ARM_FEATURE_SHA2` |
 | `sha256Sched4(w0, w1, w2, w3)` | `(Vec<U32,4>)⁴ → Vec<U32,4>` | `W[16..19]` from `w_i = W[4i..4i+3]` (§6.2.2 step 1) | `vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3)` | `__ARM_FEATURE_SHA2` |
 | `sha512Rounds2(ab, cd, ef, gh, wk)` | `(Vec<U64,2>)⁵ → (Vec<U64,2>)⁴` | two rounds of FIPS 180-4 §6.4.2 step 3 with `wk` lane `i` = `W[t+i] + K[t+i]`; returns the new `(ab, cd, ef, gh)` | `x = vaddq_u64(vextq_u64(wk, wk, 1), gh)`, `T = vsha512hq_u64(x, vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1))`; result `(vsha512h2q_u64(T, cd, ab), ab, vaddq_u64(cd, T), ef)` (derivation below) | `__ARM_FEATURE_SHA512` |
@@ -1817,8 +1820,8 @@ interpreter on generated inputs and prints counterexamples.
   `requires too narrow for random testing (k of n accepted)` and reports the law as
   **untested**.
 - **Inputs.** For an integer of width `w` the edge set is `{0, 1, 2, 2^w-1, 2^w-2, 2^(w-1),
-  2^(w-1) ± 1}` plus `c - 1, c, c + 1` for every integer literal and constant in the file
-  that fits. First all combinations of edge values across parameters, capped at 256 (sampled
+  2^(w-1) ± 1}` plus `c - 1, c, c + 1` for every integer literal and constant that fits of
+  the code the law reaches (an edit elsewhere changes no input). First all combinations of edge values across parameters, capped at 256 (sampled
   beyond that); then `n` random inputs from a seeded xorshift generator where each scalar is
   an edge value with probability 1/4, a value below 16 with probability 1/8, and uniform
   otherwise. Arrays are filled per element; slices get a length in 0..64.
@@ -1832,6 +1835,13 @@ interpreter on generated inputs and prints counterexamples.
   ```
 
   and exit code 4. Counterexamples are shrunk by trying, per parameter, 0, then halving.
+- **Only what an edit affects.** A law or test that passed is kept in `$CLEVER_CACHE/tests`
+  (else `~/.clever/cache/tests`) under a key of everything its run depends on: the compiler, the
+  seed and `n`, and the elaborated form of every function, constant, type and impl it reaches,
+  with their effects, labels and limits (`Clever/Proof/TestKey.lean`). While the key is the same
+  it is reported `[cached]` and not run. A failure is never kept, and a test that reaches a
+  capability or its model always runs. `--no-cache` (or `--all`) runs everything. A proven
+  contract of a callee does not stand for its body: it does not say which value is returned.
 
 ### 11.2 `clever spec-mutate F.clvr [--fn NAME] [--max 200] [--n 300] [--seed S]`
 
@@ -1901,7 +1911,7 @@ Owner: Safety/Parallel. `f` and `g` must have identical signatures.
 Functions with slice parameters skip step 2 in v1 and can only answer `counterexample` or
 `unknown`.
 
-### 11.4 `clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--incremental] [--all-deps]`
+### 11.4 `clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--incremental] [--all-deps] [--strict]`
 
 Owner: Core. Runs Lean on the model and writes the **proof manifest**.
 
@@ -1912,13 +1922,29 @@ Owner: Core. Runs Lean on the model and writes the **proof manifest**.
   decided laws' proofs name (as a Lean lemma or in a Clever script) is decided too, and a law
   with nothing to prove is listed `unproven` as before. `ensures` clauses and loop invariants
   are always decided. `--all-deps` decides every law of the program. The manifest lists the
-  laws the run decided; `--verify M` checks in the same scope, and `--use-proofs M --verify`
-  (§6.4) tries the default scope, then every law.
+  laws the run decided; `--verify M` checks in the same scope, and `--use-proofs M`
+  (§6.4, §11.4 "Use") tries the default scope, then every law.
+
+- **Exit code.** 0, or 4 when a law failed, an `@noabort` obligation does not hold or
+  `--verify` finds a difference. An `unproven` law does not change it, unless `--strict` is
+  given: then every law in scope must be `proven`, `proven (clever kernel)` or
+  `proven (clever kernel + lean)`, else the exit code is 4 and the others are listed on
+  stderr (`proven-native` and `proven (assuming ..)` are among them). `--strict` changes neither
+  the verdicts nor the manifest.
+
+- **Counterexamples.** When the solver refutes a law over words, `clever prove` looks for inputs
+  of that law, shrinks them (`Clever/Proof/Tactic/Shrink.lean`, at most about a second; the
+  least ones, input by input, if that suffices) and checks them by evaluating the claim. The
+  message is then `false at vw = 383` or `traps at x = 0`, and the manifest entry has
+  `"witness": {"vw": 383}, "witness_kind": "false"` (or `"trap"`). A `Bool` is `true` or
+  `false`, a word of at most 64 bits a number (above 2^53 a reader needs exact integers), a
+  `U128` a decimal string. Both fields are optional and for the reader only: they license
+  nothing, and `--verify` compares names, keys and statuses, not witnesses.
 
 - **Key of a law** = SHA-256 of: the string `clever-proof-key-v1`; the Lean version
   (`clever prove` takes it from `lean --version` of the Lean it runs, `CLEVER_LEAN` or the
-  one on `PATH`; with `--use-proofs` the compiler does not run Lean and uses the manifest's
-  `lean` field, so an entry is bound to the version it claims); the
+  one on `PATH`; with `--use-proofs` the compiler matches entries by the manifest's `lean`
+  field, so an entry is bound to the version it claims); the
   model prelude text; the model text of every declaration the law's statement depends on
   (transitively: functions, constants, records, in emission order); the theorem statement;
   the proof text; and the keys of earlier laws whose names occur in the proof text. The key
@@ -1935,7 +1961,10 @@ Owner: Core. Runs Lean on the model and writes the **proof manifest**.
   whose type is the constant `L.stmt`; `collectAxioms L` is within the whitelist; and every
   constant of the model module is one the compiler emitted or extends an emitted name
   (auxiliaries such as `L.proof_1`). Any other constant makes the run fail with
-  `proof text adds declaration X`.
+  `proof text adds declaration X`. Every constant the compiler emitted must also be there with
+  the kind, type and (theorems aside) value it has in the model with every proof a `sorry`, or
+  every law fails with `proof text changes declaration X of the model`: an `exists by` proof
+  (SPEC-v3 §4.7) does precede statements, and proof text can run code.
 - **Status.** `proven`: axioms within `propext`, `Classical.choice`, `Quot.sound`
   (`"native": false`). `proven-native`: additionally `Lean.ofReduceBool` and/or
   `Lean.trustCompiler` (`"native": true`); the Lean compiler is then trusted, an attribute
@@ -2007,12 +2036,14 @@ Owner: Core. Runs Lean on the model and writes the **proof manifest**.
 - **Use.** `--use-proofs M` on `clever c`, `wasm`, `wasm-c`, `run --target`, `trust`: the
   compiler recomputes each `ensures` law's key from the source in front of it and accepts
   only entries with that exact key and `status: proven`. A stale or edited manifest
-  therefore cannot apply to changed code. The manifest's and the cache's honesty (that Lean
-  really ran) is **trusted input**: a hand-written entry with the right key is accepted.
-  `clever prove --verify M` reruns Lean and the kernel ignoring the cache and fails on any
-  difference in a verdict or in what the manifest licenses; `clever
-  c|wasm|wasm-c|js|wgsl|trust --use-proofs M --verify` does that first. Without `--verify` the
-  trust report says `manifest not re-verified` (§12). An entry for a clause without a
+  therefore cannot apply to changed code. A key says nothing about the verdict, which anybody
+  can edit, so every command that takes `--use-proofs M` (`run`, `metal`, `cuda`, `js` and
+  `wgsl` too) first reruns Lean and the kernel, ignoring the cache, and fails on any
+  difference in a verdict or in what the manifest licenses, as `clever prove --verify M` does.
+  A manifest of another version of the source is therefore an error. `--no-verify` skips
+  this: the manifest's honesty (that Lean really ran) is then **trusted input**, a stale entry
+  is ignored, and the trust report calls the laws `claimed, not verified` and lists them and
+  the removed checks under `assumed` (§12). `--verify` names the default. An entry for a clause without a
   `proof by` is never accepted.
 
 Exit 0 if no law is `failed`; 4 if any is.
@@ -2063,7 +2094,7 @@ every hardware intrinsic used ("instruction = reference, tested by tests/hw");
 host obligations for each export with borrows (§3.5:
 valid non-overlapping buffers; discard `&mut` memory and the wasm instance after a trap);
 `noalias: ownership checker (tested), host (assumed)`; with `--use-proofs`, either
-`manifest verified` or `manifest not re-verified`; and the fixed trusted base (§1.2).
+`re-verified` or, with `--no-verify`, `claimed, not verified` (then no law is listed as proven); and the fixed trusted base (§1.2).
 `--json` emits the same data.
 
 Every obligation has exactly one status:
@@ -2435,7 +2466,7 @@ anything after them was not seen.
 | Finding | Decision | Where |
 |---|---|---|
 | S1 `ensures` assumes ran on secrets | labels are inferred in `ensures`; a secret conjunct is never emitted | §6.4, §9.2 |
-| S2 forged `proven` | only kernel-only proofs license an assume (`proven-native` never does); statements precede all proof text; verdict from an import-free audit script; extra declarations fail; `manifest not re-verified`; Lean version source stated | §11.4, §12 |
+| S2 forged `proven` | only kernel-only proofs license an assume (`proven-native` never does); statements precede all proof text; verdict from an import-free audit script; extra declarations fail; every command proves a manifest again before using it, unless `--no-verify`; Lean version source stated | §11.4, §12 |
 | S3 model untested per primitive | `emitLean` and `expand?` differentials against `eval` required for every primitive | §2 F3, §5.3, §7.6, §9.6 |
 | S4 any crash counted as a trap | only the `__builtin_trap` signal / wasm `unreachable` is `TRAP`; ASan+UBSan builds of `sl_`, `vec_`, `req_`, `par_` | §1.2, §2 F6 |
 | S5 AES guard, prelude secrecy | guard also covers `CLEVER_NO_HW`; prelude checked with all parameters secret at build time; AES exception stated (guard and exception dropped 2026-11-25: the AES references are constant time) | §8.3, §9.4 |

@@ -1,0 +1,106 @@
+package cleverc
+
+// Elab.lean 9672–9766.
+data ChunkSource(val pl: U64,val et: U64,val mode: BorrowMode,val n: U64)
+partial fun ElabContext.chunkSource(&mut this,h: &ResolveHooks,s: &SyntaxChunkSrc,dynamic: Bool,first: Bool): Result<ChunkSource,Bytes> {
+  val p = this.sx.exprs[s.src].position()
+  if (!this.isPlaceSyntax(h,s.src)?) { return Err(p.errorAt(b"a chunk loop source must be a slice or array place")) }
+  val q = this.elabPlaceExpr(h,s.src)?
+  val et = this.a.elemTy(q.pl)
+  val name = if (dynamic) b"chunks" else b"chunksExact"
+  if (et == null) {
+    val t = this.a.places[q.pl].typeId()
+    return Err(p.errorAt(coreCat(coreEnclose(b"`",name,b"` needs a slice or an array, found "),this.a.types.render(t))))
+  }
+  if (!this.a.types.ts[et].isSliceElem()) {
+    return Err(p.errorAt(coreCat(coreEnclose(b"`",name,b"` needs elements of type U8, U16, U32 or U64, found "),this.a.types.render(et))))
+  }
+  val mode = if (q.writable()) BorrowMode.RefMut else BorrowMode.Ref
+  if (dynamic && first && mode != BorrowMode.RefMut) {
+    return Err(p.errorAt(b"the source of a `par for` must be writable (a `var` or a `&mut` parameter)"))
+  }
+  val u = this.a.types.intern(tyU64())
+  val ne = this.elabExpr(h,s.size,Some(u))?
+  if (dynamic) { return Ok(ChunkSource(q.pl,et,mode,ne)) }
+  val st = this.s.share()
+  val n = st.constNat(this.a,ne,h.prims.share())
+  val pos = this.sx.exprs[s.size].position()
+  if (n == null) { return Err(pos.errorAt(b"the chunk size must be a literal or an integer `const`")) }
+  if (n == 0u128) { return Err(pos.errorAt(b"the chunk size must be at least 1")) }
+  Ok(ChunkSource(q.pl,et,mode,n.truncU64()))
+}
+fun SyntaxArena.indexTarget(&mut this,p: Pos,n: Bytes,i: U64): U64 {
+  val base = this.lvalues.len
+  this.lvalues.push(SyntaxLValue.Var(p,n))
+  this.lvalues.push(SyntaxLValue.Index(p,base,i))
+  base+1u64
+}
+fun SyntaxArena.chunkBody(&mut this,srcs: &Buf<SyntaxChunkSrc>,bs: &Buf<ChunkSource>,ss: &Buf<U64>): Buf<U64> {
+  var pre = Buf<U64>()
+  var post = Buf<U64>()
+  for (i in 0u64 until srcs.len) {
+    val s = srcs[i].share()
+    if (s.elems) {
+      val q = s.pos
+      val hidden = coreCat(s.name,b"$e")
+      val base = this.ident(q,hidden)
+      val zero = this.addExpr(SyntaxExpr.IntLit(q,0u128,null))
+      val at = this.addExpr(SyntaxExpr.Index(q,base,zero))
+      if (bs[i].mode == BorrowMode.RefMut) {
+        pre.push(this.addStmt(SyntaxStmt.VarDecl(q,s.name.share(),null,at)))
+        val target = this.indexTarget(q,hidden,zero)
+        val value = this.ident(q,s.name)
+        post.push(this.addStmt(SyntaxStmt.Assign(q,target,null,value)))
+      } else { pre.push(this.addStmt(SyntaxStmt.ValDecl(q,s.name.share(),null,at))) }
+    }
+  }
+  pre.append(ss)
+  pre.append(post)
+  pre
+}
+partial fun ElabContext.elabChunks(&mut this,h: &ResolveHooks,p: Pos,par: ParMode,idx: &Bytes,srcs: &Buf<SyntaxChunkSrc>,ss: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  if (par != ParMode.Seq && this.s.f.inConstFun) { return Err(p.errorAt(b"a `const fun` cannot contain `par for`")) }
+  if (srcs.len == 0u64 || srcs.len > 3u64) { return Err(p.errorAt(coreCat(b"a chunk loop takes one to three sources, found ",coreNat(srcs.len)))) }
+  var dynamic = par == ParMode.Cpu
+  for (i in 0u64 until srcs.len) { if (srcs[i].exact) { dynamic = false } }
+  var bs = Buf<ChunkSource>()
+  for (i in 0u64 until srcs.len) {
+    val s = srcs[i].share()
+    if (!dynamic && !s.exact) {
+      if (par == ParMode.Cpu) { return Err(s.pos.errorAt(b"`chunks(n)` takes the only source of a `par for`; with several sources use `chunksExact(N)`")) }
+      if (par == ParMode.Gpu) { return Err(s.pos.errorAt(b"a `par(gpu) for` takes `chunksExact(N)` sources only")) }
+      return Err(s.pos.errorAt(b"`chunks(n)` is only available after `par for`; a sequential chunk loop uses `chunksExact(N)`"))
+    }
+    bs.push(this.chunkSource(h,s,dynamic,i == 0u64)?)
+  }
+  if (par == ParMode.Gpu && bs[0].mode != BorrowMode.RefMut) {
+    return Err(srcs[0].pos.errorAt(b"the first source of a `par(gpu) for` must be writable (a `var` or a `&mut` parameter)"))
+  }
+  if (par == ParMode.Seq) {
+    for (i in 0u64 until srcs.len) {
+      if (srcs[i].elems) {
+        return Err(this.sx.exprs[srcs[i].src].position().errorAt(b"`elements()` is a source of a `par for` or `par(gpu) for`; a sequential loop uses `chunksExact(1)` or indexes"))
+      }
+    }
+  }
+  val body = if (dynamic) ss.share() else this.sx.chunkBody(srcs,bs,ss)
+  this.s.f.pushScope()
+  val u = this.a.types.intern(tyU64())
+  val il = this.bind(p,idx,u,LocalKind.ForVar)?
+  var cbs = Buf<ChunkBind>()
+  for (i in 0u64 until srcs.len) {
+    val s = srcs[i].share()
+    val b = bs[i]
+    val name = if (!dynamic && s.elems) coreCat(s.name,b"$e") else s.name.share()
+    val t = this.a.types.intern(if (dynamic) Ty.Slice(b.et) else Ty.Array(b.et,b.n))
+    val l = this.bind(s.pos,name,t,LocalKind.Param(b.mode))?
+    if (dynamic) {
+      val zero = this.a.u64(0u128)
+      val sub = this.a.addPlace(Place.Sub(t,s.pos,b.pl,zero,b.n,false))
+      cbs.push(ChunkBind(l.uname.share(),sub,b.et,0u64,b.mode))
+    } else { cbs.push(ChunkBind(l.uname.share(),b.pl,b.et,b.n,b.mode)) }
+  }
+  val out = if (par == ParMode.Seq) this.sequentialBody(h,body)? else this.loopBody(h,LoopKind.Par,body)?
+  this.s.f.popScope()
+  Ok(coreOne(this.a.addStmt(Stmt.ForChunks(p,par,il.uname.share(),cbs,out))))
+}

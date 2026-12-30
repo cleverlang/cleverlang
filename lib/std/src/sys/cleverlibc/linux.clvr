@@ -331,6 +331,35 @@ unsafe partial fun reactorEvents(n: U64) {
 // Every send passes MSG_NOSIGNAL. sendfile cannot: ignore SIGPIPE once a
 // program first uses it (tSignals), so a peer's reset is an error result.
 unsafe fun noSigPipe(fd: U64) {}
+// bind (serve) or connect of a Unix domain socket to the entry `name` of directory `dir`. A
+// socket address is a path of at most 107 bytes that the kernel resolves with symbolic links:
+// give it only descriptors. bind never follows a link at the end; connect goes through a
+// descriptor of the socket itself.
+unsafe partial fun localAt(fd: U64, dir: U64, name: RawPtr, serve: Bool): U64 {
+  var pin = dir
+  if (!serve) {
+    pin = openAt(dir, name, noFollow() | 0x200000)
+    if (failed(pin)) { return pin }
+  }
+  // struct sockaddr_un: AF_UNIX and 108 bytes of path
+  val p = sysio_memset(tls(4096), 0, 112)
+  val end = 2u64 +% selfFd(tls(4352), pin)
+  sysio_memcpy(offset(p, 2), tls(4352), end -% 2)
+  put16(p, 0, 1)
+  var r = sysFail
+  if (serve) {
+    var n = 0u64
+    while (byteAt(name, n) != 0) { n = n +% 1 }
+    if (end +% 1 +% n < 110) {
+      putByte(p, end, 47)
+      sysio_memcpy(offset(p, end +% 1), name, n)
+      r = interrupted
+    }
+  } else if (statFd(pin) && get16(tls(1024), statx_mode) >> 12 == 12) { r = interrupted }
+  while (r == interrupted) { r = k3(if (serve) nr(200, 49) else nr(203, 42), fd, addr(p), 110) }
+  if (!serve) { closeFd(pin) }
+  r
+}
 unsafe fun sendFileSignals() {
   if (wordAt(team(tSignals), 0) == 0) {
     val act = sysio_memset(tls(1472), 0, 32)
@@ -352,7 +381,8 @@ unsafe partial fun sysio_boot(stack: RawPtr) {
   putWord(proc, 0, if (argc == 0) 0u64 else argc -% 1)
   putWord(proc, 8, addr(stack) +% 16)
   putWord(proc, 16, addr(stack) +% 16 +% argc *% 8)
-  relocate(getPtr(proc, 16))
+  // An ELF interpreter already applied relocations and sealed RELRO.
+  if (!dynamicHost) { relocate(getPtr(proc, 16)) }
   val t = mapPages(tlsSize)
   putWord(t, 0, addr(t))
   sysabi_install(t)
@@ -473,3 +503,41 @@ unsafe fun procReset(scratch: RawPtr) {
   kernel(nr(134, 13), 13, addr(scratch), 0, 8, 0, 0)
   kernel(nr(135, 14), 2, addr(scratch), 0, 8, 0, 0)
 }
+
+@domains
+unsafe fun domainReadOnly(p: RawPtr, n: U64): Bool = k3(nr(226, 10), addr(p), n, 1) == 0
+unsafe fun domainTimedPark(p: RawPtr, ns: U64) {
+  val ts = tls(112)
+  putWord(ts, 0, ns / 1000000000)
+  putWord(ts, 8, ns % 1000000000)
+  kernel(nr(98, 202), addr(p), 128, 1, addr(ts), 0, 0)
+}
+unsafe fun domainLaunch(d: RawPtr, id: U64): Bool {
+  val size = 8454144u64 +% tlsSize
+  val base = domainMapping(size)
+  if (!sysabi_present(base)) { return false }
+  if (k3(nr(226, 10), addr(base), 65536, 0) != 0) { unmap(base, size); return false }
+  val t = offset(base, 8454144)
+  domainInstall(d, t, id)
+  putWord(d, 32, addr(base))
+  putWord(d, 40, size)
+  val tid = addr(d) +% 8
+  // Both TID arguments point into the stable descriptor. The kernel
+  // publishes the TID before returning; never overwrite an early clear.
+  if (sysabi_cloneJoin(nr(220, 56), 0x3d0f00, addr(t), addr(t), tid, tid) < 0i64) {
+    unmap(base, size)
+    return false
+  }
+  true
+}
+unsafe partial fun domainJoinThread(d: RawPtr) {
+  val tid = offset(d, 8)
+  var v = sysabi_load32(tid, acquire)
+  while (v != 0) {
+    // CHILD_CLEARTID wakes a shared futex, not FUTEX_WAIT_PRIVATE.
+    k3(nr(98, 202), addr(tid), 0, v.toU64())
+    v = sysabi_load32(tid, acquire)
+  }
+  unmap(getPtr(d, 32), wordAt(d, 40))
+}
+unsafe fun domainExitThread() { k3(nr(93, 60), 0, 0, 0) }

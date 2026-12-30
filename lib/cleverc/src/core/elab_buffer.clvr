@@ -1,0 +1,249 @@
+package cleverc
+
+// Elab.lean 3654–3663 and 7254–7460.
+partial fun ElabContext.elabBufCons(&mut this,h: &ResolveHooks,p: Pos,elem: U64,m: Bytes?,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val app = this.sx.addType(SyntaxTypeExpr.App(p,b"Buf",coreOne(elem)))
+  val t = this.resolveTyL(h,app)?
+  val ty = this.a.types.ts[t.ty].share()
+  if (ty is Ty.Buf) {
+    if (m != null) { return this.elabBufStatic(h,p,ty.elem,m,args,exp) }
+    if (args.len != 0u64) { return Err(p.errorAt(b"`Buf<T>()` takes no arguments; use `Buf<T>.zeros(n)` or `Buf<T>.withCapacity(n)`")) }
+    val ok = this.expect(p,exp,t.ty)?
+    return Ok(this.a.newBuffer(p,ty.elem))
+  }
+  Err(p.errorAt(b"internal error: Buf type"))
+}
+partial fun ElabContext.elabBufStatic(&mut this,h: &ResolveHooks,p: Pos,et: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val t = this.a.types.intern(Ty.Buf(et))
+  val zeros = coreEq(m,b"zeros")
+  if ((zeros || coreEq(m,b"withCapacity")) && args.len == 1u64) {
+    if (zeros && this.heapTyE(h,et)?) {
+      val bt = this.a.types.render(t)
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"`",bt,b".zeros(n)`: a heap element has no zero value; use `"),bt,b".withCapacity(n)` and `push`, or `resize(n, fill)`")))
+    }
+    if (zeros) {
+      val bt = this.a.types.render(t)
+      if (this.tyHasValueReq(h,p,et,Buf<Bytes>())?) { return Err(p.errorAt(zerosMsg(bt))) }
+      val env = this.s.datas.share()
+      val en = this.a.types.noZeroEnum(env,et)
+      if (en != null) { return Err(p.errorAt(zerosEnumMsg(bt,this.a.types.render(en)))) }
+    }
+    val u = this.a.types.intern(tyU64())
+    val n = this.elabExpr(h,args[0].value,Some(u))?
+    val ok = this.expect(p,exp,t)?
+    val op = if (zeros) SliceOp.BufZeros else SliceOp.BufWithCap
+    return Ok(this.a.addExpr(Expr.SliceOp(t,p,op,Buf<U64>(),coreOne(n),false)))
+  }
+  val bt = this.a.types.render(t)
+  Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"unknown constructor `",bt,b"."),m,b"`: `"),bt,b"()`, `"),bt,b".withCapacity(n)` and `"),bt,b".zeros(n)` exist")))
+}
+data BufInt(val be: Bool,val w: Width)
+fun bufInt(m: &Bytes,prefix: &Bytes): BufInt? {
+  for (i in 0u64 until 4u64) {
+    val w = if (i == 0u64) Width.W16 else if (i == 1u64) Width.W32 else if (i == 2u64) Width.W64 else Width.W128
+    if (coreEq(m,coreEnclose(prefix,b"Le",coreNat(w.bits())))) { return Some(BufInt(false,w)) }
+    if (coreEq(m,coreEnclose(prefix,b"Be",coreNat(w.bits())))) { return Some(BufInt(true,w)) }
+  }
+  null
+}
+fun bufPushInt(m: &Bytes): BufInt? = bufInt(m,b"push")
+fun bufGetInt(m: &Bytes): BufInt? = bufInt(m,b"get")
+partial fun CoreArena.wholeBuf(&this,id: U64): Bool {
+  val pl = this.places[id].share()
+  if (pl is Place.Var) { return true }
+  if (pl is Place.Field) { return this.wholeBuf(pl.base) }
+  if (pl is Place.VariantField) { return this.wholeBuf(pl.base) }
+  if (pl is Place.Index) {
+    val t = this.types.ts[this.places[pl.base].typeId()].share()
+    return (t.isBuf() || t is Ty.Array) && this.wholeBuf(pl.base)
+  }
+  false
+}
+partial fun ElabContext.canShare(&this,t: U64): Bool {
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Record) { if (coreEq(ty.name,b"Perm")) { return false } }
+  val cap = this.s.capInTy(this.sx,this.a.types,t)
+  cap == null
+}
+partial fun ElabContext.checkShare(&mut this,h: &ResolveHooks,p: Pos,t: U64): Result<Bool,Bytes> {
+  val tvs = this.a.types.tvarsOf(t)
+  if (tvs.len == 0u64 || this.implements(h,t,b"Share")?) { return Ok(true) }
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Tvar) { return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot call `share()` on `",ty.name,b"` without the bound `"),ty.name,b": Share`"))) }
+  var missing = Buf<Bytes>()
+  for (i in 0u64 until tvs.len) {
+    val v = this.a.types.intern(Ty.Tvar(tvs[i].share()))
+    if (!this.implements(h,v,b"Share")?) { coreAddNew(missing,coreEnclose(b"`",tvs[i],b": Share`")) }
+  }
+  Err(p.errorAt(coreCat(coreEnclose(b"cannot call `share()` on `",this.a.types.render(t),b"` without the bound "),coreJoin(missing,b", "))))
+}
+partial fun ElabContext.elabToBuf(&mut this,h: &ResolveHooks,p: Pos,recv: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  if (!this.isPlaceSyntax(h,recv)?) { return Err(p.errorAt(b"`toBuf()` copies a slice or array place (a variable, a parameter, or `X.sub(..)`)")) }
+  val q = this.elabPlaceExpr(h,recv)?
+  val et = this.a.elemTy(q.pl)
+  if (et == null) {
+    val t = this.a.places[q.pl].typeId()
+    return Err(p.errorAt(coreCat(b"`toBuf()` needs a slice or an array, found ",this.a.types.render(t))))
+  }
+  val ty = this.a.types.ts[et].share()
+  if (ty.isSlice() || ty.isTupleLike() || ty.isUnit()) { return Err(p.errorAt(coreCat(b"`toBuf()` of elements of type ",this.a.types.render(et)))) }
+  if (args.len != 0u64) { return Err(p.errorAt(b"`toBuf` takes no arguments")) }
+  val bt = this.a.types.intern(Ty.Buf(et))
+  val ok = this.expect(p,exp,bt)?
+  Ok(Some(this.a.addExpr(Expr.SliceOp(bt,p,SliceOp.BufOfSlice,coreOne(q.pl),Buf<U64>(),false))))
+}
+partial fun ElabContext.elabAppend(&mut this,h: &ResolveHooks,p: Pos,pl: U64,et: U64,src: U64,exp: U64?): Result<U64?,Bytes> {
+  val t = this.a.places[pl].typeId()
+  val pos = this.sx.exprs[src].position()
+  val u = this.a.types.intern(Ty.Unit)
+  if (!this.isPlaceSyntax(h,src)?) {
+    val e = this.elabExpr(h,src,Some(t))?
+    val actual = this.a.exprs[e].typeId()
+    if (actual != t) { return Err(pos.errorAt(coreCat(coreEnclose(b"`append` copies from a slice, array or Buf place (a variable, a parameter, or `X.sub(..)`), or a value of type ",this.a.types.render(t),b"; found "),this.a.types.render(actual)))) }
+    val n = this.s.f.freshTemp()
+    val ok = this.expect(p,exp,u)?
+    val s = this.a.addStmt(Stmt.Let(p,n.share(),t,false,e))
+    val q = this.a.addPlace(Place.Var(t,n,BorrowMode.Own))
+    val r = this.a.addExpr(Expr.SliceOp(u,p,SliceOp.BufAppend,corePair(pl,q),Buf<U64>(),false))
+    return Ok(Some(this.a.addExpr(Expr.Block(u,coreOne(s),r))))
+  }
+  val sp = this.elabPlaceExpr(h,src)?
+  val st = this.a.elemTy(sp.pl)
+  if (st == null) {
+    val actual = this.a.places[sp.pl].typeId()
+    return Err(pos.errorAt(coreCat(b"`append` needs a slice, an array or a Buf, found ",this.a.types.render(actual))))
+  }
+  if (st != et) { return Err(pos.errorAt(coreCat(coreEnclose(b"type mismatch: `append` adds elements of type ",this.a.types.render(et),b", the source has "),this.a.types.render(st)))) }
+  if (coreEq(this.a.root(sp.pl),this.a.root(pl))) {
+    val name = displayName(this.a.root(pl))
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"`append`: the source is `",name,b"` itself; append a `share()` of it (`val c = "),name,b".share()`) or a copy")))
+  }
+  val ok = this.expect(p,exp,u)?
+  Ok(Some(this.a.addExpr(Expr.SliceOp(u,p,SliceOp.BufAppend,corePair(pl,sp.pl),Buf<U64>(),false))))
+}
+
+partial fun ElabContext.swapTarget(&mut this,h: &ResolveHooks,p: Pos,pl: U64,other: U64): Result<U64,Bytes> {
+  if (!this.isPlaceSyntax(h,other)?) { return Err(p.errorAt(b"`swapWith`: the second buffer must be a Buf variable or parameter")) }
+  val q = this.elabPlaceExpr(h,other)?
+  val t = this.a.places[pl].typeId()
+  val qt = this.a.places[q.pl].typeId()
+  if (qt != t) { return Err(p.errorAt(coreCat(coreEnclose(b"`swapWith`: both buffers must have one type, found ",this.a.types.render(t),b" and "),this.a.types.render(qt)))) }
+  if (!this.a.wholeBuf(q.pl)) { return Err(p.errorAt(b"`swapWith` needs a whole Buf variable, parameter or record field")) }
+  val root = this.a.root(q.pl)
+  if (!q.writable()) { return Err(p.errorAt(coreCat(coreEnclose(b"cannot change `",displayName(root),b"` with `swapWith`: it is "),describeKind(q.kind)))) }
+  if (coreEq(root,this.a.root(pl))) { return Err(p.errorAt(coreEnclose(b"`swapWith`: both buffers are `",displayName(root),b"`; use `b.swap(i, j)` within one buffer"))) }
+  Ok(q.pl)
+}
+partial fun ElabContext.bufMethodAllowed(&mut this,p: Pos,recv: U64,m: &Bytes,id: U64): Bool {
+  val t = this.a.types.ts[id].share()
+  if (coreEq(m,b"toBuf")) {
+    if (t.isBuf() || t.isSlice()) { return true }
+    if (t is Ty.Array) {
+      val l = this.s.lookupLocalAt(this.sx.exprs[recv].position(),b"this")
+      if (l == null) { return true }
+      return this.a.types.ts[l.ty].optionArg() == null
+    }
+    return false
+  }
+  if (coreEq(m,b"share")) { return !t.isSlice() && (t.isBuf() || this.canShare(id)) }
+  if (t.isBuf()) { return true }
+  if (t is Ty.Slice) {
+    if (t.elem == this.a.types.intern(tyU8())) {
+      val msg = this.s.hiddenErr(p,m)
+      return msg == null
+    }
+  }
+  false
+}
+partial fun ElabContext.elabBufMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?,thisTy: U64?): Result<U64?,Bytes> {
+  val swap = coreEq(m,b"swap") || coreEq(m,b"swapWith")
+  val unique = coreEq(m,b"makeUnique")
+  val uninit = coreEq(m,b"resizeUninit")
+  val pushInt = bufPushInt(m)
+  if (!swap && !unique && !uninit && !coreEq(m,b"push") && !coreEq(m,b"append") && !coreEq(m,b"resize") &&
+      !coreEq(m,b"truncate") && !coreEq(m,b"clear") && !coreEq(m,b"share") && !coreEq(m,b"toBuf") && pushInt == null) { return Ok(null) }
+  if (thisTy != null) { if (!this.bufMethodAllowed(p,recv,m,thisTy)) { return Ok(null) } }
+  if (swap || unique) {
+    val saved = this.mark()
+    var buf = false
+    if (this.isPlaceSyntax(h,recv)?) {
+      val probe = this.elabPlaceExpr(h,recv)
+      if (probe is Ok) { buf = this.a.types.ts[this.a.places[probe.value.pl].typeId()].isBuf() }
+    }
+    this.rollback(saved)
+    if (!buf) { return Ok(null) }
+  }
+  if (coreEq(m,b"toBuf")) { return this.elabToBuf(h,p,recv,args,exp) }
+  if (!this.isPlaceSyntax(h,recv)?) { return Err(p.errorAt(coreEnclose(b"`",m,b"` needs a Buf variable or parameter"))) }
+  val q = this.elabPlaceExpr(h,recv)?
+  val pl = q.pl
+  val t = this.a.places[pl].typeId()
+  val ty = this.a.types.ts[t].share()
+  if (coreEq(m,b"share") && !ty.isSlice() && (ty.isBuf() || this.canShare(t))) {
+    if (args.len != 0u64) { return Err(p.errorAt(b"`share` takes no arguments")) }
+    if (!ty.isBuf()) { val valid = this.checkShare(h,p,t)? }
+    val ok = this.expect(p,exp,t)?
+    if (ty.isBuf()) { return Ok(Some(this.a.bufShare(p,pl))) }
+    return Ok(Some(this.shareOwned(h,p,pl)?))
+  }
+  val root = displayName(this.a.root(pl))
+  val et = if (ty is Ty.Buf) ty.elem else {
+    if (ty is Ty.Slice) {
+      if (ty.elem == this.a.types.intern(tyU8()) && !coreEq(m,b"share")) {
+        return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot grow `",root,b"` with `"),m,b"`: `&mut Bytes` is a byte view of fixed length; declare the parameter `&mut Buf<U8>` to grow it")))
+      }
+    }
+    return Err(p.errorAt(coreCat(coreEnclose(b"`",m,b"` needs a Buf (`Bytes`, `Buf<T>`), found "),this.a.types.render(t))))
+  }
+  if (!this.a.wholeBuf(pl)) { return Err(p.errorAt(coreEnclose(b"`",m,b"` needs a whole Buf variable, parameter or record field"))) }
+  if (uninit) {
+    val err = this.s.f.forbidUnsafeCtx(p,b"`resizeUninit`")
+    if (err != null) { return Err(err) }
+    if (!this.s.f.inUnsafe) { return Err(p.errorAt(b"`resizeUninit` leaves slots unfilled: use it in `unsafe { .. }` or an `unsafe fun` (SPEC-v3 §11.4)")) }
+  }
+  if (!q.writable()) { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"cannot change `",root,b"` with `"),m,b"`: it is "),describeKind(q.kind)))) }
+  val u = this.a.types.intern(tyU64())
+  var pls = coreOne(pl)
+  var vals = Buf<U64>()
+  val op = if (coreEq(m,b"push")) {
+    val ok = methodArity(p,m,args.len,1u64,b"b.push(v)")?
+    vals.push(this.elabExpr(h,args[0].value,Some(et))?)
+    SliceOp.BufPush
+  } else if (coreEq(m,b"append")) {
+    val ok = methodArity(p,m,args.len,1u64,b"b.append(s)")?
+    return this.elabAppend(h,p,pl,et,args[0].value,exp)
+  } else if (uninit || coreEq(m,b"resize")) {
+    val ok = methodArity(p,m,args.len,2u64,coreEnclose(b"b.",m,b"(n, fill)"))?
+    vals.push(this.elabExpr(h,args[0].value,Some(u))?)
+    vals.push(this.elabExpr(h,args[1].value,Some(et))?)
+    if (uninit) SliceOp.BufResizeUninit else SliceOp.BufResize
+  } else if (coreEq(m,b"truncate")) {
+    val ok = methodArity(p,m,args.len,1u64,b"b.truncate(n)")?
+    vals.push(this.elabExpr(h,args[0].value,Some(u))?)
+    SliceOp.BufTruncate
+  } else if (coreEq(m,b"clear")) {
+    val ok = methodArity(p,m,args.len,0u64,b"b.clear()")?
+    vals.push(this.a.u64(0u128))
+    SliceOp.BufTruncate
+  } else if (unique) {
+    val ok = methodArity(p,m,args.len,0u64,b"b.makeUnique()")?
+    SliceOp.BufSwap
+  } else if (swap) {
+    val other = coreEq(m,b"swapWith")
+    val ok = methodArity(p,m,args.len,if (other) 3u64 else 2u64,if (other) b"a.swapWith(i, b, j)" else b"b.swap(i, j)")?
+    vals.push(this.elabExpr(h,args[0].value,Some(u))?)
+    if (other) { pls.push(this.swapTarget(h,p,pl,args[1].value)?) }
+    vals.push(this.elabExpr(h,args[args.len-1u64].value,Some(u))?)
+    SliceOp.BufSwap
+  } else {
+    if (pushInt == null) { return Err(p.errorAt(coreEnclose(b"unknown method `",m,b"`"))) }
+    val ok = methodArity(p,m,args.len,1u64,coreEnclose(b"b.",m,b"(v)"))?
+    if (et != this.a.types.intern(tyU8())) { return Err(p.errorAt(coreCat(coreEnclose(b"`",m,b"` needs a byte buffer (`Bytes`), found "),this.a.types.render(t)))) }
+    val v = this.a.types.intern(Ty.Uint(pushInt.w))
+    vals.push(this.elabExpr(h,args[0].value,Some(v))?)
+    SliceOp.BufPushInt(pushInt.w,pushInt.be)
+  }
+  val rt = this.a.types.intern(Ty.Unit)
+  val ok = this.expect(p,exp,rt)?
+  Ok(Some(this.a.addExpr(Expr.SliceOp(rt,p,op,pls,vals,swap))))
+}

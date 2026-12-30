@@ -1,0 +1,185 @@
+package cleverc
+
+
+partial fun mfDead(i: &FI,live: &Buf<U8>): Bool = when (i) {
+  is FI.Bin -> live[i.d] == 0
+  is FI.Not -> live[i.d] == 0
+  is FI.Zext -> live[i.d] == 0
+  is FI.Trunc -> live[i.d] == 0
+  is FI.Sext -> live[i.d] == 0
+  is FI.Mov -> live[i.d] == 0
+  is FI.Select -> live[i.d] == 0
+  is FI.Addr -> live[i.d] == 0
+  is FI.DataAddr -> live[i.d] == 0
+  is FI.Prim -> {
+    var dead = true
+    for (j in 0u64 until i.ds.len) { if (live[i.ds[j]] != 0) { dead = false; break } }
+    dead
+  }
+  else -> false
+}
+partial fun mfGhost(i: &FI): Bool {
+  if (i is FI.Block) { return lcontains(i.label,b"ghost$") }
+  false
+}
+partial fun mfPruneInitOut(xs: &Buf<FI>,j: U64,out: &mut Buf<FI>,changed: &mut Bool) {
+  if (!changed) {
+    changed = true
+    out = Buf<FI>.withCapacity(xs.len)
+    for (p in 0u64 until j) { out.push(xs[p].share()) }
+  }
+}
+partial fun mfPruneBody(bs: &mut Buf<Buf<FI>>,id: U64,live: &Buf<U8>,strip: Bool): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  var changed = false
+  for (j in 0u64 until xs.len) {
+    if (if (strip) mfGhost(xs[j]) else mfDead(xs[j],live)) {
+      mfPruneInitOut(xs,j,out,changed)
+    } else {
+      val i = xs[j].share()
+      when (i) {
+        is FI.Block -> {
+          val b = mfPruneBody(bs,i.body,live,strip)
+          if (b != i.body) { mfPruneInitOut(xs,j,out,changed); out.push(FI.Block(i.label.share(),b)) }
+          else if (changed) { out.push(i.share()) }
+        }
+        is FI.Loop -> {
+          val b = mfPruneBody(bs,i.body,live,strip)
+          if (b != i.body) { mfPruneInitOut(xs,j,out,changed); out.push(FI.Loop(i.label.share(),b)) }
+          else if (changed) { out.push(i.share()) }
+        }
+        is FI.Ite -> {
+          val y = mfPruneBody(bs,i.yes,live,strip)
+          val n = mfPruneBody(bs,i.no,live,strip)
+          if (y != i.yes || n != i.no) { mfPruneInitOut(xs,j,out,changed); out.push(FI.Ite(i.cond,y,n)) }
+          else if (changed) { out.push(i.share()) }
+        }
+        is FI.Switch -> {
+          var schanged = false
+          var arms = Buf<FArm>.withCapacity(i.arms.len)
+          for (k in 0u64 until i.arms.len) {
+            val cb = mfPruneBody(bs,i.arms[k].body,live,strip)
+            if (cb != i.arms[k].body) { schanged = true }
+            arms.push(FArm(i.arms[k].keys.share(),cb))
+          }
+          val fb = mfPruneBody(bs,i.fallback,live,strip)
+          if (fb != i.fallback) { schanged = true }
+          if (schanged) { mfPruneInitOut(xs,j,out,changed); out.push(FI.Switch(i.cond,i.w,arms,fb)) }
+          else if (changed) { out.push(i.share()) }
+        }
+        else -> { if (changed) { out.push(i.share()) } }
+      }
+    }
+  }
+  if (changed) mfBody(bs,out) else id
+}
+// Optimize.PruneSt: the reads of each local, and the instructions that may go when nothing reads
+// what they write: where one stands (body, index) and how many of its results are still read.
+// The definitions of a local are a list through first and links (instruction, next link).
+data MfPruneSt(val uses: Buf<U64>,val first: Buf<U64>,val inst: Buf<U64>,val link: Buf<U64>,
+  val body: Buf<U64>,val index: Buf<U64>,val left: Buf<U64>)
+partial fun mfPureDsts(i: &FI): Buf<U64> = when (i) {
+  is FI.Bin -> mfOne(i.d)
+  is FI.Not -> mfOne(i.d)
+  is FI.Zext -> mfOne(i.d)
+  is FI.Trunc -> mfOne(i.d)
+  is FI.Sext -> mfOne(i.d)
+  is FI.Mov -> mfOne(i.d)
+  is FI.Select -> mfOne(i.d)
+  is FI.Addr -> mfOne(i.d)
+  is FI.DataAddr -> mfOne(i.d)
+  is FI.Prim -> i.ds.share()
+  else -> Buf<U64>()
+}
+partial fun MfPruneSt.scan(&mut this,bs: &Buf<Buf<FI>>,id: U64) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    var reads = Buf<U64>()
+    mfReadsI(i,reads)
+    for (r in 0u64 until reads.len) { this.uses[reads[r]] = this.uses[reads[r]]+1 }
+    if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { this.scan(bs,ids[k]) }
+      continue
+    }
+    val ds = mfPureDsts(i)
+    if (ds.len == 0) { continue }
+    val k = this.left.len
+    this.body.push(id)
+    this.index.push(j)
+    this.left.push(ds.len)
+    for (d in 0u64 until ds.len) {
+      this.inst.push(k)
+      this.link.push(this.first[ds[d]])
+      this.first[ds[d]] = this.inst.len
+    }
+  }
+}
+// Optimize.prune: a definition goes when nothing that stays reads it, a chain of any length at once.
+partial fun mfPrune(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
+  val n = mfNext(f)
+  var s = MfPruneSt(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U64>(),Buf<U64>(),Buf<U64>(),Buf<U64>(),Buf<U64>())
+  s.scan(bs,f.body)
+  var work = Buf<U64>()
+  for (d in 0u64 until n) { if (s.uses[d] == 0 && s.first[d] != 0) { work.push(d) } }
+  if (work.len == 0) { return }
+  var next = 0u64
+  while (next < work.len) {
+    var at = s.first[work[next]]
+    next = next+1
+    while (at != 0) {
+      val k = s.inst[at-1]
+      at = s.link[at-1]
+      s.left[k] = s.left[k]-1
+      if (s.left[k] != 0) { continue }
+      val i = bs[s.body[k]][s.index[k]].share()
+      var reads = Buf<U64>()
+      mfReadsI(i,reads)
+      for (r in 0u64 until reads.len) {
+        val x = reads[r]
+        s.uses[x] = s.uses[x]-1
+        if (s.uses[x] == 0 && s.first[x] != 0) { work.push(x) }
+      }
+    }
+  }
+  var live = Buf<U8>.zeros(n)
+  for (d in 0u64 until n) { if (s.uses[d] != 0) { live[d] = 1 } }
+  f.body = mfPruneBody(bs,f.body,live,false)
+}
+partial fun mfCleanup(m: &mut FModule): Bytes = mfCleanupTarget(m,MfValidation(0,true,false))
+partial fun mfCleanupTarget(m: &mut FModule,cfg: MfValidation): Bytes {
+  for (j in 0u64 until m.funcs.len) {
+    var f = m.funcs[j].share()
+    var log = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+    mfFoldFunc(m.bodies,f,false,true,log)
+    mfPrune(m.bodies,f)
+    m.funcs[j] = f
+  }
+  mfCompact(m)
+  val prims = mfPrimTable(m)
+  m.primitives = prims
+  mfValidateTarget(m,cfg)
+}
+partial fun mfTrapSitesInst(bs: &Buf<Buf<FI>>,i: &FI,reasons: &mut Bytes) {
+  when (i) {
+    is FI.Trap -> reasons.push(i.reason)
+    is FI.Block -> mfTrapSitesGo(bs,i.body,reasons)
+    is FI.Loop -> mfTrapSitesGo(bs,i.body,reasons)
+    is FI.Ite -> { mfTrapSitesGo(bs,i.yes,reasons); mfTrapSitesGo(bs,i.no,reasons) }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) { mfTrapSitesGo(bs,i.arms[k].body,reasons) }
+      mfTrapSitesGo(bs,i.fallback,reasons)
+    }
+    else -> {}
+  }
+}
+partial fun mfTrapSitesGo(bs: &Buf<Buf<FI>>,id: U64,reasons: &mut Bytes) {
+  val n = bs[id].len
+  for (j in 0u64 until n) { mfTrapSitesInst(bs,bs[id][j],reasons) }
+}
+partial fun mfTrapSites(bs: &Buf<Buf<FI>>,id: U64): Bytes {
+  var reasons = Bytes()
+  mfTrapSitesGo(bs,id,reasons)
+  reasons
+}

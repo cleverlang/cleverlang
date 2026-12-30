@@ -126,6 +126,39 @@ extern fun sysabi_darwin_sendfile(
   flags: U64
 ): U32
 
+// TCP_NODELAY is 1 on both; TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT are 4, 5 and 6 on Linux.
+fun tcpOption(c: U64): U64 =
+  if (c == 4) 0x10u64 else if (c == 5) 0x101u64 else if (c == 6) 0x102u64 else c
+
+// The working directory of the calling thread alone; -1 gives it the process's again.
+extern fun sysabi_darwin_pthread_fchdir_np(fd: U32): U32
+// bind (serve) or connect of a Unix domain socket to the entry `name` of directory `dir`. Both
+// calls follow a link at the end, bind even one to nothing: look first. Only another process
+// that writes to the directory at the same moment could put a link there after.
+unsafe partial fun localAt(fd: U64, dir: U64, name: RawPtr, serve: Bool): U64 {
+  val found = statAt(dir, name, 256)
+  val socket = found == 0 && get16(tls(1024), statx_mode) >> 12 == 12
+  if (if (serve) found != missing else !socket) { return sysFail }
+  // struct sockaddr_un: its size 106, AF_UNIX, 104 bytes of path
+  val p = sysio_memset(tls(4096), 0, 106)
+  putByte(p, 0, 106)
+  putByte(p, 1, 1)
+  var n = 0u64
+  while (byteAt(name, n) != 0) { n = n +% 1 }
+  if (n >= 104) { return sysFail }
+  sysio_memcpy(offset(p, 2), name, n)
+  if (sysabi_darwin_pthread_fchdir_np(dir.truncU32()) != 0) { return sysFail }
+  var r = interrupted
+  while (r == interrupted) {
+    r = result32(
+      if (serve) sysabi_darwin_bind(fd, addr(p), 106) else sysabi_darwin_connect(fd, addr(p), 106)
+    )
+  }
+  // Later relative paths would mean something else.
+  if (sysabi_darwin_pthread_fchdir_np(0xffffffffu32) != 0) { die(126) }
+  r
+}
+
 unsafe fun sockaddrOut(p: U64, n: U64) {
   if (p != 0) {
     putByte(ptr(p), 0, n)
@@ -185,7 +218,9 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
     return r
   }
   if (id == 208) {
-    val opt = if (b == 1)(if (c == 2) 4u64 else 512u64) else if (b == 41) 27u64 else c
+    val opt =
+      if (b == 1)(if (c == 2) 4u64 else if (c == 9) 8u64 else 512u64)
+    else if (b == 41) 27u64 else if (b == 6) tcpOption(c) else c
     return result32(sysabi_darwin_setsockopt(a, if (b == 1) 65535u64 else b, opt, d, e))
   }
   if (id == 209) { return result32(sysabi_darwin_getsockopt(a, 65535, 0x1007, d, e)) }

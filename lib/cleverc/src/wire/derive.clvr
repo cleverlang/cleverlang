@@ -1,0 +1,244 @@
+package cleverc
+
+import self.syntax.*
+import self.core_passes.*
+
+partial fun wdType(x: &TypeExpr): MdType {
+  val p = surfacePos(x.pos())
+  var t = MdType(p,"","",Buf<U64>(),0,"",p)
+  if (x is TypeExpr.Named) { t.kind = "named"; t.name = x.name.share() }
+  if (x is TypeExpr.IntArg) { t.kind = "intArg"; t.name = x.value.share() }
+  if (x is TypeExpr.App) { t.kind = "app"; t.name = x.name.share(); t.args = x.args.share() }
+  if (x is TypeExpr.Tuple) { t.kind = "tuple"; t.args = x.elems.share() }
+  if (x is TypeExpr.Optional) { t.kind = "optional"; t.args.push(x.inner) }
+  if (x is TypeExpr.Fn) {
+    t.kind = "fn"
+    for (j in 0u64 until x.params.len) { t.args.push(x.params[j].ty) }
+    t.args.push(x.ret)
+  }
+  if (x is TypeExpr.Array) {
+    t.kind = "array"
+    t.args.push(x.elem)
+    val len = x.len.share()
+    if (len is ArrayLen.Lit) { t.length = natOf(len.n) ?: 0u64 }
+    if (len is ArrayLen.Name) { t.lenName = len.n.share(); t.lenPos = surfacePos(len.pos) }
+  }
+  t
+}
+partial fun wdGroup(n: String,fs: &Buf<FieldDecl>,disc: String?): MdVariant {
+  var xs = Buf<MdField>()
+  for (j in 0u64 until fs.len) { xs.push(MdField(fs[j].name.share(),fs[j].ty)) }
+  MdVariant(n,xs,if (disc == null) null else natOf(disc))
+}
+partial fun wdDecl(x: &Decl): MdDecl {
+  var d = MdDecl(surfacePos(x.pos()),"other",x.name(),Buf<MdName>(),Buf<MdVariant>(),Buf<MdName>(),
+    false,false,false,"own","",Buf<String>(),Buf<String>())
+  var r = DerivedProofs(ProofRole.Own,"")
+  if (x is Decl.Data) {
+    d.kind = "data"
+    d.groups.push(wdGroup("",x.d.fields,null))
+    d.tparams = surfaceNames(x.d.tparams)
+    d.derives = surfaceNames(x.d.derives)
+    d.isValue = x.d.isValue
+    d.hasRequires = x.d.requires.len > 0
+    d.capModel = x.d.capModel.share() != null
+    r = x.d.derivedProofs.share()
+  }
+  if (x is Decl.Enum) {
+    d.kind = "enum"
+    for (j in 0u64 until x.d.variants.len) {
+      val v = x.d.variants[j].share()
+      val name = v.name.share()
+      val disc = v.discr.share()
+      d.groups.push(wdGroup(name,v.fields,disc))
+    }
+    d.tparams = surfaceNames(x.d.tparams)
+    d.derives = surfaceNames(x.d.derives)
+    r = x.d.derivedProofs.share()
+  }
+  if (x is Decl.Trait) {
+    d.kind = "trait"
+    for (j in 0u64 until x.d.methods.len) { d.methods.push(x.d.methods[j].name.share()) }
+    for (j in 0u64 until x.d.laws.len) { d.laws.push(x.d.laws[j].name.share()) }
+  }
+  d.role = if (r.role == ProofRole.Foreign) "foreign" else if (r.role == ProofRole.Support) "support" else "own"
+  d.pkg = r.pkg.share()
+  d
+}
+partial fun wdBin(s: &String): BinOp {
+  if (s == "add") { return BinOp.Add }
+  if (s == "sub") { return BinOp.Sub }
+  if (s == "addWrap") { return BinOp.AddWrap }
+  if (s == "subWrap") { return BinOp.SubWrap }
+  if (s == "gt") { return BinOp.Gt }
+  if (s == "lt") { return BinOp.Lt }
+  if (s == "ne") { return BinOp.Ne }
+  if (s == "and") { return BinOp.And }
+  if (s == "or") { return BinOp.Or }
+  BinOp.Eq
+}
+data WdSyntax(val p: Pos,val ns: Buf<MdNode>,val ids: Buf<U64>)
+partial fun WdSyntax.args(&this,ks: &Buf<U64>): Buf<Arg> {
+  var out = Buf<Arg>()
+  for (j in 0u64 until ks.len) { out.push(Arg(this.p,null,this.ids[ks[j]],false)) }
+  out
+}
+partial fun WdSyntax.list(&this,ks: &Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  for (j in 0u64 until ks.len) { out.push(this.ids[ks[j]]) }
+  out
+}
+partial fun WdSyntax.place(&this,a: &mut SyntaxArena,id: U64): Result<U64,String> {
+  val x = this.ns[id-1].share()
+  if (x is MdNode.Ident) { return Ok(a.addLValue(LValue.Var(this.p,x.name.share()))) }
+  if (x is MdNode.Index) {
+    val base = this.place(a,x.a)?
+    return Ok(a.addLValue(LValue.Index(this.p,base,this.ids[x.i])))
+  }
+  Err("invalid derived assignment")
+}
+partial fun WdSyntax.node(&this,a: &mut SyntaxArena,x: &MdNode): Result<U64,String> {
+  val p = this.p
+  val ids = this.ids.share()
+  if (x is MdNode.Named) { return Ok(a.addTypeExpr(TypeExpr.Named(sourcePos(x.pos),x.name.share()))) }
+  if (x is MdNode.InputTy) { return Ok(x.id) }
+  if (x is MdNode.App) { return Ok(a.addTypeExpr(TypeExpr.App(p,x.name.share(),this.list(x.args)))) }
+  if (x is MdNode.Expr) { return Ok(a.addStmt(Stmt.Expr(p,ids[x.e]))) }
+  if (x is MdNode.Ret) { return Ok(a.addStmt(Stmt.Ret(p,Some(ids[x.e])))) }
+  if (x is MdNode.ValDecl) {
+    val ty: U64? = if (x.ty == 0) null else Some(ids[x.ty])
+    return Ok(a.addStmt(Stmt.ValDecl(p,x.name.share(),ty,ids[x.e])))
+  }
+  if (x is MdNode.VarDecl) { return Ok(a.addStmt(Stmt.VarDecl(p,x.name.share(),if (x.ty == 0) null else Some(ids[x.ty]),ids[x.e]))) }
+  if (x is MdNode.ValTuple) {
+    var ns = Buf<String?>()
+    ns.push(Some(x.a.share())); ns.push(Some(x.b.share()))
+    return Ok(a.addStmt(Stmt.ValTuple(p,ns,ids[x.e])))
+  }
+  if (x is MdNode.Assign) {
+    val dest = this.place(a,x.target)?
+    return Ok(a.addStmt(Stmt.Assign(p,dest,null,ids[x.rhs])))
+  }
+  if (x is MdNode.ForRange) {
+    val ty: U64? = if (x.ty == 0) null else Some(ids[x.ty])
+    return Ok(a.addStmt(Stmt.ForRange(p,x.name.share(),ty,ids[x.lo],ids[x.hi],this.list(x.body))))
+  }
+  if (x is MdNode.WhileLoop) {
+    val measure: U64? = if (x.measure == 0) null else Some(ids[x.measure])
+    return Ok(a.addStmt(Stmt.WhileLoop(p,ids[x.cond],measure,this.list(x.body))))
+  }
+  if (x is MdNode.Arm || x is MdNode.Lit || x is MdNode.Name || x is MdNode.IsV) { return Ok(0u64) }
+  var e = Expr.UnitLit(p)
+  if (x is MdNode.Ident) { e = Expr.Ident(p,x.name.share()) }
+  if (x is MdNode.At) { e = Expr.Ident(sourcePos(x.refName.pos),x.refName.name.share()) }
+  if (x is MdNode.Field) { e = Expr.Field(p,ids[x.recv],x.name.share()) }
+  if (x is MdNode.Binary) { e = Expr.Binary(p,wdBin(x.op),ids[x.a],ids[x.b]) }
+  if (x is MdNode.BoolLit) { e = Expr.BoolLit(p,x.value) }
+  if (x is MdNode.IntLit) {
+    val s = if (x.suffix == "U8") IntSuffix.U8 else if (x.suffix == "U32") IntSuffix.U32 else if (x.suffix == "I64") IntSuffix.I64 else IntSuffix.U64
+    e = Expr.IntLit(p,"${x.n}",Some(s))
+  }
+  if (x is MdNode.BytesLit) { e = Expr.BytesLit(p,x.text.utf8) }
+  if (x is MdNode.NullLit) { e = Expr.Null(p) }
+  if (x is MdNode.Index) { e = Expr.Index(p,ids[x.a],ids[x.i]) }
+  if (x is MdNode.UnaryNot) { e = Expr.Unary(p,UnOp.Not,ids[x.e]) }
+  if (x is MdNode.MethodCall) { e = Expr.MethodCall(p,ids[x.recv],x.name.share(),this.args(x.args)) }
+  if (x is MdNode.Call) { e = Expr.Call(p,x.name.share(),this.args(x.args)) }
+  if (x is MdNode.TyCall) { e = Expr.TyCall(p,x.name.share(),this.list(x.tys),this.args(x.args)) }
+  if (x is MdNode.Block) { e = Expr.Block(p,this.list(x.body)) }
+  if (x is MdNode.IfE) { e = Expr.IfE(p,ids[x.cond],ids[x.yes],if (x.no == 0) null else Some(ids[x.no])) }
+  if (x is MdNode.IsE) { e = Expr.IsE(p,ids[x.e],false,x.variant.share()) }
+  if (x is MdNode.Elvis) { e = Expr.Elvis(p,ids[x.a],ids[x.b]) }
+  if (x is MdNode.TryE) { e = Expr.TryE(p,ids[x.e]) }
+  if (x is MdNode.WhenS) {
+    var arms = Buf<WhenSArm>()
+    for (j in 0u64 until x.arms.len) {
+      val arm = this.ns[x.arms[j]-1].share()
+      if (arm !is MdNode.Arm) { return Err("invalid derived match arm") }
+      val pat = this.ns[arm.pattern-1].share()
+      var ps = Buf<WhenPat>()
+      if (pat is MdNode.Name) { ps.push(WhenPat.Name(p,pat.name.share())) }
+      if (pat is MdNode.IsV) { ps.push(WhenPat.IsV(p,pat.name.share())) }
+      if (pat is MdNode.Lit) { ps.push(WhenPat.Lit(ids[pat.e])) }
+      arms.push(WhenSArm(p,ps,ids[arm.body]))
+    }
+    e = Expr.WhenS(p,ids[x.e],arms,if (x.fallback == 0) null else Some(ids[x.fallback]))
+  }
+  if (x is MdNode.ArrayRepeat) {
+    val ty = a.types[x.arrayTy].share()
+    if (ty !is TypeExpr.Array) { return Err("invalid derived array type") }
+    e = Expr.ArrayRepeat(p,ids[x.e],ty.len.share())
+  }
+  if (x is MdNode.BufCons) { e = Expr.BufCons(p,ids[x.elemTy],null,Buf<Arg>()) }
+  Ok(a.addExpr(e))
+}
+partial fun wdBounds(ps: &Buf<MdName>,tr: &String): Buf<Bound> {
+  var out = Buf<Bound>()
+  if (tr != "") {
+    for (j in 0u64 until ps.len) {
+      var names = Buf<String>()
+      names.push(tr.share())
+      out.push(Bound(ps[j].name.share(),names))
+    }
+  }
+  out
+}
+partial fun wdEmit(a: &mut SyntaxArena,d: &MdGenerated,out: &mut Buf<U64>): Result<Bool,String> {
+  val p = sourcePos(d.pos)
+  var t = WdSyntax(p,d.nodes.share(),mpOne(0))
+  for (j in 0u64 until d.nodes.len) {
+    val id = t.node(a,d.nodes[j])?
+    t.ids.push(id)
+  }
+  var fs = Buf<FunDecl>()
+  for (j in 0u64 until d.methods.len) {
+    val f = d.methods[j].share()
+    var ps = Buf<Param>()
+    for (k in 0u64 until f.params.len) {
+      val q = f.params[k].share()
+      ps.push(Param(p,q.name.share(),trBorrow(q.mode),t.ids[q.ty],null))
+    }
+    val ret: U64? = if (f.ret == 0) null else Some(t.ids[f.ret])
+    var body = FunBody.Expr(t.ids[f.body])
+    if (!f.exprBody) {
+      val b = a.exprs[t.ids[f.body]].share()
+      if (b is Expr.Block) { body = FunBody.Block(p,b.stmts.share()) }
+      else {
+        var ss = Buf<U64>()
+        ss.push(a.addStmt(Stmt.Expr(p,t.ids[f.body])))
+        body = FunBody.Block(p,ss)
+      }
+    }
+    var m = newFunDecl(p,f.name.share(),ps,ret,body)
+    m.tparams = wtNames(f.tparams)
+    m.bounds = wdBounds(f.tparams,f.bound)
+    if (f.decreases != 0) { m.decreases.push(t.ids[f.decreases]); m.decreasesPos = p }
+    if (d.traitName == "") { out.push(a.addDecl(Decl.Func(m))) }
+    else { fs.push(m) }
+  }
+  if (d.traitName != "") {
+    var laws = Buf<ImplLaw>()
+    for (j in 0u64 until d.laws.len) {
+      val q = d.laws[j].share()
+      laws.push(ImplLaw(sourcePos(q.pos),q.name.share(),q.proof.share(),sourcePos(q.proofPos)))
+    }
+    val impl = ImplDecl(p,d.traitName.share(),t.ids[d.head],fs,wtNames(d.tparams),wdBounds(d.tparams,d.traitName),laws)
+    out.push(a.addDecl(Decl.Impl(impl)))
+  }
+  Ok(true)
+}
+partial fun wireDerive(p: &mut Parsed): Result<Bool,String> {
+  var ts = Buf<MdType>()
+  for (i in 0u64 until p.arena.types.len) { ts.push(wdType(p.arena.types[i])) }
+  var ds = Buf<MdDecl>()
+  for (i in 0u64 until p.program.decls.len) { ds.push(wdDecl(p.arena.decls[p.program.decls[i]])) }
+  val result = mpDeriveRun(MdProgram(ts,ds))?
+  var out = Buf<U64>()
+  for (i in 0u64 until result.len) {
+    val x = result[i].share()
+    if (x is MdOut.Original) { out.push(p.program.decls[x.index]) }
+    if (x is MdOut.Generated) { wdEmit(p.arena,x.decl,out)? }
+  }
+  p.program.decls = out
+  Ok(true)
+}

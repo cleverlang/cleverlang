@@ -1,0 +1,162 @@
+package cleverc
+
+// Elab.lean 6226–6312 and 8086–8112. Rebuild stores the fields from root to leaf.
+data TempFieldRoot(val root: U64,val fields: Buf<PosName>)
+partial fun ElabContext.tempFieldBase(&mut this,h: &ResolveHooks,id: U64): Result<TempFieldRoot?,Bytes> {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Field) {
+    val r = this.sx.exprs[e.recv].share()
+    if (r is SyntaxExpr.Field) {
+      val chain = this.tempFieldBase(h,e.recv)?
+      if (chain == null) { return Ok(null) }
+      var fs = chain.fields.share()
+      fs.push(PosName(e.pos,e.name.share()))
+      return Ok(Some(TempFieldRoot(chain.root,fs)))
+    }
+    if (r is SyntaxExpr.Ident || this.isPlaceSyntax(h,e.recv)?) { return Ok(null) }
+    val t = this.peekTy(h,e.recv)?
+    if (t != null) {
+      if (this.a.types.ts[t].share() is Ty.Record) {
+        var fs = Buf<PosName>()
+        fs.push(PosName(e.pos,e.name.share()))
+        return Ok(Some(TempFieldRoot(e.recv,fs)))
+      }
+    }
+  }
+  Ok(null)
+}
+partial fun ElabContext.tempFieldRoot(&mut this,h: &ResolveHooks,id: U64): Result<TempFieldRoot?,Bytes> {
+  val root = this.tempFieldBase(h,id)?
+  if (root == null) { return Ok(null) }
+  val t = this.peekTy(h,id)?
+  if (t != null) { if (this.heapTyE(h,t)?) { return Ok(Some(root)) } }
+  Ok(null)
+}
+enum TempConsumer { Field(val n: Bytes), Index(val i: U64), Method(val name: Bytes,val args: Buf<SyntaxArg>) }
+partial fun ElabContext.elabViaTempRoot(&mut this,h: &ResolveHooks,p: Pos,e: U64,consumer: TempConsumer,exp: U64?): Result<U64?,Bytes> {
+  val root = this.tempFieldRoot(h,e)?
+  if (root == null) { return Ok(null) }
+  var v = this.sx.addExpr(SyntaxExpr.Ident(p,b"rec$tmp"))
+  for (i in 0u64 until root.fields.len) {
+    val f = root.fields[i].share()
+    v = this.sx.addExpr(SyntaxExpr.Field(f.pos,v,f.name.share()))
+  }
+  val x = when (consumer) {
+    is TempConsumer.Field -> SyntaxExpr.Field(p,v,consumer.n.share())
+    is TempConsumer.Index -> SyntaxExpr.Index(p,v,consumer.i)
+    is TempConsumer.Method -> SyntaxExpr.MethodCall(p,v,consumer.name.share(),consumer.args.share())
+  }
+  val use = this.sx.addExpr(x)
+  val a = this.sx.addStmt(SyntaxStmt.ValDecl(p,b"rec$tmp",null,root.root))
+  val b = this.sx.addStmt(SyntaxStmt.Expr(p,use))
+  val block = this.sx.addExpr(SyntaxExpr.Block(p,corePair(a,b)))
+  Ok(Some(this.elabExpr(h,block,exp)?))
+}
+partial fun ElabContext.lentTempField(&mut this,h: &ResolveHooks,v: U64): Result<U64,Bytes> {
+  val e = this.sx.exprs[v].share()
+  if (e is SyntaxExpr.Field) {
+    if (coreEq(e.name,b"utf8")) {
+      val t = this.peekTy(h,e.recv)?
+      if (t != null) { if (this.a.types.ts[t].share() is Ty.Str) { return Ok(v) } }
+    }
+  }
+  val root = this.tempFieldRoot(h,v)?
+  if (root == null) { return Ok(v) }
+  val t = this.peekTy(h,v)?
+  if (t != null) {
+    val ty = this.a.types.ts[t].share()
+    if (ty.isBuf() || ty is Ty.Str) { return Ok(this.sx.addExpr(SyntaxExpr.MethodCall(e.position(),v,b"share",Buf<SyntaxArg>()))) }
+  }
+  Ok(v)
+}
+partial fun CoreArena.strBytesPlace(&mut this,pl: U64): U64? {
+  val b = this.places[pl].share()
+  if (!(this.types.ts[b.typeId()].share() is Ty.Str)) { return null }
+  val t = this.types.bytesTy()
+  if (b is Place.Var) { return Some(this.addPlace(Place.Var(t,b.name.share(),b.mode))) }
+  if (b is Place.Field) { return Some(this.addPlace(Place.Field(t,b.base,b.record.share(),b.name.share(),b.index))) }
+  null
+}
+partial fun ElabContext.outStrArg(&mut this,h: &ResolveHooks,f: &Bytes,q: &Param,a: &SyntaxArg): Result<CallArg?,Bytes> {
+  if (q.mode != BorrowMode.Ref) { return Ok(null) }
+  val byte = this.a.types.intern(tyU8())
+  if (q.ty != this.a.types.intern(Ty.Slice(byte))) { return Ok(null) }
+  if (!coreEq(f,b"Out$println") && !coreEq(f,b"Out$print") && !coreEq(f,b"Out$write")) { return Ok(null) }
+  if (!this.s.capWorld(b"Out")) { return Ok(null) }
+  var v = a.value
+  val e = this.sx.exprs[v].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l == null) {
+      val field = this.thisFieldName(h,e.pos,e.name)?
+      if (field != null) {
+        val recv = this.sx.addExpr(SyntaxExpr.Ident(e.pos,b"this"))
+        v = this.sx.addExpr(SyntaxExpr.Field(e.pos,recv,field))
+      }
+    }
+  }
+  val ty = this.peekTy(h,v)?
+  if (ty == null) { return Ok(null) }
+  if (!(this.a.types.ts[ty].share() is Ty.Str)) { return Ok(null) }
+  if (this.isPlaceSyntax(h,v)?) {
+    val b = this.elabPlaceExpr(h,v)?
+    val pl = this.a.strBytesPlace(b.pl)
+    if (pl != null) { return Ok(Some(CallArg.Ref(pl))) }
+  }
+  val pos = this.sx.exprs[v].position()
+  val field = this.sx.addExpr(SyntaxExpr.Field(pos,v,b"utf8"))
+  val arg = SyntaxArg(a.pos,a.name.share(),field,false)
+  Ok(Some(this.elabCallArg(h,f,q,arg)?))
+}
+partial fun ElabContext.elabCallArgOpen(&mut this,h: &ResolveHooks,fname: &Bytes,prm: &Param,a: &SyntaxArg): Result<CallArg,Bytes> =
+  this.callArgCore(h,fname,prm,a,null)
+partial fun ElabContext.modelView(&mut this,id: U64): U64 {
+  var pool = this.a.types.share()
+  val t = this.s.modelView(pool,id)
+  this.a.types = pool
+  t
+}
+partial fun ElabContext.elabCallArg(&mut this,h: &ResolveHooks,fname: &Bytes,prm: &Param,a: &SyntaxArg): Result<CallArg,Bytes> {
+  val str = this.outStrArg(h,fname,prm,a)?
+  if (str != null) { return Ok(str) }
+  val t = if (this.s.f.ctx == Ctxt.Law) this.modelView(prm.ty) else prm.ty
+  this.callArgCore(h,fname,prm,a,Some(t))
+}
+partial fun ElabContext.callArgCore(&mut this,h: &ResolveHooks,fname: &Bytes,prm: &Param,a: &SyntaxArg,want: U64?): Result<CallArg,Bytes> {
+  val v = a.value
+  val p = this.sx.exprs[v].position()
+  if (prm.mode == BorrowMode.Own) {
+    val e = this.elabExpr(h,v,want)?
+    if (want == null && this.a.untypedDiv(e)) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot infer the type of argument `",prm.name,b"` of `"),fname,b"` from an expression that never returns")))
+    }
+    return Ok(CallArg.Val(e))
+  }
+  if (!this.isPlaceSyntax(h,v)?) {
+    if (prm.mode == BorrowMode.RefMut) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"argument for `&mut` parameter `",prm.name,b"` of `"),fname,b"` must be a `var` (or an element of one)")))
+    }
+    val temp = this.lentTempField(h,v)?
+    if (want != null) {
+      val t = this.a.types.ts[want].share()
+      if (t is Ty.Slice) {
+        val x = this.elabExpr(h,temp,null)?
+        val ty = this.a.exprs[x].typeId()
+        if (ty == this.a.types.intern(Ty.Buf(t.elem))) { return Ok(CallArg.RefTemp(x)) }
+        return Err(this.sx.exprs[temp].position().errorAt(coreEnclose(coreEnclose(b"argument for slice parameter `",prm.name,b"` of `"),fname,b"` must be a place (a variable, a parameter, or `X.sub(..)`)")))
+      }
+    }
+    return Ok(CallArg.RefTemp(this.elabExpr(h,temp,want)?))
+  }
+  val b = if (want == null) this.elabPlaceExpr(h,v)? else this.elabBorrow(h,v,want)?
+  if (prm.mode == BorrowMode.Ref) { return Ok(CallArg.Ref(b.pl)) }
+  if (b.writable()) { return Ok(CallArg.RefMut(b.pl)) }
+  val name = displayName(this.a.root(b.pl))
+  Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"cannot pass `",name,b"` as `&mut` to `"),fname,b"`: it is "),describeKind(b.kind))))
+}
+fun CoreArena.argType(&this,arg: CallArg): U64 = when (arg) {
+  is CallArg.Val -> this.exprs[arg.e].typeId()
+  is CallArg.RefTemp -> this.exprs[arg.e].typeId()
+  is CallArg.Ref -> this.places[arg.p].typeId()
+  is CallArg.RefMut -> this.places[arg.p].typeId()
+}

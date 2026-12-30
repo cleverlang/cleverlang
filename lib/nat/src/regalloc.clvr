@@ -1,0 +1,572 @@
+package nat
+import isa.*
+
+// Both backends supply their physical-register constraints through Mf.defsOf/usesOf.
+const RA_AUTO: U64 = 0u64
+const RA_LINEAR: U64 = 1u64
+const RA_GRAPH: U64 = 2u64
+
+partial fun Mf.allocate(&mut this, opt: U64): Bool {
+  this.sanitizeRemat()
+  val nvr = this.vClass.len - RG_FIRSTV.toU64()
+  if (nvr > this.regs[MR_MAXV]) { this.regs[MR_MAXV] = nvr }
+  val mode = this.regs[MR_FORCELS]
+  // --ls-vregs N: graph coloring for the functions with up to N virtual registers
+  val graph = mode == RA_GRAPH || (mode == RA_AUTO && opt > 1u64 && nvr <= this.regs[MR_LSVREGS])
+  if (graph) {
+    if (!this.colorAll()) { return false }
+  } else {
+    this.regs[MR_LINEAR] = 1u64
+    val done = if (mode == RA_LINEAR || opt <= 1u64) this.allocateLinear() else this.allocateGreedy()
+    if (!done) { return false }
+  }
+  if (opt > 1u64 && this.regs[MR_NSPILL] > 0u64) {
+    this.forwardSlots()
+    if (this.regs[MR_NSPILL] > 0u64) { this.hoistReloads() }
+  }
+  if (opt > 1u64) { this.mergeReturns() }
+  true
+}
+
+// AArch64: every return repeats the epilogue. A function that restores callee-saved registers
+// and returns in several places gets one return the others branch to: after allocation they are the
+// same instruction, the results are in place. (Vector saves keep their
+// returns apart: findFpShrinkWrap places restores by return.)
+partial fun Mf.mergeReturns(&mut this) {
+  if (this.regs[MR_LOADOP] != A_LDR.toU64() || !this.isCaller(30u32)) { return }
+  var saves = false
+  for (r in 19u64 until 29u64) { if (this.usedPhys[r] == 1u8) { saves = true } }
+  for (r in 40u64 until 48u64) { if (this.usedPhys[r] == 1u8) { return } }
+  if (!saves) { return }
+  var rets = 0u64
+  for (i in 0u64 until this.mOp.len) { if (this.mShape[i] == SH_RET && this.mOp[i] == A_RET) { rets = rets + 1u64 } }
+  if (rets < 2u64) { return }
+  // the last block falls into the new one when it returns
+  val nb = this.bStart.len
+  var aux = 0u64
+  for (b in 0u64 until nb) {
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      if (this.mShape[i] == SH_RET && this.mOp[i] == A_RET) {
+        aux = this.mAux[i]
+        this.mOp[i] = A_B
+        this.mShape[i] = SH_BR
+        this.mImm[i] = nb
+        this.mAux[i] = 0u64
+      }
+    }
+  }
+  val z = this.beginBlock(0u32)
+  val i = this.add(A_RET, SH_RET, NONE, NONE, NONE, NONE, 0u64, aux)
+  this.endBlock(z)
+}
+
+// allocateGraph, with shared slots for spilled copies
+partial fun Mf.colorAll(&mut this): Bool {
+  for (round in 1u64 until 13u64) {
+    var g = Ig(Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U8>())
+    this.buildGraph(g)
+    val merged = this.coalesce(g)
+    var spilled = Buf<U32>()
+    val ns = this.colorGraph(g, spilled)
+    this.regs[MR_ROUNDS] = round
+    if (ns == 0u64) {
+      this.applyColors()
+      return true
+    }
+    this.regs[MR_SPILLED] = this.regs[MR_SPILLED] + ns
+    this.shareSlots(g, spilled)
+    this.rewriteSpills(spilled, g.alias)
+  }
+  false
+}
+
+// Two spilled registers that a copy joins and that do not interfere get one slot (any number of
+// neighbors is fine in memory); a copy from a slot to itself is dropped.
+partial fun Mf.shareSlots(&mut this, g: &mut Ig, spilled: &mut Buf<U32>) {
+  val w = g.n[1]
+  var sp = Buf<U8>.zeros(g.n[0])
+  for (k in 0u64 until spilled.len) { if (this.vRemat[spilled[k].toU64()] == 0u8) { sp[spilled[k].toU64()] = 1u8 } }
+  for (k in 0u64 until g.mvA.len) {
+    val a = g.find(g.mvA[k])
+    val b = g.find(g.mvB[k])
+    if (a != b && sp[a.toU64()] == 1u8 && sp[b.toU64()] == 1u8 && this.vClass[a.toU64()] == this.vClass[b.toU64()] && !g.has(a.toU64(), b.toU64())) {
+      g.alias[b.toU64()] = a
+      sp[b.toU64()] = 2u8
+      for (ww in 0u64 until w) {
+        var x = g.adj[b.toU64() * w + ww]
+        while (x != 0u64) {
+          val t = (ww * 64u64 + ctz(x)).truncU32()
+          x = dropLowest(x)
+          if (g.alias[t.toU64()] == t) { g.addEdge(a, t, this.vClass) }
+        }
+      }
+    }
+  }
+  var left = Buf<U32>()
+  for (k in 0u64 until spilled.len) { if (sp[spilled[k].toU64()] != 2u8) { left.push(spilled[k]) } }
+  spilled = left
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_MOV && this.mD[i] >= RG_FIRSTV && this.mA[i] >= RG_FIRSTV) {
+      val a = g.find(this.mA[i])
+      if (a == g.find(this.mD[i]) && sp[a.toU64()] == 1u8) { this.emptyInst(i) }
+    }
+  }
+}
+
+// a copy of a register to itself: neither emitter makes code for it
+partial fun Mf.emptyInst(&mut this, i: U64) {
+  this.mShape[i] = SH_NONE
+  this.mOp[i] = this.regs[MR_MOVOP].truncU8()
+  this.mD[i] = 0u32
+  this.mA[i] = 0u32
+  this.mB[i] = NONE
+  this.mC[i] = NONE
+  this.mAux[i] = 0u64
+}
+
+// What instruction i does to `holds` (the slot whose value each register has, or NONE).
+partial fun Mf.slotStep(&this, i: U64, holds: &mut Buf<U32>, ds: &mut Buf<U32>) {
+  val s = this.mShape[i]
+  if (s == SH_NONE) { return }
+  val slot = this.slotOf(i)
+  if (slot != NONE && s == SH_DEF) { holds[this.mD[i].toU64()] = slot }
+  else if (slot != NONE) {
+    val r = this.mA[i].toU64()
+    if (holds[r] != slot) {
+      for (k in 0u64 until 64u64) { if (holds[k] == slot) { holds[k] = NONE } }
+      holds[r] = slot
+    }
+  } else if (s == SH_MOV) { holds[this.mD[i].toU64()] = holds[this.mA[i].toU64()] }
+  else {
+    this.defsOf(i, ds)
+    for (k in 0u64 until ds.len) { if (ds[k] < RG_FIRSTV) { holds[ds[k].toU64()] = NONE } }
+  }
+}
+
+// After allocation: a reload of a slot whose value is still in a register becomes a copy or goes
+// away, and so do stores of a value the slot has, or to a slot that is not read again.
+// Forward dataflow: a register holds a slot at the start of a block when it does at the end of
+// every predecessor (greatest fixed point; blocks not reached yet do not count).
+partial fun Mf.forwardSlots(&mut this) {
+  val nb = this.bStart.len
+  var pStart = Buf<U32>()
+  var pList = Buf<U32>()
+  this.predsCsr(pStart, pList)
+  var out = Buf<U32>.zeros(nb * 64u64)
+  var reached = Buf<U8>.zeros(nb)
+  var holds = filled32(64u64, NONE)
+  var ds = Buf<U32>()
+  var changed = true
+  while (changed) {
+    changed = false
+    for (b in 0u64 until nb) {
+      if (this.slotsAt(b, pStart, pList, out, reached, holds)) {
+        for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) { this.slotStep(i, holds, ds) }
+        for (r in 0u64 until 64u64) {
+          if (reached[b] == 0u8 || out[b * 64u64 + r] != holds[r]) {
+            out[b * 64u64 + r] = holds[r]
+            changed = true
+          }
+        }
+        reached[b] = 1u8
+      }
+    }
+  }
+  for (b in 0u64 until nb) {
+    if (!this.slotsAt(b, pStart, pList, out, reached, holds)) { for (r in 0u64 until 64u64) { holds[r] = NONE } }
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      val slot = this.slotOf(i)
+      if (slot != NONE) {
+        val load = this.mShape[i] == SH_DEF
+        val r = (if (load) this.mD[i] else this.mA[i]).toU64()
+        val same = holds[r] == slot
+        var q = NONE
+        if (load && !same) {
+          val from = if (r >= 32u64) 32u64 else 0u64
+          for (k in from until from + 32u64) { if (holds[k] == slot) { q = k.truncU32() } }
+        }
+        this.slotStep(i, holds, ds)
+        if (same) { this.emptyInst(i) }
+        else if (q != NONE) {
+          this.mOp[i] = (if (r >= 32u64) this.regs[MR_FMOVOP] else this.regs[MR_MOVOP]).truncU8()
+          this.mShape[i] = SH_MOV
+          this.mA[i] = q
+          this.mImm[i] = 0u64
+          this.mAux[i] = 1u64
+        }
+      } else { this.slotStep(i, holds, ds) }
+    }
+  }
+  this.dropDeadStores(pStart, pList)
+}
+
+// `holds` at the start of block b; false: no predecessor was reached yet
+partial fun Mf.slotsAt(&this, b: U64, pStart: &Buf<U32>, pList: &Buf<U32>, out: &Buf<U32>, reached: &Buf<U8>, holds: &mut Buf<U32>): Bool {
+  var any = false
+  if (b == 0u64) {
+    for (r in 0u64 until 64u64) { holds[r] = NONE }
+    return true
+  }
+  for (k in pStart[b].toU64() until pStart[b + 1u64].toU64()) {
+    val p = pList[k].toU64()
+    if (reached[p] == 1u8) {
+      for (r in 0u64 until 64u64) {
+        val x = out[p * 64u64 + r]
+        if (!any) { holds[r] = x } else if (holds[r] != x) { holds[r] = NONE }
+      }
+      any = true
+    }
+  }
+  any
+}
+
+// stores to a slot that no path reads before the next store (backward liveness of the slots)
+partial fun Mf.dropDeadStores(&mut this, pStart: &Buf<U32>, pList: &Buf<U32>) {
+  val nb = this.bStart.len
+  val w = (this.regs[MR_NSPILL] + 63u64) / 64u64
+  var liveOut = Buf<U64>.zeros(nb * w)
+  var live = Buf<U64>.zeros(w)
+  var todo = Buf<U32>()
+  var queued = Buf<U8>.zeros(nb)
+  for (b in 0u64 until nb) {
+    todo.push(b.truncU32())
+    queued[b] = 1u8
+  }
+  while (todo.len > 0u64) {
+    val b = todo[todo.len - 1u64].toU64()
+    todo.pop()
+    queued[b] = 0u8
+    for (k in 0u64 until w) { live[k] = liveOut[b * w + k] }
+    this.slotsLive(b, live, false)
+    for (q in pStart[b].toU64() until pStart[b + 1u64].toU64()) {
+      val p = pList[q].toU64()
+      var grew = false
+      for (k in 0u64 until w) {
+        val x = liveOut[p * w + k] | live[k]
+        if (x != liveOut[p * w + k]) {
+          liveOut[p * w + k] = x
+          grew = true
+        }
+      }
+      if (grew && queued[p] == 0u8) {
+        queued[p] = 1u8
+        todo.push(pList[q])
+      }
+    }
+  }
+  for (b in 0u64 until nb) {
+    for (k in 0u64 until w) { live[k] = liveOut[b * w + k] }
+    this.slotsLive(b, live, true)
+  }
+}
+
+// from the slots live at the end of block b to those at its start; `drop`: empty the dead stores
+partial fun Mf.slotsLive(&mut this, b: U64, live: &mut Buf<U64>, drop: Bool) {
+  var i = this.bEnd[b].toU64()
+  while (i > this.bStart[b].toU64()) {
+    i = i - 1u64
+    val slot = this.slotOf(i)
+    if (slot != NONE) {
+      val s = slot.toU64()
+      if (this.mShape[i] == SH_DEF) { bsSet(live, 0u64, s) }
+      else {
+        if (drop && !bsHas(live, 0u64, s)) { this.emptyInst(i) }
+        bsClr(live, 0u64, s)
+      }
+    }
+  }
+}
+
+// the spill slot that instruction i loads or stores, or NONE
+partial fun Mf.slotOf(&this, i: U64): U32 {
+  if (this.mAux[i] != 0xFFFFu64 || this.mImm[i] >= this.regs[MR_NSPILL]) { return NONE }
+  val o = this.mOp[i].toU64()
+  val ld = this.mShape[i] == SH_DEF && (o == this.regs[MR_LOADOP] || o == this.regs[MR_FLOADOP])
+  if (ld || (this.mShape[i] == SH_USE && (o == this.regs[MR_STOREOP] || o == this.regs[MR_FSTOREOP]))) this.mImm[i].truncU32() else NONE
+}
+
+// ---- a spilled value in a register for the length of a loop ----
+// After forwardSlots, what a loop still loads from a slot it loads every time around. Where a register is free
+// in the whole loop, one load on the way in fills it and the loads in the loop become copies (which the
+// emitters fold into their uses). A store to the slot in the loop also writes the register. This runs on
+// physical registers, so "free" is exact: no block of the loop mentions the register, and it is not live
+// into any. Outer loops come first, and the slots with the heaviest loads.
+const HOIST_LOOPS: U64 = 4096u64       // loops looked at in one function
+
+partial fun Mf.hoistReloads(&mut this) {
+  val nb = this.bStart.len
+  var any = false
+  for (b in 0u64 until nb) {
+    if (!any && this.bDepth[b] > 0u32) {
+      for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) { if (this.mShape[i] == SH_DEF && this.slotOf(i) != NONE) { any = true; break } }
+    }
+  }
+  if (!any) { return }
+  var pStart = Buf<U32>()
+  var pList = Buf<U32>()
+  this.predsCsr(pStart, pList)
+  val idom = this.idoms(pStart, pList)
+  // natural loops: the blocks that reach a branch back to a block that dominates it
+  var lhead = Buf<U32>()
+  var lAt = Buf<U32>()
+  var lb = Buf<U32>()
+  var mark = Buf<U32>.zeros(nb)
+  var stamp = 0u32
+  for (h in 0u64 until nb) {
+    if (lhead.len < HOIST_LOOPS && this.bDepth[h] > 0u32) {
+      val at = lb.len
+      stamp = stamp + 1u32
+      for (k in pStart[h].toU64() until pStart[h + 1u64].toU64()) {
+        val p = pList[k].toU64()
+        if (this.bDepth[p] > 0u32 && mark[p] != stamp && dominates(idom, h.truncU32(), pList[k])) {
+          if (lb.len == at) { mark[h] = stamp; lb.push(h.truncU32()) }
+          if (mark[p] != stamp) { mark[p] = stamp; lb.push(pList[k]) }
+        }
+      }
+      if (lb.len > at) {
+        lhead.push(h.truncU32())
+        lAt.push(at.truncU32())
+        var q = at + 1u64
+        while (q < lb.len) {
+          val x = lb[q].toU64()
+          q = q + 1u64
+          for (k in pStart[x].toU64() until pStart[x + 1u64].toU64()) {
+            if (mark[pList[k].toU64()] != stamp) { mark[pList[k].toU64()] = stamp; lb.push(pList[k]) }
+          }
+        }
+      }
+    }
+  }
+  if (lhead.len == 0u64) { return }
+  lAt.push(lb.len.truncU32())
+  // registers each block mentions, or has live at its start; those live at its end
+  var busy = Buf<U64>.zeros(nb)
+  var liveOut = Buf<U64>.zeros(nb)
+  this.physLive(pStart, pList, busy, liveOut)
+  var usable = Buf<U64>.zeros(2u64)
+  for (c in 0u64 until 2u64) {
+    for (k in 0u64 until this.ordLen(c.truncU8())) {
+      val r = this.ordAt(c.truncU8(), k)
+      if (this.usedPhys[r.toU64()] == 1u8 || this.isCaller(r)) { usable[c] = usable[c] | (1u64 << r.toU64()) }
+    }
+  }
+  val weight = this.blockWeights()
+  var keys = Buf<U64>()
+  var order = Buf<U64>()
+  for (l in 0u64 until lhead.len) {
+    keys.push(0xFFFFFFFFu64 - (lAt[l + 1u64] - lAt[l]).toU64())
+    order.push(l)
+  }
+  sortKV(keys, order)
+  // new instructions: the block, and twice the instruction they go before (plus one: after it); what they are
+  var insAt = Buf<U64>()
+  var insWhat = Buf<U64>()
+  val ns = this.spillClass.len
+  var seen = Buf<U32>.zeros(ns)
+  var loads = Buf<U64>.zeros(ns)       // weight of the loads, stores of a slot in the loop
+  var stores = Buf<U64>.zeros(ns)
+  var ways = Buf<U64>()                // where control enters the loop: block, instruction
+  for (z in 0u64 until order.len) {
+    val l = order[z]
+    val h = lhead[l].toU64()
+    val b0 = lAt[l].toU64()
+    val b1 = lAt[l + 1u64].toU64()
+    stamp = stamp + 1u32
+    val st = stamp
+    var held = 0u64
+    var slots = Buf<U64>()
+    for (q in b0 until b1) {
+      val b = lb[q].toU64()
+      mark[b] = st
+      held = held | busy[b]
+      for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+        val s = this.slotOf(i)
+        if (s != NONE) {
+          val si = s.toU64()
+          if (seen[si] != z.truncU32() + 1u32) { seen[si] = z.truncU32() + 1u32; loads[si] = 0u64; stores[si] = 0u64; slots.push(si) }
+          if (this.mShape[i] == SH_DEF) { loads[si] = loads[si] + weight[b] } else { stores[si] = stores[si] + weight[b] }
+        }
+      }
+    }
+    if (slots.len == 0u64) { continue }
+    // the ways in, and the registers taken there
+    ways.clear()
+    var enter = 0u64
+    var us = Buf<U32>()
+    var tmp = Buf<U32>()
+    for (k in pStart[h].toU64() until pStart[h + 1u64].toU64()) {
+      val p = pList[k].toU64()
+      if (mark[p] != st) {
+        mark[p] = st       // (a block with two branches to h once)
+        enter = enter + weight[p]
+        var at = this.bEnd[p].toU64()
+        for (i in this.bStart[p].toU64() until this.bEnd[p].toU64()) { if (this.mShape[i] == SH_BR && this.mImm[i] == h) { at = i; break } }
+        held = held | liveOut[p]
+        for (i in at until this.bEnd[p].toU64()) {
+          this.touchedBy(i, us, tmp)
+          for (j in 0u64 until us.len) { held = held | (1u64 << us[j].toU64()) }
+        }
+        ways.push((p << 32u64) | at)
+      }
+    }
+    if (ways.len == 0u64 || h == 0u64) { continue }
+    var sk = Buf<U64>()
+    for (k in 0u64 until slots.len) { sk.push(0xFFFFFFFFFFFFu64 -% loads[slots[k]]) }
+    sortKV(sk, slots)
+    for (k in 0u64 until slots.len) {
+      val s = slots[k]
+      val free = usable[this.spillClass[s].toU64()] & ~held
+      if (free != 0u64 && loads[s] > enter + stores[s] / 2u64) {
+        val r = ctz(free)
+        val bit = 1u64 << r
+        held = held | bit
+        for (q in b0 until b1) {
+          val b = lb[q].toU64()
+          busy[b] = busy[b] | bit
+          liveOut[b] = liveOut[b] | bit
+          for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+            if (this.slotOf(i) == s.truncU32()) {
+              if (this.mShape[i] == SH_DEF) {
+                this.mOp[i] = (if (r >= 32u64) this.regs[MR_FMOVOP] else this.regs[MR_MOVOP]).truncU8()
+                this.mShape[i] = SH_MOV
+                this.mA[i] = r.truncU32()
+                this.mImm[i] = 0u64
+                this.mAux[i] = 1u64
+              } else {
+                insAt.push((b << 32u64) | (2u64 * i + 1u64))
+                insWhat.push((1u64 << 63u64) | (this.mA[i].toU64() << 8u64) | r)
+              }
+            }
+          }
+        }
+        for (q in 0u64 until ways.len) {
+          val p = ways[q] >> 32u64
+          busy[p] = busy[p] | bit
+          liveOut[p] = liveOut[p] | bit
+          insAt.push((p << 32u64) | 2u64 * (ways[q] & 0xFFFFFFFFu64))
+          insWhat.push((s << 8u64) | r)
+        }
+        this.usedPhys[r] = 1u8
+      }
+    }
+  }
+  if (insAt.len > 0u64) { this.insertReloads(insAt, insWhat) }
+}
+
+// is block a on every path to block b?
+partial fun dominates(idom: &Buf<U32>, a: U32, b: U32): Bool {
+  var x = b
+  while (x != NONE) {
+    if (x == a) { return true }
+    x = idom[x.toU64()]
+  }
+  false
+}
+
+// liveness of the physical registers, one word per block. busy: mentioned in the block, or live at its start
+partial fun Mf.physLive(&this, pStart: &Buf<U32>, pList: &Buf<U32>, busy: &mut Buf<U64>, liveOut: &mut Buf<U64>) {
+  val nb = this.bStart.len
+  var use = Buf<U64>.zeros(nb)
+  var def = Buf<U64>.zeros(nb)
+  var rs = Buf<U32>()
+  for (b in 0u64 until nb) {
+    var u = 0u64
+    var d = 0u64
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      this.usesOf(i, rs)
+      for (k in 0u64 until rs.len) { val x = 1u64 << rs[k].toU64(); if ((d & x) == 0u64) { u = u | x } }
+      this.defsOf(i, rs)
+      for (k in 0u64 until rs.len) { d = d | (1u64 << rs[k].toU64()) }
+    }
+    use[b] = u
+    def[b] = d
+  }
+  var todo = Buf<U32>()
+  var queued = Buf<U8>.zeros(nb)
+  for (b in 0u64 until nb) { todo.push(b.truncU32()); queued[b] = 1u8 }
+  while (todo.len > 0u64) {
+    val b = todo[todo.len - 1u64].toU64()
+    todo.pop()
+    queued[b] = 0u8
+    val x = use[b] | (liveOut[b] & ~def[b])
+    for (k in pStart[b].toU64() until pStart[b + 1u64].toU64()) {
+      val p = pList[k].toU64()
+      if ((x & ~liveOut[p]) != 0u64) {
+        liveOut[p] = liveOut[p] | x
+        if (queued[p] == 0u8) { queued[p] = 1u8; todo.push(pList[k]) }
+      }
+    }
+  }
+  for (b in 0u64 until nb) { busy[b] = use[b] | def[b] | liveOut[b] }
+}
+
+// put in the loads and copies of hoistReloads
+partial fun Mf.insertReloads(&mut this, at: &mut Buf<U64>, what: &mut Buf<U64>) {
+  sortKV(at, what)
+  var op = Buf<U8>()
+  var sh = Buf<U8>()
+  var d = Buf<U32>()
+  var a = Buf<U32>()
+  var b = Buf<U32>()
+  var c = Buf<U32>()
+  var im = Buf<U64>()
+  var ax = Buf<U64>()
+  var q = 0u64
+  for (bb in 0u64 until this.bStart.len) {
+    val from = op.len.truncU32()
+    val e = 2u64 * this.bEnd[bb].toU64()
+    var p = 2u64 * this.bStart[bb].toU64()
+    while (p <= e) {
+      while (q < at.len && at[q] == ((bb << 32u64) | p)) {
+        val r = what[q] & 255u64
+        val x = (what[q] >> 8u64) & 0xFFFFFFFFu64
+        val copy = (what[q] >> 63u64) == 1u64
+        op.push((if (copy) (if (r >= 32u64) this.regs[MR_FMOVOP] else this.regs[MR_MOVOP]) else (if (r >= 32u64) this.regs[MR_FLOADOP] else this.regs[MR_LOADOP])).truncU8())
+        sh.push(if (copy) SH_MOV else SH_DEF)
+        d.push(r.truncU32())
+        a.push(if (copy) x.truncU32() else NONE)
+        b.push(NONE)
+        c.push(NONE)
+        im.push(if (copy) 0u64 else x)
+        ax.push(if (copy) 1u64 else 0xFFFFu64)
+        q = q + 1u64
+      }
+      if (p < e && (p & 1u64) == 0u64) {
+        val i = p / 2u64
+        op.push(this.mOp[i])
+        sh.push(this.mShape[i])
+        d.push(this.mD[i])
+        a.push(this.mA[i])
+        b.push(this.mB[i])
+        c.push(this.mC[i])
+        im.push(this.mImm[i])
+        ax.push(this.mAux[i])
+      }
+      p = p + 1u64
+    }
+    this.bStart[bb] = from
+    this.bEnd[bb] = op.len.truncU32()
+  }
+  this.mOp = op
+  this.mShape = sh
+  this.mD = d
+  this.mA = a
+  this.mB = b
+  this.mC = c
+  this.mImm = im
+  this.mAux = ax
+}
+
+// Record classes when allocating slots so neither emitter has to rediscover
+// them from the rewritten instructions. Keep 16-byte saves aligned by placing
+// them first, then pack scalar GPR saves into the remaining 8-byte slots.
+partial fun Mf.layoutSpills(&this, offsets: &mut Buf<U64>): U64 {
+  var pos = 0u64
+  for (s in 0u64 until offsets.len) {
+    if (this.spillClass[s] == 1u8) { offsets[s] = pos; pos = pos + 16u64 }
+  }
+  for (s in 0u64 until offsets.len) {
+    if (this.spillClass[s] == 0u8) { offsets[s] = pos; pos = pos + 8u64 }
+  }
+  alignUp(pos, 16u64)
+}

@@ -1,0 +1,54 @@
+package cleverc
+
+// StackCost.unsupported picks the first recursive callee in
+// Std.HashSet.toList order. Bucket order matters when several qualify.
+partial fun mkBucketHash(n: &String): U64 {
+  val b = n.utf8
+  val m = 0xc6a4a7935bd1e995u64
+  var h = 11u64 ^ (b.len *% m)
+  var i = 0u64
+  while (i + 8 <= b.len) {
+    val k = b.loadLe64(i) *% m
+    h = (h ^ ((k ^ (k >> 47)) *% m)) *% m
+    i = i + 8
+  }
+  if (i != b.len) {
+    for (j in i until b.len) { h = h ^ (b[j].toU64() << (8u64 * (j - i))) }
+    h = h *% m
+  }
+  h = (h ^ (h >> 47)) *% m
+  h = h ^ (h >> 47)
+  val fold = h ^ (h >> 32)
+  fold ^ (fold >> 16)
+}
+partial fun mkBuckets(n: U64): Buf<Buf<U64>> {
+  var out = Buf<Buf<U64>>()
+  for (i in 0u64 until n) { out.push(Buf<U64>()) }
+  out
+}
+partial fun mkOrder(fs: &Buf<MpFunc>, keys: &Buf<U64>): Buf<U64> {
+  var bs = mkBuckets(16)
+  for (i in 0u64 until keys.len) {
+    val x = keys[i]
+    val j = mkBucketHash(fs[x].name) % bs.len
+    bs[j].push(x)
+    if ((i + 1) * 4 / 3 > bs.len) {
+      var next = mkBuckets(bs.len * 2)
+      for (k in 0u64 until bs.len) {
+        val es = bs[k].share()
+        for (l in 0u64 until es.len) {
+          val y = es[es.len - l - 1]
+          val idx = mkBucketHash(fs[y].name) % next.len
+          next[idx].push(y)
+        }
+      }
+      bs = next
+    }
+  }
+  var out = Buf<U64>()
+  for (i in 0u64 until bs.len) {
+    val es = bs[i].share()
+    for (j in 0u64 until es.len) { out.push(es[es.len - j - 1]) }
+  }
+  out
+}

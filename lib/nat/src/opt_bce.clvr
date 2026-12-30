@@ -1,0 +1,1084 @@
+package nat
+
+// =============================================================================================
+// Induction variables and bounds-check elimination.
+//
+// A canonical counted loop: header phi i = [preheader: start, latch: i + 1], header branch
+// `i < n` (unsigned or signed) into the loop, n loop-invariant, a single latch. Then inside the
+// loop start <= i < n, so:
+//   * a bounds check `trapif (i >= len)` is removed when len is n itself or a constant >= n;
+//   * in a *clean* loop (single exit at the header, no calls / system calls, every trap in the
+//     loop a bounds trap) the checks `i >= len` (len invariant) become one preheader check
+//     `start < n && n > len` — the same trap, before the same unobservable memory effects;
+//   * the overflow check of `i + 1` is removed (i < n <= MAX).
+// Value bounds (`@load_bound` on loads, e.g. a Buf length below the maximal capacity or an enum
+// tag below its last discriminant, through zext / and / urem) remove a check `x >= K` / `x > K`
+// anywhere when x < bound <= K (+ 1), and inside a counted loop a check `i >= K` when the
+// trip count n itself is bounded by K + 1.
+// =============================================================================================
+
+data Iv(val v: Buf<U32>)
+const IV_PHI: U64 = 0u64
+const IV_START: U64 = 1u64
+const IV_NEXT: U64 = 2u64
+const IV_N: U64 = 3u64
+const IV_PRE: U64 = 4u64
+const IV_LATCH: U64 = 5u64
+const IV_CMP: U64 = 6u64
+const IV_BODY: U64 = 7u64    // the in-loop target of the header branch
+const IV_EXIT: U64 = 8u64
+const IV_SIGNED: U64 = 9u64
+
+partial fun newIv(): Iv {
+  var v = Buf<U32>()
+  for (k in 0u64 until 10u64) { v.push(NONE) }
+  Iv(v)
+}
+
+// recognize the canonical counted loop l
+partial fun M.findIV(&this, c: &Cfg, lp: &Loops, l: U32, iv: &mut Iv): Bool {
+  val li = l.toU64()
+  if (lp.nLatch[li] != 1u32) { return false }
+  val h = lp.header[li]
+  val latch = lp.latch[li]
+  val pre = this.preheaderOf(c, lp, l)
+  if (pre == NONE) { return false }
+  val t = this.bLast[h.toU64()]
+  if (t == NONE || this.iOp[t.toU64()] != O_CBR) { return false }
+  val cnd = this.iA[t.toU64()]
+  if (this.iOp[cnd.toU64()] != O_ICMP) { return false }
+  val cc = this.iImm[cnd.toU64()]
+  if (cc != CC_ULT && cc != CC_SLT) { return false }
+  val inT = this.iB[t.toU64()]
+  val outT = this.iC[t.toU64()]
+  if (!this.inLoop(lp, l, inT) || this.inLoop(lp, l, outT)) { return false }
+  val phi = this.iA[cnd.toU64()]
+  val n = this.iB[cnd.toU64()]
+  if (this.iOp[phi.toU64()] != O_PHI || this.iBlk[phi.toU64()] != h) { return false }
+  val nb = this.iBlk[n.toU64()]
+  if (nb != NONE && this.inLoop(lp, l, nb)) { return false }
+  val pl = this.iX[phi.toU64()]
+  if (this.listLen(pl) != 4u64) { return false }
+  var start = NONE
+  var next = NONE
+  for (q in 0u64 until 2u64) {
+    val pb = this.listAt(pl, 2u64 * q)
+    val pv = this.listAt(pl, 2u64 * q + 1u64)
+    if (pb == pre) { start = pv } else if (pb == latch) { next = pv }
+  }
+  if (start == NONE || next == NONE) { return false }
+  val ni = next.toU64()
+  if (this.iOp[ni] != O_ADD || this.iA[ni] != phi || !this.isC(this.iB[ni]) || this.cv(this.iB[ni]) != 1u64) { return false }
+  iv.v[IV_PHI] = phi
+  iv.v[IV_START] = start
+  iv.v[IV_NEXT] = next
+  iv.v[IV_N] = n
+  iv.v[IV_PRE] = pre
+  iv.v[IV_LATCH] = latch
+  iv.v[IV_CMP] = cnd
+  iv.v[IV_BODY] = inT
+  iv.v[IV_EXIT] = outT
+  iv.v[IV_SIGNED] = if (cc == CC_SLT) 1u32 else 0u32
+  true
+}
+
+// is the loop clean: only the header exits, no calls / system calls / atomics (WMem barriers: a
+// guard hoisted above one would trap before an access other threads can see), only bounds traps?
+partial fun M.cleanLoop(&this, lp: &Loops, l: U32, iv: &Iv): Bool {
+  val li = l.toU64()
+  val s0 = lp.bodyStart[li].toU64()
+  for (k in 0u64 until lp.bodyCnt[li].toU64()) {
+    val b = lp.body[s0 + k]
+    if (b != lp.header[li]) {
+      val ss = this.succs(b)
+      for (j in 0u64 until ss.len) { if (!this.inLoop(lp, l, ss[j])) { return false } }
+    }
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val op = this.iOp[i.toU64()]
+      if (wmemBarrier(op) || op == O_TRAP) { return false }
+      if (op == O_TRAPIF && this.iImm[i.toU64()] != TR_BOUNDS) {
+        // the IV's own overflow check is fine (removed below)
+        if (!this.isIvOverflowCheck(i, iv)) { return false }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  true
+}
+
+// trapif (icmp ult next, phi) on the IV increment
+partial fun M.isIvOverflowCheck(&this, i: U32, iv: &Iv): Bool {
+  val c = this.iA[i.toU64()]
+  this.iOp[c.toU64()] == O_ICMP && this.iImm[c.toU64()] == CC_ULT && this.iA[c.toU64()] == iv.v[IV_NEXT] && this.iB[c.toU64()] == iv.v[IV_PHI]
+}
+
+// v = inv + i (wrapping add, either order) with inv invariant in loop l: inv, else NONE
+partial fun M.invPlusIv(&this, v: U32, iv: &Iv, lp: &Loops, l: U32): U32 {
+  val vi = v.toU64()
+  if (this.iOp[vi] != O_ADD || this.iTy[vi] != T_I64) { return NONE }
+  val p = iv.v[IV_PHI]
+  if (this.iTy[p.toU64()] != T_I64) { return NONE }
+  if (this.iA[vi] == p && this.invariantIn(this.iB[vi], lp, l)) { return this.iB[vi] }
+  if (this.iB[vi] == p && this.invariantIn(this.iA[vi], lp, l)) { return this.iA[vi] }
+  NONE
+}
+
+partial fun M.invariantIn(&this, v: U32, lp: &Loops, l: U32): Bool {
+  val b = this.iBlk[v.toU64()]
+  b == NONE || !this.inLoop(lp, l, b)
+}
+
+// is phi `ap` in loop header `h` a bounded counter starting at 0 that increments by at most 1 per iter?
+// Returns the increment instruction `ap + 1`, else NONE.
+partial fun M.boundedCounterInc(&this, h: U32, pre: U32, latch: U32, ap: U32): U32 {
+  val ai = ap.toU64()
+  if (this.iOp[ai] != O_PHI || this.iBlk[ai] != h) { return NONE }
+  val pl = this.iX[ai]
+  if (this.listLen(pl) != 4u64) { return NONE }
+  var init = NONE
+  var upd = NONE
+  for (q in 0u64 until 2u64) {
+    if (this.listAt(pl, 2u64 * q) == pre) { init = this.listAt(pl, 2u64 * q + 1u64) }
+    else if (this.listAt(pl, 2u64 * q) == latch) { upd = this.listAt(pl, 2u64 * q + 1u64) }
+  }
+  if (init == NONE || upd == NONE || !this.isC(init) || this.cv(init) != 0u64) { return NONE }
+  val ui = upd.toU64()
+  if (this.iOp[ui] == O_ADD && this.iA[ui] == ap && this.isC(this.iB[ui]) && this.cv(this.iB[ui]) == 1u64) { return upd }
+  if (this.iOp[ui] == O_SELECT) {
+    val sb = this.iB[ui]
+    val sc = this.iC[ui]
+    if (sc == ap && this.iOp[sb.toU64()] == O_ADD && this.iA[sb.toU64()] == ap && this.isC(this.iB[sb.toU64()]) && this.cv(this.iB[sb.toU64()]) == 1u64) { return sb }
+    if (sb == ap && this.iOp[sc.toU64()] == O_ADD && this.iA[sc.toU64()] == ap && this.isC(this.iB[sc.toU64()]) && this.cv(this.iB[sc.toU64()]) == 1u64) { return sc }
+  }
+  if (this.iOp[ui] == O_PHI) {
+    val l2 = this.iX[ui]
+    var inc = NONE
+    var ok = this.listLen(l2) >= 4u64
+    for (q in 0u64 until this.listLen(l2) / 2u64) {
+      val v = this.listAt(l2, 2u64 * q + 1u64)
+      if (v == ap) { }
+      else if (this.iOp[v.toU64()] == O_ADD && this.iA[v.toU64()] == ap && this.isC(this.iB[v.toU64()]) && this.cv(this.iB[v.toU64()]) == 1u64) { inc = v }
+      else { ok = false }
+    }
+    if (ok && inc != NONE) { return inc }
+  }
+  NONE
+}
+
+// an exclusive unsigned upper bound of integer value v (its value is below it), or 0 if none is
+// known: a constant, a `@load_bound` load, and zext / and-mask / urem-by-constant of those
+partial fun M.valueBound(&this, v0: U32): U64 {
+  var v = v0
+  var steps = 0u64
+  while (steps < 16u64) {
+    val vi = v.toU64()
+    val op = this.iOp[vi]
+    if (!isIntTy(this.iTy[vi])) { return 0u64 }
+    if (this.isC(v)) {
+      val k = this.cv(v) & tyMask(this.iTy[vi])
+      return if (k == 0xFFFFFFFFFFFFFFFFu64) 0u64 else k + 1u64
+    }
+    if (op == O_LOAD) { return this.loadBound(v) }
+    if (op == O_ZEXT) {
+      v = this.iA[vi]
+    } else if (op == O_AND && this.isC(this.iB[vi])) {
+      val k = this.cv(this.iB[vi]) & tyMask(this.iTy[vi])
+      val inner = this.valueBound(this.iA[vi])
+      val km = if (k == 0xFFFFFFFFFFFFFFFFu64) 0u64 else k + 1u64
+      if (km == 0u64) { return inner }
+      return if (inner != 0u64 && inner < km) inner else km
+    } else if (op == O_UREM && this.isC(this.iB[vi]) && this.cv(this.iB[vi]) != 0u64) {
+      val k = this.cv(this.iB[vi]) & tyMask(this.iTy[vi])
+      val inner = this.valueBound(this.iA[vi])
+      return if (inner != 0u64 && inner < k) inner else k
+    } else {
+      return 0u64
+    }
+    steps = steps + 1u64
+  }
+  0u64
+}
+
+// can `icmp cc x, k` (k a constant) never hold, by the bound of x?
+partial fun M.neverAbove(&this, cnd: U32): Bool {
+  val ci = cnd.toU64()
+  if (this.iOp[ci] != O_ICMP || !this.isC(this.iB[ci])) { return false }
+  val cc = this.iImm[ci]
+  if (cc != CC_UGE && cc != CC_UGT) { return false }
+  val hi = this.valueBound(this.iA[ci])
+  if (hi == 0u64) { return false }
+  val k = this.cv(this.iB[ci]) & tyMask(this.iTy[this.iA[ci].toU64()])
+  // x <= hi - 1: x >= k fails when hi - 1 < k, x > k when hi - 1 <= k
+  if (cc == CC_UGE) hi - 1u64 < k else hi - 1u64 <= k
+}
+
+// remove every trapif whose condition the value bounds refute (outside loops too)
+partial fun M.boundedChecks(&mut this, f: U32): U64 {
+  var removed = 0u64
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      if (this.iOp[i.toU64()] == O_TRAPIF && this.neverAbove(this.iA[i.toU64()])) {
+        this.remove(i)
+        removed = removed + 1u64
+      }
+      i = nx
+    }
+  }
+  removed
+}
+
+// (c, lp: the blocks and loops of f)
+partial fun M.bce(&mut this, f: U32, c: &Cfg, lp: &Loops): U64 {
+  var removed = this.boundedChecks(f)
+  for (l in 0u64 until lp.header.len) {
+    var iv = newIv()
+    val lu = l.truncU32()
+    if (this.findIV(c, lp, lu, iv)) {
+      val clean = this.cleanLoop(lp, lu, iv)
+      val pre = iv.v[IV_PRE]
+      val s0 = lp.bodyStart[l].toU64()
+      val h = lp.header[l]
+      // collect bounded counter increments (acc starts at 0, increments <= 1 per iter of 0..n)
+      var cntIncs = Buf<U32>()
+      var cntPhis = Buf<U32>()
+      if (iv.v[IV_SIGNED] == 0u32 && this.isC(iv.v[IV_START]) && this.cv(iv.v[IV_START]) == 0u64) {
+        var hp = this.bFirst[h.toU64()]
+        while (hp != NONE && this.iOp[hp.toU64()] == O_PHI) {
+          if (hp != iv.v[IV_PHI]) {
+            val inc = this.boundedCounterInc(h, pre, iv.v[IV_LATCH], hp)
+            if (inc != NONE && this.iTy[hp.toU64()] == this.iTy[iv.v[IV_PHI].toU64()]) {
+              cntPhis.push(hp)
+              cntIncs.push(inc)
+            }
+          }
+          hp = this.iNext[hp.toU64()]
+        }
+      }
+      var hoistLens = Buf<U32>()
+      var hoistInv = Buf<U32>()
+      var hoistInvLen = Buf<U32>()
+      val hasConstRange = iv.v[IV_SIGNED] == 0u32 && this.isC(iv.v[IV_START]) && this.isC(iv.v[IV_N])
+      val rStart = if (hasConstRange) this.cv(iv.v[IV_START]) else 0u64
+      val rEnd = if (hasConstRange) this.cv(iv.v[IV_N]) else 0u64
+      for (k in 0u64 until lp.bodyCnt[l].toU64()) {
+        var i = this.bFirst[lp.body[s0 + k].toU64()]
+        while (i != NONE) {
+          val nx = this.iNext[i.toU64()]
+          val ii = i.toU64()
+          if (this.iOp[ii] == O_TRAPIF) {
+            val cnd = this.iA[ii]
+            val ci = cnd.toU64()
+            var cntDead = false
+            if (this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_ULT) {
+              for (q in 0u64 until cntIncs.len) {
+                if (this.iA[ci] == cntIncs[q] && this.iB[ci] == cntPhis[q]) { cntDead = true }
+              }
+            }
+            if (cntDead || (this.isIvOverflowCheck(i, iv) && iv.v[IV_SIGNED] == 0u32)) {
+              this.remove(i)
+              removed = removed + 1u64
+            } else if (hasConstRange && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_ULT &&
+                       this.iA[ci] == iv.v[IV_PHI] && this.isC(this.iB[ci]) && this.cv(this.iB[ci]) <= rStart) {
+              // underflow check t < K when start >= K
+              this.remove(i)
+              removed = removed + 1u64
+            } else if (hasConstRange && this.iImm[ii] == TR_BOUNDS && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_UGE &&
+                       this.iOp[this.iA[ci].toU64()] == O_SUB && this.iA[this.iA[ci].toU64()] == iv.v[IV_PHI] &&
+                       this.isC(this.iB[this.iA[ci].toU64()]) && this.cv(this.iB[this.iA[ci].toU64()]) <= rStart &&
+                       this.isC(this.iB[ci]) && rEnd >= this.cv(this.iB[this.iA[ci].toU64()]) &&
+                       rEnd - this.cv(this.iB[this.iA[ci].toU64()]) <= this.cv(this.iB[ci])) {
+              // bounds check (t - K) >= len when K <= start and end - K <= len
+              this.remove(i)
+              removed = removed + 1u64
+            } else if (this.iImm[ii] == TR_BOUNDS && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_UGE && iv.v[IV_SIGNED] == 0u32 &&
+                       this.invPlusIv(this.iA[ci], iv, lp, lu) != NONE && this.iA[ci] != iv.v[IV_PHI] && clean &&
+                       this.dominates(c, this.iBlk[ii], iv.v[IV_LATCH]) && this.invariantIn(this.iB[ci], lp, lu)) {
+              // idx = inv + i: traps iff start < n and inv + n > len (or inv + n wraps)
+              val inv = this.invPlusIv(this.iA[ci], iv, lp, lu)
+              hoistInv.push(inv)
+              hoistInvLen.push(this.iB[ci])
+              this.remove(i)
+              removed = removed + 1u64
+            } else if (this.iImm[ii] == TR_BOUNDS && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_UGE && this.iA[ci] == iv.v[IV_PHI] && iv.v[IV_SIGNED] == 0u32) {
+              val len = this.iB[ci]
+              val n = iv.v[IV_N]
+              val lb = this.iBlk[len.toU64()]
+              val lenInv = lb == NONE || !this.inLoop(lp, lu, lb)
+              // i < n < nb: i <= nb - 2, below a constant len >= nb - 1
+              val nb = this.valueBound(n)
+              val nBounded = nb != 0u64 && this.isC(len) && nb - 1u64 <= this.cv(len)
+              if (len == n || nBounded || (this.isC(len) && this.isC(n) && this.cv(n) <= this.cv(len))) {
+                this.remove(i)
+                removed = removed + 1u64
+              } else if (clean && lenInv && this.dominates(c, this.iBlk[ii], iv.v[IV_LATCH])) {
+                var dup = false
+                for (q in 0u64 until hoistLens.len) { if (hoistLens[q] == len) { dup = true } }
+                if (!dup) { hoistLens.push(len) }
+                this.remove(i)
+                removed = removed + 1u64
+              }
+            }
+          }
+          i = nx
+        }
+      }
+      if (hoistInv.len > 0u64) {
+        val term = this.bLast[pre.toU64()]
+        val start = iv.v[IV_START]
+        val n = iv.v[IV_N]
+        val runs = this.before(term, O_ICMP, T_I1, start, n, CC_ULT)
+        for (q in 0u64 until hoistInv.len) {
+          val end = this.before(term, O_ADD, T_I64, hoistInv[q], n, 0u64)
+          val over = this.before(term, O_ICMP, T_I1, end, hoistInvLen[q], CC_UGT)
+          val wraps = this.before(term, O_ICMP, T_I1, end, hoistInv[q], CC_ULT)
+          val bad = this.before(term, O_OR, T_I1, over, wraps, 0u64)
+          val both = this.before(term, O_AND, T_I1, runs, bad, 0u64)
+          val tr = this.mkInst(O_TRAPIF, T_VOID, both, NONE, NONE, TR_BOUNDS, 0u32)
+          this.insertBefore(term, tr)
+        }
+      }
+      // the hoisted checks: start < n && n > len
+      if (hoistLens.len > 0u64) {
+        val term = this.bLast[pre.toU64()]
+        val start = iv.v[IV_START]
+        val n = iv.v[IV_N]
+        val runs = this.before(term, O_ICMP, T_I1, start, n, CC_ULT)
+        for (q in 0u64 until hoistLens.len) {
+          val over = this.before(term, O_ICMP, T_I1, n, hoistLens[q], CC_UGT)
+          val both = this.before(term, O_AND, T_I1, runs, over, 0u64)
+          val tr = this.mkInst(O_TRAPIF, T_VOID, both, NONE, NONE, TR_BOUNDS, 0u32)
+          this.insertBefore(term, tr)
+        }
+      }
+    }
+  }
+  this.regs[R_BCE] = this.regs[R_BCE] + removed
+  removed
+}
+
+// =============================================================================================
+// Loop preparation: what LICM and the checks above need from a loop whose body may not run.
+//
+// The straight line that the first iteration takes from the header runs before anything else in the
+// loop, so its checks and loads can also run in front of the loop, once a copy of the header test
+// says that there is a first iteration (the guard). Copies of the loads there make the loads of
+// the same objects in the loop hoistable (M.derefBefore); a copy of a check in front of them keeps
+// them from reading what the check protects.
+//
+// The same place takes the copy-on-write test of a buffer that the loop writes:
+//     h = load cell; if (h.count != 1) { h2 = clv_buf_reserve(h, h.len, ..); store h2, cell }
+// Afterwards the cell has the only reference, or an empty buffer whose bounds checks all fail. If no
+// other instruction of the loop writes the cell or a buffer header and there are no calls, this
+// stays so, and the tests in the loop go. A loop is only changed when it has such a test or load.
+// =============================================================================================
+
+data Prep(
+  val from: Buf<U32>,   // values of the first iteration: from[k] is to[k] in front of the loop
+  val to: Buf<U32>,
+  val seen: Buf<U32>,   // loads that read in front of the loop what they read in the first iteration
+  val at: Buf<U32>      // at[0]: the block in front of the loop that new code goes to
+)
+
+// a copy-on-write test: its cell, the branch, the block of the slow path, the join, the handle, the call
+data Cow(val cell: U32, val br: U32, val slow: U32, val join: U32, val h: U32, val call: U32)
+
+partial fun M.sameAddr(&this, a: U32, b: U32): Bool =
+  a == b || (this.iOp[a.toU64()] == O_SLOTADDR && this.iOp[b.toU64()] == O_SLOTADDR && this.iImm[a.toU64()] == this.iImm[b.toU64()])
+
+partial fun M.isReserve(&this, i: U32): Bool {
+  if (this.iOp[i.toU64()] != O_CALL || this.listLen(this.iX[i.toU64()]) != 4u64) { return false }
+  val s = this.fName[this.iImm[i.toU64()]].toU64()
+  val n = this.symLen[s].toU64()
+  if (n < 15u64) { return false }
+  val nm = this.symBytes(this.fName[this.iImm[i.toU64()]])
+  bytesEq(nm.sub(n - 15u64, 15u64), b"clv_buf_reserve")
+}
+
+// the copy-on-write test that ends block b
+partial fun M.cowTest(&this, c: &Cfg, b: U32): Cow? {
+  val t = this.bLast[b.toU64()]
+  if (t == NONE || this.iOp[t.toU64()] != O_CBR) { return null }
+  val cmp = this.iA[t.toU64()].toU64()
+  if (this.iOp[cmp] != O_ICMP || this.iImm[cmp] != CC_EQ || !this.isC(this.iB[cmp]) || this.cv(this.iB[cmp]) != 1u64) { return null }
+  val rc = this.iA[cmp].toU64()
+  if (this.iOp[rc] != O_LOAD || this.iTy[rc] != T_I64 || this.iImm[rc] != 0u64) { return null }
+  val h = this.iA[rc]
+  if (this.iOp[h.toU64()] != O_LOAD || this.iTy[h.toU64()] != T_I64 || this.iImm[h.toU64()] != 0u64) { return null }
+  val cell = this.iA[h.toU64()]
+  val slow = this.iC[t.toU64()]
+  val st = this.bLast[slow.toU64()]
+  if (slow == this.iB[t.toU64()] || c.pCnt[this.lb(slow.toU64())] != 1u32 || st == NONE || this.iOp[st.toU64()] != O_BR) { return null }
+  val join = this.iB[st.toU64()]
+  var call = NONE
+  var stored = false
+  var i = this.bFirst[slow.toU64()]
+  while (i != st) {
+    val ii = i.toU64()
+    if (this.isReserve(i)) {
+      if (call != NONE) { return null }
+      call = i
+    } else if (this.iOp[ii] == O_STORE) {
+      if (stored || call == NONE || this.iA[ii] != call || this.iImm[ii] != 0u64 || !this.sameAddr(this.iB[ii], cell)) { return null }
+      stored = true
+    } else if (!this.isPure(i)) { return null }
+    i = this.iNext[ii]
+  }
+  if (!stored) { return null }
+  // the call: (h, h.len, constants)
+  val l = this.iX[call.toU64()]
+  val len = this.listAt(l, 1u64).toU64()
+  if (this.listAt(l, 0u64) != h || !this.isC(this.listAt(l, 2u64)) || !this.isC(this.listAt(l, 3u64)) ||
+      this.iOp[len] != O_LOAD || this.iA[len] != h || this.iImm[len] != 8u64 || this.iTy[len] != T_I64) { return null }
+  // the other side goes to the join, at once or through an empty block
+  val x = this.iB[t.toU64()]
+  if (x != join && !(this.bFirst[x.toU64()] == this.bLast[x.toU64()] && this.iOp[this.bLast[x.toU64()].toU64()] == O_BR &&
+      this.iB[this.bLast[x.toU64()].toU64()] == join && c.pCnt[this.lb(x.toU64())] == 1u32)) { return null }
+  if (c.pCnt[this.lb(join.toU64())] != 2u32) { return null }
+  i = this.bFirst[join.toU64()]
+  while (i != NONE && this.iOp[i.toU64()] == O_PHI) {
+    val pl = this.iX[i.toU64()]
+    if (this.listLen(pl) != 4u64) { return null }
+    for (q in 0u64 until 2u64) {
+      val v = this.listAt(pl, 2u64 * q + 1u64)
+      if (v != (if (this.listAt(pl, 2u64 * q) == slow) call else h)) { return null }
+    }
+    i = this.iNext[i.toU64()]
+  }
+  Cow(cell, t, slow, join, h, call)
+}
+
+// Is v a buffer handle, read from memory or just made its own (the join of a copy-on-write test)?
+partial fun M.isHandle(&this, v: U32): Bool {
+  val vi = v.toU64()
+  if (this.iTy[vi] != T_I64) { return false }
+  if (this.iOp[vi] == O_LOAD) { return true }
+  if (this.iOp[vi] != O_PHI || this.listLen(this.iX[vi]) != 4u64) { return false }
+  val a = this.listAt(this.iX[vi], 1u64)
+  val b = this.listAt(this.iX[vi], 3u64)
+  (this.isReserve(b) && this.listAt(this.iX[b.toU64()], 0u64) == a) || (this.isReserve(a) && this.listAt(this.iX[a.toU64()], 0u64) == b)
+}
+
+// ---- handles in variables ----
+// The buffer is a local variable here, so the handle is in a phi of the header:
+//     h = phi(h0, h3); if (h.count != 1) { h2 = clv_buf_reserve(h, ..) }; h3 = phi(h, h2)
+// The test goes in front of the loop as above, when every iteration makes it.
+
+// the branch of a copy-on-write test of handle v that ends block b, or NONE; its call goes to `call`
+partial fun M.ownTest(&this, c: &Cfg, b: U32, same: &Buf<U32>, call: &mut U32): U32 {
+  val t = this.bLast[b.toU64()]
+  if (t == NONE || this.iOp[t.toU64()] != O_CBR) { return NONE }
+  val cmp = this.iA[t.toU64()].toU64()
+  if (this.iOp[cmp] != O_ICMP || this.iImm[cmp] != CC_EQ || !this.isC(this.iB[cmp]) || this.cv(this.iB[cmp]) != 1u64) { return NONE }
+  val rc = this.iA[cmp].toU64()
+  if (this.iOp[rc] != O_LOAD || this.iTy[rc] != T_I64 || this.iImm[rc] != 0u64 || !hasU32(same, this.iA[rc])) { return NONE }
+  val h = this.iA[rc]
+  val slow = this.iC[t.toU64()]
+  if (slow == this.iB[t.toU64()] || c.pCnt[this.lb(slow.toU64())] != 1u32 || this.iOp[this.bLast[slow.toU64()].toU64()] != O_BR) { return NONE }
+  call = NONE
+  var i = this.bFirst[slow.toU64()]
+  while (i != this.bLast[slow.toU64()]) {
+    if (this.isReserve(i)) {
+      val l = this.iX[i.toU64()]
+      val len = this.listAt(l, 1u64).toU64()
+      if (call != NONE || this.listAt(l, 0u64) != h || !this.isC(this.listAt(l, 2u64)) || !this.isC(this.listAt(l, 3u64)) ||
+          this.iOp[len] != O_LOAD || this.iA[len] != h || this.iImm[len] != 8u64 || this.iTy[len] != T_I64) { return NONE }
+      call = i
+    } else if (!this.isPure(i) && this.iOp[i.toU64()] != O_LOAD) { return NONE }
+    i = this.iNext[i.toU64()]
+  }
+  if (call == NONE) NONE else t
+}
+
+partial fun hasU32(xs: &Buf<U32>, x: U32): Bool {
+  for (k in 0u64 until xs.len) { if (xs[k] == x) { return true } }
+  false
+}
+
+partial fun M.ownLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, uStart: &mut Buf<U32>, uList: &mut Buf<U32>, more: &mut Buf<U32>, fw: &Buf<U32>): Bool {
+  val h = lp.header[l.toU64()]
+  val s0 = lp.bodyStart[l.toU64()].toU64()
+  val s1 = s0 + lp.bodyCnt[l.toU64()].toU64()
+  val pre = this.preheaderOf(c, lp, l)
+  val t = this.bLast[h.toU64()]
+  if (pre == NONE || t == NONE || this.iOp[t.toU64()] != O_CBR || lp.nLatch[l.toU64()] != 1u32) { return false }
+  val inT = this.inLoop(lp, l, this.iB[t.toU64()])
+  if (inT == this.inLoop(lp, l, this.iC[t.toU64()])) { return false }
+  // the handle: a header phi that a test in the loop reads
+  var hp = NONE
+  var some = NONE
+  var p = this.bFirst[h.toU64()]
+  while (p != NONE && this.iOp[p.toU64()] == O_PHI && hp == NONE) {
+    if (this.iTy[p.toU64()] == T_I64 && this.listLen(this.iX[p.toU64()]) == 4u64) {
+      var one = Buf<U32>()
+      one.push(p)
+      for (k in s0 until s1) { if (hp == NONE && this.ownTest(c, lp.body[k], one, some) != NONE) { hp = p } }
+    }
+    p = this.iNext[p.toU64()]
+  }
+  if (hp == NONE) { return false }
+  // what is the same buffer once the tests are gone: the phis of its values and of the calls
+  var same = Buf<U32>()
+  var brs = Buf<U32>()
+  var calls = Buf<U32>()
+  same.push(hp)
+  var again = true
+  while (again) {
+    again = false
+    for (k in s0 until s1) {
+      val b = lp.body[k]
+      val br = this.ownTest(c, b, same, some)
+      if (br != NONE && !hasU32(brs, br)) {
+        brs.push(br)
+        calls.push(some)
+        again = true
+      }
+      var i = this.bFirst[b.toU64()]
+      while (b != h && i != NONE && this.iOp[i.toU64()] == O_PHI) {
+        if (!hasU32(same, i)) {
+          var all = true
+          val pl = this.iX[i.toU64()]
+          for (q in 0u64 until this.listLen(pl) / 2u64) {
+            val v = this.listAt(pl, 2u64 * q + 1u64)
+            if (!hasU32(same, v) && !hasU32(calls, v)) { all = false }
+          }
+          if (all) {
+            same.push(i)
+            again = true
+          }
+        }
+        i = this.iNext[i.toU64()]
+      }
+    }
+  }
+  if (!hasU32(same, this.phiIn(hp, lp.latch[l.toU64()]))) { return false }
+  var always = false
+  for (k in 0u64 until brs.len) { if (this.dominates(c, this.iBlk[brs[k].toU64()], lp.latch[l.toU64()])) { always = true } }
+  if (!always) { return false }
+  // nothing else writes the header of a buffer
+  for (k in s0 until s1) {
+    var i = this.bFirst[lp.body[k].toU64()]
+    while (i != NONE) {
+      val op = this.iOp[i.toU64()]
+      if (wmemBarrier(op) && !hasU32(calls, i)) { return false }
+      if (op == O_STORE && !this.isElement(i)) {
+        val r = this.rootOf(this.iB[i.toU64()])
+        if (this.iOp[r.toU64()] != O_SLOTADDR && !this.isNoaliasParam(f, r)) { return false }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  var pr = Prep(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
+  pr.at.push(pre)
+  var i = this.bFirst[h.toU64()]
+  while (i != NONE) {
+    val op = this.iOp[i.toU64()]
+    if (op == O_PHI) {
+      val v = this.phiIn(i, pre)
+      if (v == NONE) { return false }
+      pr.from.push(i)
+      pr.to.push(this.fwdGet(fw, v))
+    } else if (op == O_LOAD) { pr.seen.push(i) }
+    else if (i != t && !this.isPure(i)) { return false }
+    i = this.iNext[i.toU64()]
+  }
+  val runs = this.firstRuns(lp, l, pr, c, pre)
+  if (runs == 0u64) { return false }
+  if (runs == 2u64) {
+    if (uStart.len == 0u64) { this.users(f, uStart, uList) }
+    val exit = if (inT) this.iC[t.toU64()] else this.iB[t.toU64()]
+    if (!this.exitMerges(lp, l, c, exit, uStart, uList, more)) { return false }
+  }
+  val first0 = this.iOp.len
+  if (runs == 2u64) { this.guardLoop(f, lp, l, pr, pre, uStart, uList, more) }
+  val h0 = this.first(lp, l, pr, hp)
+  val b = pr.at[0]
+  val slow = this.newBlock(f)
+  val join = this.newBlock(f)
+  val old = this.bLast[b.toU64()]
+  val rc = this.before(old, O_LOAD, T_I64, h0, NONE, 0u64)
+  val one = this.before(old, O_CONST, T_I64, NONE, NONE, 1u64)
+  val own = this.before(old, O_ICMP, T_I1, rc, one, CC_EQ)
+  this.remove(old)
+  this.cbr(b, own, join, slow)
+  val r = this.reserveCall(slow, calls[0], h0)
+  this.br(slow, join)
+  var items = Buf<U32>()
+  items.push(b)
+  items.push(h0)
+  items.push(slow)
+  items.push(r)
+  val pl = this.newList(items)
+  val h1 = this.mkInst(O_PHI, T_I64, NONE, NONE, NONE, 0u64, pl)
+  this.append(join, h1)
+  // (so that LICM finds the header readable here)
+  val len = this.emit(join, O_LOAD, T_I64, h1, NONE, 8u64)
+  val hi = this.loadBound(this.listAt(this.iX[calls[0].toU64()], 1u64))
+  if (hi != 0u64) { this.setLoadBound(len, hi) }
+  this.br(join, h)
+  this.renamePhiPred(h, b, join)
+  val hl = this.iX[hp.toU64()].toU64()
+  for (q in 0u64 until 2u64) { if (this.lst[hl + 1u64 + 2u64 * q] == join) { this.lst[hl + 2u64 + 2u64 * q] = h1 } }
+  for (k in 0u64 until brs.len) {
+    val yes = this.before(brs[k], O_CONST, T_I1, NONE, NONE, 1u64)
+    this.iA[brs[k].toU64()] = yes
+  }
+  for (k in first0 until this.iOp.len) { more.push(k.truncU32()) }
+  true
+}
+
+// in block b, the call `like` for handle h; the new handle
+partial fun M.reserveCall(&mut this, b: U32, like: U32, h: U32): U32 {
+  val args = this.iX[like.toU64()]
+  val len = this.emit(b, O_LOAD, T_I64, h, NONE, 8u64)
+  val hi = this.loadBound(this.listAt(args, 1u64))
+  if (hi != 0u64) { this.setLoadBound(len, hi) }
+  val c2 = this.konst(b, T_I64, this.cv(this.listAt(args, 2u64)))
+  val c3 = this.konst(b, T_I64, this.cv(this.listAt(args, 3u64)))
+  var items = Buf<U32>()
+  items.push(h)
+  items.push(len)
+  items.push(c2)
+  items.push(c3)
+  val al = this.newList(items)
+  val r = this.mkInst(O_CALL, T_I64, NONE, NONE, NONE, this.iImm[like.toU64()], al)
+  this.append(b, r)
+  r
+}
+
+// does store s write an element of a buffer? They start at 32, after the header.
+partial fun M.isElement(&this, s: U32): Bool {
+  val q = this.iB[s.toU64()].toU64()
+  if (this.iImm[s.toU64()] < 32u64) { return false }
+  if (this.iOp[q] == O_ADD) { !this.isC(this.iB[q]) && this.isHandle(this.iA[q]) } else { this.isHandle(q.truncU32()) }
+}
+
+// can store s neither write the buffer cell `cell` nor a buffer header?
+partial fun M.sparesCell(&this, f: U32, cell: U32, s: U32): Bool {
+  val q = this.iB[s.toU64()]
+  if (this.isElement(s)) { return true }
+  val r = this.rootOf(q)
+  val op = this.iOp[r.toU64()]
+  if (op == O_SLOTADDR || this.isNoaliasParam(f, r)) { return !this.mayAlias(f, cell, q) }
+  false
+}
+
+// v in the first iteration, as far as the code in front of the loop can know it
+partial fun M.hasFirst(&this, lp: &Loops, l: U32, pr: &Prep, v: U32, depth: U64): Bool {
+  val vi = v.toU64()
+  if (this.iBlk[vi] == NONE || !this.inLoop(lp, l, this.iBlk[vi])) { return this.iBlk[vi] != NONE }
+  for (k in 0u64 until pr.from.len) { if (pr.from[k] == v) { return true } }
+  val op = this.iOp[vi]
+  if (op == O_CONST) { return true }
+  if (depth == 0u64) { return false }
+  if (op == O_LOAD) {
+    for (k in 0u64 until pr.seen.len) { if (pr.seen[k] == v) { return this.hasFirst(lp, l, pr, this.iA[vi], depth - 1u64) } }
+    return false
+  }
+  if (!this.isPure(v) || op == O_UDIV || op == O_UREM || op == O_SDIV || op == O_SREM) { return false }
+  (this.iA[vi] == NONE || this.hasFirst(lp, l, pr, this.iA[vi], depth - 1u64)) &&
+    (this.iB[vi] == NONE || this.hasFirst(lp, l, pr, this.iB[vi], depth - 1u64)) &&
+    (this.iC[vi] == NONE || this.hasFirst(lp, l, pr, this.iC[vi], depth - 1u64))
+}
+
+// that value (hasFirst holds), copied to the end of block pr.at[0]
+partial fun M.first(&mut this, lp: &Loops, l: U32, pr: &mut Prep, v: U32): U32 {
+  if (v == NONE) { return NONE }
+  val vi = v.toU64()
+  if (!this.inLoop(lp, l, this.iBlk[vi])) { return v }
+  for (k in 0u64 until pr.from.len) { if (pr.from[k] == v) { return pr.to[k] } }
+  val a = this.first(lp, l, pr, this.iA[vi])
+  val b = this.first(lp, l, pr, this.iB[vi])
+  val c = this.first(lp, l, pr, this.iC[vi])
+  val n = this.mkInst(this.iOp[vi], this.iTy[vi], a, b, c, this.iImm[vi], 0u32)
+  val hi = this.loadBound(v)
+  this.insertBefore(this.bLast[pr.at[0].toU64()], n)
+  if (hi != 0u64) { this.setLoadBound(n, hi) }
+  pr.from.push(v)
+  pr.to.push(n)
+  n
+}
+
+// Is the header test known to hold for the first iteration? 1 yes, 2 with a guard, 0 no
+partial fun M.firstRuns(&this, lp: &Loops, l: U32, pr: &Prep, c: &Cfg, pre: U32): U64 {
+  val h = lp.header[l.toU64()]
+  val t = this.bLast[h.toU64()].toU64()
+  val cnd = this.iA[t]
+  if (!this.hasFirst(lp, l, pr, cnd, 8u64)) { return 0u64 }
+  val ci = cnd.toU64()
+  if (this.iOp[ci] != O_ICMP) { return 2u64 }
+  var x = this.iA[ci]
+  var y = this.iB[ci]
+  for (k in 0u64 until pr.from.len) {
+    if (pr.from[k] == x) { x = pr.to[k] }
+    if (pr.from[k] == y) { y = pr.to[k] }
+  }
+  val inT = this.inLoop(lp, l, this.iB[t])
+  val cc = this.iImm[ci]
+  if (this.isC(x) && this.isC(y) && cc == CC_ULT) {
+    val m = tyMask(this.iTy[x.toU64()])
+    return if (((this.cv(x) & m) < (this.cv(y) & m)) == inT) 1u64 else 0u64
+  }
+  // the guard of an earlier run
+  if (c.pCnt[this.lb(pre.toU64())] == 1u32) {
+    val g = this.bLast[c.preds[c.pStart[this.lb(pre.toU64())].toU64()].toU64()].toU64()
+    if (this.iOp[g] == O_CBR && (if (inT) this.iB[g] else this.iC[g]) == pre && this.iB[g] != this.iC[g]) {
+      val gc = this.iA[g].toU64()
+      if (this.iOp[gc] == O_ICMP && this.iImm[gc] == cc && this.iA[gc] == x && this.iB[gc] == y) { return 1u64 }
+    }
+  }
+  2u64
+}
+
+// Can the values of the header reach the code after the loop through phis behind its exit? Not when
+// another way out of the loop leads to a use.
+partial fun M.exitMerges(&this, lp: &Loops, l: U32, c: &Cfg, exit: U32, uStart: &Buf<U32>, uList: &Buf<U32>, more: &Buf<U32>): Bool {
+  val h = lp.header[l.toU64()]
+  val one = c.pCnt[this.lb(exit.toU64())] == 1u32
+  var i = this.bFirst[h.toU64()]
+  while (i != NONE) {
+    val k = this.li(i.toU64())
+    if (k + 1u64 >= uStart.len) { return false }
+    val n = uStart[k + 1u64].toU64()
+    for (q in uStart[k].toU64() until n) {
+      if (!this.mergeUse(lp, l, c, exit, one, i, uList[q])) { return false }
+    }
+    for (q in 0u64 until more.len) { if (this.usesValue(more[q], i) && !this.mergeUse(lp, l, c, exit, one, i, more[q])) { return false } }
+    i = this.iNext[i.toU64()]
+  }
+  true
+}
+
+partial fun M.usesValue(&this, u: U32, v: U32): Bool {
+  if (this.iBlk[u.toU64()] == NONE) { return false }
+  val ops = this.operands(u)
+  for (k in 0u64 until ops.len) { if (ops[k] == v) { return true } }
+  false
+}
+
+partial fun M.mergeUse(&this, lp: &Loops, l: U32, c: &Cfg, exit: U32, one: Bool, v: U32, u: U32): Bool {
+  val ub = this.iBlk[u.toU64()]
+  if (ub == NONE || this.inLoop(lp, l, ub)) { return true }
+  if (this.iOp[v.toU64()] != O_PHI || this.lb(ub.toU64()) >= c.rpoIdx.len) { return false }
+  if (this.iOp[u.toU64()] == O_PHI) {
+    val h = lp.header[l.toU64()]
+    val pl = this.iX[u.toU64()]
+    for (q in 0u64 until this.listLen(pl) / 2u64) {
+      if (this.listAt(pl, 2u64 * q + 1u64) == v) {
+        val pb = this.listAt(pl, 2u64 * q)
+        if (this.lb(pb.toU64()) >= c.rpoIdx.len) { return false }
+        if (!(ub == exit && pb == h) && !(one && this.dominates(c, exit, pb))) { return false }
+      }
+    }
+    return true
+  }
+  one && this.dominates(c, exit, ub)
+}
+
+// guard the loop: pre tests the first iteration, and a new block runs before the loop
+partial fun M.guardLoop(&mut this, f: U32, lp: &Loops, l: U32, pr: &mut Prep, pre: U32, uStart: &Buf<U32>, uList: &Buf<U32>, more: &mut Buf<U32>) {
+  val h = lp.header[l.toU64()]
+  val t = this.bLast[h.toU64()]
+  val inT = this.inLoop(lp, l, this.iB[t.toU64()])
+  val exit = if (inT) this.iC[t.toU64()] else this.iB[t.toU64()]
+  val cnd = this.first(lp, l, pr, this.iA[t.toU64()])
+  val p2 = this.newBlock(f)
+  val x = this.newBlock(f)
+  // the exit: h and pre meet in x
+  if (inT) { this.iC[t.toU64()] = x } else { this.iB[t.toU64()] = x }
+  var i = this.bFirst[h.toU64()]
+  while (i != NONE && this.iOp[i.toU64()] == O_PHI) {
+    var outs = Buf<U32>()
+    val k = this.li(i.toU64())
+    val n = uStart[k + 1u64].toU64()
+    for (q in uStart[k].toU64() until n) {
+      val u = uList[q]
+      if (this.iBlk[u.toU64()] != NONE && !this.inLoop(lp, l, this.iBlk[u.toU64()])) { outs.push(u) }
+    }
+    for (q in 0u64 until more.len) { if (this.usesValue(more[q], i) && !this.inLoop(lp, l, this.iBlk[more[q].toU64()])) { outs.push(more[q]) } }
+    if (outs.len != 0u64) {
+      val init = this.first(lp, l, pr, i)
+      var items = Buf<U32>()
+      items.push(h)
+      items.push(i)
+      items.push(pre)
+      items.push(init)
+      val pl = this.newList(items)
+      val m = this.mkInst(O_PHI, this.iTy[i.toU64()], NONE, NONE, NONE, 0u64, pl)
+      this.append(x, m)
+      for (q in 0u64 until outs.len) { this.replaceIn(outs[q], i, m) }
+      more.push(m)
+    }
+    i = this.iNext[i.toU64()]
+  }
+  this.renamePhiPred(exit, h, x)
+  this.br(x, exit)
+  this.remove(this.bLast[pre.toU64()])
+  if (inT) { this.cbr(pre, cnd, p2, x) } else { this.cbr(pre, cnd, x, p2) }
+  this.br(p2, h)
+  this.renamePhiPred(h, pre, p2)
+  pr.at[0] = p2
+}
+
+// the copy-on-write test w in front of the loop
+partial fun M.cowFirst(&mut this, f: U32, h: U32, pr: &mut Prep, w: &Cow, cell: U32) {
+  val b = pr.at[0]
+  val slow = this.newBlock(f)
+  val join = this.newBlock(f)
+  val old = this.bLast[b.toU64()]
+  val h0 = this.before(old, O_LOAD, T_I64, cell, NONE, 0u64)
+  val rc = this.before(old, O_LOAD, T_I64, h0, NONE, 0u64)
+  val one = this.before(old, O_CONST, T_I64, NONE, NONE, 1u64)
+  val own = this.before(old, O_ICMP, T_I1, rc, one, CC_EQ)
+  this.remove(old)
+  this.cbr(b, own, join, slow)
+  val r = this.reserveCall(slow, w.call, h0)
+  val st = this.emit(slow, O_STORE, T_VOID, r, cell, 0u64)
+  this.br(slow, join)
+  val now = this.emit(join, O_LOAD, T_I64, cell, NONE, 0u64)
+  this.br(join, h)
+  this.renamePhiPred(h, b, join)
+  pr.at[0] = join
+  pr.from.push(w.h)
+  pr.to.push(now)
+}
+
+// (c and lp become the blocks and loops of f, and still are if the result is 0)
+partial fun M.prepLoops(&mut this, f: U32, c: &mut Cfg, lp: &mut Loops): U64 {
+  this.ensurePreheaders(f, c, lp, false)
+  var done = 0u64
+  var skip = Buf<U8>.zeros(lp.header.len)
+  var uStart = Buf<U32>()
+  var uList = Buf<U32>()
+  var more = Buf<U32>()
+  var fw = this.fwdNew(f)
+  val cows = (this.fFlags[f.toU64()] & FF_MAYALIAS) == 0u64
+  var l = lp.header.len
+  while (l > 0u64) {
+    l = l - 1u64
+    val lu = l.truncU32()
+    if (skip[l] == 0u8 && (this.ownLoop(f, c, lp, lu, uStart, uList, more, fw) || this.prepLoop(f, c, lp, lu, cows, uStart, uList, more, fw))) {
+      done = done + 1u64
+      // (the bodies of the loops around it are not up to date any more)
+      var o = lp.parent[l]
+      while (o != NONE) {
+        skip[o.toU64()] = 1u8
+        o = lp.parent[o.toU64()]
+      }
+    }
+  }
+  this.fwdFinish(f, fw)
+  done
+}
+
+partial fun M.prepLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, cows: Bool, uStart: &mut Buf<U32>, uList: &mut Buf<U32>, more: &mut Buf<U32>, fw: &mut Buf<U32>): Bool {
+  val h = lp.header[l.toU64()]
+  val pre = this.preheaderOf(c, lp, l)
+  val t = this.bLast[h.toU64()]
+  if (pre == NONE || t == NONE || this.iOp[t.toU64()] != O_CBR) { return false }
+  val inT = this.inLoop(lp, l, this.iB[t.toU64()])
+  if (inT == this.inLoop(lp, l, this.iC[t.toU64()])) { return false }
+  // the tests, stores and barriers of the loop
+  var ws = Buf<Cow>()
+  var stores = Buf<U32>()
+  var barrier = false
+  var loads = false
+  val s0 = lp.bodyStart[l.toU64()].toU64()
+  val s1 = s0 + lp.bodyCnt[l.toU64()].toU64()
+  if (cows) {
+    for (k in s0 until s1) {
+      val w = this.cowTest(c, lp.body[k])
+      if (w != null) { ws.push(w) }
+    }
+  }
+  for (k in s0 until s1) {
+    val b = lp.body[k]
+    var slow = false
+    for (q in 0u64 until ws.len) { if (ws[q].slow == b) { slow = true } }
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val op = this.iOp[i.toU64()]
+      if (op == O_LOAD && b != h) { loads = true }
+      if (!slow) {
+        if (op == O_STORE) { stores.push(i) }
+        if (wmemBarrier(op)) { barrier = true }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  if (barrier || !loads) { return false }
+  // the tests that can go: nothing else writes their cells
+  var ok = Buf<U8>()
+  for (q in 0u64 until ws.len) {
+    val cell = ws[q].cell
+    val r = this.rootOf(cell)
+    val cb = this.iBlk[cell.toU64()]
+    var good = (this.iOp[r.toU64()] == O_SLOTADDR || this.isNoaliasParam(f, r)) && this.inLoop(lp, l, this.iBlk[ws[q].h.toU64()])
+    if (good && this.inLoop(lp, l, cb)) { good = false }
+    for (k in 0u64 until stores.len) { if (good && !this.sparesCell(f, cell, stores[k])) { good = false } }
+    for (k in 0u64 until ws.len) { if (good && !this.sameAddr(ws[k].cell, cell) && this.mayAlias(f, ws[k].cell, cell)) { good = false } }
+    ok.push(if (good) 1u8 else 0u8)
+  }
+  var pr = Prep(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
+  pr.at.push(pre)
+  // the header: phis start with their values from outside; its loads read before any store
+  var i = this.bFirst[h.toU64()]
+  while (i != NONE) {
+    val op = this.iOp[i.toU64()]
+    if (op == O_PHI) {
+      val v = this.phiIn(i, pre)
+      if (v == NONE) { return false }
+      pr.from.push(i)
+      pr.to.push(this.fwdGet(fw, v))
+    } else if (op == O_LOAD) { pr.seen.push(i) }
+    else if (i != t && !this.isPure(i)) { return false }
+    i = this.iNext[i.toU64()]
+  }
+  val runs = this.firstRuns(lp, l, pr, c, pre)
+  if (runs == 0u64) { return false }
+  // the straight line: what to copy (loads and checks), up to the last thing that is worth it
+  var todo = Buf<U32>()
+  var worth = 0u64
+  var clean = true
+  var b = if (inT) this.iB[t.toU64()] else this.iC[t.toU64()]
+  var going = true
+  var blocks = 0u64
+  while (going && blocks < 32u64) {
+    going = false
+    blocks = blocks + 1u64
+    i = this.bFirst[b.toU64()]
+    var stop = false
+    while (i != NONE && !stop && todo.len < 32u64) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      if (op == O_LOAD) {
+        val keep = !this.written(f, i, stores, ws, ok)
+        if (clean || keep) {
+          pr.seen.push(i)
+          if (this.hasFirst(lp, l, pr, this.iA[ii], 6u64)) {
+            todo.push(i)
+            val ab = this.iBlk[this.iA[ii].toU64()]
+            if (keep && this.wantsFirst(f, i, lp, l, ws, ok) && !(!this.inLoop(lp, l, ab) && this.derefBefore(this.iA[ii], this.iImm[ii], c, pre))) { worth = todo.len }
+          }
+        }
+      } else if (op == O_STORE) { clean = false }
+      else if (op == O_TRAPIF) {
+        if (this.hasFirst(lp, l, pr, this.iA[ii], 8u64)) { todo.push(i) } else { stop = true }
+      } else if (op == O_BR) {
+        if (this.iB[ii] != h && this.inLoop(lp, l, this.iB[ii])) {
+          b = this.iB[ii]
+          going = true
+        }
+      } else if (op == O_CBR) {
+        for (q in 0u64 until ws.len) {
+          if (ws[q].br == i && ok[q] != 0u8 && this.hasFirst(lp, l, pr, ws[q].cell, 0u64)) {
+            todo.push(i)
+            worth = todo.len
+            b = ws[q].join
+            going = true
+            // (the join's phis are the handle; they are looked up by the instructions that follow)
+            var p = this.bFirst[b.toU64()]
+            while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+              pr.from.push(p)
+              pr.to.push(NONE)
+              p = this.iNext[p.toU64()]
+            }
+          }
+        }
+      } else if (op != O_PHI && !this.isPure(i)) { stop = true }
+      i = this.iNext[ii]
+    }
+    if (stop || i != NONE) { going = false }
+  }
+  if (worth == 0u64) { return false }
+  if (runs == 2u64) {
+    if (uStart.len == 0u64) { this.users(f, uStart, uList) }
+    val exit = if (inT) this.iC[t.toU64()] else this.iB[t.toU64()]
+    if (!this.exitMerges(lp, l, c, exit, uStart, uList, more)) { return false }
+  }
+  // (only phis of the header so far, and those of joins, which the tests fill in)
+  val first0 = this.iOp.len
+  if (runs == 2u64) { this.guardLoop(f, lp, l, pr, pre, uStart, uList, more) }
+  var gone = Buf<U32>()
+  for (k in 0u64 until worth) {
+    val x = todo[k]
+    val op = this.iOp[x.toU64()]
+    if (op == O_LOAD) { val v = this.first(lp, l, pr, x) }
+    else if (op == O_TRAPIF) {
+      val cnd = this.first(lp, l, pr, this.iA[x.toU64()])
+      val tr = this.mkInst(O_TRAPIF, T_VOID, cnd, NONE, NONE, this.iImm[x.toU64()], 0u32)
+      this.insertBefore(this.bLast[pr.at[0].toU64()], tr)
+    } else {
+      for (q in 0u64 until ws.len) {
+        if (ws[q].br == x) {
+          // the handle of before the test must not be used for what comes after it
+          for (z in 0u64 until pr.from.len) { if (pr.from[z] == ws[q].h) { pr.from[z] = NONE } }
+          this.cowFirst(f, h, pr, ws[q], ws[q].cell)
+          val now = pr.to[pr.to.len - 1u64]
+          var p = this.bFirst[ws[q].join.toU64()]
+          while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+            for (z in 0u64 until pr.from.len) { if (pr.from[z] == p) { pr.to[z] = now } }
+            p = this.iNext[p.toU64()]
+          }
+          gone.push(ws[q].cell)
+        }
+      }
+    }
+  }
+  for (k in 0u64 until gone.len) {
+    for (q in 0u64 until ws.len) { if (this.sameAddr(ws[q].cell, gone[k])) { this.dropCow(ws[q], fw) } }
+  }
+  for (k in first0 until this.iOp.len) { more.push(k.truncU32()) }
+  true
+}
+
+// the test w always finds a buffer of its own now
+partial fun M.dropCow(&mut this, w: &Cow, fw: &mut Buf<U32>) {
+  if (this.iOp[w.br.toU64()] != O_CBR || this.isC(this.iA[w.br.toU64()])) { return }
+  val yes = this.before(w.br, O_CONST, T_I1, NONE, NONE, 1u64)
+  this.iA[w.br.toU64()] = yes
+  var p = this.bFirst[w.join.toU64()]
+  while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+    val nx = this.iNext[p.toU64()]
+    this.fwdSet(fw, p, w.h)
+    this.remove(p)
+    p = nx
+  }
+}
+
+// may the loop write what load i reads? (stores: all but those of the tests; those of the tests that stay)
+partial fun M.written(&this, f: U32, i: U32, stores: &Buf<U32>, ws: &Buf<Cow>, ok: &Buf<U8>): Bool {
+  for (k in 0u64 until stores.len) { if (this.mayWrite(f, stores[k], i)) { return true } }
+  for (k in 0u64 until ws.len) { if (ok[k] == 0u8) { return true } }
+  false
+}
+
+// is load i one that LICM would hoist if it knew the address to be readable? (Of an object from
+// outside of the loop, or of a buffer whose test goes.)
+partial fun M.wantsFirst(&this, f: U32, i: U32, lp: &Loops, l: U32, ws: &Buf<Cow>, ok: &Buf<U8>): Bool {
+  val a = this.iA[i.toU64()]
+  if (!this.inLoop(lp, l, this.iBlk[a.toU64()])) {
+    val op = this.iOp[a.toU64()]
+    return op != O_PARAM && op != O_SLOTADDR && op != O_GADDR
+  }
+  // the header of a buffer whose handle the loop reads from an unchanged place
+  this.iOp[a.toU64()] == O_LOAD && !this.inLoop(lp, l, this.iBlk[this.iA[a.toU64()].toU64()])
+}
+
+// may store s write what load i reads? As M.mayAlias of their addresses, and: the length of a buffer
+// (`@load_bound` at 8) is no element of any buffer; those start at 32.
+partial fun M.mayWrite(&this, f: U32, s: U32, i: U32): Bool {
+  val q = this.iB[s.toU64()]
+  val p = this.iA[i.toU64()]
+  if (!this.isRtFn(f) && this.isElement(s)) {
+    if (this.iImm[i.toU64()] == 8u64 && this.iTy[i.toU64()] == T_I64 && this.loadBound(i) != 0u64) { return false }
+    if ((this.fFlags[f.toU64()] & FF_MAYALIAS) != 0u64) { return this.mayAlias(f, p, q) }
+    // (nor is a slot or the memory of a parameter)
+    val r = this.rootOf(p)
+    if (this.iOp[r.toU64()] == O_SLOTADDR || this.isNoaliasParam(f, r)) { return false }
+  }
+  this.mayAlias(f, p, q)
+}

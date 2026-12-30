@@ -1,0 +1,139 @@
+package cleverc
+
+// Elab.lean 3540–3637.
+partial fun ElabContext.elabLenField(&mut this,h: &ResolveHooks,p: Pos,r: U64,exp: U64?): Result<U64?,Bytes> {
+  val recv = this.sx.exprs[r].share()
+  val str = this.a.types.intern(Ty.Str)
+  if (recv is SyntaxExpr.Field) {
+    if (coreEq(recv.name,b"utf8") && this.peekTy(h,recv.recv)? == Some(str)) {
+      val e = this.sx.addExpr(SyntaxExpr.Field(p,recv.recv,b"len"))
+      return Ok(Some(this.elabExpr(h,e,exp)?))
+    }
+  }
+  val map = this.elabMapMethod(h,p,r,b"len",Buf<SyntaxArg>(),exp)?
+  if (map != null) { return Ok(Some(map)) }
+  val tmp = this.elabViaTempRoot(h,p,r,TempConsumer.Field(b"len"),exp)?
+  if (tmp != null) { return Ok(Some(tmp)) }
+  val len = this.elabLen(h,p,r,exp)?
+  if (len != null) { return Ok(Some(len)) }
+  if (!this.isPlaceSyntax(h,r)?) {
+    val t = this.peekTy(h,r)?
+    if (t != null) {
+      if (this.a.types.ts[t].isBuf() || t == str) {
+        val u = this.a.types.intern(tyU64())
+        val ok = this.expect(p,exp,u)?
+        val x = this.elabExpr(h,r,Some(t))?
+        this.s.f.pushScope()
+        val bytes = this.a.types.bytesTy()
+        val l = this.bind(p,b"len$v",bytes,LocalKind.Val)?
+        this.s.f.popScope()
+        val tb = if (t == str) bytes else t
+        val bind = this.a.addStmt(Stmt.Let(p,l.uname.share(),tb,false,x))
+        val pl = this.a.addPlace(Place.Var(tb,l.uname.share(),BorrowMode.Own))
+        val out = this.a.addExpr(Expr.SliceOp(u,p,SliceOp.Len,coreOne(pl),Buf<U64>(),false))
+        return Ok(Some(this.a.addExpr(Expr.Block(u,coreOne(bind),out))))
+      }
+    }
+  }
+  Ok(null)
+}
+partial fun ElabContext.readPlace(&mut this,h: &ResolveHooks,p: Pos,id: U64,exp: U64?,index: Bool): Result<U64,Bytes> {
+  val q = this.elabPlaceExpr(h,id)?
+  val t = this.a.places[q.pl].typeId()
+  val ok = this.expect(p,exp,t)?
+  if (index) {
+    val ro = this.s.f.lookupRo(this.a.root(q.pl))
+    if (ro != null && this.heapTyE(h,t)?) { return this.shareOwned(h,p,q.pl) }
+  }
+  Ok(this.a.addExpr(Expr.OfPlace(t,q.pl)))
+}
+partial fun ElabContext.elabField(&mut this,h: &ResolveHooks,id: U64,p: Pos,r: U64,n: &Bytes,exp: U64?): Result<U64,Bytes> {
+  val recv = this.sx.exprs[r].share()
+  if (recv is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(recv.pos,recv.name)
+    if (l == null && this.s.declaresTraitConst(n)) {
+      val e = this.elabTraitMethod(h,p,r,n,Buf<SyntaxArg>(),exp)?
+      if (e != null) { return Ok(e) }
+    }
+  }
+  if (this.s.f.ctx == Ctxt.Law) {
+    val st = this.s.share()
+    val post = st.postState(this.sx,p,r,n)?
+    if (post != null) { return this.elabExpr(h,post,exp) }
+  }
+  val member = this.elabEnumMember(h,p,r,n,null,exp)?
+  if (member != null) { return Ok(member) }
+  if (coreEq(n,b"utf8")) {
+    val utf = this.elabStrUtf8(h,p,r,exp)?
+    if (utf != null) { return Ok(utf) }
+  }
+  if (coreEq(n,b"len")) {
+    val len = this.elabLenField(h,p,r,exp)?
+    if (len != null) { return Ok(len) }
+  }
+  if (coreEq(n,b"SIZE")) {
+    if (recv is SyntaxExpr.Ident) {
+      val l = this.s.lookupLocalAt(recv.pos,recv.name)
+      if (l == null) {
+        val k = this.s.findDecl(recv.name)
+        if (k != null) {
+          if (this.s.decls[k].kind == DeclKind.Data) {
+            val rec = this.a.types.intern(Ty.Record(recv.name.share()))
+            val why = this.plainWhy(h,recv.pos,rec)?
+            if (why != null) { return Err(recv.pos.errorAt(coreCat(coreEnclose(b"`",recv.name,b".SIZE` needs a plain record (SPEC-v2 §4.3): "),why))) }
+            val u = this.a.types.intern(tyU64())
+            val ok = this.expect(p,exp,u)?
+            val env = this.s.datas.share()
+            val size = this.a.types.sizeOf(env,rec)
+            return Ok(this.a.u64(size.toU128()))
+          }
+        }
+      }
+    }
+  }
+  if (this.viaSliceSyntax(h,r)?) { return this.readPlace(h,p,id,exp,false) }
+  val asRecv = this.s.fieldRecv
+  this.s.fieldRecv = false
+  val x = this.elabFieldRecv(h,r)?
+  if (this.a.untypedDiv(x)) {
+    val u = exp ?: this.a.types.intern(Ty.Unit)
+    return Ok(this.a.retype(x,u))
+  }
+  val t = this.a.exprs[x].typeId()
+  val env = this.s.datas.share()
+  val generic = this.a.types.genericRecord(env,t)
+  if (generic == null && this.a.types.ts[t].isAdt()) { return this.elabAdtField(h,p,r,x,n,exp,asRecv) }
+  val d = if (generic != null) generic else this.recordForField(h,p,t,n)?
+  val f = d.field(n)
+  if (f == null) { return Err(missingField(p,d,n)) }
+  val name = corePart(n,0u64,n.len)
+  val err = checkPrivate(p,d,Some(name.share()))
+  if (err != null) { return Err(err) }
+  val ok = this.expect(p,exp,f.second)?
+  if (!asRecv && !this.s.peeking && this.heapTyE(h,f.second)?) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot move field ",n,b" out of its record; borrow it (`&r."),n,b"`), share it (`r."),n,b".share()`), or read through it (`r."),n,b".len`)")))
+  }
+  Ok(this.a.addExpr(Expr.Field(f.second,x,d.name.share(),name,f.first)))
+}
+partial fun ElabContext.elabIndexed(&mut this,h: &ResolveHooks,id: U64,p: Pos,a: U64,i: U64,exp: U64?): Result<U64,Bytes> {
+  val op = this.elabOperator(h,p,b"get",corePair(a,i),exp)?
+  if (op != null) { return Ok(op) }
+  val tmp = this.elabViaTempRoot(h,p,a,TempConsumer.Index(i),exp)?
+  if (tmp != null) { return Ok(tmp) }
+  if (this.viaSliceSyntax(h,a)? || this.heapArrayPlaceSyntax(h,a)?) { return this.readPlace(h,p,id,exp,true) }
+  val x = this.elabExpr(h,a,null)?
+  if (this.a.untypedDiv(x)) {
+    val idx = this.elabIndex(h,i)?
+    val u = exp ?: this.a.types.intern(Ty.Unit)
+    return Ok(this.a.retype(x,u))
+  }
+  val t = this.a.exprs[x].typeId()
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Array) {
+    val idx = this.elabIndex(h,i)?
+    val ok = this.expect(p,exp,ty.elem)?
+    val checked = this.s.needCheck(this.a,idx,ty.len)
+    return Ok(this.a.addExpr(Expr.Index(ty.elem,p,x,idx,checked)))
+  }
+  Err(p.errorAt(coreCat(b"cannot index a value of type ",this.a.types.render(t))))
+}

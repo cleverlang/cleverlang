@@ -1,0 +1,287 @@
+package nat
+
+// ---- U128 / I128: lowered by the frontend to pairs of 64-bit words --------------------------------
+// A 128-bit expression yields its low word as the value and leaves its high word in regs[P_HI].
+// Locals use two consecutive IR variables (high = low + 1); parameters, arguments and results two
+// registers. Add / sub / compare / bitwise are inline carry chains; checked multiply, divide,
+// shifts and printing are runtime functions (rt/natrt.clvr), written with 64-bit words.
+
+const P_HI: U64 = 15u64       // the high word of the last 128-bit expression
+const P_AHI: U64 = 16u64      // the high word of a binary operator's left operand
+
+@noabort(strict)
+fun is128(t: U32): Bool = t == ST_U128 || t == ST_I128
+
+partial fun Fe.hiV(&this): U32 = this.regs[P_HI].truncU32()
+partial fun Fe.setHi(&mut this, h: U32) { this.regs[P_HI] = h.toU64() }
+
+// the high word of a literal constant (side table; 0 when absent)
+partial fun Fe.litHiOf(&this, c: U32): U64 {
+  var k = this.litInst.len
+  while (k > 0u64) {
+    k = k - 1u64
+    if (this.litInst[k] == c) { return this.litHi[k] }
+  }
+  0u64
+}
+
+// a two-word constant
+partial fun Fe.cst128(&mut this, m: &mut M, lo: U64, hi: U64): U32 {
+  val l = this.cst(m, T_I64, lo)
+  val h = this.cst(m, T_I64, hi)
+  this.setHi(h)
+  l
+}
+
+// widen an integer value v of type t to 128 bits (zero / sign extension); the low word
+partial fun Fe.widen128(&mut this, m: &mut M, v: U32, t: U32): U32 {
+  if (is128(t)) { return v }
+  val ir = this.irTy(t)
+  var lo = v
+  if (ir != T_I64) { lo = this.op1(m, if (stIsSigned(t)) O_SEXT else O_ZEXT, T_I64, v) }
+  if (stIsSigned(t)) {
+    val c63 = this.cst(m, T_I64, 63u64)
+    val h = this.op2(m, O_ASHR, T_I64, lo, c63)
+    this.setHi(h)
+  } else {
+    val h = this.cst(m, T_I64, 0u64)
+    this.setHi(h)
+  }
+  lo
+}
+
+// a 128-bit call of a runtime function returning (lo, hi[, flag]); args are pushed by the caller
+partial fun Fe.rt128(&mut this, lx: &Lx, m: &mut M, name: &Bytes, args: &Buf<U32>, nres: U64): U32 {
+  val c = this.rtCall(lx, m, name, args)
+  val h = m.emit(this.blk(), O_RES2, T_I64, c, NONE, 1u64)
+  this.setHi(h)
+  if (nres > 2u64) {
+    val f = m.emit(this.blk(), O_RES2, T_I64, c, NONE, 2u64)
+    this.regs[P_FLAG] = f.toU64()
+  }
+  c
+}
+
+// a binary operator on 128-bit operands (a: alo/ahi, b: blo/bhi), type t
+partial fun Fe.wideBinop(&mut this, lx: &Lx, m: &mut M, op: U8, alo: U32, ahi: U32, blo: U32, bhi: U32, t: U32): U32 {
+  val sg = t == ST_I128
+  if (op >= K_EQEQ && op <= K_GE) {
+    this.setTy(ST_BOOL)
+    val elo = this.icmp(m, CC_EQ, alo, blo)
+    val ehi = this.icmp(m, CC_EQ, ahi, bhi)
+    if (op == K_EQEQ) { return this.op2(m, O_AND, T_I1, elo, ehi) }
+    if (op == K_NE) {
+      val e = this.op2(m, O_AND, T_I1, elo, ehi)
+      val one = this.cst(m, T_I1, 1u64)
+      return this.op2(m, O_XOR, T_I1, e, one)
+    }
+    // a < b  <=>  hi(a) < hi(b) || (hi equal && lo(a) < lo(b)) (lo unsigned, hi by sign)
+    var x = alo
+    var y = blo
+    var xh = ahi
+    var yh = bhi
+    var strict = true
+    if (op == K_GT || op == K_GE) {
+      x = blo
+      y = alo
+      xh = bhi
+      yh = ahi
+    }
+    if (op == K_LE || op == K_GE) { strict = false }
+    val hlt = this.icmp(m, if (sg) CC_SLT else CC_ULT, xh, yh)
+    val llt = this.icmp(m, if (strict) CC_ULT else CC_ULE, x, y)
+    val both = this.op2(m, O_AND, T_I1, ehi, llt)
+    return this.op2(m, O_OR, T_I1, hlt, both)
+  }
+  this.setTy(t)
+  if (op == K_AMP || op == K_PIPE || op == K_CARET) {
+    val iop = if (op == K_AMP) O_AND else if (op == K_PIPE) O_OR else O_XOR
+    val l = this.op2(m, iop, T_I64, alo, blo)
+    val h = this.op2(m, iop, T_I64, ahi, bhi)
+    this.setHi(h)
+    return l
+  }
+  if (op == K_PLUS || op == K_PLUSW || op == K_MINUS || op == K_MINUSW) {
+    val add = op == K_PLUS || op == K_PLUSW
+    val z = this.cst(m, T_I64, 0u64)
+    val lo = m.emit3(this.blk(), if (add) O_ADC else O_SBC, T_I64, alo, blo, z, 0u64)
+    val c1 = m.emit3(this.blk(), if (add) O_ADCO else O_SBCO, T_I1, alo, blo, z, 0u64)
+    val c1w = this.op1(m, O_ZEXT, T_I64, c1)
+    val hi = m.emit3(this.blk(), if (add) O_ADC else O_SBC, T_I64, ahi, bhi, c1w, 0u64)
+    if (op == K_PLUS || op == K_MINUS) {
+      if (!sg) {
+        val c2 = m.emit3(this.blk(), if (add) O_ADCO else O_SBCO, T_I1, ahi, bhi, c1w, 0u64)
+        this.trapIf(m, c2, TR_OVERFLOW)
+      } else {
+        // signed overflow: (s ^ a) & (s ^ b) < 0 (add), (a ^ b) & (a ^ s) < 0 (sub), on the high words
+        val x1 = this.op2(m, O_XOR, T_I64, hi, ahi)
+        val x2 = if (add) this.op2(m, O_XOR, T_I64, hi, bhi) else this.op2(m, O_XOR, T_I64, ahi, bhi)
+        val an = this.op2(m, O_AND, T_I64, x1, x2)
+        val z2 = this.cst(m, T_I64, 0u64)
+        val ov = this.icmp(m, CC_SLT, an, z2)
+        this.trapIf(m, ov, TR_OVERFLOW)
+      }
+    }
+    this.setHi(hi)
+    this.setTy(t)
+    return lo
+  }
+  if (op == K_STARW) {
+    val lo = this.op2(m, O_MUL, T_I64, alo, blo)
+    val h0 = this.op2(m, O_UMULH, T_I64, alo, blo)
+    val h1 = this.op2(m, O_MUL, T_I64, alo, bhi)
+    val h2 = this.op2(m, O_MUL, T_I64, ahi, blo)
+    val s1 = this.op2(m, O_ADD, T_I64, h0, h1)
+    val hi = this.op2(m, O_ADD, T_I64, s1, h2)
+    this.setHi(hi)
+    this.setTy(t)
+    return lo
+  }
+  if (op == K_STAR || op == K_SLASH || op == K_PERCENT) {
+    var args = Buf<U32>()
+    args.push(alo)
+    args.push(ahi)
+    args.push(blo)
+    args.push(bhi)
+    val sgc = this.cst(m, T_I64, if (sg) 1u64 else 0u64)
+    args.push(sgc)
+    var name = Bytes()
+    if (op == K_STAR) { name.append(b"__rt_mul128") } else {
+      name.append(b"__rt_divrem128")
+      val wr = this.cst(m, T_I64, if (op == K_PERCENT) 1u64 else 0u64)
+      args.push(wr)
+    }
+    val lo = this.rt128(lx, m, name, args, 3u64)
+    val hi = this.hiV()
+    // flag: 1 overflow, 2 division by zero
+    val f = this.regs[P_FLAG].truncU32()
+    val two = this.cst(m, T_I64, 2u64)
+    val dz = this.icmp(m, CC_EQ, f, two)
+    this.trapIf(m, dz, TR_DIV)
+    val one = this.cst(m, T_I64, 1u64)
+    val ov = this.icmp(m, CC_EQ, f, one)
+    this.trapIf(m, ov, TR_OVERFLOW)
+    this.setHi(hi)
+    this.setTy(t)
+    return lo
+  }
+  this.err(lx, b"unsupported 128-bit operator")
+  alo
+}
+
+// a shift of a 128-bit value by amount k (type kt): trap when k >= 128
+partial fun Fe.wideShift(&mut this, lx: &Lx, m: &mut M, left: Bool, alo: U32, ahi: U32, k0: U32, kt: U32, t: U32): U32 {
+  var k = k0
+  if (is128(kt)) {
+    // a high word must be zero
+    val hk = this.regs[P_HI].truncU32()
+    val z = this.cst(m, T_I64, 0u64)
+    val bad = this.icmp(m, CC_NE, hk, z)
+    this.trapIf(m, bad, TR_SHIFT)
+  } else if (this.irTy(kt) != T_I64) {
+    k = this.op1(m, O_ZEXT, T_I64, k0)
+  }
+  val w = this.cst(m, T_I64, 128u64)
+  val big = this.icmp(m, CC_UGE, k, w)
+  this.trapIf(m, big, TR_SHIFT)
+  var args = Buf<U32>()
+  args.push(alo)
+  args.push(ahi)
+  args.push(k)
+  val ar = this.cst(m, T_I64, if (t == ST_I128 && !left) 1u64 else 0u64)
+  args.push(ar)
+  val lo = this.rt128(lx, m, if (left) b"__rt_shl128" else b"__rt_shr128", args, 2u64)
+  this.setTy(t)
+  lo
+}
+
+// conversions to / from 128 bits (`trunc` keeps the low bits; else checked: trap overflow)
+partial fun Fe.convert128(&mut this, lx: &Lx, m: &mut M, v: U32, t: U32, to: U32, trunc: Bool): U32 {
+  if (is128(to)) {
+    if (is128(t)) {
+      val hi = this.hiV()
+      if (!trunc && t != to) {
+        // the sign bit of the high word must be clear
+        val z = this.cst(m, T_I64, 0u64)
+        val neg = this.icmp(m, CC_SLT, hi, z)
+        this.trapIf(m, neg, TR_OVERFLOW)
+      }
+      this.setHi(hi)
+      this.setTy(to)
+      return v
+    }
+    if (t == ST_BOOL) {
+      val lo = this.op1(m, O_ZEXT, T_I64, v)
+      val h = this.cst(m, T_I64, 0u64)
+      this.setHi(h)
+      this.setTy(to)
+      return lo
+    }
+    if (!stIsInt(t)) {
+      this.err(lx, b"unsupported conversion to a 128-bit type")
+      return v
+    }
+    if (stIsSigned(t) && to == ST_U128 && !trunc) {
+      val ir = this.irTy(t)
+      val z = this.cst(m, ir, 0u64)
+      val neg = this.icmp(m, CC_SLT, v, z)
+      this.trapIf(m, neg, TR_OVERFLOW)
+    }
+    val lo = this.widen128(m, v, t)
+    val h = this.hiV()
+    this.setHi(h)
+    this.setTy(to)
+    return lo
+  }
+  // from 128 bits to a narrower integer
+  val hi = this.hiV()
+  if (!stIsInt(to)) {
+    this.err(lx, b"unsupported conversion from a 128-bit type")
+    return v
+  }
+  val ti = this.irTy(to)
+  this.setTy(to)
+  if (!trunc) {
+    if (stIsSigned(to)) {
+      // the value sign-extends from the target width: hi == lo >> 63 (arith) and lo fits
+      val c63 = this.cst(m, T_I64, 63u64)
+      // an unsigned source must also be below 2^63 (its high word zero, lo's top bit clear)
+      val sx = if (t == ST_U128) this.cst(m, T_I64, 0u64) else this.op2(m, O_ASHR, T_I64, v, c63)
+      val hne = this.icmp(m, CC_NE, hi, sx)
+      this.trapIf(m, hne, TR_OVERFLOW)
+      if (t == ST_U128) {
+        val z0 = this.cst(m, T_I64, 0u64)
+        val neg = this.icmp(m, CC_SLT, v, z0)
+        this.trapIf(m, neg, TR_OVERFLOW)
+      }
+      if (t == ST_U128) {
+        // an unsigned source: the high word is zero, so lo must be non-negative (hi == sx == 0)
+      }
+      if (ti != T_I64) {
+        val nv = this.op1(m, O_TRUNC, ti, v)
+        val back = this.op1(m, O_SEXT, T_I64, nv)
+        val ne = this.icmp(m, CC_NE, back, v)
+        this.trapIf(m, ne, TR_OVERFLOW)
+        return nv
+      }
+      return v
+    }
+    val z = this.cst(m, T_I64, 0u64)
+    val hne = this.icmp(m, CC_NE, hi, z)
+    this.trapIf(m, hne, TR_OVERFLOW)
+    if (ti != T_I64) {
+      val mx = this.cst(m, T_I64, tyMask(ti))
+      val big = this.icmp(m, CC_UGT, v, mx)
+      this.trapIf(m, big, TR_OVERFLOW)
+      return this.op1(m, O_TRUNC, ti, v)
+    }
+    return v
+  }
+  if (ti != T_I64) { return this.op1(m, O_TRUNC, ti, v) }
+  v
+}
+
+partial fun Fe.litHasHi(&this, c: U32): Bool {
+  for (k in 0u64 until this.litInst.len) { if (this.litInst[k] == c) { return true } }
+  false
+}

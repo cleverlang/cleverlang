@@ -1,0 +1,1982 @@
+package nat
+import isa.*
+
+// =============================================================================================
+// Incremental builds: one record for each function of the previous build, in one file (a pack).
+//
+// A record is found by the function's name and is valid while the front end's digest of the
+// function (its key) is the same. A function with a valid record is `virtual`: it has no body in
+// the module, and its record stands in for it in every whole-module step:
+//
+//   reachability      the functions it calls (E2) and whose address it takes (FA)
+//   identical code    the digest of its NatIR (S0), with symbols instead of numbers
+//   inlining          the facts the inliner reads of a callee, and what the inliner decided in it
+//   the join          machine code, with fixups that name functions and globals by symbol
+//
+// Inlining is the one pass in which functions depend on each other. Its state for a function is
+// named by a digest V: V0 is S0 with the callees that folding chose, and each round that inlines
+// something hashes its decisions and the V of every inlined callee. A virtual function repeats its
+// recorded rounds while every decision comes out the same and every inlined callee has the same V.
+// Otherwise it needs its body (needDirty), as does a virtual callee that a real function inlines
+// (needBody): the build starts again with those bodies. What a real function reads is never less
+// than in a clean build, so the image is the same, byte for byte.
+//
+// All numbers are little-endian words. `sid` is a symbol of `st`, whose table only grows, so an
+// unchanged record is copied as it is.
+//
+//   pack     magic, format, config digest (4), symbols, records, words, checksum (2)
+//            symbols: length, bytes padded to a word     records: see Incr.encode
+//            then the tail
+//   tail     magic, words, key (2), symbols, records, all symbols, functions, program (2), flags,
+//            ready, table size, and where the records and the index begin (bytes from the tail on)
+//            symbols and records that came or changed since the first part was written: a record
+//            of a function here is the valid one
+//            index, by symbol: places of the symbol and of its record, digests (2 words each) of
+//            the function's NatIR and for folding; then the hash table of the symbols
+//
+// An edit of a few functions writes a new tail behind the first part, which stays as it is, until
+// the tail is a quarter of it. The index answers for single functions without a look at the rest
+// (buildFew).
+// =============================================================================================
+
+const IC_MAGIC: U32 = 0x4B504E43u32    // "CNPK"
+const IC_FORMAT: U32 = 6u32            // 6: heap helpers keep registers (keepContracts), which cached callers rely on
+const IC_HDR: U64 = 44u64
+const IT_MAGIC: U32 = 0x54504E43u32    // "CNPT"
+const IT_HDR: U64 = 64u64
+const IT_KEY: U64 = 8u64               // checksum of the rest of the tail and of the first part
+const IT_SYMS: U64 = 16u64             // symbols and records in the tail
+const IT_RECS: U64 = 20u64
+const IT_ALL: U64 = 24u64              // all symbols
+const IT_FUNCS: U64 = 28u64            // functions of the program that have code of their own
+const IT_PROGRAM: U64 = 32u64          // digest of the program (natProgram in cleverc)
+const IT_FLAGS: U64 = 40u64            // what the program has (the front end's flags of all functions)
+const IT_READY: U64 = 44u64            // 1: compiled without inlining
+const IT_TABLE: U64 = 48u64
+const IT_RECAT: U64 = 52u64
+const IT_INDEX: U64 = 56u64
+const IT_FOLDED: U64 = 60u64           // functions that another stands for
+const IT_SLACK: U64 = 65536u64
+const IC_NEW: U64 = 0x8000000000000000u64
+const IC_PATCH: Bytes = b"CLVPATCH"    // magic, end of the first part, n (8 bytes each), n bytes that the file begins with, tail
+const IC_ROUNDS: U64 = 3u64            // of inlineModule
+
+// words of a record
+const IR_LEN: U64 = 0u64
+const IR_KEY: U64 = 1u64               // 4 words
+const IR_NAME: U64 = 5u64
+const IR_FLAGS: U64 = 6u64             // the front end's flags
+const IR_S0: U64 = 7u64                // 4 words
+const IR_INL: U64 = 11u64              // word of the inlining section, 0: none
+const IR_CODE: U64 = 12u64             // word of the code section, 0: none
+const IR_FINAL: U64 = 13u64            // V after inlining, 4 words
+const IR_LISTS: U64 = 17u64            // word of the lists that follow the front end's
+const IR_HEAD: U64 = 18u64             // the front end's lists
+
+// facts of a function, as the inliner reads them
+const IF_LOOP: U32 = 1u32
+const IF_SELF: U32 = 2u32
+const IF_CALL: U32 = 4u32
+const IF_VISIT: U32 = 8u32             // HAS_CALLS of fn_flags
+const IF_ALIAS: U32 = 16u32            // FF_MAYALIAS
+const IF_HOT: U32 = 8u32               // from this bit up: the cost of its hot path (M.hotCost)
+
+// what the inliner did with the calls of one callee: + 1 in a loop, + 2 inlined, + 4 in a caller
+// that has grown as much as it may, + 8 with a constant or the address of a slot as an argument
+const ID_LOOP: U32 = 1u32
+const ID_TAKEN: U32 = 2u32
+const ID_FULL: U32 = 4u32
+const ID_ARGS: U32 = 8u32
+const ID_KINDS: U64 = 16u64
+
+// classes of global fixup targets
+const IG_WORD: U32 = 0u32              // a runtime word: the raw target
+const IG_SYM: U32 = 1u32               // a program global: sid
+const IG_PRE: U32 = 2u32               // constant k that function sid got before inlining
+const IG_POST: U32 = 3u32              // constant k of this function's own, from a later pass
+
+data Incr(
+  val on: Bool,
+  val old: Bytes,              // the previous pack, or no bytes
+  val config: Buf<U32>,
+  val st: M,                   // only its symbol table is used
+  // by symbol
+  val rec: Buf<U64>,           // offset of the old record, 0: none
+  val valid: Buf<U8>,          // its key is this build's
+  val real: Buf<U8>,           // the function needs its body
+  val key: Buf<U32>,           // 4 words each
+  val fnOf: Buf<U32>,
+  val gOf: Buf<U32>,
+  // by function of the module
+  val fsid: Buf<U32>,
+  val head: Buf<Buf<U32>>,     // of a real function: the front end's flags and lists
+  val virt: Buf<U8>,
+  val e2: Buf<Buf<U32>>,       // of a real function: callees, by first mention
+  val fa: Buf<Buf<U32>>,       // and functions whose address it takes
+  val s0: Buf<U32>,
+  val v: Buf<U32>,             // 4 words each: V
+  val log: Buf<Buf<U32>>,      // of a real function: its inlining section
+  val preAt: Buf<U64>,         // the first constant it got before inlining
+  // by global
+  val gsid: Buf<U32>,          // program globals
+  val gOwner: Buf<U32>,        // later ones: function
+  val gBase: U64,
+  // results
+  val needDirty: Buf<U32>,     // symbols
+  val needBody: Buf<U32>,
+  val reused: U64,
+  val built: U64,
+  val dev: DevMap = DevMap(), val symbolKeys: Buf<U32> = Buf<U32>(),
+  // of the old pack: the end of its first part, functions with a record
+  val base: U64 = 0, val count: U64 = 0,
+  // for the index: by symbol, the digest for folding, or 0; digest and flags of the program, its functions
+  val folds: Buf<U64> = Buf<U64>(), val program: U64 = 0, val flags: U32 = 0, val funcs: U64 = 0, val folded: U64 = 0
+)
+partial fun newIncr(): Incr = Incr(false, Bytes(), Buf<U32>(), newM(), Buf<U64>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+  Buf<U32>(), Buf<Buf<U32>>(), Buf<U8>(), Buf<Buf<U32>>(), Buf<Buf<U32>>(), Buf<U32>(), Buf<U32>(), Buf<Buf<U32>>(), Buf<U64>(),
+  Buf<U32>(), Buf<U32>(), 0u64, Buf<U32>(), Buf<U32>(), 0u64, 0u64)
+
+// ---- digests: the first half of SHA-256 over words ----
+
+const IC_K: Array<U32, 64> = [
+  0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+  0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+  0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+  0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+  0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+  0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+  0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+  0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32]
+
+fun icBlock(h: &mut Array<U32, 8>, w: &mut Array<U32, 16>) {
+  var a = h[0]
+  var b = h[1]
+  var c = h[2]
+  var d = h[3]
+  var e = h[4]
+  var f = h[5]
+  var g = h[6]
+  var k = h[7]
+  for (t in 0u64 until 64u64) {
+    val j = t & 15u64
+    if (t >= 16u64) {
+      val x = w[(t +% 1u64) & 15u64]
+      val y = w[(t +% 14u64) & 15u64]
+      val s0 = ((x >> 7u32) | (x << 25u32)) ^ ((x >> 18u32) | (x << 14u32)) ^ (x >> 3u32)
+      val s1 = ((y >> 17u32) | (y << 15u32)) ^ ((y >> 19u32) | (y << 13u32)) ^ (y >> 10u32)
+      w[j] = w[j] +% s0 +% w[(t +% 9u64) & 15u64] +% s1
+    }
+    val r1 = ((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))
+    val t1 = k +% r1 +% (g ^ (e & (f ^ g))) +% IC_K[t] +% w[j]
+    val r0 = ((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))
+    val t2 = r0 +% ((a & b) | (c & (a | b)))
+    k = g
+    g = f
+    f = e
+    e = d +% t1
+    d = c
+    c = b
+    b = a
+    a = t1 +% t2
+  }
+  h[0] = h[0] +% a
+  h[1] = h[1] +% b
+  h[2] = h[2] +% c
+  h[3] = h[3] +% d
+  h[4] = h[4] +% e
+  h[5] = h[5] +% f
+  h[6] = h[6] +% g
+  h[7] = h[7] +% k
+}
+// append the digest of ws[from ..] (4 words)
+partial fun incrDigest(ws: &Buf<U32>, from: U64, out: &mut Buf<U32>) {
+  var h = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
+  var w = [0u32; 16]
+  val n = ws.len - from
+  val total = (n + 3u64 + 15u64) / 16u64 * 16u64
+  for (p in 0u64 until total) {
+    w[p & 15u64] = if (p < n) ws[from + p] else if (p == n) 0x80000000u32 else if (p + 1u64 == total) (n *% 32u64).truncU32() else if (p + 2u64 == total) (n >> 27u64).truncU32() else 0u32
+    if ((p & 15u64) == 15u64) { icBlock(h, w) }
+  }
+  for (k in 0u64 until 4u64) { out.push(h[k]) }
+}
+partial fun incrText(b: &Bytes, out: &mut Buf<U32>) { putWords(out, b, 0u64, b.len) }
+
+fun icSame(a: &Buf<U32>, i: U64, b: &Buf<U32>, j: U64): Bool {
+  if (i +% 4u64 > a.len || j +% 4u64 > b.len || i > a.len || j > b.len) { return false }
+  var d = 0u32
+  for (k in 0u64 until 4u64) { d = d | (a[i + k] ^ b[j + k]) }
+  d == 0u32
+}
+
+// ---- the pack ----
+
+partial fun Incr.w(&this, at: U64): U32 = this.old.loadLe32(at)
+partial fun Incr.rw(&this, r: U64, k: U64): U32 = this.old.loadLe32(r + 4u64 * k)
+
+// Checksums of cache files and images: a sum over chunks, so several threads can take it, and a
+// change of a few bytes takes the sum of their chunks only.
+const IC_CHUNK: U64 = 65536u64
+partial fun icRange(b: &Bytes, from: U64, to: U64): U64 {
+  var h = 0x9E3779B97F4A7C15u64
+  var p = from
+  // Four independent lanes keep long cache reads off a single multiply
+  // dependency chain. This is a corruption check for private cache files.
+  var a = 1u64
+  var c = 2u64
+  var d = 3u64
+  while (p+32 <= to) {
+    h = (h ^ b.loadLe64(p)) *% 0xD6E8FEB86659FD93u64
+    a = (a ^ b.loadLe64(p+8)) *% 0xD6E8FEB86659FD93u64
+    c = (c ^ b.loadLe64(p+16)) *% 0xD6E8FEB86659FD93u64
+    d = (d ^ b.loadLe64(p+24)) *% 0xD6E8FEB86659FD93u64
+    h = h ^ (h >> 32)
+    a = a ^ (a >> 32)
+    c = c ^ (c >> 32)
+    d = d ^ (d >> 32)
+    p += 32
+  }
+  h = (h ^ a) *% 0xD6E8FEB86659FD93u64
+  h = (h ^ c) *% 0xD6E8FEB86659FD93u64
+  h = (h ^ d) *% 0xD6E8FEB86659FD93u64
+  while (p + 8u64 <= to) {
+    h = (h ^ b.loadLe64(p)) *% 0xD6E8FEB86659FD93u64
+    h = h ^ (h >> 32u64)
+    p = p + 8u64
+  }
+  while (p < to) {
+    h = (h ^ b[p].toU64()) *% 0xD6E8FEB86659FD93u64
+    p = p + 1u64
+  }
+  h
+}
+fun icMix(x: U64, i: U64): U64 {
+  val h = (x ^ (i *% 0x9FB21C651E98DF25u64)) *% 0xD6E8FEB86659FD93u64
+  h ^ (h >> 32u64)
+}
+fun icLeast(a: U64, b: U64): U64 = if (a < b) a else b
+partial fun icChunk(b: &Bytes, from: U64, to: U64, i: U64): U64 {
+  val p = from + i * IC_CHUNK
+  icMix(icRange(b, p, icLeast(p + IC_CHUNK, to)), i)
+}
+partial fun icSum(b: &Bytes, from: U64): U64 = icSumTo(b, from, b.len)
+partial fun icSumTo(b: &Bytes, from: U64, to: U64): U64 {
+  if (to <= from) { return icRange(b, from, from) }
+  val n = (to - from + IC_CHUNK - 1u64) / IC_CHUNK
+  if (n == 1u64) { return icRange(b, from, to) }
+  var h = 0u64
+  for (i in 0u64 until n) { h = h +% icChunk(b, from, to, i) }
+  h
+}
+// chunk, its term, chunk, its term, ..
+partial fun icWork(b: &Bytes, from: U64, to: U64, n: U64, next: &Atomic<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  while (true) {
+    val lo = next.fetchAdd(8u64)
+    if (lo >= n) { return out }
+    for (i in lo until icLeast(lo + 8u64, n)) { out.push(i); out.push(icChunk(b, from, to, i)) }
+  }
+  out
+}
+// the terms of icSumTo, of more than one chunk
+suspend fun icTerms(b: &Bytes, from: U64, to: U64, jobs: U64): Buf<U64> {
+  val n = (to - from + IC_CHUNK - 1u64) / IC_CHUNK
+  var terms = Buf<U64>.zeros(n)
+  val next = Atomic<U64>(0u64)
+  val width = icLeast(icLeast(jobs, 6u64), n / 24u64 + 1u64)
+  if (width <= 1u64) {
+    for (i in 0u64 until n) { terms[i] = icChunk(b, from, to, i) }
+    return terms
+  }
+  scope {
+    val done = Channel<Buf<U64>>(width)
+    for (w in 1u64 until width) { spawn { val r = icWork(b, from, to, n, next); done.send(r) } }
+    val mine = icWork(b, from, to, n, next)
+    for (k in 0u64 until mine.len / 2u64) { terms[mine[2u64 * k]] = mine[2u64 * k + 1u64] }
+    for (w in 1u64 until width) {
+      val r = done.receive()
+      for (k in 0u64 until r.len / 2u64) { terms[r[2u64 * k]] = r[2u64 * k + 1u64] }
+    }
+  }
+  terms
+}
+partial fun icAll(terms: &Buf<U64>): U64 {
+  var h = 0u64
+  for (i in 0u64 until terms.len) { h = h +% terms[i] }
+  h
+}
+suspend fun icSumJobs(b: &Bytes, from: U64, to: U64, jobs: U64): U64 {
+  if (to <= from + IC_CHUNK) { return icSumTo(b, from, to) }
+  val t = icTerms(b, from, to, jobs)
+  icAll(t)
+}
+
+partial fun Incr.sid(&mut this, name: &Bytes): U32 {
+  val s = this.st.sym(name)
+  while (this.rec.len <= s.toU64()) {
+    this.rec.push(0u64)
+    this.valid.push(0u8)
+    this.real.push(0u8)
+    for (k in 0u64 until 4u64) { this.key.push(0u32) }
+    this.fnOf.push(NONE)
+    this.gOf.push(NONE)
+  }
+  s
+}
+// Validate all variable-width sections before publishing a record offset.
+// The hot readers can then walk these lists without repeating range checks.
+partial fun Incr.globalsEnd(&this,r: U64,start: U64,end: U64): U64 {
+  if (start >= end) { return 0 }
+  var p = start+1
+  for (k in 0u64 until this.rw(r,start).toU64()) {
+    if (p >= end) { return 0 }
+    p += 1+(this.rw(r,p).toU64()+3)/4
+  }
+  if (p > end) 0u64 else p
+}
+partial fun Incr.recordOk(&this,r: U64,words: U64,lists: U64,inl: U64,code: U64): Bool {
+  var p = IR_HEAD
+  var fj = 0u64
+  while (p < lists) {
+    if (p >= words || fj >= 5u64) { return false }
+    val count = this.rw(r,p).toU64()
+    p += 1
+    if (count > lists-p) { return false }
+    if (fj == 2u64) {
+      // The two synthesized entry points have no ABI list.
+      if (count != 0 && count < 6) { return false }
+    } else if (fj == 3u64) {
+      // Optional 4-word canonical fold digest (not symbol IDs).
+      if (count != 0 && count != 4) { return false }
+    } else {
+      for (k in p until p+count) { if (this.rw(r,k).toU64() >= this.rec.len) { return false } }
+    }
+    p += count
+    fj += 1
+  }
+  if (p != lists) { return false }
+  for (bj in 0u64 until 3u64) {
+    if (p >= words) { return false }
+    val count = this.rw(r,p).toU64()
+    p += 1
+    if (count > words-p) { return false }
+    for (k in p until p+count) { if (this.rw(r,k).toU64() >= this.rec.len) { return false } }
+    p += count
+  }
+  val stop = if (code == 0) words else code
+  p = this.globalsEnd(r,p,stop)
+  if (p == 0) { return false }
+  if (inl != 0) {
+    if (p != inl) { return false }
+    if (p+4 == stop) { p += 4 }
+    else {
+      p += 6
+      for (round in 0u64 until IC_ROUNDS) {
+        for (kind in 0u64 until 2u64) {
+          if (p >= stop) { return false }
+          val count = this.rw(r,p).toU64()
+          val stride = if (kind == 0) 2u64 else 6u64
+          p += 1
+          if (count > (stop-p)/stride) { return false }
+          for (j in 0u64 until count) {
+            if (this.rw(r,p).toU64() >= this.rec.len) { return false }
+            p += stride
+          }
+        }
+        p += 6
+      }
+    }
+  }
+  if (p != stop) { return false }
+  if (code == 0) { return true }
+  p = this.globalsEnd(r,code+5,words)
+  if (p == 0 || p >= words) { return false }
+  val fixes = this.rw(r,p).toU64()
+  p += 1
+  val sizeAt = p+4*fixes
+  if (sizeAt >= words) { return false }
+  val size = this.rw(r,sizeAt).toU64()
+  if (sizeAt+1+(size+3)/4 != words) { return false }
+  for (j in 0u64 until fixes) {
+    val at = this.rw(r,p).toU64()
+    val kind = this.rw(r,p+1)
+    val cls = kind >> 8
+    val target = this.rw(r,p+2).toU64()
+    if (at+4 > size || cls > IG_POST) { return false }
+    if ((!ncFixIsGlobal(kind.truncU8()) || cls == IG_SYM || cls == IG_PRE) && target >= this.rec.len) { return false }
+    p += 4
+  }
+  true
+}
+// Is `old` a pack of this configuration, whole? The end of its first part, or 0.
+suspend fun packEnd(old: &Bytes, config: &Buf<U32>, jobs: U64): U64 {
+  val n = old.len
+  if (n < IC_HDR+IT_HDR || n % 4u64 != 0u64 || old.loadLe32(0u64) != IC_MAGIC || old.loadLe32(4u64) != IC_FORMAT) { return 0 }
+  for (k in 0u64 until 4u64) { if (old.loadLe32(8u64 + 4u64 * k) != config[k]) { return 0 } }
+  val end = old.loadLe32(32u64).toU64() * 4u64
+  if (end < IC_HDR || end > n-IT_HDR || old.loadLe32(end) != IT_MAGIC || old.loadLe32(end+4).toU64()*4 != n-end) { return 0 }
+  if (old.loadLe64(end+IT_KEY) != (icSumTo(old,end+16,n) ^ old.loadLe64(36))) { return 0 }
+  val sum = icSumJobs(old, IC_HDR, end, jobs) ^ old.loadLe64(24)
+  if (old.loadLe64(36) != sum) { return 0 }
+  end
+}
+partial fun Incr.takeSymbols(&mut this, from: U64, to: U64, count: U64): U64 {
+  var at = from
+  for (k in 0u64 until count) {
+    if (at > to || to-at < 4) { return 0 }
+    val len = this.w(at).toU64()
+    if (len > to-at-4) { return 0 }
+    val name = this.old.sub(at + 4u64, len).toBuf()
+    val s = this.sid(name)
+    at = at + 4u64 + (len + 3u64) / 4u64 * 4u64
+  }
+  at
+}
+partial fun Incr.takeRecords(&mut this, from: U64, to: U64, count: U64): U64 {
+  var at = from
+  for (k in 0u64 until count) {
+    if (at > to || to-at < 4*IR_HEAD) { return 0 }
+    val words = this.rw(at,IR_LEN).toU64()
+    val id = this.rw(at,IR_NAME).toU64()
+    val lists = this.rw(at,IR_LISTS).toU64()
+    val code = this.rw(at,IR_CODE).toU64()
+    val inl = this.rw(at,IR_INL).toU64()
+    if (words > (to-at)/4 || id >= this.rec.len || this.rec[id] >= from || lists < IR_HEAD || lists+4 > words ||
+        (code != 0 && (code < lists+4 || code+8 > words)) || (inl != 0 && (inl < lists+4 || inl >= words))) { return 0 }
+    if (!this.recordOk(at,words,lists,inl,code)) { return 0 }
+    if (this.rec[id] == 0) { this.count += 1 }
+    this.rec[id] = at
+    at += 4*words
+  }
+  at
+}
+partial fun noPack(config: &Buf<U32>): Incr {
+  var x = newIncr()
+  x.on = true
+  x.config.append(config)
+  x
+}
+// Take the pack of the last build. One of another configuration, a damaged one and one whose
+// symbols are mostly of functions long gone count as none.
+suspend fun incrOpen(old: Bytes, config: &Buf<U32>, jobs: U64): Incr {
+  val end = packEnd(old,config,jobs)
+  if (end == 0) { return noPack(config) }
+  val syms = old.loadLe32(24u64).toU64()
+  val recs = old.loadLe32(28u64).toU64()
+  if (old.loadLe32(end+IT_ALL).toU64() > 8u64 * recs + 20000u64) { return noPack(config) }
+  var x = noPack(config)
+  x.old = old
+  x.base = end
+  var at = x.takeSymbols(IC_HDR,end,syms)
+  if (at != 0) { at = x.takeRecords(at,end,recs) }
+  if (at != end) { return noPack(config) }
+  val n = x.old.len
+  val more = x.w(end+IT_SYMS).toU64()
+  val changed = x.w(end+IT_RECS).toU64()
+  at = x.takeSymbols(end+IT_HDR,n,more)
+  if (at != 0) { at = x.takeRecords(at,n,changed) }
+  if (at == 0 || at != end+x.w(end+IT_INDEX).toU64() || x.st.symOff.len != x.w(end+IT_ALL).toU64()) { return noPack(config) }
+  x
+}
+// this build's digest of function s
+partial fun Incr.setKey(&mut this, s: U32, d: &Buf<U32>, at: U64) {
+  val i = s.toU64()
+  val r = this.rec[i]
+  var same = r != 0u64
+  for (k in 0u64 until 4u64) {
+    this.key[4u64 * i + k] = d[at + k]
+    if (r != 0u64 && this.rw(r, IR_KEY + k) != d[at + k]) { same = false }
+  }
+  this.valid[i] = if (same) 1u8 else 0u8
+  if (!same) { this.real[i] = 1u8 }
+}
+// list k (0, 1, ..) of a record's front end lists or, with a start, of those that begin there:
+// the word of its length
+partial fun Incr.list(&this, r: U64, start: U64, k: U64): U64 {
+  var at = start
+  for (j in 0u64 until k) { at = at + 1u64 + this.rw(r, at).toU64() }
+  at
+}
+// the callees that record r inlined
+partial fun Incr.taken(&this, r: U64, out: &mut Buf<U32>) {
+  var at = this.rw(r, IR_INL).toU64()
+  if (at == 0u64) { return }
+  // below -O2 the section is V0 alone
+  val code = this.rw(r, IR_CODE).toU64()
+  if (at + 4u64 == (if (code != 0u64) code else this.rw(r, IR_LEN).toU64())) { return }
+  at = at + 6u64
+  for (q in 0u64 until IC_ROUNDS) {
+    at = at + 1u64 + 2u64 * this.rw(r, at).toU64()
+    val n = this.rw(r, at).toU64()
+    at = at + 1u64
+    for (k in 0u64 until n) {
+      if ((this.rw(r, at + 1u64) & ID_TAKEN) != 0u32) { out.push(this.rw(r, at)) }
+      at = at + 6u64
+    }
+    at = at + 6u64
+  }
+}
+// Mark the functions whose bodies the build needs: `dirty` ones may come out different, and so
+// then do all that inlined them; `body` ones are inlined somewhere. Both need what they inlined.
+partial fun Incr.expand(&mut this, dirty: &Buf<U32>, body: &Buf<U32>) {
+  val n = this.rec.len
+  var from = Buf<U32>()
+  var to = Buf<U32>()
+  var one = Buf<U32>()
+  for (s in 0u64 until n) {
+    if (this.rec[s] != 0u64) {
+      one.clear()
+      this.taken(this.rec[s], one)
+      for (k in 0u64 until one.len) {
+        from.push(s.truncU32())
+        to.push(one[k])
+      }
+    }
+  }
+  var offs = Buf<U32>()
+  var callers = Buf<U32>()
+  csrGroup(to, from, n, offs, callers)
+  var seen = Buf<U8>.zeros(n)
+  var work = Buf<U32>()
+  for (k in 0u64 until dirty.len) { if (seen[dirty[k].toU64()] == 0u8) { seen[dirty[k].toU64()] = 1u8; work.push(dirty[k]) } }
+  var q = 0u64
+  while (q < work.len) {
+    val g = work[q].toU64()
+    q = q + 1u64
+    for (j in offs[g].toU64() until offs[g + 1u64].toU64()) {
+      val f = callers[j]
+      if (seen[f.toU64()] == 0u8) {
+        seen[f.toU64()] = 1u8
+        work.push(f)
+      }
+    }
+  }
+  for (k in 0u64 until body.len) { if (seen[body[k].toU64()] == 0u8) { seen[body[k].toU64()] = 1u8; work.push(body[k]) } }
+  q = 0u64
+  while (q < work.len) {
+    val s = work[q].toU64()
+    q = q + 1u64
+    this.real[s] = 1u8
+    if (this.rec[s] != 0u64) {
+      one.clear()
+      this.taken(this.rec[s], one)
+      for (k in 0u64 until one.len) {
+        if (seen[one[k].toU64()] == 0u8) {
+          seen[one[k].toU64()] = 1u8
+          work.push(one[k])
+        }
+      }
+    }
+  }
+}
+
+// ---- before the build: reachability, digests, identical code ----
+
+partial fun icAdd(xs: &mut Buf<U32>, x: U32, mark: &mut Buf<U32>, stamp: U32) {
+  if (mark[x.toU64()] != stamp) {
+    mark[x.toU64()] = stamp
+    xs.push(x)
+  }
+}
+// The module's functions are declared, the real ones have bodies. Fill the per-function tables.
+partial fun Incr.begin(&mut this, m: &M) {
+  val nf = m.fName.len
+  this.virt = Buf<U8>.zeros(nf)
+  this.e2.clear()
+  this.fa.clear()
+  this.log.clear()
+  this.v = Buf<U32>.zeros(4u64 * nf)
+  this.s0 = Buf<U32>.zeros(4u64 * nf)
+  this.preAt = Buf<U64>.zeros(nf)
+  this.gBase = m.gOff.len
+  this.gOwner.clear()
+  this.needDirty.clear()
+  this.needBody.clear()
+  this.reused = 0u64
+  this.built = 0u64
+  for (s in 0u64 until this.fnOf.len) {
+    this.fnOf[s] = NONE
+    this.gOf[s] = NONE
+  }
+  for (g in 0u64 until this.gsid.len) { this.gOf[this.gsid[g].toU64()] = g.truncU32() }
+  var mark = Buf<U32>.zeros(nf)
+  var mark2 = Buf<U32>.zeros(nf)
+  for (f in 0u64 until nf) {
+    val s = this.fsid[f].toU64()
+    this.fnOf[s] = f.truncU32()
+    var calls = Buf<U32>()
+    var addrs = Buf<U32>()
+    if (m.fDefined[f] == 1u8) {
+      if (this.real[s] == 0u8 && this.valid[s] == 1u8) { this.virt[f] = 1u8 }
+      else {
+        val bs = m.blocksOf(f.truncU32())
+        for (k in 0u64 until bs.len) {
+          var i = m.bFirst[bs[k].toU64()]
+          while (i != NONE) {
+            val op = m.iOp[i.toU64()]
+            if (op == O_CALL) { icAdd(calls, m.iImm[i.toU64()].truncU32(), mark, f.truncU32() + 1u32) }
+            if (op == O_FADDR) { icAdd(addrs, m.iImm[i.toU64()].truncU32(), mark2, f.truncU32() + 1u32) }
+            i = m.iNext[i.toU64()]
+          }
+        }
+      }
+    }
+    this.e2.push(calls)
+    this.fa.push(addrs)
+    this.log.push(Buf<U32>())
+  }
+}
+// append the functions of a record's list to `out`; a name without a function is NONE
+partial fun Incr.names(&this, r: U64, at: U64, out: &mut Buf<U32>) {
+  for (k in 0u64 until this.rw(r, at).toU64()) { out.push(this.fnOf[this.rw(r, at + 1u64 + k).toU64()]) }
+}
+partial fun Incr.recOf(&this, f: U64): U64 = this.rec[this.fsid[f].toU64()]
+partial fun Incr.lists(&this, r: U64, k: U64): U64 = this.list(r, this.rw(r, IR_LISTS).toU64(), k)
+partial fun Incr.calls(&this, f: U64, out: &mut Buf<U32>) {
+  if (this.virt[f] == 1u8) {
+    val r = this.recOf(f)
+    this.names(r, this.lists(r, 0u64), out)
+  } else { out.append(this.e2[f]) }
+}
+partial fun Incr.addresses(&this, f: U64, out: &mut Buf<U32>) {
+  if (this.virt[f] == 1u8) {
+    val r = this.recOf(f)
+    this.names(r, this.lists(r, 2u64), out)
+  } else { out.append(this.fa[f]) }
+}
+// pruneUnreachable, with virtual functions
+partial fun Incr.prune(&this, m: &mut M): U64 {
+  val nf = m.fName.len
+  val start = m.findFn(b"__nat_start").toU64()
+  val trap = m.findFn(b"__rt_trap").toU64()
+  var live = Buf<U8>.zeros(nf)
+  var work = Buf<U32>()
+  for (f in 0u64 until nf) {
+    val root = f == start || f == trap || m.fExport[f] != 0u8 || (m.fFlags[f] & FF_EXPORT) != 0u64
+    if (root && m.fDefined[f] == 1u8) {
+      live[f] = 1u8
+      work.push(f.truncU32())
+    }
+  }
+  var next = Buf<U32>()
+  while (work.len > 0u64) {
+    val f = work[work.len - 1u64].toU64()
+    work.pop()
+    next.clear()
+    this.calls(f, next)
+    this.addresses(f, next)
+    for (k in 0u64 until next.len) {
+      if (next[k] != NONE && live[next[k].toU64()] == 0u8) {
+        live[next[k].toU64()] = 1u8
+        if (m.fDefined[next[k].toU64()] == 1u8) { work.push(next[k]) }
+      }
+    }
+  }
+  var dropped = 0u64
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 && live[f] == 0u8) {
+      m.fDefined[f] = 0u8
+      dropped = dropped + 1u64
+    }
+  }
+  dropped
+}
+
+// two words that name a symbol: a digest, since numbers differ from build to build
+partial fun incrSymWords(st: &M, sids: &Buf<U32>): Buf<U32> {
+  var out = Buf<U32>()
+  var one = Buf<U32>()
+  var d = Buf<U32>()
+  for (k in 0u64 until sids.len) {
+    one.clear()
+    d.clear()
+    incrText(st.symBytes(sids[k]), one)
+    incrDigest(one, 0u64, d)
+    out.append(d)
+  }
+  out
+}
+partial fun icSym(w: &mut Buf<U32>, names: &Buf<U32>, k: U64) { for (j in 0u64 until 4u64) { w.push(names[4u64 * k + j]) } }
+
+// The digest of one function's NatIR: all that M.icfKey compares, and symbols for the numbers of
+// functions and globals.
+partial fun M.symKey(&this, f: U64, fnames: &Buf<U32>, gnames: &Buf<U32>, vars: &mut Buf<U32>, touched: &mut Buf<U32>, w: &mut Buf<U32>) {
+  w.clear()
+  w.push(this.fFlags[f].truncU32())
+  w.push(this.fRet[f].toU32())
+  this.symList(this.fMoreResults[f], w)
+  w.push(this.fParRO[f].truncU32())
+  w.push((this.fParRO[f] >> 32u64).truncU32())
+  w.push(this.fParNA[f].truncU32())
+  w.push((this.fParNA[f] >> 32u64).truncU32())
+  this.symList(this.fPar[f], w)
+  this.symList(this.fExt[f], w)
+  w.push(this.fNS[f])
+  var slot = this.fSlot0[f]
+  while (slot != NONE) {
+    w.push(this.sSize[slot.toU64()].truncU32())
+    w.push((this.sSize[slot.toU64()] >> 32u64).truncU32())
+    w.push(this.sAlign[slot.toU64()].truncU32())
+    slot = this.sNext[slot.toU64()]
+  }
+  var b = this.fEntry[f]
+  while (b != NONE) {
+    val bi = b.toU64()
+    w.push(NONE)
+    w.push(this.lb(bi).truncU32())
+    w.push(this.bLoopHint[bi])
+    w.push(this.bDead[bi].toU32())
+    var cur = this.bFirst[bi]
+    while (cur != NONE) {
+      val i = cur.toU64()
+      val op = this.iOp[i]
+      w.push((this.iTy[i].toU32() << 8u32) | op.toU32())
+      w.push(this.li(i).truncU32())
+      var imm = this.iImm[i]
+      if (op == O_SLOTADDR) { imm = this.sLoc[imm].toU64() }
+      if (op == O_VGET || op == O_VSET) {
+        if (vars[imm] == 0u32) {
+          touched.push(imm.truncU32())
+          vars[imm] = touched.len.truncU32()
+        }
+        imm = (vars[imm].toU64() << 8u64) | this.vTy[imm].toU64()
+      }
+      if (op == O_CALL || op == O_FADDR) { icSym(w, fnames, imm) }
+      else if (op == O_GADDR && imm < NC_RTG) { icSym(w, gnames, imm) }
+      else {
+        w.push(imm.truncU32())
+        w.push((imm >> 32u64).truncU32())
+      }
+      w.push(this.icfRef(this.iA[i], false).truncU32())
+      w.push(this.icfRef(this.iB[i], op == O_BR || op == O_CBR).truncU32())
+      w.push(this.icfRef(this.iC[i], op == O_CBR).truncU32())
+      if (op == O_LOAD) {
+        w.push(this.iBound[i].truncU32())
+        w.push((this.iBound[i] >> 32u64).truncU32())
+      }
+      val l = this.iX[i]
+      if (op == O_PHI || op == O_RET || isCallOp(op)) {
+        w.push(this.listLen(l).truncU32())
+        for (k in 0u64 until this.listLen(l)) { w.push(this.icfRef(this.listAt(l, k), op == O_PHI && (k & 1u64) == 0u64).truncU32()) }
+      } else { w.push(l) }
+      cur = this.iNext[i]
+    }
+    b = this.bNext[bi]
+  }
+  for (k in 0u64 until touched.len) { vars[touched[k].toU64()] = 0u32 }
+  touched.clear()
+}
+partial fun M.symList(&this, l: U32, w: &mut Buf<U32>) {
+  w.push(this.listLen(l).truncU32())
+  for (k in 0u64 until this.listLen(l)) { w.push(this.listAt(l, k)) }
+}
+// function, digest, function, digest, ..
+partial fun symWork(m: &M, queue: &Buf<U32>, next: &Atomic<U64>, fnames: &Buf<U32>, gnames: &Buf<U32>): Buf<U32> {
+  var out = Buf<U32>()
+  var vars = Buf<U32>.zeros(m.vTy.len)
+  var touched = Buf<U32>()
+  var w = Buf<U32>()
+  var k = next.fetchAdd(1u64)
+  while (k < queue.len) {
+    m.symKey(queue[k].toU64(), fnames, gnames, vars, touched, w)
+    out.push(queue[k])
+    incrDigest(w, 0u64, out)
+    k = next.fetchAdd(1u64)
+  }
+  out
+}
+suspend fun symRun(m: &M, queue: &Buf<U32>, fnames: &Buf<U32>, gnames: &Buf<U32>, jobs: U64): Buf<Buf<U32>> {
+  var parts = Buf<Buf<U32>>()
+  val next = Atomic<U64>(0u64)
+  if (jobs <= 1u64) {
+    parts.push(symWork(m, queue, next, fnames, gnames))
+    return parts
+  }
+  scope {
+    val done = Channel<Buf<U32>>(jobs)
+    for (j in 0u64 until jobs) {
+      spawn {
+        val r = symWork(m, queue, next, fnames, gnames)
+        done.send(r)
+      }
+    }
+    for (j in 0u64 until jobs) {
+      val r = done.receive()
+      parts.push(r)
+    }
+  }
+  parts
+}
+suspend fun Incr.digests(&mut this, m: &M, jobs: U64) {
+  val nf = m.fName.len
+  var weight = 0u64
+  val all = shardQueue(m, 0u64, weight)
+  var queue = Buf<U32>()
+  for (k in 0u64 until all.len) { if (this.virt[all[k].toU64()] == 0u8) { queue.push(all[k]) } }
+  val fnames = incrSymWords(this.st, this.fsid)
+  this.symbolKeys = fnames.share()
+  val gnames = incrSymWords(this.st, this.gsid)
+  val parts = symRun(m, queue, fnames, gnames, shardJobs(jobs, weight, queue.len))
+  for (p in 0u64 until parts.len) {
+    var at = 0u64
+    while (at < parts[p].len) {
+      for (k in 0u64 until 4u64) { this.s0[4u64 * parts[p][at].toU64() + k] = parts[p][at + 1u64 + k] }
+      at = at + 5u64
+    }
+  }
+  for (f in 0u64 until nf) {
+    if (this.virt[f] == 1u8) {
+      val r = this.recOf(f)
+      for (k in 0u64 until 4u64) { this.s0[4u64 * f + k] = this.rw(r, IR_S0 + k) }
+    }
+  }
+}
+// M.foldIdentical, by digest. Then V0, for which a virtual function must see the same choices.
+partial fun Incr.fold(&mut this, m: &mut M) {
+  val nf = m.fName.len
+  var keep = Buf<U8>.zeros(nf)
+  var next = Buf<U32>()
+  for (f in 0u64 until nf) {
+    next.clear()
+    this.addresses(f, next)
+    for (k in 0u64 until next.len) { if (next[k] != NONE) { keep[next[k].toU64()] = 1u8 } }
+  }
+  if (m.regs[R_NOICF] == 0u64) {
+    var size = 16u64
+    while (size < nf * 2u64) { size = size * 2u64 }
+    var tab = Buf<U32>.zeros(size)
+    for (f in 0u64 until nf) {
+      if (keep[f] == 0u8 && m.fDefined[f] == 1u8 && m.fExport[f] == 0u8 && (m.fFlags[f] & FF_EXPORT) == 0u64 && !m.isRtFn(f.truncU32())) {
+        var j = this.s0[4u64 * f].toU64() & (size - 1u64)
+        while (tab[j] != 0u32) {
+          val g = tab[j].toU64() - 1u64
+          if (icSame(this.s0, 4u64 * f, this.s0, 4u64 * g)) {
+            m.fAlias[f] = g.truncU32()
+            m.fDefined[f] = 0u8
+            m.regs[R_FOLDED] = m.regs[R_FOLDED] + 1u64
+            break
+          }
+          j = (j + 1u64) & (size - 1u64)
+        }
+        if (tab[j] == 0u32) { tab[j] = f.truncU32() + 1u32 }
+      }
+    }
+    if (m.regs[R_FOLDED] > 0u64) {
+      for (i in 0u64 until m.iOp.len) { if (m.iOp[i] == O_CALL) { m.iImm[i] = m.fAlias[m.iImm[i]].toU64() } }
+    }
+  }
+  val fnames = this.symbolKeys.share()
+  var w = Buf<U32>()
+  var d = Buf<U32>()
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8) {
+      next.clear()
+      this.calls(f, next)
+      // A virtual function already has its S0. When the ordered canonical
+      // callee symbols agree too, its initial V is exactly the recorded V.
+      if (this.virt[f] == 1) {
+        val r = this.recOf(f)
+        val canon = this.lists(r,1)
+        val at = this.rw(r,IR_INL).toU64()
+        var same = at != 0 && this.rw(r,canon).toU64() == next.len
+        if (same) {
+          for (k in 0u64 until next.len) {
+            if (next[k] == NONE || this.fsid[m.fAlias[next[k].toU64()].toU64()] != this.rw(r,canon+1+k)) { same = false; break }
+          }
+        }
+        if (same) {
+          for (k in 0u64 until 4u64) { this.v[4*f+k] = this.rw(r,at+k) }
+          continue
+        }
+      }
+      w.clear()
+      for (k in 0u64 until 4u64) { w.push(this.s0[4u64 * f + k]) }
+      for (k in 0u64 until next.len) { if (next[k] == NONE) { w.push(0u32) } else { icSym(w, fnames, m.fAlias[next[k].toU64()].toU64()) } }
+      d.clear()
+      incrDigest(w, 0u64, d)
+      for (k in 0u64 until 4u64) { this.v[4u64 * f + k] = d[k] }
+      if (this.virt[f] == 1u8) {
+        val r = this.recOf(f)
+        val at = this.rw(r, IR_INL).toU64()
+        if (at == 0u64) { this.needDirty.push(this.fsid[f]) }
+        else { for (k in 0u64 until 4u64) { if (this.rw(r, at + k) != d[k]) { this.needDirty.push(this.fsid[f]); break } } }
+      } else {
+        this.log[f].append(d)
+      }
+    }
+  }
+}
+
+// ---- the inliner's view ----
+
+data InlineFacts(val size: Buf<U64>, val hasLp: Buf<U8>, val selfc: Buf<U8>, val hcall: Buf<U8>, val dirty: Buf<U8>, val callCnt: Buf<U64>, val hot: Buf<U32>)
+partial fun M.inlineFacts(&this, t: &mut InlineFacts, g: U64) {
+  if (this.fDefined[g] == 1u8 && t.dirty[g] == 1u8) {
+    t.hasLp[g] = if (this.hasLoop(g.truncU32())) 1u8 else 0u8
+    t.selfc[g] = if (this.callsItself(g.truncU32())) 1u8 else 0u8
+    t.hcall[g] = if (this.hasCalls(g.truncU32())) 1u8 else 0u8
+    t.hot[g] = this.hotCost(g.truncU32())
+    t.dirty[g] = 0u8
+  }
+}
+// May a call of g be inlined? (The caller's growth and a call of itself aside.) kind: ID_LOOP,
+// ID_FULL, ID_ARGS of the call. The limits are for the hot path; the whole of g may be
+// INLINE_RAW times as large.
+// Avoid inlining looping functions into callers (keeps 0 spills & clean param noalias),
+// boost single-caller acyclic helpers (0 net code growth) and hot-loop acyclic helpers.
+partial fun M.inlinable(&this, t: &InlineFacts, gi: U64, kind: U32): Bool {
+  if (this.fDefined[gi] == 0u8 || (this.fFlags[gi] & FF_NOINLINE) != 0u64 || t.selfc[gi] != 0u8) { return false }
+  val hot = t.hot[gi].toU64()
+  if ((kind & ID_FULL) != 0u32) { return t.hasLp[gi] == 0u8 && hot <= INLINE_TINY && t.size[gi] <= INLINE_TINY * INLINE_RAW }
+  if (t.hasLp[gi] == 1u8) { return t.size[gi] <= 35u64 }
+  if (t.callCnt[gi] == 1u64 && t.size[gi] <= INLINE_ONCE) { return true }
+  val base = if ((kind & ID_LOOP) != 0u32) (if (t.hcall[gi] == 0u8) INLINE_LOOP + 40u64 else INLINE_LOOP)
+    else if (t.hcall[gi] == 0u8) INLINE_MAX * 2u64 else INLINE_MAX
+  val limit = if ((kind & ID_ARGS) != 0u32) base + INLINE_ARGS else base
+  hot <= limit && t.size[gi] <= limit * INLINE_RAW
+}
+// Could any call of g be inlined, of whatever kind? (ID_FULL and no ID_ARGS only lower the limits.)
+// Tasks unpack exactly the callees for which this is true: it must cover every kind.
+partial fun M.everInlinable(&this, t: &InlineFacts, gi: U64): Bool =
+  this.inlinable(t, gi, ID_LOOP | ID_ARGS) || this.inlinable(t, gi, ID_ARGS) || this.inlinable(t, gi, ID_FULL)
+// the state of f as a record has it: V, size, facts
+partial fun Incr.note(&mut this, m: &M, t: &mut InlineFacts, f: U64, withV: Bool) {
+  m.inlineFacts(t, f)
+  if (withV) { for (k in 0u64 until 4u64) { this.log[f].push(this.v[4u64 * f + k]) } }
+  var bits = 0u32
+  if (t.hasLp[f] == 1u8) { bits = bits | IF_LOOP }
+  if (t.selfc[f] == 1u8) { bits = bits | IF_SELF }
+  if (t.hcall[f] == 1u8) { bits = bits | IF_CALL }
+  if ((m.fn_flags[f] & HAS_CALLS) != 0u64) { bits = bits | IF_VISIT }
+  if ((m.fFlags[f] & FF_MAYALIAS) != 0u64) { bits = bits | IF_ALIAS }
+  this.log[f].push(t.size[f].truncU32())
+  this.log[f].push(bits | (t.hot[f] << IF_HOT))
+}
+// take the state of virtual function f from words at .. of its record: size, facts
+partial fun Incr.adopt(&this, m: &mut M, t: &mut InlineFacts, f: U64, r: U64, at: U64) {
+  val bits = this.rw(r, at + 1u64)
+  t.size[f] = this.rw(r, at).toU64()
+  t.hasLp[f] = if ((bits & IF_LOOP) != 0u32) 1u8 else 0u8
+  t.selfc[f] = if ((bits & IF_SELF) != 0u32) 1u8 else 0u8
+  t.hcall[f] = if ((bits & IF_CALL) != 0u32) 1u8 else 0u8
+  t.hot[f] = bits >> IF_HOT
+  t.dirty[f] = 0u8
+  m.fn_flags[f] = if ((bits & IF_VISIT) != 0u32) HAS_CALLS else 0u64
+  if ((bits & IF_ALIAS) != 0u32) { m.fFlags[f] = m.fFlags[f] | FF_MAYALIAS }
+}
+partial fun Incr.inlineStart(&mut this, m: &mut M, t: &mut InlineFacts, cur: &mut Buf<U64>) {
+  for (f in 0u64 until m.fName.len) {
+    cur.push(0u64)
+    if (m.fDefined[f] == 1u8) {
+      if (this.virt[f] == 1u8) {
+        val r = this.recOf(f)
+        val at = this.rw(r, IR_INL).toU64()
+        this.adopt(m, t, f, r, at + 4u64)
+        cur[f] = at + 6u64
+      } else { this.note(m, t, f, false) }
+    }
+  }
+}
+// the calls of f at the start of a round, counted; logged for a real function
+partial fun Incr.countCalls(&mut this, m: &M, t: &mut InlineFacts, f: U64, cur: &mut Buf<U64>, mark: &mut Buf<U32>) {
+  if (this.virt[f] == 1u8) {
+    val r = this.recOf(f)
+    val n = this.rw(r, cur[f]).toU64()
+    for (k in 0u64 until n) {
+      val g = this.fnOf[this.rw(r, cur[f] + 1u64 + 2u64 * k).toU64()]
+      if (g != NONE) { t.callCnt[g.toU64()] = t.callCnt[g.toU64()] + this.rw(r, cur[f] + 2u64 + 2u64 * k).toU64() }
+    }
+    cur[f] = cur[f] + 1u64 + 2u64 * n
+    return
+  }
+  val at = this.log[f].len
+  this.log[f].push(0u32)
+  if ((m.fn_flags[f] & HAS_CALLS) == 0u64) { return }
+  var gs = Buf<U32>()
+  val bs = m.blocksOf(f.truncU32())
+  for (k in 0u64 until bs.len) {
+    var i = m.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (m.iOp[i.toU64()] == O_CALL) {
+        val g = m.iImm[i.toU64()]
+        if (mark[g] == 0u32) { gs.push(g.truncU32()) }
+        mark[g] = mark[g] + 1u32
+      }
+      i = m.iNext[i.toU64()]
+    }
+  }
+  for (k in 0u64 until gs.len) {
+    val g = gs[k].toU64()
+    t.callCnt[g] = t.callCnt[g] + mark[g].toU64()
+    this.log[f].push(this.fsid[g])
+    this.log[f].push(mark[g])
+    mark[g] = 0u32
+  }
+  this.log[f][at] = gs.len.truncU32()
+}
+// repeat a round of virtual function f from its record
+partial fun Incr.replay(&mut this, m: &mut M, t: &mut InlineFacts, f: U64, cur: &mut Buf<U64>) {
+  val r = this.recOf(f)
+  val n = this.rw(r, cur[f]).toU64()
+  var at = cur[f] + 1u64
+  var same = true
+  for (k in 0u64 until n) {
+    val g = this.fnOf[this.rw(r, at).toU64()]
+    val kind = this.rw(r, at + 1u64)
+    val taken = (kind & ID_TAKEN) != 0u32
+    if (g == NONE) { same = false }
+    else {
+      m.inlineFacts(t, g.toU64())
+      if (m.inlinable(t, g.toU64(), kind & ~ID_TAKEN) != taken) { same = false }
+      if (taken) { for (j in 0u64 until 4u64) { if (this.rw(r, at + 2u64 + j) != this.v[4u64 * g.toU64() + j]) { same = false } } }
+    }
+    at = at + 6u64
+  }
+  if (!same) { this.needDirty.push(this.fsid[f]) }
+  for (j in 0u64 until 4u64) { this.v[4u64 * f + j] = this.rw(r, at + j) }
+  this.adopt(m, t, f, r, at + 4u64)
+  cur[f] = at + 6u64
+}
+// One round of a real function, as it goes: the distinct decisions, and a trail of all of them.
+data InlineTrail(val deps: Buf<U32>, val trail: Buf<U32>, val taken: Bool, val mark: Buf<U32>, val stamp: U32)
+partial fun Incr.decide(&this, tr: &mut InlineTrail, g: U64, how: U32, taken: Bool) {
+  val kind = how | (if (taken) ID_TAKEN else 0u32)
+  tr.trail.push(if (taken) 1u32 else 0u32)
+  if (taken) {
+    tr.taken = true
+    icSym(tr.trail, this.v, g)
+  }
+  val slot = ID_KINDS * g + kind.toU64()
+  if (tr.mark[slot] != tr.stamp) {
+    tr.mark[slot] = tr.stamp
+    tr.deps.push(this.fsid[g])
+    tr.deps.push(kind)
+    icSym(tr.deps, this.v, g)
+  }
+}
+partial fun Incr.endRound(&mut this, m: &M, t: &mut InlineFacts, tr: &mut InlineTrail, f: U64) {
+  this.log[f].push((tr.deps.len / 6u64).truncU32())
+  this.log[f].append(tr.deps)
+  if (tr.taken) {
+    var w = Buf<U32>()
+    icSym(w, this.v, f)
+    w.append(tr.trail)
+    var d = Buf<U32>()
+    incrDigest(w, 0u64, d)
+    for (k in 0u64 until 4u64) { this.v[4u64 * f + k] = d[k] }
+  }
+  this.note(m, t, f, true)
+  tr.deps.clear()
+  tr.trail.clear()
+  tr.taken = false
+}
+
+// ---- the build ----
+
+partial fun packedGlobals(out: &mut Buf<U8>, src: &Buf<U32>, at: U64): U64 {
+  val n = src[at].toU64()
+  out.pushLe32(src[at])
+  var p = at + 1u64
+  for (k in 0u64 until n) {
+    val words = (src[p].toU64() + 3u64) / 4u64
+    out.pushLe32(src[p])
+    for (j in 0u64 until words) { out.pushLe32(src[p + 1u64 + j]) }
+    p = p + 1u64 + words
+  }
+  p
+}
+// add n constants that a record holds from byte p on; the byte after them
+partial fun Incr.addGlobals(&mut this, m: &mut M, r: U64, at: U64, f: U32): U64 {
+  val n = this.rw(r, at).toU64()
+  var p = at + 1u64
+  for (k in 0u64 until n) {
+    val len = this.rw(r, p).toU64()
+    while (m.gData.len % 16u64 != 0u64) { m.gData.push(0u8) }
+    m.gOff.push(m.gData.len)
+    m.gLen.push(len)
+    m.gAlign.push(16u64)
+    m.gMut.push(0u8)
+    m.gData.append(this.old.sub(r + 4u64 * (p + 1u64), len))
+    this.gOwner.push(f)
+    p = p + 1u64 + (len + 3u64) / 4u64
+  }
+  p
+}
+// the code of f from its record (joinCode); false when a symbol of a fixup is gone
+partial fun Incr.joinOld(&mut this, m: &mut M, o: &mut Obj, f: U64): Bool {
+  val r = this.recOf(f)
+  val c = this.rw(r, IR_CODE).toU64()
+  o.stats[0] = o.stats[0] + this.rw(r, c).toU64()
+  if (this.rw(r, c + 1u64).toU64() > o.stats[1]) { o.stats[1] = this.rw(r, c + 1u64).toU64() }
+  o.stats[2] = o.stats[2] + this.rw(r, c + 2u64).toU64()
+  if (this.rw(r, c + 4u64) != 0u32) { o.noteSlots(f.truncU32(), this.rw(r, c + 3u64).toU64(), this.rw(r, c + 4u64).toU64()) }
+  val g0 = m.gOff.len
+  var at = this.addGlobals(m, r, c + 5u64, f.truncU32())
+  if (m.regs[R_TARGET] == 1u64) { while (o.text.len % 16u64 != 0u64) { o.text.push(0xCCu8) } }
+  val base = o.text.len
+  o.fnOff[f] = base
+  val nfix = this.rw(r, at).toU64()
+  at = at + 1u64
+  for (k in 0u64 until nfix) {
+    val kind = this.rw(r, at + 1u64)
+    val a = this.rw(r, at + 2u64)
+    val b = this.rw(r, at + 3u64).toU64()
+    val cls = kind >> 8u32
+    var tgt = 0u64
+    if (ncFixIsGlobal(kind.truncU8())) {
+      if (cls == IG_WORD) { tgt = a.toU64() }
+      else if (cls == IG_SYM) { tgt = this.gOf[a.toU64()].toU64() }
+      else if (cls == IG_PRE) {
+        val own = this.fnOf[a.toU64()]
+        if (own == NONE) { return false }
+        tgt = this.preAt[own.toU64()] + b
+        if (tgt < this.gBase || tgt - this.gBase >= this.gOwner.len || this.gOwner[tgt - this.gBase] != own) { return false }
+      }
+      else { tgt = g0 + b }
+      if (cls != IG_WORD && tgt >= m.gOff.len) { return false }
+    } else {
+      val g = this.fnOf[a.toU64()]
+      if (g == NONE) { return false }
+      tgt = g.toU64()
+    }
+    o.fixOff.push(base + this.rw(r, at).toU64())
+    o.fixKind.push(kind.truncU8())
+    o.fixTgt.push(tgt)
+    at = at + 4u64
+  }
+  val len = this.rw(r, at).toU64()
+  o.text.append(this.old.sub(r + 4u64 * (at + 1u64), len))
+  true
+}
+// is the old code of f the code of this build?
+partial fun Incr.keeps(&this, f: U64): Bool {
+  if (this.virt[f] == 1u8) { return true }
+  val s = this.fsid[f].toU64()
+  val r = this.rec[s]
+  if (r == 0u64 || this.valid[s] == 0u8 || this.rw(r, IR_CODE) == 0u32) { return false }
+  for (k in 0u64 until 4u64) { if (this.rw(r, IR_FINAL + k) != this.v[4u64 * f + k]) { return false } }
+  true
+}
+partial fun icList(out: &mut Buf<U8>, x: &Incr, fs: &Buf<U32>) {
+  out.pushLe32(fs.len.truncU32())
+  for (k in 0u64 until fs.len) { out.pushLe32(x.fsid[fs[k].toU64()]) }
+}
+partial fun icPatch(b: &mut Buf<U8>, at: U64, x: U64) { patch32(b, at, x) }
+// The record of real function f. `src` at `start` is its machine code (packCode), if it has some.
+partial fun Incr.encode(&this, m: &M, f: U64, code: Bool, src: &Buf<U32>, start: U64, pre: &Bytes, out: &mut Buf<U8>) {
+  val r = out.len
+  val s = this.fsid[f].toU64()
+  out.pushLe32(0u32)
+  for (k in 0u64 until 4u64) { out.pushLe32(this.key[4u64 * s + k]) }
+  out.pushLe32(s.truncU32())
+  out.pushLe32(if (this.head[f].len > 0u64) this.head[f][0] else 0u32)
+  for (k in 0u64 until 4u64) { out.pushLe32(this.s0[4u64 * f + k]) }
+  out.pushLe32(0u32)
+  out.pushLe32(0u32)
+  for (k in 0u64 until 4u64) { out.pushLe32(this.v[4u64 * f + k]) }
+  out.pushLe32(0u32)
+  for (k in 1u64 until this.head[f].len) { out.pushLe32(this.head[f][k]) }
+  icPatch(out, r + 4u64 * IR_LISTS, (out.len - r) / 4u64)
+  icList(out, this, this.e2[f])
+  var canon = Buf<U32>()
+  for (k in 0u64 until this.e2[f].len) { canon.push(m.fAlias[this.e2[f][k].toU64()]) }
+  icList(out, this, canon)
+  icList(out, this, this.fa[f])
+  out.append(pre)
+  if (this.log[f].len != 0u64) {
+    icPatch(out, r + 4u64 * IR_INL, (out.len - r) / 4u64)
+    for (k in 0u64 until this.log[f].len) { out.pushLe32(this.log[f][k]) }
+  }
+  if (code) {
+    icPatch(out, r + 4u64 * IR_CODE, (out.len - r) / 4u64)
+    var at = start + SR_BODY + 2u64 + src[start + SR_BODY + 1u64].toU64()
+    for (k in 0u64 until 5u64) { out.pushLe32(src[at + k]) }
+    at = packedGlobals(out, src, at + 5u64)
+    val nfix = src[at].toU64()
+    out.pushLe32(src[at])
+    at = at + 1u64
+    for (k in 0u64 until nfix) {
+      val kind = src[at + 1u64] & 255u32
+      val t = src[at + 2u64]
+      var cls = 0u32
+      var a = t
+      var b = 0u32
+      if (ncFixIsGlobal(kind.truncU8())) {
+        if ((src[at + 1u64] & PK_NEWG) != 0u32) {
+          cls = IG_POST
+          b = t
+          a = 0u32
+        } else if (t.toU64() >= NC_RTG) { cls = IG_WORD }
+        else if (t.toU64() < this.gBase) {
+          cls = IG_SYM
+          a = this.gsid[t.toU64()]
+        } else {
+          val own = this.gOwner[t.toU64() - this.gBase].toU64()
+          cls = IG_PRE
+          a = this.fsid[own]
+          b = (t.toU64() - this.preAt[own]).truncU32()
+        }
+      } else { a = this.fsid[t.toU64()] }
+      out.pushLe32(src[at])
+      out.pushLe32(kind | (cls << 8u32))
+      out.pushLe32(a)
+      out.pushLe32(b)
+      at = at + 3u64
+    }
+    out.pushLe32(src[at])
+    val end = takeWords(src, at, out)
+    while (out.len % 4u64 != 0u64) { out.push(0u8) }
+  }
+  icPatch(out, r, (out.len - r) / 4u64)
+}
+partial fun Incr.putSymbols(&this, b: &mut Buf<U8>, from: U64, start: U64, places: &mut Buf<U32>) {
+  for (s in from until this.st.symOff.len) {
+    places.push((start + b.len).truncU32())
+    b.pushLe32(this.st.symLen[s])
+    b.append(this.st.symPool.sub(this.st.symOff[s].toU64(), this.st.symLen[s].toU64()))
+    while (b.len % 4u64 != 0u64) { b.push(0u8) }
+  }
+}
+partial fun icShort(ws: &Buf<U32>, at: U64): U64 = ws[at].toU64() | (ws[at + 1u64].toU64() << 32u64) | 1u64
+// b: a tail but for its key. sum: the checksum of the first part.
+partial fun sealTail(b: &mut Buf<U8>, sum: U64) {
+  icPatch(b, 4u64, b.len / 4u64)
+  val key = icSum(b, 16u64) ^ sum
+  icPatch(b, IT_KEY, key & 0xFFFFFFFFu64)
+  icPatch(b, IT_KEY + 4u64, key >> 32u64)
+}
+// what natPublish applies to the file of the old pack
+partial fun packPatch(old: &Bytes, base: U64, tail: &Bytes): Bytes {
+  var b = Buf<U8>.withCapacity(tail.len + 80u64)
+  b.append(IC_PATCH)
+  b.pushLe64(base)
+  b.pushLe64(IC_HDR)
+  b.append(old.sub(0u64, IC_HDR))
+  b.append(tail)
+  b
+}
+// The finished pack, or the patch that makes it of the old one, and the key of the result.
+// order: symbol and place of each record, in the old pack or, with IC_NEW, in `fresh`.
+partial fun Incr.seal(&this, order: &Buf<U64>, fresh: &Bytes, ready: Bool, key: &mut U64): Bytes {
+  var known = 0u64
+  var moved = fresh.len
+  for (j in 0u64 until order.len / 2u64) {
+    if (this.rec[order[2u64 * j]] != 0u64) { known += 1 }
+    val r = order[2u64 * j + 1u64]
+    if (r >= this.base && (r & IC_NEW) == 0u64) { moved += 4u64 * this.rw(r, IR_LEN).toU64() }
+  }
+  val n = this.st.symOff.len
+  val patch = this.base != 0u64 && known == this.count && moved <= this.base / 4u64 + IT_SLACK
+  var places = Buf<U32>.withCapacity(n)
+  var recs = Buf<U32>.zeros(n)
+  var out = Bytes()
+  var base = this.base
+  var sum = 0u64
+  if (patch) {
+    sum = this.old.loadLe64(36u64)
+    // the symbols of the first part stay where they are
+    var at = IC_HDR
+    for (s in 0u64 until this.w(24u64).toU64()) { places.push(at.truncU32()); at += 4u64 + (this.w(at).toU64() + 3u64) / 4u64 * 4u64 }
+  } else {
+    out = Buf<U8>.withCapacity(this.old.len + fresh.len + this.st.symPool.len + 8u64 * n + 32u64 * n + 200000u64)
+    out.pushLe32(IC_MAGIC)
+    out.pushLe32(IC_FORMAT)
+    for (k in 0u64 until 4u64) { out.pushLe32(this.config[k]) }
+    out.pushLe32(n.truncU32())
+    out.pushLe32((order.len / 2u64).truncU32())
+    for (k in 0u64 until 3u64) { out.pushLe32(0u32) }
+    this.putSymbols(out, 0u64, 0u64, places)
+    for (j in 0u64 until order.len / 2u64) {
+      val r = order[2u64 * j + 1u64]
+      recs[order[2u64 * j]] = out.len.truncU32()
+      if ((r & IC_NEW) != 0u64) { out.append(fresh.sub(r - IC_NEW, 4u64 * fresh.loadLe32(r - IC_NEW).toU64())) }
+      else { out.append(this.old.sub(r, 4u64 * this.rw(r, IR_LEN).toU64())) }
+    }
+    base = out.len
+    icPatch(out, 32u64, base / 4u64)
+    sum = icSum(out, IC_HDR) ^ out.loadLe64(24u64)
+    icPatch(out, 36u64, sum & 0xFFFFFFFFu64)
+    icPatch(out, 40u64, sum >> 32u64)
+  }
+  var t = Bytes.zeros(IT_HDR)
+  icPatch(t, 0u64, IT_MAGIC.toU64())
+  var count = 0u64
+  if (patch) {
+    this.putSymbols(t, this.w(24u64).toU64(), base, places)
+    icPatch(t, IT_SYMS, n - this.w(24u64).toU64())
+    icPatch(t, IT_RECAT, t.len)
+    for (j in 0u64 until order.len / 2u64) {
+      val r = order[2u64 * j + 1u64]
+      if (r < base) { recs[order[2u64 * j]] = r.truncU32(); continue }
+      recs[order[2u64 * j]] = (base + t.len).truncU32()
+      if ((r & IC_NEW) != 0u64) { t.append(fresh.sub(r - IC_NEW, 4u64 * fresh.loadLe32(r - IC_NEW).toU64())) }
+      else { t.append(this.old.sub(r, 4u64 * this.rw(r, IR_LEN).toU64())) }
+      count += 1
+    }
+  } else { icPatch(t, IT_RECAT, t.len) }
+  icPatch(t, IT_RECS, count)
+  icPatch(t, IT_ALL, n)
+  icPatch(t, IT_FUNCS, this.funcs)
+  icPatch(t, IT_FOLDED, this.folded)
+  icPatch(t, IT_PROGRAM, this.program & 0xFFFFFFFFu64)
+  icPatch(t, IT_PROGRAM + 4u64, this.program >> 32u64)
+  icPatch(t, IT_FLAGS, this.flags.toU64())
+  icPatch(t, IT_READY, if (ready) 1u64 else 0u64)
+  icPatch(t, IT_TABLE, this.st.symTab.len)
+  icPatch(t, IT_INDEX, t.len)
+  var s0 = Buf<U64>.zeros(n)
+  for (j in 0u64 until order.len / 2u64) { val s = order[2u64 * j]; s0[s] = icShort(this.s0, 4u64 * this.fnOf[s].toU64()) }
+  for (s in 0u64 until n) { t.pushLe32(places[s]) }
+  for (s in 0u64 until n) { t.pushLe32(recs[s]) }
+  for (s in 0u64 until n) { t.pushLe64(s0[s]) }
+  for (s in 0u64 until n) { t.pushLe64(if (s < this.folds.len) this.folds[s] else 0u64) }
+  for (s in 0u64 until this.st.symTab.len) { t.pushLe32(this.st.symTab[s]) }
+  sealTail(t, sum)
+  key = t.loadLe64(IT_KEY)
+  if (patch) { return packPatch(this.old, base, t) }
+  out.append(t)
+  out
+}
+
+const IB_FAILED: U64 = 0u64     // the messages are in errs
+const IB_DONE: U64 = 1u64       // and `pack` is this build's
+const IB_AGAIN: U64 = 2u64      // needDirty and needBody are not empty
+
+// buildModuleJobs for a module with virtual functions, against a compiled runtime
+suspend fun buildModuleIncr(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs: &mut Buf<U8>, jobs: U64, clk: &mut Clock, wall: &mut Buf<U64>,
+    x: &mut Incr, pack: &mut Buf<U8>): U64 {
+  val nf = m.fName.len
+  m.regs[R_OPT] = opt
+  var t = clk.now()
+  x.begin(m)
+  o.stats[3] = x.prune(m)
+  x.digests(m, jobs)
+  x.fold(m)
+  markRuntime(m)
+  t = tick(clk, wall, SW_PREP, t)
+  if (x.needDirty.len != 0u64) { return IB_AGAIN }
+  var pre = Buf<Bytes>()
+  for (f in 0u64 until nf) { pre.push(Bytes()) }
+  if (opt >= 2u64) {
+    val queue = x.queue(m, false)
+    val parts = shardRun(m, queue, SH_PRE, shardJobs(jobs, x.weight(m, queue), queue.len))
+    val ix = indexParts(m, parts)
+    for (k in 0u64 until queue.len) {
+      val f = queue[k].toU64()
+      val p = ix.part[f].toU64() - 1u64
+      if (parts[p][ix.at[f] + SR_OK] == 0u32) {
+        val e = takeWords(parts[p], ix.at[f] + SR_BODY, errs)
+        return IB_FAILED
+      }
+    }
+    dropBodies(m)
+    for (f in 0u64 until nf) {
+      x.preAt[f] = m.gOff.len
+      if (ix.part[f] != 0u32) {
+        val p = ix.part[f].toU64() - 1u64
+        m.unpackFn(parts[p], ix.at[f])
+        for (g in x.preAt[f] until m.gOff.len) { x.gOwner.push(f.truncU32()) }
+        var one = Bytes()
+        val e = packedGlobals(one, parts[p], ix.at[f] + 6u64)
+        pre[f] = one
+      } else if (m.fDefined[f] == 1u8 && x.virt[f] == 1u8) {
+        val r = x.recOf(f)
+        val e = x.addGlobals(m, r, x.lists(r, 3u64), f.truncU32())
+      }
+    }
+    t = tick(clk, wall, SW_OPT, t)
+    m.inlineModule(x)
+    if (!m.verifyModule(b"inline")) {
+      errs.append(m.errs)
+      return IB_FAILED
+    }
+    t = tick(clk, wall, SW_INLINE, t)
+    if (x.needDirty.len != 0u64 || x.needBody.len != 0u64) { return IB_AGAIN }
+  }
+  val queue = x.queue(m, true)
+  val mode = SH_CODE | (if (opt >= 2u64) SH_POST else SH_PRE)
+  val parts = shardRun(m, queue, mode, shardJobs(jobs, x.weight(m, queue), queue.len))
+  t = tick(clk, wall, SW_CODE, t)
+  val ix = indexParts(m, parts)
+  for (k in 0u64 until queue.len) {
+    val f = queue[k].toU64()
+    val p = ix.part[f].toU64() - 1u64
+    if (parts[p][ix.at[f] + SR_OK] == 0u32) {
+      val e = takeWords(parts[p], ix.at[f] + SR_BODY, errs)
+      return IB_FAILED
+    }
+  }
+  for (f in 0u64 until nf) { o.fnOff.push(0xFFFFFFFFFFFFFFFFu64) }
+  if (target == 1u64) { emitStartX64(m, o) }
+  if (target == 2u64) { emitStartLinuxA64(m, o) }
+  val patchBegin = clk.now()
+  val selective = x.dev.enabled && x.patchSlots(m,o,ix,parts)
+  if (selective) { x.dev.patchTime = clk.now()-patchBegin }
+  var fresh = Bytes()
+  var order = Buf<U64>()
+  val none = Buf<U32>()
+  val noPre = Bytes.zeros(4u64)
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 || m.fAlias[f].toU64() != f) {
+      val part = ix.part[f]
+      if (m.fDefined[f] == 1u8) {
+        if (x.dev.enabled && !selective) { x.dev.funcs.push(f); x.dev.fixes.push(o.fixOff.len) }
+        if (part != 0u32) {
+          if (!selective) {
+            val g0 = m.gOff.len
+            joinCode(m, o, parts[part.toU64() - 1u64], ix.at[f])
+            for (g in g0 until m.gOff.len) { x.gOwner.push(f.truncU32()) }
+          }
+          x.built = x.built + 1u64
+        } else {
+          if (!selective && !x.joinOld(m, o, f)) {
+            errs.append(b"internal error: a cached function refers to something that is gone: ")
+            m.appendSym(errs, m.fName[f])
+            errs.push(10u8)
+            return IB_FAILED
+          }
+          x.reused = x.reused + 1u64
+        }
+      }
+      order.push(x.fsid[f].toU64())
+      // the old record: a function that did not change, or one whose code came out the same
+      if (x.virt[f] == 1u8 || (m.fDefined[f] == 1u8 && part == 0u32)) {
+        order.push(x.recOf(f))
+      } else {
+        order.push(fresh.len | IC_NEW)
+        val p = if (pre[f].len == 0u64) noPre.share() else pre[f].share()
+        if (part != 0u32) { x.encode(m, f, true, parts[part.toU64() - 1u64], ix.at[f], p, fresh) }
+        else { x.encode(m, f, false, none, 0u64, p, fresh) }
+      }
+    }
+  }
+  var packKey = 0u64
+  pack = x.seal(order,fresh,opt < 2u64,packKey)
+  if (x.dev.enabled) {
+    x.dev.packKey = packKey
+    if (selective) {
+      val start = clk.now()
+      x.dev.finishPatch(o.text)
+      x.dev.patchTime += clk.now()-start
+    }
+    else {
+      val key = x.layoutDigest(m)
+      x.dev.layoutKey = key
+      val symbols = x.fsid.share()
+      x.dev.layout(o,symbols)
+    }
+  }
+  if (!selective) { joinAliases(m, o) }
+  t = tick(clk, wall, SW_JOIN, t)
+  IB_DONE
+}
+// the real functions to compile, largest first; with `code`, only those without usable code
+partial fun Incr.queue(&this, m: &M, code: Bool): Buf<U32> {
+  var weight = 0u64
+  val all = shardQueue(m, 0u64, weight)
+  var out = Buf<U32>()
+  for (k in 0u64 until all.len) {
+    val f = all[k].toU64()
+    if (this.virt[f] == 0u8 && !(code && this.keeps(f))) { out.push(all[k]) }
+  }
+  out
+}
+partial fun Incr.weight(&this, m: &M, queue: &Buf<U32>): U64 {
+  var n = 0u64
+  for (k in 0u64 until queue.len) { n = n + m.fNI[queue[k].toU64()].toU64() + 4u64 * m.fNB[queue[k].toU64()].toU64() }
+  n
+}
+
+// Stable slots alone do not prove that old references are still correct.
+// Include aliases, generated constants, argument bytes and global identities.
+partial fun Incr.layoutDigest(&this,m: &M): U64 {
+  var b = Bytes()
+  b.pushLe64(icSum(m.gData,0))
+  b.pushLe64(this.fsid.len)
+  for (j in 0u64 until this.fsid.len) {
+    b.pushLe32(this.fsid[j])
+    b.pushLe32(m.fAlias[j])
+  }
+  for (j in 0u64 until m.gOff.len) {
+    b.pushLe64(m.gOff[j]); b.pushLe64(m.gLen[j]); b.pushLe64(m.gAlign[j])
+    b.push(m.gMut[j])
+    if (j < this.gsid.len) { b.pushLe32(this.gsid[j]) }
+    else { b.pushLe32(this.gOwner[j-this.gBase]) }
+  }
+  icSum(b,0)
+}
+
+// Speculate on private buffers so any mismatch can take the ordinary join.
+partial fun Incr.patchSlots(&mut this,m: &mut M,o: &mut Obj,ix: &ShardIndex,parts: &Buf<Buf<U32>>): Bool {
+  val b = this.dev.old.share()
+  if (b.len < 64 || this.base == 0 || b.loadLe32(8) >= 20 || b.loadLe64(0) != icSum(b,8)) { return false }
+  val n = b.loadLe32(12).toU64()
+  val meta = 16+12*n
+  val imports = m.regs[R_IMPORTS]
+  if (b.len != meta+48+8*imports || b.loadLe64(meta+8) != this.old.loadLe64(this.base+IT_KEY)) { return false }
+  val sig = b.loadLe64(meta+16)
+  val co = b.loadLe64(meta+24)
+  val da = b.loadLe64(meta+32)
+  val prev = this.dev.prev.share()
+  // SuperBlob header (20), CodeDirectory (88), "clever-nat" and NUL (11).
+  val hashes = sig+%119
+  if (sig > prev.len || co > da || da >= sig || sig-da < MO_PAGE || hashes+32*((sig+4095)/4096) != prev.len || b.loadLe64(b.len-8) != icSum(prev,0)) { return false }
+  var work = m.share()
+  var tmp = o.share()
+  var trial = this.share()
+  var next = b.share()
+  val text = textBase(m,o,0)-MO_BASE
+  var slot = text
+  var j = 0u64
+  var total = slot
+  for (i in 0u64 until n) { total += b.loadLe32(20+12*i).toU64() }
+  if (total+alignUp(total/10,16) >= 134217728 || total > co) { return false }
+  var tail = total
+  var oldTail = total
+  var ranges = Buf<U64>()
+  var img = prev.share()
+  for (f in 0u64 until m.fName.len) {
+    if (m.fDefined[f] != 1) { continue }
+    // a scrub size depends on frames all over the image (scrub.clvr): link it again
+    if (isSecretEntry(m,f)) { return false }
+    val at = 16+12*j
+    if (j >= n || b.loadLe32(at) != this.fsid[f]) { return false }
+    val cap = b.loadLe32(at+4).toU64()
+    val used = b.loadLe32(at+8).toU64()
+    if (cap == 0 || cap%64 != 0 || used%4 != 0) { return false }
+    val part = ix.part[f].toU64()
+    if (part == 0) {
+      if (used > cap) {
+        if (oldTail != tail) { return false }
+        tail += used
+      }
+      val r = this.recOf(f)
+      val p = this.rw(r,IR_CODE).toU64()+5
+      if (this.rw(r,p) != 0) { val end = trial.addGlobals(work,r,p,f.truncU32()) }
+    } else {
+      val start = tmp.text.len
+      val fix = tmp.fixOff.len
+      val g0 = work.gOff.len
+      joinCode(work,tmp,parts[part-1],ix.at[f])
+      for (g in g0 until work.gOff.len) { trial.gOwner.push(f.truncU32()) }
+      val size = tmp.text.len-start
+      if (size%4 != 0 || size == 0) { return false }
+      patch32(next,at+8,size)
+      var dest = slot
+      if (size > cap) {
+        dest = tail
+        tail += size
+        if (tail > co || tail-total > (total-text)/10) { return false }
+        patch32(img,slot,encB(dispImm26(dest-slot)).toU64())
+        ranges.push(dest); ranges.push(tail)
+      }
+      ranges.push(slot); ranges.push(slot+cap)
+      var p = slot+(if (size > cap) 4u64 else size)
+      while (p < slot+cap) { patch32(img,p,0xd4200000); p += 4 }
+      for (k in 0u64 until size) { img[dest+k] = tmp.text[start+k] }
+      for (k in fix until tmp.fixOff.len) { tmp.fixOff[k] = dest+(tmp.fixOff[k]-start) }
+    }
+    tmp.fnOff[f] = slot
+    if (used > cap) { oldTail += used }
+    slot += cap
+    j += 1
+  }
+  if (j != n || oldTail > co || tail > co || trial.layoutDigest(work) != b.loadLe64(meta)) { return false }
+  if (tail < oldTail) {
+    ranges.push(tail); ranges.push(oldTail)
+    var p = tail
+    while (p < oldTail) { patch32(img,p,0xd4200000); p += 4 }
+  }
+  for (i in 0u64 until imports) {
+    val off = b.loadLe64(meta+40+8*i)
+    if (off != NC_NONE) { tmp.fnOff[i] = text+off }
+  }
+  layoutData(work,tmp)
+  tmp.text = img
+  var aliases = work.share()
+  joinAliases(aliases,tmp)
+  if (!resolveA64(work,tmp,MO_BASE,MO_BASE+co,MO_BASE+da)) { return false }
+  var d = this.dev.share()
+  d.selective = true
+  d.signature = sig
+  d.hashStart = hashes
+  d.generation = b.loadLe32(8).toU64()+1
+  d.overflow = tail-total
+  patch32(next,8,d.generation)
+  var seen = Bytes.zeros((sig+4095)/4096)
+  for (i in 0u64 until ranges.len/2) {
+    for (page in ranges[2*i]/4096 until (ranges[2*i+1]+4095)/4096) {
+      if (seen[page] != 0) { continue }
+      seen[page] = 1
+      val start = page*4096
+      if (!d.samePage(tmp.text,start,start+4096)) {
+        d.dirty.push(start)
+        var hash = Bytes()
+        sha256Into(tmp.text,start,4096,hash)
+        for (k in 0u64 until 32u64) { tmp.text[d.hashStart+32*page+k] = hash[k] }
+      }
+    }
+  }
+  d.hashed = d.dirty.len
+  d.next = next
+  this.dev = d
+  this.gOwner = trial.gOwner.share()
+  m = work
+  o = tmp
+  true
+}
+partial fun DevMap.finishPatch(&mut this,img: &Bytes) {
+  val at = 24+12*this.next.loadLe32(12).toU64()
+  patch32(this.next,at,this.packKey & 0xffffffff)
+  patch32(this.next,at+4,this.packKey >> 32)
+  val end = this.next.len
+  val imageKey = icSum(img,0)
+  patch32(this.next,end-8,imageKey & 0xffffffff)
+  patch32(this.next,end-4,imageKey >> 32)
+  val sum = icSum(this.next,8)
+  patch32(this.next,0,sum & 0xffffffff)
+  patch32(this.next,4,sum >> 32)
+}
+
+// ---- the map of the pages ----
+// Behind DevMap's map come the places of the program's globals, for a patch that sees a few functions only:
+// (symbol, virtual address (2))*, then the length of the map and a checksum of all before it.
+
+partial fun pagesPlaces(x: &mut Incr, m: &M, o: &Obj) {
+  var next = x.dev.next.share()
+  x.dev.next = Bytes()
+  val size = next.len
+  val meta = 16+12*next.loadLe32(12).toU64()
+  val co = next.loadLe64(meta+24)
+  val da = next.loadLe64(meta+32)
+  var w = o.share()
+  layoutData(m,w)
+  for (j in 0u64 until x.gsid.len) {
+    next.pushLe32(x.gsid[j])
+    next.pushLe64(globalVa(m,w,j,MO_BASE+co,MO_BASE+da))
+  }
+  pagesSeal(next,size)
+  x.dev.next = next
+}
+partial fun pagesSeal(next: &mut Buf<U8>, size: U64) {
+  next.pushLe64(size)
+  val sum = icSum(next,0)
+  next.pushLe64(sum)
+}
+// the length of the map, or 0
+partial fun pagesSize(b: &Bytes): U64 {
+  if (b.len < 80) { return 0 }
+  val size = b.loadLe64(b.len-16)
+  if (size < 64 || size > b.len-16 || (b.len-16-size)%12 != 0 || b.loadLe64(b.len-8) != icSumTo(b,0,b.len-8)) { return 0 }
+  size
+}
+
+// ---- a few functions ----
+// An edit of the code of a few functions, below -O2: nothing is inlined, so when they still call the same
+// functions, use the same data and are like no other function, before and after, all else is as the last build
+// left it. The module then has those functions, and declarations of what they call. Their code goes into their
+// slots of the image, and their records into the tail of the pack. No step looks at the rest of the program but
+// for the checksums. `false`, or a symbol that is NONE: the build has to see all.
+
+// The pack `old` for that, when it is of the program with the digest `program`.
+suspend fun fewOpen(old: Bytes, config: &Buf<U32>, program: U64, jobs: U64): Incr {
+  var x = newIncr()
+  if (old.len < IC_HDR+IT_HDR) { return x }
+  val end = old.loadLe32(32).toU64()*4
+  if (end > old.len-IT_HDR) { return x }
+  if (old.loadLe64(end+IT_PROGRAM) != program || old.loadLe32(end+IT_READY) != 1) { return x }
+  if (packEnd(old,config,jobs) != end) { return x }
+  val n = old.loadLe32(end+IT_ALL).toU64()
+  val table = old.loadLe32(end+IT_TABLE).toU64()
+  val index = end+old.loadLe32(end+IT_INDEX).toU64()
+  if (index+24*n+4*table != old.len || n == 0 || table < 2*n) { return x }
+  x.config.append(config)
+  x.old = old.share()
+  x.base = end
+  x.flags = old.loadLe32(end+IT_FLAGS)
+  x.funcs = old.loadLe32(end+IT_FUNCS).toU64()
+  x.folded = old.loadLe32(end+IT_FOLDED).toU64()
+  x.count = n
+  // the symbol table reads the names in the pack
+  x.st.symPool = old.share()
+  x.st.symOff.clear(); x.st.symLen.clear()
+  for (s in 0u64 until n) {
+    val at = old.loadLe32(index+4*s)
+    if (at.toU64()+4 > index) { return newIncr() }
+    x.st.symOff.push(at+4)
+    x.st.symLen.push(old.loadLe32(at.toU64()))
+    x.rec.push(old.loadLe32(index+4*n+4*s).toU64())
+    x.fnOf.push(NONE)
+    x.gOf.push(NONE)
+  }
+  x.st.symTab.clear()
+  for (s in 0u64 until table) { x.st.symTab.push(old.loadLe32(index+24*n+4*s)) }
+  x.valid = Buf<U8>.zeros(n)
+  x.real = Buf<U8>.zeros(n)
+  x.key = Buf<U32>.zeros(4*n)
+  x.on = true
+  x
+}
+partial fun Incr.symbol(&this, name: &Bytes): U32 {
+  val at = this.st.symTab[this.st.symSlot(name)]
+  if (at == 0) NONE else at-1
+}
+partial fun Incr.symbolName(&this, s: U64): Bytes = this.st.symBytes(s.truncU32())
+// Is x the digest of function s alone? k: 0 of its NatIR, 1 for folding.
+partial fun Incr.alone(&this, k: U64, s: U64, x: U64): Bool {
+  val n = this.count
+  val from = this.old.len-4*this.st.symTab.len-16*n+8*n*k
+  if (this.old.loadLe64(from+8*s) == 0) { return false }
+  val was = this.old.loadLe64(from+8*s)
+  for (j in 0u64 until n) {
+    val y = this.old.loadLe64(from+8*j)
+    if (j != s && (y == x || y == was)) { return false }
+  }
+  true
+}
+// has list `at` of record r the symbols of fs and no others?
+partial fun Incr.sameSet(&this, r: U64, at: U64, fs: &Buf<U32>): Bool {
+  val n = this.rw(r,at).toU64()
+  for (k in 0u64 until fs.len) {
+    var there = false
+    for (q in 0u64 until n) { if (this.rw(r,at+1+q) == fs[k]) { there = true; break } }
+    if (!there) { return false }
+  }
+  for (q in 0u64 until n) {
+    var there = false
+    for (k in 0u64 until fs.len) { if (this.rw(r,at+1+q) == fs[k]) { there = true; break } }
+    if (!there) { return false }
+  }
+  true
+}
+partial fun Incr.symbolsOf(&this, fs: &Buf<U32>): Buf<U32> {
+  var out = Buf<U32>()
+  for (k in 0u64 until fs.len) { out.push(this.fsid[fs[k].toU64()]) }
+  out
+}
+// The tail with the records in fresh, for the functions fs; none when it gets too long.
+partial fun Incr.fewSeal(&this, fs: &Buf<U32>, fresh: &Bytes, program: U64, key: &mut U64): Bytes {
+  val end = this.base
+  val old = this.old.share()
+  val n = this.count
+  val index = end+old.loadLe32(end+IT_INDEX).toU64()
+  var t = Buf<U8>.withCapacity(old.len-end+fresh.len)
+  // header and symbols
+  var at = end+old.loadLe32(end+IT_RECAT).toU64()
+  t.append(old.sub(end,at-end))
+  var recs = this.rec.share()
+  var count = 0u64
+  while (at < index) {
+    val s = this.rw(at,IR_NAME).toU64()
+    val len = 4*this.rw(at,IR_LEN).toU64()
+    var again = false
+    for (k in 0u64 until fs.len) { if (this.fsid[fs[k].toU64()].toU64() == s) { again = true } }
+    if (!again) { recs[s] = end+t.len; t.append(old.sub(at,len)); count += 1 }
+    at += len
+  }
+  if (at != index) { return Bytes() }
+  at = 0
+  while (at < fresh.len) {
+    recs[fresh.loadLe32(at+4*IR_NAME).toU64()] = end+t.len+at
+    at += 4*fresh.loadLe32(at).toU64()
+    count += 1
+  }
+  t.append(fresh)
+  if (t.len-this.w(end+IT_RECAT).toU64() > end/4+IT_SLACK) { return Bytes() }
+  icPatch(t,IT_RECS,count)
+  icPatch(t,IT_PROGRAM,program & 0xffffffff)
+  icPatch(t,IT_PROGRAM+4,program >> 32)
+  icPatch(t,IT_INDEX,t.len)
+  t.append(old.sub(index,4*n))
+  for (s in 0u64 until n) { t.pushLe32(recs[s].truncU32()) }
+  val tables = t.len
+  t.append(old.sub(index+8*n,old.len-index-8*n))
+  for (k in 0u64 until fs.len) {
+    val f = fs[k].toU64()
+    val s = this.fsid[f].toU64()
+    val x = icShort(this.s0,4*f)
+    icPatch(t,tables+8*s,x & 0xffffffff)
+    icPatch(t,tables+8*s+4,x >> 32)
+    val y = this.folds[f]
+    icPatch(t,tables+8*n+8*s,y & 0xffffffff)
+    icPatch(t,tables+8*n+8*s+4,y >> 32)
+  }
+  sealTail(t,old.loadLe64(36))
+  key = t.loadLe64(IT_KEY)
+  packPatch(old,end,t)
+}
+// m: the functions fs with their bodies, the others declared. this.folds: by function of m, the digest for
+// folding of those in fs. dev: its image and map are the last build's, and on success the new ones.
+suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>, program: U64, dev: &mut DevMap, clk: &mut Clock, wall: &mut Buf<U64>, pack: &mut Buf<U8>): Bool {
+  m.regs[R_OPT] = opt
+  var t = clk.now()
+  x.begin(m)
+  x.digests(m,jobs)
+  val names = x.symbolKeys.share()
+  for (k in 0u64 until fs.len) {
+    val f = fs[k].toU64()
+    val s = x.fsid[f].toU64()
+    val r = x.rec[s]
+    // no constants of its own, which would move those of others
+    val c = x.rw(r,IR_CODE).toU64()
+    if (c == 0 || x.rw(r,c+5) != 0 || x.rw(r,x.lists(r,3)) != 0 || isSecretEntry(m,f)) { return false }
+    if (!x.alone(0,s,icShort(x.s0,4*f)) || !x.alone(1,s,x.folds[f])) { return false }
+    val e2 = x.symbolsOf(x.e2[f])
+    val fa = x.symbolsOf(x.fa[f])
+    if (!x.sameSet(r,x.lists(r,0),e2) || !x.sameSet(r,x.lists(r,1),e2) || !x.sameSet(r,x.lists(r,2),fa)) { return false }
+    // V0, as in Incr.fold
+    var w = Buf<U32>()
+    for (q in 0u64 until 4u64) { w.push(x.s0[4*f+q]) }
+    for (q in 0u64 until x.e2[f].len) { icSym(w,names,x.e2[f][q].toU64()) }
+    var d = Buf<U32>()
+    incrDigest(w,0,d)
+    for (q in 0u64 until 4u64) { x.v[4*f+q] = d[q] }
+    x.log[f].append(d)
+  }
+  markRuntime(m)
+  t = tick(clk,wall,SW_PREP,t)
+  val parts = shardRun(m,fs,SH_CODE | SH_PRE,shardJobs(jobs,x.weight(m,fs),fs.len))
+  val ix = indexParts(m,parts)
+  t = tick(clk,wall,SW_CODE,t)
+  // the map
+  val b = dev.old.share()
+  if (b.len < 64 || b.loadLe32(8) >= 20 || b.loadLe64(0) != icSum(b,8)) { return false }
+  val n = b.loadLe32(12).toU64()
+  val meta = 16+12*n
+  val imports = m.regs[R_IMPORTS]
+  if (b.len != meta+48+8*imports || b.loadLe64(meta+8) != x.old.loadLe64(x.base+IT_KEY)) { return false }
+  val sig = b.loadLe64(meta+16)
+  val co = b.loadLe64(meta+24)
+  val da = b.loadLe64(meta+32)
+  val hashes = sig+%119
+  val end = dev.prev.len
+  if (sig > end || co > da || da >= sig || sig-da < MO_PAGE || hashes+32*((sig+4095)/4096) != end || end <= IC_CHUNK) { return false }
+  var o = newObj()
+  val text = textBase(m,o,0)-MO_BASE
+  var place = Buf<U32>.zeros(m.fName.len)
+  for (f in 0u64 until m.fName.len) { o.fnOff.push(NC_NONE); x.fnOf[x.fsid[f].toU64()] = f.truncU32() }
+  var slot = text
+  var spill = 0u64
+  for (j in 0u64 until n) {
+    val at = 16+12*j
+    val f = x.fnOf[b.loadLe32(at).toU64()]
+    val cap = b.loadLe32(at+4).toU64()
+    val used = b.loadLe32(at+8).toU64()
+    if (f != NONE) { o.fnOff[f.toU64()] = slot; place[f.toU64()] = j.truncU32()+1 }
+    if (used > cap) { spill += used }
+    slot += cap
+  }
+  if (slot > co) { return false }
+  for (i in 0u64 until imports) {
+    val off = b.loadLe64(meta+40+8*i)
+    if (off != NC_NONE) { o.fnOff[i] = text+off }
+  }
+  val places = o.fnOff.share()
+  // the code, and records with it
+  val g0 = m.gOff.len
+  var fresh = Bytes()
+  var next = b.share()
+  val pre = Bytes.zeros(4)
+  var from = Buf<U64>()
+  for (k in 0u64 until fs.len) {
+    val f = fs[k].toU64()
+    val part = ix.part[f].toU64()
+    if (part == 0 || place[f] == 0) { return false }
+    if (parts[part-1][ix.at[f]+SR_OK] == 0) { return false }
+    val at = 16+12*(place[f].toU64()-1)
+    val start = o.text.len
+    val fix = o.fixOff.len
+    joinCode(m,o,parts[part-1],ix.at[f])
+    val size = o.text.len-start
+    val cap = b.loadLe32(at+4).toU64()
+    if (m.gOff.len != g0 || size == 0 || size%4 != 0 || size > cap || b.loadLe32(at+8).toU64() > cap) { return false }
+    patch32(next,at+8,size)
+    while (o.text.len < start+cap) { o.text.pushLe32(0xd4200000) }
+    for (q in fix until o.fixOff.len) { o.fixOff[q] = places[f]+(o.fixOff[q]-start) }
+    from.push(start)
+    x.encode(m,f,true,parts[part-1],ix.at[f],pre,fresh)
+  }
+  for (f in 0u64 until o.fnOff.len) { o.fnOff[f] = places[f] }
+  for (q in 0u64 until o.fixOff.len) {
+    val kind = o.fixKind[q]
+    if (kind == FX_BL || kind == FX_B || kind == FX_ADRF) { if (o.fnOff[o.fixTgt[q]] == NC_NONE) { return false } }
+    else if (kind != FX_ADRP) { return false }
+  }
+  // the globals are where the map says
+  val table = dev.funcs.share()
+  o.gMOff = Buf<U64>.zeros(m.gOff.len)
+  for (g in 0u64 until x.gsid.len) {
+    var there = false
+    for (j in 0u64 until table.len/2) {
+      if (table[2*j] == x.gsid[g].toU64()) {
+        val va = table[2*j+1]
+        if (m.gMut[g] != 0) { o.gMOff[g] = va-%(MO_BASE+da) } else { m.gOff[g] = va-%(MO_BASE+co) }
+        there = true
+      }
+    }
+    if (!there) { return false }
+  }
+  var key = 0u64
+  val sealed = x.fewSeal(fs,fresh,program,key)
+  if (sealed.len == 0) { return false }
+  var terms = icTerms(dev.prev,0,end,jobs)
+  if (icAll(terms) != b.loadLe64(b.len-8)) { return false }
+
+  // Nothing can fail from here on, but for a branch that is too long: then the caller has no image any more
+  // and builds one (natExecutableIncr).
+  var img = dev.prev.share()
+  dev.prev = Bytes()
+  val code = o.text.share()
+  var was = Buf<Bytes>()
+  for (k in 0u64 until fs.len) {
+    val at = places[fs[k].toU64()]
+    val cap = (if (k+1 < fs.len) from[k+1] else code.len)-from[k]
+    was.push(img.sub(at,cap).toBuf())
+    for (q in 0u64 until cap/4) { patch32(img,at+4*q,code.loadLe32(from[k]+4*q).toU64()) }
+  }
+  o.text = img
+  img = Bytes()
+  val fits = resolveA64(m,o,MO_BASE,MO_BASE+co,MO_BASE+da)
+  img = o.text.share()
+  o.text = Bytes()
+  if (!fits) { return false }
+  var chunks = Buf<U64>()
+  for (k in 0u64 until fs.len) {
+    val at = places[fs[k].toU64()]
+    for (page in at/4096 until (at+was[k].len+4095)/4096) {
+      var same = true
+      for (p in (if (page*4096 > at) page*4096 else at) until icLeast(page*4096+4096,at+was[k].len)) { if (img[p] != was[k][p-at]) { same = false; break } }
+      for (q in 0u64 until dev.dirty.len) { if (dev.dirty[q] == page*4096) { same = true } }
+      if (!same) { dev.dirty.push(page*4096) }
+    }
+  }
+  for (k in 0u64 until dev.dirty.len) {
+    val start = dev.dirty[k]
+    var hash = Bytes()
+    sha256Into(img,start,4096,hash)
+    val at = hashes+32*(start/4096)
+    for (q in 0u64 until 32u64) { img[at+q] = hash[q] }
+    chunks.push(start/IC_CHUNK); chunks.push(at/IC_CHUNK); chunks.push((at+31)/IC_CHUNK)
+  }
+  for (k in 0u64 until chunks.len) { terms[chunks[k]] = icChunk(img,0,end,chunks[k]) }
+  dev.selective = true
+  dev.signature = sig
+  dev.hashStart = hashes
+  dev.generation = b.loadLe32(8).toU64()+1
+  dev.hashed = dev.dirty.len
+  dev.overflow = spill
+  patch32(next,8,dev.generation)
+  patch32(next,meta+8,key & 0xffffffff)
+  patch32(next,meta+12,key >> 32)
+  val sum = icAll(terms)
+  patch32(next,b.len-8,sum & 0xffffffff)
+  patch32(next,b.len-4,sum >> 32)
+  val all = icSum(next,8)
+  patch32(next,0,all & 0xffffffff)
+  patch32(next,4,all >> 32)
+  dev.next = next
+  dev.prev = img
+  pack = sealed
+  t = tick(clk,wall,SW_JOIN,t)
+  true
+}

@@ -19,7 +19,8 @@ four facts about `den`, proved here:
 
 `Tm.replace` keeps the replacing term as it is when it is read at its own width, and wraps
 it in a `cast` otherwise, so that a law instantiated with the arguments of a call reproduces,
-node for node, the term `fromCore` builds for the call.
+node for node, the term `fromCore` builds for the call. At a `letE` it does not go under the
+binder, where `s` could be captured: it binds `y` to `s` around it, which means the same.
 -/
 
 namespace Clever.Kernel
@@ -46,26 +47,40 @@ def Tm.replace : Tm t → Nat → Tm (.bv v) → Tm t
   | .ite c a b, y, s => .ite (c.replace y s) (a.replace y s) (b.replace y s)
   | .assert c a, y, s => .assert (c.replace y s) (a.replace y s)
   | .seq a b, y, s => .seq (a.replace y s) (b.replace y s)
+  | .letE i a b, y, s => .letE y s (.letE i a b)
 
 /-- No `assert` anywhere: the term never traps. -/
 def Tm.total : Tm t → Bool
   | .var .. | .lit .. | .blit _ => true
-  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b => a.total && b.total
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b
+  | .letE _ a b => a.total && b.total
   | .not a | .cast _ a | .extract _ _ a | .bnot a => a.total
   | .ite c a b => c.total && a.total && b.total
   | .assert .. => false
 
-/-- One more than the largest variable index (0 for a closed term). -/
+/-- One more than the largest variable index read, bound ones included (0: a closed term). -/
 def Tm.varBound : Tm t → Nat
   | .var i _ => i + 1
   | .lit .. | .blit _ => 0
-  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b =>
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b | .letE _ a b =>
     max a.varBound b.varBound
   | .not a | .cast _ a | .extract _ _ a | .bnot a => a.varBound
   | .ite c a b => max c.varBound (max a.varBound b.varBound)
   | .assert c a => max c.varBound a.varBound
 
-/-- Every read of variable `y` is at width `w`. -/
+/-- Every variable read is bound by a `letE` or in `bs`; `x.closedIn []`: `x` is closed. (Without
+a `letE` that is `x.varBound = 0`, which counts the bound variables too.) -/
+def Tm.closedIn : Tm t → List Nat → Bool
+  | .var i _, bs => bs.contains i
+  | .lit .., _ | .blit _, _ => true
+  | .bin _ a b, bs | .cmp _ a b, bs | .band a b, bs | .bor a b, bs | .beq a b, bs | .seq a b, bs =>
+    a.closedIn bs && b.closedIn bs
+  | .not a, bs | .cast _ a, bs | .extract _ _ a, bs | .bnot a, bs => a.closedIn bs
+  | .ite c a b, bs => c.closedIn bs && a.closedIn bs && b.closedIn bs
+  | .assert c a, bs => c.closedIn bs && a.closedIn bs
+  | .letE i a b, bs => a.closedIn bs && b.closedIn (i :: bs)
+
+/-- Every (free) read of variable `y` is at width `w`. -/
 def Tm.readsOnlyAt (y w : Nat) : Tm t → Bool
   | .var i v => i != y || v == w
   | .lit .. | .blit _ => true
@@ -74,8 +89,9 @@ def Tm.readsOnlyAt (y w : Nat) : Tm t → Bool
   | .not a | .cast _ a | .extract _ _ a | .bnot a => a.readsOnlyAt y w
   | .ite c a b => c.readsOnlyAt y w && a.readsOnlyAt y w && b.readsOnlyAt y w
   | .assert c a => c.readsOnlyAt y w && a.readsOnlyAt y w
+  | .letE i a b => a.readsOnlyAt y w && (i == y || b.readsOnlyAt y w)
 
-/-- The variables a term reads, with their widths. -/
+/-- The variables a term reads (its free variables), with their widths. -/
 def Tm.Reads : Tm t → Nat → Nat → Prop
   | .var i v, j, w => i = j ∧ v = w
   | .lit .., _, _ | .blit _, _, _ => False
@@ -84,13 +100,14 @@ def Tm.Reads : Tm t → Nat → Nat → Prop
   | .not a, j, w | .cast _ a, j, w | .extract _ _ a, j, w | .bnot a, j, w => a.Reads j w
   | .ite c a b, j, w => c.Reads j w ∨ a.Reads j w ∨ b.Reads j w
   | .assert c a, j, w => c.Reads j w ∨ a.Reads j w
+  | .letE i a b, j, w => a.Reads j w ∨ (j ≠ i ∧ b.Reads j w)
 
 /-! ## Locality and closed terms -/
 
 theorem den_congr_reads (A B : Env) : ∀ {t : Ty} (x : Tm t),
     (∀ j w, x.Reads j w → read A j w = read B j w) → den A x = den B x := by
   intro t x
-  induction x with
+  induction x generalizing A B with
   | var i w =>
     intro h
     have := h i w ⟨rfl, rfl⟩
@@ -99,54 +116,67 @@ theorem den_congr_reads (A B : Env) : ∀ {t : Ty} (x : Tm t),
   | lit => intro _; rfl
   | blit => intro _; rfl
   | bin op a b iha ihb =>
-    intro h; simp only [den, iha (fun j w r => h j w (Or.inl r)), ihb (fun j w r => h j w (Or.inr r))]
-  | not a ih => intro h; simp only [den, ih h]
-  | cast v a ih => intro h; simp only [den, ih h]
-  | extract lo len a ih => intro h; simp only [den, ih h]
+    intro h; simp only [den, iha _ _ (fun j w r => h j w (Or.inl r)), ihb _ _ (fun j w r => h j w (Or.inr r))]
+  | not a ih => intro h; simp only [den, ih _ _ h]
+  | cast v a ih => intro h; simp only [den, ih _ _ h]
+  | extract lo len a ih => intro h; simp only [den, ih _ _ h]
   | cmp op a b iha ihb =>
-    intro h; simp only [den, iha (fun j w r => h j w (Or.inl r)), ihb (fun j w r => h j w (Or.inr r))]
-  | bnot a ih => intro h; simp only [den, ih h]
+    intro h; simp only [den, iha _ _ (fun j w r => h j w (Or.inl r)), ihb _ _ (fun j w r => h j w (Or.inr r))]
+  | bnot a ih => intro h; simp only [den, ih _ _ h]
   | band a b iha ihb =>
-    intro h; simp only [den, iha (fun j w r => h j w (Or.inl r)), ihb (fun j w r => h j w (Or.inr r))]
+    intro h; simp only [den, iha _ _ (fun j w r => h j w (Or.inl r)), ihb _ _ (fun j w r => h j w (Or.inr r))]
   | bor a b iha ihb =>
-    intro h; simp only [den, iha (fun j w r => h j w (Or.inl r)), ihb (fun j w r => h j w (Or.inr r))]
+    intro h; simp only [den, iha _ _ (fun j w r => h j w (Or.inl r)), ihb _ _ (fun j w r => h j w (Or.inr r))]
   | beq a b iha ihb =>
-    intro h; simp only [den, iha (fun j w r => h j w (Or.inl r)), ihb (fun j w r => h j w (Or.inr r))]
+    intro h; simp only [den, iha _ _ (fun j w r => h j w (Or.inl r)), ihb _ _ (fun j w r => h j w (Or.inr r))]
   | ite c a b ihc iha ihb =>
     intro h
-    simp only [den, ihc (fun j w r => h j w (Or.inl r)), iha (fun j w r => h j w (Or.inr (Or.inl r))),
-      ihb (fun j w r => h j w (Or.inr (Or.inr r)))]
+    simp only [den, ihc _ _ (fun j w r => h j w (Or.inl r)), iha _ _ (fun j w r => h j w (Or.inr (Or.inl r))),
+      ihb _ _ (fun j w r => h j w (Or.inr (Or.inr r)))]
   | assert c a ihc iha =>
-    intro h; simp only [den, ihc (fun j w r => h j w (Or.inl r)), iha (fun j w r => h j w (Or.inr r))]
+    intro h; simp only [den, ihc _ _ (fun j w r => h j w (Or.inl r)), iha _ _ (fun j w r => h j w (Or.inr r))]
   | seq a b iha ihb =>
-    intro h; simp only [den, iha (fun j w r => h j w (Or.inl r)), ihb (fun j w r => h j w (Or.inr r))]
+    intro h; simp only [den, iha _ _ (fun j w r => h j w (Or.inl r)), ihb _ _ (fun j w r => h j w (Or.inr r))]
+  | letE i a b iha ihb =>
+    intro h
+    simp only [den, iha _ _ (fun j w r => h j w (Or.inl r))]
+    congr 1; funext v
+    refine ihb _ _ (fun j w r => ?_)
+    simp only [read]
+    rw [Env.set_get, Env.set_get]
+    by_cases hj : j = i
+    · rw [ite_eq_left hj, ite_eq_left hj]
+    · rw [ite_eq_right hj, ite_eq_right hj]; exact h j w (Or.inr ⟨hj, r⟩)
 
-theorem den_closed (A B : Env) {t : Ty} (x : Tm t) (h : x.varBound = 0) : den A x = den B x := by
-  apply den_congr_reads
-  intro j w r
-  exfalso
+theorem closedIn_reads : ∀ {t : Ty} (x : Tm t) (bs : List Nat), x.closedIn bs = true →
+    ∀ {j w : Nat}, x.Reads j w → j ∈ bs := by
+  intro t x
   induction x with
-  | var i v => simp [Tm.varBound] at h
-  | lit => exact r
-  | blit => exact r
-  | bin _ a b iha ihb | cmp _ a b iha ihb | band a b iha ihb | bor a b iha ihb
-  | beq a b iha ihb | seq a b iha ihb =>
-    simp only [Tm.varBound, Nat.max_eq_zero_iff] at h
-    rcases r with r | r
-    · exact iha h.1 r
-    · exact ihb h.2 r
-  | not a ih | cast _ a ih | extract _ _ a ih | bnot a ih => exact ih h r
+  | var i v =>
+    intro bs h j w r
+    simp only [Tm.closedIn, List.contains_iff_mem] at h
+    exact r.1 ▸ h
+  | lit | blit => intro _ _ _ _ r; exact r.elim
+  | bin _ a b iha ihb | cmp _ a b iha ihb | band a b iha ihb | bor a b iha ihb | beq a b iha ihb
+  | seq a b iha ihb | assert a b iha ihb =>
+    intro bs h j w r
+    simp only [Tm.closedIn, Bool.and_eq_true] at h
+    exact r.elim (iha bs h.1) (ihb bs h.2)
+  | not a ih | cast _ a ih | extract _ _ a ih | bnot a ih => intro bs h j w r; exact ih bs h r
   | ite c a b ihc iha ihb =>
-    simp only [Tm.varBound, Nat.max_eq_zero_iff] at h
-    rcases r with r | r | r
-    · exact ihc h.1 r
-    · exact iha h.2.1 r
-    · exact ihb h.2.2 r
-  | assert c a ihc iha =>
-    simp only [Tm.varBound, Nat.max_eq_zero_iff] at h
+    intro bs h j w r
+    simp only [Tm.closedIn, Bool.and_eq_true] at h
+    exact r.elim (ihc bs h.1.1) (·.elim (iha bs h.1.2) (ihb bs h.2))
+  | letE i a b iha ihb =>
+    intro bs h j w r
+    simp only [Tm.closedIn, Bool.and_eq_true] at h
     rcases r with r | r
-    · exact ihc h.1 r
-    · exact iha h.2 r
+    · exact iha bs h.1 r
+    · exact (List.mem_cons.mp (ihb _ h.2 r.2)).resolve_left r.1
+
+theorem den_closed (A B : Env) {t : Ty} (x : Tm t) (h : x.closedIn [] = true) :
+    den A x = den B x :=
+  den_congr_reads A B x fun _ _ r => absurd (closedIn_reads x [] h r) List.not_mem_nil
 
 theorem reads_lt : ∀ {t : Ty} (x : Tm t) {j w : Nat}, x.Reads j w → j < x.varBound := by
   intro t x
@@ -172,6 +202,11 @@ theorem reads_lt : ∀ {t : Ty} (x : Tm t) {j w : Nat}, x.Reads j w → j < x.va
     rcases r with r | r
     · have := ihc r; omega
     · have := iha r; omega
+  | letE i a b iha ihb =>
+    intro j w r; simp only [Tm.varBound]
+    rcases r with r | r
+    · have := iha r; omega
+    · have := ihb r.2; omega
 
 theorem reads_only (y w : Nat) : ∀ {t : Ty} (x : Tm t), x.readsOnlyAt y w = true →
     ∀ {v}, x.Reads y v → v = w := by
@@ -207,21 +242,31 @@ theorem reads_only (y w : Nat) : ∀ {t : Ty} (x : Tm t), x.readsOnlyAt y w = tr
     rcases r with r | r
     · exact ihc h.1 r
     · exact iha h.2 r
+  | letE i a b iha ihb =>
+    intro h v r
+    simp only [Tm.readsOnlyAt, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+    rcases r with r | r
+    · exact iha h.1 r
+    · rcases h.2 with h2 | h2
+      · exact absurd h2.symm r.1
+      · exact ihb h2 r.2
 
 /-! ## Total terms -/
 
 theorem ok_total (A : Env) : ∀ {t : Ty} (x : Tm t), x.total = true → ok A x = true := by
   intro t x
-  induction x with
+  induction x generalizing A with
   | var | lit | blit => intro _; rfl
   | bin _ a b iha ihb | cmp _ a b iha ihb | beq a b iha ihb | seq a b iha ihb =>
-    intro h; simp only [Tm.total, Bool.and_eq_true] at h; simp [ok, iha h.1, ihb h.2]
+    intro h; simp only [Tm.total, Bool.and_eq_true] at h; simp [ok, iha _ h.1, ihb _ h.2]
   | band a b iha ihb | bor a b iha ihb =>
-    intro h; simp only [Tm.total, Bool.and_eq_true] at h; simp [ok, iha h.1, ihb h.2]
-  | not a ih | cast _ a ih | extract _ _ a ih | bnot a ih => intro h; simp [ok, ih h]
+    intro h; simp only [Tm.total, Bool.and_eq_true] at h; simp [ok, iha _ h.1, ihb _ h.2]
+  | not a ih | cast _ a ih | extract _ _ a ih | bnot a ih => intro h; simp [ok, ih _ h]
   | ite c a b ihc iha ihb =>
-    intro h; simp only [Tm.total, Bool.and_eq_true] at h; simp [ok, ihc h.1.1, iha h.1.2, ihb h.2]
+    intro h; simp only [Tm.total, Bool.and_eq_true] at h; simp [ok, ihc _ h.1.1, iha _ h.1.2, ihb _ h.2]
   | assert => intro h; simp [Tm.total] at h
+  | letE i a b iha ihb =>
+    intro h; simp only [Tm.total, Bool.and_eq_true] at h; simp [ok, iha _ h.1, ihb _ h.2]
 
 theorem den_total (A : Env) {t : Ty} (x : Tm t) (h : x.total = true) : den A x = some (val A x) := by
   rw [den_eq, ok_total A x h]; rfl
@@ -247,6 +292,7 @@ theorem den_replace_congr (A : Env) (y : Nat) {v : Nat} (s₁ s₂ : Tm (.bv v))
   | not a ih | cast _ a ih | extract _ _ a ih | bnot a ih => simp only [Tm.replace, den, ih]
   | ite c a b ihc iha ihb => simp only [Tm.replace, den, ihc, iha, ihb]
   | assert c a ihc iha => simp only [Tm.replace, den, ihc, iha]
+  | letE => simp only [Tm.replace]; rw [den, den, hs]
 
 /-! ## Substitution -/
 
@@ -342,6 +388,14 @@ theorem den_replace (A : Env) (n y : Nat) {v : Nat} (s : Tm (.bv v)) (hs : s.tot
     intro hb hy
     simp only [Tm.varBound, Nat.max_le] at hb
     simp only [Tm.replace, den, ihc hb.1 hy, iha hb.2 hy]
+  | letE i a b =>
+    intro hb hy
+    simp only [Tm.replace]
+    rw [den, den_total A s hs]
+    refine den_congr_reads _ _ (.letE i a b) (fun j w r => ?_)
+    have hj := reads_lt _ r
+    simp only [read]
+    rw [Env.set_get, Env.upd_get A n y _ j (by omega)]
 
 /-- Setting `y` (read only at width `w`) to the value it already has changes nothing. -/
 theorem den_upd_same (A : Env) (n y w : Nat) {t : Ty} (x : Tm t) (hb : x.varBound ≤ n)

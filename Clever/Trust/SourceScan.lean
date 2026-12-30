@@ -162,6 +162,95 @@ structure FileWords where
   declassify : List Hit := []
   deriving Inhabited
 
+/-- The text of a token inside a type, without spaces (`Box<T>`, `Array<U8,32>`). -/
+def tyText : Tok → String
+  | .ident n => n
+  | .intLit _ _ t => t
+  | .lt => "<"
+  | .gt => ">"
+  | .shr => ">>"
+  | .comma => ","
+  | .dot => "."
+  | .question => "?"
+  | .lbracket => "["
+  | .rbracket => "]"
+  | _ => "_"
+
+/-- The index after the `<..>` that starts at `i`; `i` when none does. -/
+def afterAngles (toks : Array Token) (i : Nat) : Nat := Id.run do
+  let mut depth : Nat := 0
+  for j in [i:toks.size] do
+    match toks[j]!.tok with
+    | .lt => depth := depth + 1
+    | .gt => depth := depth - 1
+    | .shr => depth := depth - 2
+    | .lbrace | .rbrace | .eof => return i
+    | _ => pure ()
+    if depth == 0 then return if j == i then i else j + 1
+  return i
+
+/-- The text of the tokens from `i` up to `j`. -/
+def tyTexts (toks : Array Token) (i j : Nat) : String :=
+  String.join ((toks.extract i j).toList.map fun t => tyText t.tok)
+
+/-- The name declared by the `fun`, `law` or `const` at `k`, as written there: `f`, `T.f`,
+`Box<T>.f`; the type parameters after the keyword are skipped. -/
+def declName? (toks : Array Token) (k : Nat) : Option String := do
+  let i := afterAngles toks (k + 1)
+  let .ident a := (← toks[i]?).tok | none
+  let j := afterAngles toks (i + 1)
+  match (toks[j]?).map (fun (t : Token) => t.tok), (toks[j + 1]?).map (fun (t : Token) => t.tok) with
+  | some .dot, some (.ident b) => return s!"{tyTexts toks i j}.{b}"
+  | _, _ => return a
+
+/-- What the functions in a `{ .. }` body are members of. -/
+structure Owner where
+  /-- The type or module, or the trait of an `impl Tr for H`. -/
+  name : String
+  /-- `H` of an `impl Tr for H`. -/
+  head : Option String := none
+
+/-- The owner whose header starts at token `k`: a `data`, `enum`, `class` (`value`, `cap`,
+`actor`, `locked`), `trait`, `module` or `impl`. The words that are no keywords count only
+before a name. -/
+def owner? (toks : Array Token) (k : Nat) : Option Owner := do
+  let named : Option Owner := match (toks[k + 1]?).map (fun (t : Token) => t.tok) with
+    | some (.ident n) => some { name := n }
+    | _ => none
+  match (← toks[k]?).tok with
+  | .kw .data | .kw .enum | .ident "class" | .ident "trait" | .ident "module" => named
+  | .ident "impl" =>
+    -- `impl<T: B> H<T> {`, `impl<T: B> Tr for H<T> {`
+    let i := afterAngles toks (k + 1)
+    let .ident _ := (← toks[i]?).tok | none
+    let mut stop := i
+    let mut for? : Option Nat := none
+    while stop < toks.size && !(toks[stop]!.tok matches .lbrace | .eof | .ident "where") do
+      if toks[stop]!.tok == .kw .for then for? := some stop
+      stop := stop + 1
+    let text (a b : Nat) : String :=
+      String.join (((toks.extract a b).toList.filter (·.tok != .newline)).map fun t => tyText t.tok)
+    match for? with
+    | some f => return { name := text i f, head := some (text (f + 1) stop) }
+    | none => return { name := text i stop }
+  | _ => none
+
+/-- Member `n` of the bodies `os` (innermost first): `T.n`, `M.T.n`, and `Tr.n<H>` in an
+`impl Tr for H` (as `Core.Traits.implName` names it). -/
+def qualified (os : List Owner) (n : String) : String :=
+  os.foldl (fun n o => s!"{o.name}.{n}" ++ (o.head.map fun h => s!"<{h}>").getD "") n
+
+/-- The last name of a declaration `qualified` wrote: `n`. -/
+def bareName (decl : String) : String :=
+  let out := decl.foldl (fun (s : Nat × String) c =>
+    if c == '<' then (s.1 + 1, s.2) else if c == '>' then (s.1 - 1, s.2)
+    else if s.1 == 0 then (0, s.2.push c) else s) (0, "")
+  (out.2.splitOn ".").getLastD out.2
+
+#guard bareName "Box<Array<U8,2>>.open" == "open"
+#guard bareName "Op.open<dep.A>" == "open"
+#guard bareName "f" == "f"
+
 /-- Scan one file. `used l` says whether the top-level declaration that starts at line `l` of
 the program's text is part of the program (asked for files of other packages only);
 `starts` are the lines of the program's text where declarations start. -/
@@ -170,22 +259,39 @@ def scanFile (f : SrcFile) (starts : List Nat) (used : Nat → Bool) : Except St
   let mut out : FileWords := {}
   let mut decl := "(top level)"
   let mine := starts.filter f.holds
+  -- the open braces, innermost first: whose body each one opens, and the open parentheses
+  -- outside it; `owner` is the header read last, whose body the next `{` opens
+  let mut braces : List (Option Owner × Nat) := []
+  let mut parens := 0
+  let mut owner : Option Owner := none
   for h : i in [0:toks.size] do
     let t := toks[i]
     let next (k : Nat) : Option Tok := (toks[i + k]?).map (·.tok)
-    -- the declaration a token is in: the nearest `fun`, `law` or `const` before it
+    let owners := braces.filterMap (·.1)
+    if parens == 0 then
+      if let some o := owner? toks i then owner := some o
+    -- the declaration a token is in: the nearest `fun`, `law` or `const` before it, with the
+    -- type it is a member of (`A.open` and `B.open` are two functions)
     match t.tok with
+    | .lparen => parens := parens + 1
+    | .rparen => parens := parens - 1
+    | .lbrace =>
+      braces := (if parens == 0 then owner else none, parens) :: braces
+      if parens == 0 then owner := none
+      parens := 0
+    | .rbrace =>
+      if let (_, n) :: rest := braces then
+        braces := rest
+        parens := n
     | .kw .fun | .kw .law | .kw .const =>
       let pre := if t.tok == .kw .law then "law " else if t.tok == .kw .const then "const " else ""
-      match next 1, next 2, next 3 with
-      | some (.ident a), some .dot, some (.ident b) => decl := s!"{pre}{a}.{b}"
-      | some (.ident a), _, _ => decl := pre ++ a
-      | _, _, _ => pure ()
+      -- (a declaration with no body, `data A(..)`, ends where the next one starts)
+      if parens == 0 then owner := none
+      if let some n := declName? toks i then decl := pre ++ qualified owners n
     | .ident "unsafe" =>
       -- `unsafe fun f`: the word belongs to `f`
-      match next 1, next 2 with
-      | some (.kw .fun), some (.ident a) => decl := a
-      | _, _ => pure ()
+      if next 1 == some (.kw .fun) then
+        if let some n := declName? toks (i + 1) then decl := qualified owners n
     | _ => pure ()
     let counts := f.isRoot || (
       match (mine.filter (· ≤ t.pos.line + f.start - 1)).getLast? with
@@ -215,7 +321,8 @@ def scan (files : List SrcFile) (src : String) : Except String FileWords := do
   return out
 
 /-- The `declassify` inventory: `FILE FUNCTION COUNT`, one line per function, files and
-functions in source order. -/
+functions in source order. A method is named with its type (`A.open`, `Op.open<A>`), so that a
+`declassify` moved to another type's method of the same name is another line. -/
 def inventory (hs : List Hit) : List String := Id.run do
   let mut rows : Array (String × String × Nat) := #[]
   for h in hs do

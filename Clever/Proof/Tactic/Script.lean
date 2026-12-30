@@ -1,4 +1,5 @@
 import Clever.Kernel.Kernel
+import Clever.Proof.Tactic.Nlinarith
 import Clever.Kernel.Script
 import Clever.Kernel.FromCore
 
@@ -37,6 +38,7 @@ inductive UTm where
   | ite (c a b : UTm)
   | assert (c a : UTm)
   | seq (a b : UTm)
+  | letE (i w : Nat) (a b : UTm)
   deriving BEq, Inhabited, Repr
 
 def erase : Tm t → UTm
@@ -55,6 +57,7 @@ def erase : Tm t → UTm
   | .ite c a b => .ite (erase c) (erase a) (erase b)
   | .assert c a => .assert (erase c) (erase a)
   | .seq a b => .seq (erase a) (erase b)
+  | .letE (w := w) i a b => .letE i w (erase a) (erase b)
 
 def UTm.ty : UTm → Option Ty
   | .var _ w | .lit w _ => some (.bv w)
@@ -62,7 +65,7 @@ def UTm.ty : UTm → Option Ty
   | .bin _ a _ | .not a => a.ty
   | .cast v _ => some (.bv v)
   | .extract _ len _ => some (.bv len)
-  | .ite _ a _ | .assert _ a | .seq _ a => a.ty
+  | .ite _ a _ | .assert _ a | .seq _ a | .letE _ _ _ a => a.ty
 
 /-- Rebuild a typed term (`none` if `u` is not a term of type `t`). Literals keep the value
 `erase` gave them, so `toTm? (erase x) t` is `x` with each literal reduced mod `2^w` (which
@@ -96,6 +99,7 @@ partial def UTm.toTm? : UTm → (t : Ty) → Option (Tm t)
   | .seq a b, t => do
     let s ← a.ty
     pure (.seq (← a.toTm? s) (← b.toTm? t))
+  | .letE i w a b, t => do pure (.letE i (← a.toTm? (.bv w)) (← b.toTm? t))
   | _, _ => none
 
 /-- Literals reduced mod `2^w` (meaning-preserving; makes `erase` and `toTm?` inverse). -/
@@ -115,6 +119,7 @@ def normLits : Tm t → Tm t
   | .ite c a b => .ite (normLits c) (normLits a) (normLits b)
   | .assert c a => .assert (normLits c) (normLits a)
   | .seq a b => .seq (normLits a) (normLits b)
+  | .letE i a b => .letE i (normLits a) (normLits b)
 
 /-- First-order matching: `pat`'s variables below `n` are pattern variables. -/
 partial def mtch (n : Nat) (pat u : UTm) (σ : Array (Option UTm)) : Option (Array (Option UTm)) :=
@@ -139,10 +144,11 @@ partial def mtch (n : Nat) (pat u : UTm) (σ : Array (Option UTm)) : Option (Arr
   | .ite c a b, .ite c' a' b' => mtch n c c' σ >>= mtch n a a' >>= mtch n b b'
   | _, _ => none
 
-/-- Every subterm, outermost first. -/
+/-- Every subterm, outermost first. A `letE` is one piece: the kernel's `Tm.replace` does not go
+under the binder, so nothing inside it can be rewritten. -/
 partial def subterms (u : UTm) : List UTm :=
   u :: match u with
-  | .var .. | .lit .. | .blit _ => []
+  | .var .. | .lit .. | .blit _ | .letE .. => []
   | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b =>
     subterms a ++ subterms b
   | .not a | .cast _ a | .extract _ _ a | .bnot a => subterms a
@@ -153,7 +159,7 @@ partial def abstr (s : UTm) (y w : Nat) (u : UTm) : UTm :=
   if u == s then .var y w else
   let f := abstr s y w
   match u with
-  | .var .. | .lit .. | .blit _ => u
+  | .var .. | .lit .. | .blit _ | .letE .. => u
   | .bin op a b => .bin op (f a) (f b)
   | .not a => .not (f a)
   | .cast v a => .cast v (f a)
@@ -167,12 +173,13 @@ partial def abstr (s : UTm) (y w : Nat) (u : UTm) : UTm :=
   | .assert c a => .assert (f c) (f a)
   | .seq a b => .seq (f a) (f b)
 
-/-- `(index, width)` of every variable read. -/
+/-- `(index, width)` of every (free) variable read. -/
 def vars : Tm t → List (Nat × Nat)
   | .var i w => [(i, w)]
   | .lit .. | .blit _ => []
   | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b | .assert a b =>
     vars a ++ vars b
+  | .letE i a b => vars a ++ (vars b).filter (·.1 != i)
   | .not a | .cast _ a | .extract _ _ a | .bnot a => vars a
   | .ite c a b => vars c ++ vars a ++ vars b
 
@@ -193,6 +200,8 @@ structure Cx where
   elabExpr : String → IO (Except String KT)
   /-- Run `bv` on a claim with a time limit: the certificate. -/
   bv : Tm .bool → Nat → IO (Except String String)
+  /-- Optional binary LRAT `bv` backend (avoids ASCII parsing/trimming). -/
+  bvBin : Option (Tm .bool → Nat → IO (Except String ByteArray)) := none
 
 abbrev EM := ExceptT String IO
 
@@ -296,7 +305,7 @@ def rewriteAll (L : Lemma) (g : Tm .bool) (limit : Nat := 256) :
 
 /-- Close by evaluation or by splitting every input (at most `maxBits` bits in all). -/
 partial def decideP (g : Tm .bool) (maxBits : Nat := 16) : EM Proof := do
-  if g.varBound == 0 then
+  if g.closedIn [] then
     if den someEnv g == some true then return .eval g
     throw s!"decide: the claim is false: {short g}"
   let vs := (vars g).eraseDups
@@ -313,6 +322,67 @@ def rflP? (g : Tm .bool) : Option Proof :=
   | .cmp (w := v) .eq a b => if a == b && a.total then some (.refl v a) else none
   | _ => none
 
+/-- Does `t` contain a non-linear word op (variable division/remainder or non-constant product)
+where `nlinarith` may discharge it far faster than bit-blasting? -/
+private def hasNonlinearOp : Tm t → Bool
+  | .bin .udiv a b | .bin .urem a b =>
+    (match b with | .lit .. => false | _ => true) || hasNonlinearOp a || hasNonlinearOp b
+  | .bin .mul a b =>
+    (match a, b with | .lit .., _ | _, .lit .. => false | _, _ => true) || hasNonlinearOp a || hasNonlinearOp b
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b
+  | .letE _ a b =>
+    hasNonlinearOp a || hasNonlinearOp b
+  | .not a | .cast _ a | .extract _ _ a | .bnot a => hasNonlinearOp a
+  | .ite c a b => hasNonlinearOp c || hasNonlinearOp a || hasNonlinearOp b
+  | .var .. | .lit .. | .blit _ => false
+
+/-- Does `t` contain bitwise ops (`^`, `<<`, `~`) that linear arithmetic cannot reason about? -/
+private def hasBitwiseOp : Tm t → Bool
+  | .bin .xor .. | .not .. => true
+  | .bin .shl a b =>
+    (match b with | .lit .. => false | _ => true) || hasBitwiseOp a || hasBitwiseOp b
+  | .bin .lshr a b =>
+    (match b with | .lit .. => false | _ => true) || hasBitwiseOp a || hasBitwiseOp b
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b
+  | .letE _ a b =>
+    hasBitwiseOp a || hasBitwiseOp b
+  | .cast _ a | .extract _ _ a | .bnot a => hasBitwiseOp a
+  | .ite c a b => hasBitwiseOp c || hasBitwiseOp a || hasBitwiseOp b
+  | .var .. | .lit .. | .blit _ => false
+
+/-- Fast kernel-verified proofs tried before bit-blasting (`proof by bv`): every proof returned
+here is checked by `Kernel.checkLaw` (`checkLaws_sound`). -/
+private def fastBV? (g : Tm .bool) : Option Proof := do
+  -- simpNorm traverses the unfolded tree on each pass. Bound that work before
+  -- the first pass and leave larger goals to the sharing-aware BV backend.
+  let budget := 200
+  guard (g.sizeUpTo budget ≤ budget)
+  let g' := simpNorm g
+  if g' == .blit true then some (.simp g (.eval g'))
+  else match rflP? g' with
+    | some p => some (.simp g p)
+    | none =>
+      if checkAC g' then some (.simp g (.ac g'))
+      else if checkTauto g' then some (.simp g (.tauto g'))
+      -- Branch enumeration and nonlinear product search can dominate even a small
+      -- circuit. Keep these speculative steps within the bitwise fast path's budget.
+      else if g'.sizeUpTo budget > budget then none
+      else
+        let wrap (p : Proof) : Proof := if g' == g then p else .simp g p
+        if !hasBitwiseOp g' then
+          match proveLinear? g' { elim := 48, rows := 3000 } with
+          | some cert => some (wrap (.linear g' cert))
+          | none =>
+            if hasNonlinearOp g' then
+              match proveNonlinear? g' { elim := 48, rows := 3000 } with
+              | some cert => some (wrap (.nlinear g' cert))
+              | none => none
+            else none
+        else
+          match proveLinear? g' { elim := 24, rows := 600 } with
+          | some cert => some (wrap (.linear g' cert))
+          | none => none
+
 /-- Run a script on goal `g`; the proof of `g`. -/
 partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
   | [], g => throw s!"unsolved goal: {short g}"
@@ -322,13 +392,30 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
       else throw s!"`{t.render}` closes the goal; `{(rest.headD .rfl).render}` has nothing left to prove"
     match t with
     | .bv to =>
-      match ← (ExceptT.lift (cx.bv g to) : EM _) with
-      | .ok cert => closing (.bv g cert)
-      | .error e => throw e
+      if let some p := fastBV? g then
+        closing p
+      else
+        match cx.bvBin with
+        | some runBin =>
+          match ← (ExceptT.lift (runBin g to) : EM _) with
+          | .ok cert => closing (.bvBin g cert)
+          | .error e => throw e
+        | none =>
+          match ← (ExceptT.lift (cx.bv g to) : EM _) with
+          | .ok cert => closing (.bv g cert)
+          | .error e => throw e
     | .linear =>
       match proveLinear? g with
       | some cert => closing (.linear g cert)
-      | none => throw s!"linear: could not refute the negated claim with linear arithmetic: {short g}"
+      | none =>
+        -- products of facts (`nlinarith`) are tried automatically when Farkas alone fails
+        match proveNonlinear? g with
+        | some cert => closing (.nlinear g cert)
+        | none => throw s!"linear: could not refute the negated claim with linear arithmetic: {short g}"
+    | .nlinarith =>
+      match proveNonlinear? g with
+      | some cert => closing (.nlinear g cert)
+      | none => throw s!"nlinarith: could not refute the negated claim with products of facts and linear arithmetic: {short g}"
     | .ring =>
       match proveRing? g with
       | some cert => closing (.ring g cert)
@@ -337,6 +424,18 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
       match proveModP? g with
       | some cert => closing (.modp g cert)
       | none => throw s!"modp: could not refute the negated claim with modular arithmetic: {short g}"
+    | .grind =>
+      -- over words alone, every equation is decided by bit-blasting
+      match cx.bvBin with
+      | some runBin =>
+        match ← (ExceptT.lift (runBin g 60) : EM _) with
+        | .ok cert => closing (.bvBin g cert)
+        | .error e => throw s!"grind: {e}"
+      | none =>
+        match ← (ExceptT.lift (cx.bv g 60) : EM _) with
+        | .ok cert => closing (.bv g cert)
+        | .error e => throw s!"grind: {e}"
+    | .ext => throw "ext: arrays are proven by the data kernel; this law is over words alone"
     | .decide => closing (← decideP g)
     | .rfl =>
       match rflP? g with
@@ -390,10 +489,32 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
           if (vars g).length == 0 || ((vars g).eraseDups.map (·.2)).foldl (· + ·) 0 ≤ 8 then
             (do pure (some (← decideP g 8))) <|> pure none
           else pure none
+      -- else the built-in rules, if they close the goal
+      let close? : Option Proof := match close? with
+        | some p => some p
+        | none =>
+          let g' := simpNorm g
+          if g' == .blit true then some (.simp g (.eval g'))
+          else match rflP? g' with
+            | some p => some (.simp g p)
+            | none =>
+              if checkAC g' then some (.simp g (.ac g'))
+              else if checkTauto g' then some (.simp g (.tauto g'))
+              else none
       match close? with
       | some p => if rest.isEmpty then pure (k p) else
           throw s!"simp closed the goal; `{(rest.headD .rfl).render}` has nothing left to prove"
       | none => pure (k (← run cx rest g))
+    | .acRfl =>
+      if checkAC g then closing (.ac g)
+      else throw s!"ac_rfl: the goal is not an equation whose sides (which cannot trap) are equal up to associativity and commutativity: {short g}"
+    | .tauto =>
+      if checkTauto g then closing (.tauto g)
+      else if !g.total then throw s!"tauto: the claim may trap: {short g}"
+      else throw s!"tauto: not a propositional tautology (or more than {maxAtoms} atoms): {short g}"
+    | .byContra => do
+      let p ← run cx rest (contraGoal g)
+      pure (.contra g p)
     | .intro =>
       match g with
       | .bor (.bnot _) _ => run cx rest g

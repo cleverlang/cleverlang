@@ -1,0 +1,89 @@
+package weavecases
+
+import weave.*
+import nat.*
+
+fun hexd(z: U64): U8 = if (z < 10u64) { (48u64 + z).truncU8() } else { (87u64 + (z & 15u64)).truncU8() }
+partial fun putDec(out: &mut Out, x: U64) {
+  var b = Bytes()
+  appendU64(b, x)
+  out.print(b)
+}
+
+// weavecases (a64|x64) FILE.natir..: Weave Stage 2 over the final bytes of every function of each module
+@limits(heap = 8192 MiB)
+partial fun main(io: Io): U8 {
+  val argc = io.args.len()
+  val tg = if (bytesEq(io.args.bytes(0u64), b"x64")) 1u64 else 0u64
+  val linear = argc > 1u64 && bytesEq(io.args.bytes(1u64), b"--regalloc=linear")
+  val first = if (linear) 2u64 else 1u64
+  var k = wkNew()
+  var tab = wtNew()
+  var r = wrNew()
+  var code = Buf<U8>()
+  var bad = 0u64
+  var badRes = 0u64
+  for (i in first until argc) {
+    val path = io.args.bytes(i)
+    var ok = true
+    val src = readFile(io.fs, path, ok)
+    var m = natNewModule(tg, 2u64)
+    if (linear) { m.regs[R_FORCELS] = RA_LINEAR }
+    var o = newObj()
+    if (!ok || !natWeaveBuild(src, tg, m, o)) {
+      io.out.print(b"BUILDFAIL ")
+      io.out.println(path)
+    } else {
+      var n = 0u64
+      for (f in 0u64 until o.fnOff.len) { if (o.fnOff[f] != 0xFFFFFFFFFFFFFFFFu64) { n = n + 1u64 } }
+      val fails = natWeaveVerifyAll(m, o, tg, k, tab, r, code, bad, badRes)
+      io.out.print(if (fails == 0u64) { b"ok " } else { b"WEAVEFAIL " })
+      putDec(io.out, n)
+      io.out.print(b" ")
+      putDec(io.out, fails)
+      io.out.print(b" ")
+      io.out.print(path)
+      io.out.println(b"")
+      if (fails != 0u64) {
+        for (f in 0u64 until o.fnOff.len) {
+          if (o.fnOff[f] != 0xFFFFFFFFFFFFFFFFu64) {
+            val abi = natWeaveUnit(m, o, f, tg, code, tab)
+            val res = natWeaveVerify(code, abi, tab, k, r)
+            if (res != 0u64) {
+              io.out.print(b"  BAD ")
+              var nm = Buf<U8>()
+              m.appendSym(nm, m.fName[f])
+              io.out.print(nm)
+              io.out.print(b" class ")
+              putDec(io.out, wrErrClass(res))
+              io.out.print(b" step ")
+              putDec(io.out, wrErrStep(res))
+              io.out.print(b" pc ")
+              putDec(io.out, wrErrPc(res))
+              io.out.print(b" loc ")
+              putDec(io.out, r.errLoc.toU64())
+              io.out.print(b" have ")
+              putDec(io.out, r.errHave.toU64())
+              io.out.print(b" want ")
+              putDec(io.out, r.errWant.toU64())
+              io.out.print(b" size ")
+              putDec(io.out, code.len)
+              io.out.print(b" hex ")
+              val p0 = wrErrPc(res)
+              var hx = Bytes()
+              for (q in 0u64 until 24u64) {
+                if (p0 + q < code.len) {
+                  val z = code[p0 + q]
+                  hx.push(hexd((z >> 4u8).toU64()))
+                  hx.push(hexd((z & 15u8).toU64()))
+                }
+              }
+              io.out.println(hx)
+            }
+          }
+        }
+      }
+    }
+  }
+  0u8
+}

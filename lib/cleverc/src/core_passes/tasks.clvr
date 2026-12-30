@@ -1,0 +1,386 @@
+package cleverc
+
+data MtCapture(val name: String, val ty: U64, val mode: String, val binder: String, val excl: Bool)
+data MtBorrow(val name: String, val excl: Bool)
+data MtSpawn(val name: String, val loans: Buf<MtBorrow>)
+data MtAct(val kind: String, val name: String, val pos: MpPos)
+data MtLoan(val name: String, val excl: Bool, val pos: MpPos)
+
+partial fun mpScalar(t: &MpTy): Bool =
+  t.kind == "bool" || t.kind == "uint" || t.kind == "sint" || t.kind == "float" || t.kind == "unit"
+partial fun mtTypeHeap(ir: &MpIR): Buf<Bool> {
+  var out = Buf<Bool>()
+  out.push(false)
+  for (i in 0u64 until ir.tys.len) { out.push(mpIsHeap(ir, i + 1)) }
+  out
+}
+partial fun mpTaskCaptures(
+  ir: &MpIR,
+  isCap: &Buf<Bool>,
+  body: U64
+): Result<Buf<MtCapture>, String> {
+  var evs = Buf<MpEvent>()
+  mpEvents(ir, body, evs)
+  var bound = Buf<String>()
+  var writes = Buf<String>()
+  for (i in 0u64 until evs.len) {
+    val e = evs[i].share()
+    if (e.kind == "ret") { return Err("`return` inside a `spawn { }` body: a task ends at the end of its body") }
+    if (e.kind == "bind") { bound.push(e.name.share()) }
+    if (e.kind == "write") { writes.push(e.name.share()) }
+  }
+  val caps = MvCtx(ir.share(), isCap.share(), true)
+  val heap = MvCtx(ir.share(), mtTypeHeap(ir), false)
+  var out = Buf<MtCapture>()
+  for (i in 0u64 until evs.len) {
+    val e = evs[i].share()
+    if (e.kind == "use" && !mpHas(bound, e.name)) {
+      val t = ir.ty(e.ty)
+      val flat = t.kind == "str" || (t.kind == "buf" && mpScalar(ir.tys[t.args[0] - 1]))
+      val own = e.mode == "own"
+      var mode = "ref"
+      if (own && isCap[e.ty] && mvMoves(caps, e.name, body, false, false)) { mode = "own" }
+      else if (mpHas(writes, e.name)) { mode = "refMut" }
+      else if (own && !mpAggregate(t) && t.kind != "slice" && !heap.env[e.ty] && !isCap[e.ty]) { mode = "own" }
+      else if (own && flat && mvMoves(heap, e.name, body, false, false)) { mode = "own" }
+      val excl = mode == "refMut" || isCap[e.ty]
+      out.push(MtCapture(e.name.share(), e.ty, mode, e.mode.share(), excl))
+      bound.push(e.name.share())
+    }
+  }
+  Ok(out)
+}
+partial fun mtFind(tbl: &Buf<MtSpawn>, n: &String): U64 {
+  for (i in 0u64 until tbl.len) { if (tbl[i].name == n) { return i + 1 } }
+  0
+}
+partial fun mtEv(kind: String, n: String): MtAct = MtAct(kind, n, MpPos(0, 0))
+partial fun mtActs(
+  ir: &MpIR,
+  tbl: &Buf<MtSpawn>,
+  heap: &Buf<Bool>,
+  id: U64,
+  recv: Bool,
+  out: &mut Buf<MtAct>
+) {
+  val x = ir.node(id)
+  val f = x.form.share()
+  val ks = x.kids.share()
+  var start = 0u64
+  var twice = false
+  var mark = out.len
+  var receiver = false
+  when (f) {
+    is MpForm.Var -> {
+      out.push(mtEv("use", f.name.share()))
+      if (!recv && f.mode == "own" && heap[x.ty]) { out.push(mtEv("move", f.name.share())) }
+    }
+    is MpForm.PVar -> out.push(mtEv("use", f.name.share()))
+    is MpForm.Call -> {
+      if (mtFind(tbl, f.callee) != 0) {
+        out.push(MtAct("spawn", f.callee.share(), x.pos))
+        return
+      }
+      out.push(mtEv("call", f.callee.share()))
+    }
+    is MpForm.Field -> { receiver = true }
+    is MpForm.Cases -> { receiver = true }
+    is MpForm.VariantField -> {
+      receiver = recv || !heap[x.ty]
+      if (!receiver) {
+        val v = ir.nodes[ks[0] - 1].form.share()
+        if (v is MpForm.Var) {
+          if (v.mode == "own") {
+            out.push(mtEv("use", v.name.share()))
+            out.push(mtEv("move", v.name.share()))
+            return
+          }
+        }
+      }
+    }
+    is MpForm.SliceOp -> {
+      if (mpWrites(f.ops[0].kind)) {
+        val n = mpSlicePlaces(ir, x)
+        if (n != 0) { out.push(mtEv("write", mpRoot(ir, ks[0]))) }
+        if (n > 1 && f.ops[0].kind == "bufSwap") { out.push(mtEv("write", mpRoot(ir, ks[1]))) }
+      }
+    }
+    MpForm.RefMutArg -> out.push(mtEv("write", mpRoot(ir, ks[0])))
+    MpForm.Assign -> out.push(mtEv("write", mpRoot(ir, ks[0])))
+    MpForm.Ret -> out.push(mtEv("ret", ""))
+    is MpForm.ForRange -> {
+      start = 2
+      for (i in 0u64 until start) { mtActs(ir, tbl, heap, ks[i], false, out) }
+      mark = out.len
+      twice = true
+      out.push(mtEv("bind", f.name.share()))
+    }
+    is MpForm.ForChunks -> {
+      start = mpChunkCount(ir, x)
+      for (i in 0u64 until start) { mtActs(ir, tbl, heap, ks[i], false, out) }
+      mark = out.len
+      twice = true
+      if (f.par != "seq") { out.push(mtEv("par", "")) }
+      out.push(mtEv("bind", f.idx.share()))
+      for (i in 0u64 until start) {
+        val c = ir.nodes[ks[i] - 1].form.share()
+        if (c is MpForm.Chunk) { out.push(mtEv("bind", c.name.share())) }
+      }
+    }
+    is MpForm.While -> { twice = true }
+    else -> {}
+  }
+  for (i in start until ks.len) { mtActs(ir, tbl, heap, ks[i], receiver && i == 0, out) }
+  if (f is MpForm.Let) { out.push(mtEv("bind", f.name.share())) }
+  if (f is MpForm.LetTuple) {
+    for (i in 0u64 until f.names.len) {
+      if (f.names[i].name != "") { out.push(mtEv("bind", f.names[i].name.share())) }
+    }
+  }
+  if (twice) {
+    val end = out.len
+    for (i in mark until end) {
+      val act = out[i].share()
+      out.push(act)
+    }
+  }
+}
+partial fun mtLent(loans: &Buf<MtLoan>, count: U64, n: &String): MtLoan? {
+  for (i in 0u64 until count) {
+    val l = loans[count - i - 1].share()
+    if (l.name == n) { return Some(l) }
+  }
+  null
+}
+partial fun mpCheckLending(ir: &MpIR, tbl: &Buf<MtSpawn>, body: U64, heap: &Buf<Bool>): String {
+  var acts = Buf<MtAct>()
+  mtActs(ir, tbl, heap, body, false, acts)
+  var scopes = mpOne(0)
+  var loans = Buf<MtLoan>()
+  for (i in 0u64 until acts.len) {
+    val a = acts[i].share()
+    val count = loans.len
+    if (a.kind == "spawn") {
+      val args = tbl[mtFind(tbl, a.name) - 1].loans.share()
+      for (j in 0u64 until args.len) {
+        val q = args[j].share()
+        val old = mtLent(loans, count, q.name)
+        if (old != null) {
+          if (q.excl || old.excl) {
+            val n = mpDisplay(q.name)
+            return mpError(
+              a.pos,
+              "`${n}` is captured by two tasks while one may change it: a `&mut` capture, or a capability, belongs to one task of a scope (SPEC-v3 §10.2); a task spawned in a loop counts once per iteration"
+            )
+          }
+        }
+        if (scopes.len == 0) { scopes.push(0) }
+        loans.push(MtLoan(q.name.share(), q.excl, a.pos))
+      }
+    } else if (a.kind == "call") {
+      if (a.name == "clv\$scopeBegin") { scopes.push(count) }
+      if (a.name == "clv\$scopeEnd" && scopes.len != 0) { loans.truncate(scopes.pop()!!) }
+    } else {
+      val old = mtLent(loans, count, a.name)
+      if (old != null) {
+        val n = mpDisplay(a.name)
+        if (a.kind == "use" && old.excl) { return mpError(
+          old.pos,
+          "`${n}` is lent to a task (a `&mut` capture or a capability) until the end of its scope; it cannot be used here before the scope ends (SPEC-v3 §10.2)"
+        ) }
+        if (a.kind == "move") { return mpError(
+          old.pos,
+          "`${n}` is lent to a task until the end of its scope; it cannot be moved before the scope ends (SPEC-v3 §10.2)"
+        ) }
+        if (a.kind == "write") { return mpError(
+          old.pos,
+          "`${n}` is lent to a task until the end of its scope; it cannot be changed before the scope ends (SPEC-v3 §10.2)"
+        ) }
+        if (a.kind == "bind") { return mpError(
+          old.pos,
+          "`${n}` is lent to a task until the end of its scope, but the next iteration of a loop declares it again; declare it outside the loop (SPEC-v3 §10.2)"
+        ) }
+      }
+    }
+  }
+  var error = ""
+  val life = mtLife(ir, tbl, heap, body, error)
+  error
+}
+
+// Lifetimes of lent variables. A local is dropped at the end of its block, but a task borrows its
+// `&` and `&mut` captures until it ends: at the latest when its `scope { }` ends, or sooner when the
+// scope awaits it. The walk follows every block and reports a local that ends while an unfinished
+// task still holds it. The scope's own block ends just before the scope waits for its tasks, so a
+// heap value of that block is freed too early as well; its other locals stay in the function's
+// frame until the scope has ended.
+// task: the `val` that names the task, when awaiting it ends the loan, or ""
+data MtHeld(val name: String, val pos: MpPos, val task: String)
+// What running a piece of code does to the loans of the innermost open scope. awaited: on every path
+data MtLife(val held: Buf<MtHeld>, val awaited: Buf<String>)
+partial fun mtNoLife(): MtLife = MtLife(Buf<MtHeld>(), Buf<String>())
+partial fun mtThen(a: &MtLife, b: &MtLife): MtLife {
+  if (b.awaited.len == 0) {
+    if (b.held.len == 0) { return a.share() }
+    if (a.held.len == 0 && a.awaited.len == 0) { return b.share() }
+  }
+  var held = Buf<MtHeld>()
+  for (i in 0u64 until a.held.len) { if (!mpHas(b.awaited, a.held[i].task)) { held.push(a.held[i].share()) } }
+  held.append(b.held)
+  var awaited = a.awaited.share()
+  awaited.append(b.awaited)
+  MtLife(held, awaited)
+}
+// one of the two
+partial fun mtEither(a: &MtLife, b: &MtLife): MtLife {
+  var held = a.held.share()
+  held.append(b.held)
+  var awaited = Buf<String>()
+  for (i in 0u64 until a.awaited.len) { if (mpHas(b.awaited, a.awaited[i])) { awaited.push(a.awaited[i].share()) } }
+  MtLife(held, awaited)
+}
+partial fun mtSeq(ir: &MpIR, tbl: &Buf<MtSpawn>, heap: &Buf<Bool>, x: &MpNode, lo: U64, hi: U64, err: &mut String): MtLife {
+  var l = mtNoLife()
+  for (i in lo until hi) { l = mtThen(l, mtLife(ir, tbl, heap, x.kids[i], err)) }
+  l
+}
+// `t` of `clv$await$..(t.field)`, or ""
+partial fun mtAwaited(ir: &MpIR, callee: &String, x: &MpNode): String {
+  if (!mpStarts(callee, "clv\$await\$") || x.kids.len != 1) { return "" }
+  val a = ir.node(x.kids[0])
+  if (a.form !is MpForm.ValArg) { return "" }
+  val f = ir.node(a.kids[0])
+  if (f.form !is MpForm.Field) { return "" }
+  val v = ir.node(f.kids[0]).form.share()
+  if (v is MpForm.Var) { return v.name.share() }
+  ""
+}
+// The spawn that `val t = spawn { .. }` binds: `Task$T(f$taskK$spawn(..))`
+partial fun mtIsSpawn(ir: &MpIR, tbl: &Buf<MtSpawn>, id: U64): Bool {
+  val x = ir.node(id)
+  if (x.form !is MpForm.Record || x.kids.len != 1) { return false }
+  val f = ir.node(x.kids[0]).form.share()
+  if (f is MpForm.Call) { return mtFind(tbl, f.callee) != 0 }
+  false
+}
+fun mtBad(err: &String): Bool = err.utf8.len != 0
+partial fun mtLife(ir: &MpIR, tbl: &Buf<MtSpawn>, heap: &Buf<Bool>, id: U64, err: &mut String): MtLife {
+  if (mtBad(err)) { return mtNoLife() }
+  val x = ir.node(id)
+  val f = x.form.share()
+  val n = x.kids.len
+  when (f) {
+    is MpForm.Binary -> {
+      if (f.op == "and" || f.op == "or") {
+        // the right operand may not run
+        val l = mtLife(ir, tbl, heap, x.kids[0], err)
+        return mtThen(l, mtEither(mtNoLife(), mtLife(ir, tbl, heap, x.kids[1], err)))
+      }
+    }
+    is MpForm.Call -> {
+      val k = mtFind(tbl, f.callee)
+      if (k != 0) {
+        var l = mtNoLife()
+        for (i in 0u64 until tbl[k - 1].loans.len) { l.held.push(MtHeld(tbl[k - 1].loans[i].name.share(), x.pos, "")) }
+        return l
+      }
+      var l = mtSeq(ir, tbl, heap, x, 0, n, err)
+      val t = mtAwaited(ir, f.callee, x)
+      if (t != "") {
+        var b = mtNoLife()
+        b.awaited.push(t)
+        l = mtThen(l, b)
+      }
+      return l
+    }
+    MpForm.Ite -> {
+      val l = mtLife(ir, tbl, heap, x.kids[0], err)
+      return mtThen(l, mtEither(mtLife(ir, tbl, heap, x.kids[1], err), mtLife(ir, tbl, heap, x.kids[2], err)))
+    }
+    is MpForm.Cases -> {
+      val l = mtLife(ir, tbl, heap, x.kids[0], err)
+      if (n < 2) { return l }
+      var b = mtLife(ir, tbl, heap, x.kids[1], err)
+      for (i in 2u64 until n) { b = mtEither(b, mtLife(ir, tbl, heap, x.kids[i], err)) }
+      return mtThen(l, b)
+    }
+    MpForm.Block -> {
+      if (mtOpens(ir, x)) {
+        // `scope { body }` as Elab writes it: nothing is lent after it
+        val s = ir.node(x.kids[1])
+        var l = mtNoLife()
+        var inner = 0u64
+        if (s.form is MpForm.Let || s.form is MpForm.Expr) {
+          val e = ir.node(s.kids[0])
+          if (e.form is MpForm.Block) { inner = s.kids[0] }
+        }
+        if (inner != 0) {
+          val e = ir.node(inner)
+          l = mtBlock(ir, tbl, heap, true, e, 0, e.kids.len, err)
+        } else { l = mtLife(ir, tbl, heap, x.kids[1], err) }
+        return MtLife(Buf<MtHeld>(), l.awaited.share())
+      }
+      return mtBlock(ir, tbl, heap, false, x, 0, n, err)
+    }
+    is MpForm.Let -> {
+      val l = mtLife(ir, tbl, heap, x.kids[0], err)
+      // a `var` may name another task by the time it is awaited
+      if (f.mutable || !mtIsSpawn(ir, tbl, x.kids[0])) { return l }
+      var held = Buf<MtHeld>()
+      for (i in 0u64 until l.held.len) { held.push(MtHeld(l.held[i].name.share(), l.held[i].pos, f.name.share())) }
+      return MtLife(held, l.awaited.share())
+    }
+    is MpForm.ForRange -> { return mtLoop(ir, tbl, heap, x, 2, 2, err) }
+    is MpForm.ForChunks -> {
+      val count = mpChunkCount(ir, x)
+      return mtLoop(ir, tbl, heap, x, count, count, err)
+    }
+    // the condition runs at least once
+    is MpForm.While -> { return mtLoop(ir, tbl, heap, x, 1, if (f.hasMeasure) 2u64 else 1u64, err) }
+    else -> {}
+  }
+  mtSeq(ir, tbl, heap, x, 0, n, err)
+}
+// once: how many children run once before the loop; start: where its body begins
+partial fun mtLoop(ir: &MpIR, tbl: &Buf<MtSpawn>, heap: &Buf<Bool>, x: &MpNode, once: U64, start: U64, err: &mut String): MtLife {
+  val l = mtSeq(ir, tbl, heap, x, 0, once, err)
+  val m = mtSeq(ir, tbl, heap, x, once, start, err)
+  val b = mtThen(m, mtBlock(ir, tbl, heap, false, x, start, x.kids.len, err))
+  mtThen(l, MtLife(b.held.share(), Buf<String>()))
+}
+partial fun mtOpens(ir: &MpIR, x: &MpNode): Bool {
+  if (x.kids.len < 3) { return false }
+  val s = ir.node(x.kids[0])
+  if (s.form !is MpForm.Let) { return false }
+  val f = ir.node(s.kids[0]).form.share()
+  if (f is MpForm.Call) { return f.callee == "clv\$scopeBegin" }
+  false
+}
+// Statements lo until hi, then the end of the locals they declare. ofScope: the block of a `scope { }`
+partial fun mtBlock(ir: &MpIR, tbl: &Buf<MtSpawn>, heap: &Buf<Bool>, ofScope: Bool, x: &MpNode, lo: U64, hi: U64, err: &mut String): MtLife {
+  val l = mtSeq(ir, tbl, heap, x, lo, hi, err)
+  if (l.held.len == 0 || mtBad(err)) { return l }
+  var mine = Buf<MpBinding>()
+  for (i in lo until hi) {
+    val s = ir.node(x.kids[i])
+    val f = s.form.share()
+    if (f is MpForm.Let) { mine.push(MpBinding(f.name.share(), s.ty)) }
+    if (f is MpForm.LetTuple) { for (j in 0u64 until f.names.len) { if (f.names[j].name != "") { mine.push(f.names[j].share()) } } }
+  }
+  var held = Buf<MtHeld>()
+  for (i in 0u64 until l.held.len) {
+    val h = l.held[i].share()
+    var t = 0u64
+    for (j in 0u64 until mine.len) { if (t == 0 && mine[j].name == h.name) { t = mine[j].ty } }
+    if (t == 0) { held.push(h) }
+    else if (!ofScope || heap[t]) {
+      val n = mpDisplay(h.name)
+      err = mpError(
+        h.pos,
+        "`${n}` is lent to a task until the end of its scope, but it is dropped at the end of its block, while the task may still use it; declare it before the `scope`, or name the task and `await()` it in this block (SPEC-v3 §10.2)"
+      )
+      return l
+    }
+  }
+  MtLife(held, l.awaited.share())
+}

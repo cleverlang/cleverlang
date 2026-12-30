@@ -1,0 +1,231 @@
+package cleverc
+
+import self.wire.*
+import self.core.*
+import self.flow.*
+import self.base.{imageSeal,imageValid}
+import self.pkg.{hexBytes,readBinary,writeCacheAtomic}
+
+// key: names what the runtime is, for the keys of objects; empty without a cache.
+data MirrorBundle(val system: FModule,val rt: LRuntime,val key: Bytes = Bytes())
+partial fun mirrorArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
+  if (checked.program.netPolicy.share() != null) { return Err("cleverlibc does not support annotated sandbox policies") }
+  mainArgsBytes(checked)
+}
+// The same for lib/nat. Its --sandbox knows no ports or hosts, so a program with `@sandbox(..)` is
+// built only if it has nothing for the kernel to deny: none of the host calls that main reaches
+// needs a permission (Clever/Backend/Sandbox.lean: the standard descriptors, the arguments and the
+// environment, the clock and random numbers). Any other is an error, never an unenforced policy.
+partial fun natArgsBytes(checked: &ElabOutput,m: &FModule): Result<Buf<Bytes>,String> {
+  if (checked.program.netPolicy.share() != null) {
+    val ns = mfNames(m)
+    var calls = Buf<Bytes>()
+    calls.push(b"clever_main")
+    var seen = flowIndex(m.funcs.len)
+    var q = 0u64
+    while (q < calls.len) {
+      val n = calls[q].share()
+      q += 1
+      if (seen.find(n) != 0) { continue }
+      seen.add(n.share())
+      val at = ns.find(n)
+      if (at != 0) { snapScan(m,at-1,calls) }
+      else if (!unprivileged(n)) { return Err("lib/nat cannot enforce `@sandbox(..)`, and this program calls ${String(n)}") }
+    }
+  }
+  mainArgsBytes(checked)
+}
+partial fun unprivileged(n: &Bytes): Bool =
+  lprefix(n,b"ioArg") || lprefix(n,b"ioEnv") || lprefix(n,b"clever_io_read") || lprefix(n,b"clever_io_write") ||
+  lprefix(n,b"clever_io_print") || lprefix(n,b"clever_io_random") || lprefix(n,b"clever_io_clock") ||
+  feq(n,b"clever_io_wall_now") || feq(n,b"clever_io_out_error")
+partial fun mainArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
+  val core = checked.program.share()
+  val id = core.findFunc(b"clever_main") ?: return Err("expected main(io: Io)")
+  val f = core.funcs[id].share()
+  var ts = checked.arena.types.share()
+  val ret = ts.ts[f.ret].share()
+  if (ret !is Ty.Unit && !(ret is Ty.Uint && ret.w == Width.W8)) { return Err("main must return Unit or U8") }
+  var args = Buf<Bytes>()
+  for (j in 0u64 until f.params.len) {
+    val ty = f.params[j].ty
+    val layout = wireLayout(ts,core.datas,ty)
+    var b = Buf<U8>.zeros(layout.size)
+    val t = ts.ts[ty].share()
+    if (t is Ty.Record && feq(t.name,b"Io")) {
+      for (k in 0u64 until layout.fields.len) {
+        if (feq(layout.fields[k].name,b"out")) { b[layout.offsets[k]] = 1 }
+        if (feq(layout.fields[k].name,b"err")) { b[layout.offsets[k]] = 2 }
+      }
+    }
+    args.push(b)
+  }
+  Ok(args)
+}
+partial fun importPrefix(imports: &FlowIndex,p: &Bytes): Bool {
+  for (j in 0u64 until imports.keys.len) { if (lprefix(imports.keys[j],p)) { return true } }
+  false
+}
+// Do tasks of the module park on descriptors? It makes a wait key of that kind (coro.clvr).
+partial fun fdTasks(m: &FModule): Bool {
+  for (j in 0u64 until m.funcs.len) {
+    val at = mfAll(m.bodies,m.funcs[j].body)
+    for (k in 0u64 until at.len) {
+      val i = m.bodies[at[k].id][at[k].index].share()
+      if (i is FI.Bin) { if (i.op == 7 && (ioKey(i.a) || ioKey(i.b))) { return true } }
+    }
+  }
+  false
+}
+partial fun ioKey(o: FOp): Bool = o.w != 0 && o.w != 255 && (o.v == 5u128 << 60 || o.v == 6u128 << 60)
+suspend fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &LlvmProgram,opts: &MirrorOptions,c: &mut Clock): Result<MirrorBundle,String> {
+  val args = mirrorArgsBytes(checked)?
+  var shared = false
+  var guarded = false
+  for (j in 0u64 until checked.program.funcs.len) {
+    val f = checked.program.funcs[j].share()
+    if (f.isExport && f.isSuspend) { shared = true }
+  }
+  for (j in 0u64 until full.funcs.len) { if (feq(full.funcs[j].name,b"clv$sched$run")) { shared = true } }
+  if (app.par) { shared = true }
+  val imports = app.externs.share()
+  if (importPrefix(imports,b"clever_jit_call_guarded")) { guarded = true }
+  val darwin = opts.target == "darwin-arm64"
+  val domains = importPrefix(imports,b"clever_domain_")
+  val addon = importPrefix(imports,b"clever_addon_")
+  // the LLVM printer does not end a domain at a failed check, nor link a program dynamically
+  if (domains) { return Err("not implemented yet: `Threads` in an executable") }
+  if (addon) { return Err("not implemented yet: `NativeAddon` in an executable") }
+  val ring = !darwin && imports.find(b"clever_net_poller") != 0 && !fdTasks(app.module)
+  val host = WireHost(opts.target != "linux-x86_64",darwin,full.limits.heap,shared || domains,guarded,ring,addon,domains)
+  // Which exports there are depends on the program only in this.
+  var jit = Buf<Bytes>()
+  for (j in 0u64 until imports.keys.len) { if (lprefix(imports.keys[j],b"clever_jit_")) { jit.push(imports.keys[j].share()) } }
+  val order = lsorted(jit)
+  var asked = Bytes()
+  for (j in 0u64 until order.len) { asked.append(jit[order[j]]); asked.push(32u8) }
+  var image = Bytes()
+  var file = ""
+  if (opts.cache != "") {
+    val key = runtimeKey(fs,opts,host,asked)?
+    file = "${opts.cache}/rt-llvm-$key.bin"
+    val old = readBinary(fs,file)
+    if (old is Ok) { image = old.value.share() }
+  }
+  var unit = runtimeRead(image.share())
+  if (unit == null) {
+    val fresh = runtimeUnit(fs,host,jit,opts,c)?
+    if (file != "") {
+      image = runtimeWrite(fresh)
+      // The key must be of the sources that were read, also if one was written meanwhile. A cache
+      // that cannot be written is no error.
+      val again = runtimeKey(fs,opts,host,asked)?
+      if (file == "${opts.cache}/rt-llvm-$again.bin") { val saved = writeCacheAtomic(fs,file,image,".tmp${c.now()}") }
+    }
+    unit = fresh
+  }
+  val x = unit ?: return Err("cleverlibc: no runtime")
+  val system = x.system.share()
+  var roots = flowIndex(system.funcs.len)
+  for (j in 0u64 until system.funcs.len) {
+    if (system.funcs[j].exportName.present) { roots.add(system.funcs[j].exportName.text) }
+  }
+  for (j in 0u64 until imports.keys.len) {
+    val n = imports.keys[j].share()
+    if (roots.find(n) == 0 || lprefix(n,b"sysio_")) { return Err("cleverlibc: unavailable foreign import ${String(n)}") }
+  }
+  Ok(MirrorBundle(system,LRuntime(!shared,0,x.globals.share(),args),if (file == "") Bytes() else hexBytes(image).utf8))
+}
+
+// ---- cleverlibc, compiled to Flow ----
+// It is the same for every program with the same WireHost and clever_jit_ imports, so with
+// `--cache DIR` it is kept: DIR/rt-llvm-<hash>.bin. The hash is of all that goes in (runtimeKey).
+
+data RuntimeUnit(val system: FModule,val globals: Buf<LGlobal>)
+partial fun runtimeKey(fs: &mut Fs,opts: &MirrorOptions,host: &WireHost,asked: &Bytes): Result<String,String> {
+  var b = b"rt-llvm v1"
+  putBlob(b,natBuildId().utf8)
+  putBlob(b,opts.target.utf8)
+  putBool(b,host.arm)
+  putBool(b,host.darwin)
+  putNat(b,host.heap)
+  putBool(b,host.shared)
+  putBool(b,host.guarded)
+  putBool(b,host.ringPoller)
+  putBool(b,host.addon)
+  putBool(b,host.domains)
+  putBlob(b,asked)
+  val files = wireSystemInputs(opts.root,host)
+  for (j in 0u64 until files.len) {
+    putBlob(b,files[j].utf8)
+    putBlob(b,readBinary(fs,files[j])?)
+  }
+  Ok(hexBytes(b))
+}
+suspend fun runtimeUnit(fs: &mut Fs,host: &WireHost,jit: &Buf<Bytes>,opts: &MirrorOptions,c: &mut Clock): Result<RuntimeUnit,String> {
+  val sys = wireSystem(fs,opts.root,host,opts.store(c))?
+  val options = MirrorOptions(opts.root.share(),opts.target.share(),true,false,opts.cache.share(),false,opts.jobs)
+  var time = PhaseTimes(c.now(),MfStats(0,0,0,0))
+  var none = PassFacts(false)
+  var result = mirrorCheck(sys.ast.share(),options,c,time,none)?
+  for (i in 0u64 until result.program.funcs.len) {
+    val f = result.program.funcs[i].share()
+    val n = f.name.share()
+    if (f.origin.share() is ModuleOrigin.System && !f.isExtern &&
+        (lprefix(n,b"sysio_") || lprefix(n,b"clever_") || lprefix(n,b"ioArg") || lprefix(n,b"ioEnv") || lprefix(n,b"ioCpu")) &&
+        (!lprefix(n,b"clever_jit_") || mpHasBytes(jit,n))) {
+      result.program.funcs[i].isExport = true
+    }
+  }
+  val sm = mirrorFlow(fs,result,options,c,time)?
+  Ok(RuntimeUnit(mfNativeUnit(sm),sys.globals.share()))
+}
+partial fun mpHasBytes(xs: &Buf<Bytes>,x: &Bytes): Bool {
+  for (j in 0u64 until xs.len) { if (feq(xs[j],x)) { return true } }
+  false
+}
+partial fun putGlobals(b: &mut Buf<U8>,globals: &Buf<LGlobal>) {
+  putNat(b,globals.len)
+  for (j in 0u64 until globals.len) {
+    putBlob(b,globals[j].name)
+    putNat(b,globals[j].size)
+    putNat(b,globals[j].align)
+  }
+}
+partial fun runtimeWrite(x: &RuntimeUnit): Bytes {
+  var b = b"RL01"
+  putGlobals(b,x.globals)
+  putBlob(b,encodeFlow(x.system,1048576))
+  imageSeal(b)
+  b
+}
+// null: a damaged file, or none
+partial fun runtimeRead(image: Bytes): RuntimeUnit? {
+  if (!lprefix(image,b"RL01") || !imageValid(image)) { return null }
+  var r = mfReader(image)
+  r.pos[0] = 4
+  var globals = Buf<LGlobal>()
+  val n = r.readCount()
+  for (j in 0u64 until n) {
+    if (r.failed()) { return null }
+    globals.push(LGlobal(r.readStr(),r.readNat(),r.readNat()))
+  }
+  val code = r.readBlob()
+  if (r.failed() || r.pos[0]+8 != r.bytes.len) { return null }
+  var ok = true
+  val system = decodeFlow(code,ok)
+  if (!ok) { return null }
+  Some(RuntimeUnit(system,globals))
+}
+partial fun mirrorEncode(app: &FModule,bundle: &MirrorBundle): Bytes {
+  val rt = bundle.rt.share()
+  var b = b"CX04"
+  putBlob(b,encodeFlow(app,4096))
+  putBlob(b,encodeFlow(bundle.system,65536))
+  putBool(b,rt.single)
+  putBool(b,false)
+  putGlobals(b,rt.globals)
+  putNat(b,rt.args.len)
+  for (j in 0u64 until rt.args.len) { putBlob(b,rt.args[j]) }
+  b
+}

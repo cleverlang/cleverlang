@@ -1,0 +1,579 @@
+package cleverc
+
+// Recursive edges (TypeExpr, Expr, LValue, Stmt, Decl) are indices into SyntaxArena.
+// Numeric literal payloads retain the token's canonical decimal representation.
+data Located(val pos: Pos, val name: String)
+data LocatedExpr(val pos: Pos, val expr: U64)
+data StringPair(val first: String, val second: String)
+data LocatedPair(val pos: Pos, val first: String, val second: String)
+data LineRange(val first: U64, val last: U64)
+data Bound(val name: String, val traits: Buf<String>)
+data ImplLaw(val pos: Pos, val name: String, val proof: String, val proofPos: Pos)
+data LoopHint(val pos: Pos, val unroll: Bool)
+data LocatedInv(val pos: Pos, val inv: LoopInv)
+data FnParam(val mode: BorrowKind, val ty: U64)
+
+enum BorrowKind {
+  Own,
+  Ref,
+  RefMut
+}
+
+enum ArrayLen {
+  Lit(val n: String),
+  Name(val pos: Pos, val n: String)
+}
+
+enum TypeExpr {
+  Named(val pos: Pos, val name: String),
+  Array(val pos: Pos, val elem: U64, val len: ArrayLen),
+  App(val pos: Pos, val name: String, val args: Buf<U64>),
+  IntArg(val pos: Pos, val value: String),
+  Tuple(val pos: Pos, val elems: Buf<U64>),
+  Optional(val pos: Pos, val inner: U64),
+  Fn(val pos: Pos, val params: Buf<FnParam>, val ret: U64, val once: Bool, val hasRecv: Bool = false)
+}
+
+fun TypeExpr.pos(&this): Pos = when (this) {
+  is TypeExpr.Named -> this.pos
+  is TypeExpr.Array -> this.pos
+  is TypeExpr.App -> this.pos
+  is TypeExpr.IntArg -> this.pos
+  is TypeExpr.Tuple -> this.pos
+  is TypeExpr.Optional -> this.pos
+  is TypeExpr.Fn -> this.pos
+}
+
+enum UnOp {
+  Neg,
+  Not,
+  Bnot
+}
+
+enum BinOp {
+  Add,
+  Sub,
+  Mul,
+  AddWrap,
+  SubWrap,
+  MulWrap,
+  Div,
+  Rem,
+  Band,
+  Bor,
+  Bxor,
+  Shl,
+  Shr,
+  Eq,
+  Ne,
+  Lt,
+  Le,
+  Gt,
+  Ge,
+  And,
+  Or
+}
+
+fun BinOp.text(this): String = when (this) {
+  BinOp.Add -> "+"
+  BinOp.Sub -> "-"
+  BinOp.Mul -> "*"
+  BinOp.AddWrap -> "+%"
+  BinOp.SubWrap -> "-%"
+  BinOp.MulWrap -> "*%"
+  BinOp.Div -> "/"
+  BinOp.Rem -> "%"
+  BinOp.Band -> "&"
+  BinOp.Bor -> "|"
+  BinOp.Bxor -> "^"
+  BinOp.Shl -> "<<"
+  BinOp.Shr -> ">>"
+  BinOp.Eq -> "=="
+  BinOp.Ne -> "!="
+  BinOp.Lt -> "<"
+  BinOp.Le -> "<="
+  BinOp.Gt -> ">"
+  BinOp.Ge -> ">="
+  BinOp.And -> "&&"
+  BinOp.Or -> "||"
+}
+
+fun BinOp.prec(this): U64 = when (this) {
+  BinOp.Mul, BinOp.Div, BinOp.Rem, BinOp.MulWrap -> 10u64
+  BinOp.Add, BinOp.Sub, BinOp.AddWrap, BinOp.SubWrap -> 9u64
+  BinOp.Shl, BinOp.Shr -> 8u64
+  BinOp.Band -> 7u64
+  BinOp.Bxor -> 6u64
+  BinOp.Bor -> 5u64
+  BinOp.Lt, BinOp.Le, BinOp.Gt, BinOp.Ge -> 4u64
+  BinOp.Eq, BinOp.Ne -> 3u64
+  BinOp.And -> 2u64
+  BinOp.Or -> 1u64
+}
+
+enum Expr {
+  IntLit(val pos: Pos, val value: String, val suffix: IntSuffix?),
+  FloatLit(val pos: Pos, val mant: String, val exp10: String, val bits: U64?),
+  BoolLit(val pos: Pos, val value: Bool),
+  UnitLit(val pos: Pos),
+  Ident(val pos: Pos, val name: String),
+  Unary(val pos: Pos, val op: UnOp, val arg: U64),
+  Binary(val pos: Pos, val op: BinOp, val lhs: U64, val rhs: U64),
+  Call(val pos: Pos, val callee: String, val args: Buf<Arg>),
+  TyCall(val pos: Pos, val callee: String, val tyArgs: Buf<U64>, val args: Buf<Arg>),
+  MethodCall(val pos: Pos, val recv: U64, val method: String, val args: Buf<Arg>),
+  Field(val pos: Pos, val recv: U64, val name: String),
+  Index(val pos: Pos, val arr: U64, val idx: U64),
+  IfE(val pos: Pos, val cond: U64, val thenB: U64, val elseB: U64?),
+  WhenE(val pos: Pos, val arms: Buf<WhenArm>, val elseB: U64?),
+  Block(val pos: Pos, val stmts: Buf<U64>),
+  ArrayLit(val pos: Pos, val elems: Buf<U64>),
+  ArrayRepeat(val pos: Pos, val elem: U64, val count: ArrayLen),
+  Tuple(val pos: Pos, val elems: Buf<U64>),
+  TupleField(val pos: Pos, val recv: U64, val index: String),
+  VecCons(val pos: Pos, val lane: U64, val lanes: U64, val method: String?, val args: Buf<Arg>),
+  BytesLit(val pos: Pos, val bytes: Bytes),
+  StrLit(val pos: Pos, val texts: Buf<Bytes>, val exprs: Buf<U64>),
+  BufCons(val pos: Pos, val elem: U64, val method: String?, val args: Buf<Arg>),
+  Null(val pos: Pos),
+  SafeMember(val pos: Pos, val recv: U64, val name: String, val args: Buf<Arg>?),
+  Elvis(val pos: Pos, val lhs: U64, val rhs: U64),
+  TryE(val pos: Pos, val e: U64),
+  Unwrap(val pos: Pos, val e: U64),
+  IsE(val pos: Pos, val e: U64, val negated: Bool, val qual: String),
+  WhenS(val pos: Pos, val subj: U64, val arms: Buf<WhenSArm>, val elseB: U64?),
+  ParReduce(val pos: Pos, val gpu: Bool, val grain: U64?, val idx: String, val srcs: Buf<ChunkSrc>, val body: U64),
+  Lambda(val pos: Pos, val params: Buf<Located>?, val body: Buf<U64>),
+  Arena(val pos: Pos, val body: U64)
+}
+
+fun Expr.pos(&this): Pos = when (this) {
+  is Expr.IntLit -> this.pos
+  is Expr.FloatLit -> this.pos
+  is Expr.BoolLit -> this.pos
+  is Expr.UnitLit -> this.pos
+  is Expr.Ident -> this.pos
+  is Expr.Unary -> this.pos
+  is Expr.Binary -> this.pos
+  is Expr.Call -> this.pos
+  is Expr.TyCall -> this.pos
+  is Expr.MethodCall -> this.pos
+  is Expr.Field -> this.pos
+  is Expr.Index -> this.pos
+  is Expr.IfE -> this.pos
+  is Expr.WhenE -> this.pos
+  is Expr.Block -> this.pos
+  is Expr.ArrayLit -> this.pos
+  is Expr.ArrayRepeat -> this.pos
+  is Expr.Tuple -> this.pos
+  is Expr.TupleField -> this.pos
+  is Expr.VecCons -> this.pos
+  is Expr.BytesLit -> this.pos
+  is Expr.StrLit -> this.pos
+  is Expr.BufCons -> this.pos
+  is Expr.Null -> this.pos
+  is Expr.SafeMember -> this.pos
+  is Expr.Elvis -> this.pos
+  is Expr.TryE -> this.pos
+  is Expr.Unwrap -> this.pos
+  is Expr.IsE -> this.pos
+  is Expr.WhenS -> this.pos
+  is Expr.ParReduce -> this.pos
+  is Expr.Lambda -> this.pos
+  is Expr.Arena -> this.pos
+}
+
+enum WhenPat {
+  Name(val pos: Pos, val qual: String),
+  IsV(val pos: Pos, val qual: String),
+  Lit(val e: U64)
+}
+
+data WhenSArm(val pos: Pos, val pats: Buf<WhenPat>, val body: U64)
+
+data Arg(val pos: Pos, val name: String?, val value: U64, val trailing: Bool = false)
+
+data WhenArm(val pos: Pos, val cond: U64, val body: U64)
+
+data ChunkSrc(val pos: Pos, val name: String, val src: U64, val size: U64, val exact: Bool, val elems: Bool)
+
+enum LValue {
+  Var(val pos: Pos, val name: String),
+  Index(val pos: Pos, val base: U64, val idx: U64),
+  Field(val pos: Pos, val base: U64, val name: String)
+}
+
+fun LValue.pos(&this): Pos = when (this) {
+  is LValue.Var -> this.pos
+  is LValue.Index -> this.pos
+  is LValue.Field -> this.pos
+}
+
+enum Stmt {
+  ValDecl(val pos: Pos, val name: String, val ty: U64?, val init: U64),
+  VarDecl(val pos: Pos, val name: String, val ty: U64?, val init: U64),
+  Assign(val pos: Pos, val target: U64, val op: BinOp?, val value: U64),
+  ForRange(val pos: Pos, val variable: String, val ty: U64?, val lo: U64, val hi: U64, val body: Buf<U64>),
+  Ret(val pos: Pos, val value: U64?),
+  Expr(val pos: Pos, val e: U64),
+  ValTuple(val pos: Pos, val pats: Buf<String?>, val init: U64),
+  ForChunks(val pos: Pos, val par: ParMode, val idx: String, val srcs: Buf<ChunkSrc>, val body: Buf<U64>),
+  WhileLoop(val pos: Pos, val cond: U64, val measure: U64?, val body: Buf<U64>),
+  Brk(val pos: Pos),
+  Cont(val pos: Pos),
+  LanesFor(val pos: Pos, val forPos: Pos, val variable: String, val ty: U64?, val lo: U64, val hi: U64, val body: Buf<U64>),
+  ForIn(val pos: Pos, val vars: Buf<String>, val src: U64, val body: Buf<U64>)
+}
+
+fun Stmt.pos(&this): Pos = when (this) {
+  is Stmt.ValDecl -> this.pos
+  is Stmt.VarDecl -> this.pos
+  is Stmt.Assign -> this.pos
+  is Stmt.ForRange -> this.pos
+  is Stmt.Ret -> this.pos
+  is Stmt.Expr -> this.pos
+  is Stmt.ValTuple -> this.pos
+  is Stmt.ForChunks -> this.pos
+  is Stmt.WhileLoop -> this.pos
+  is Stmt.Brk -> this.pos
+  is Stmt.Cont -> this.pos
+  is Stmt.LanesFor -> this.pos
+  is Stmt.ForIn -> this.pos
+}
+
+data Param(val pos: Pos,
+  val name: String,
+  val mode: BorrowKind = BorrowKind.Own,
+  val ty: U64,
+  val default: U64? = null)
+
+data FieldDecl(val pos: Pos,
+  val name: String,
+  val ty: U64,
+  val mutable: Bool = false,
+  val default: U64? = null,
+  val priv: Bool = false,
+  val privLines: LineRange? = null)
+
+enum FunBody {
+  Expr(val e: U64),
+  Block(val pos: Pos, val stmts: Buf<U64>),
+  None
+}
+
+data EnsuresDecl(val pos: Pos,
+  val claim: U64,
+  val proof: String? = null,
+  val proofPos: Pos = Pos())
+
+data LoopInv(val pos: Pos,
+  val claim: U64,
+  val start: String? = null,
+  val step: String? = null,
+  val proofPos: Pos = Pos())
+
+data FunDecl(val origin: ModuleOrigin = ModuleOrigin.User,
+  val pos: Pos,
+  val name: String,
+  val params: Buf<Param>,
+  val ret: U64?,
+  val body: FunBody,
+  val isExport: Bool = false,
+  val isExtern: Bool = false,
+  val isInline: Bool = false,
+  val requires: Buf<LocatedExpr> = Buf<LocatedExpr>(),
+  val ensures: Buf<EnsuresDecl> = Buf<EnsuresDecl>(),
+  val hw: String? = null,
+  val native: Located? = null,
+  val isConst: Bool = false,
+  val decreases: Buf<U64> = Buf<U64>(),
+  val decreasesPos: Pos = Pos(),
+  val loopInvs: Buf<LocatedInv> = Buf<LocatedInv>(),
+  val isPartial: Bool = false,
+  val isUnsafe: Bool = false,
+  val isSuspend: Bool = false,
+  val isKernel: Bool = false,
+  val isComptime: Bool = false,
+  val isMacro: Bool = false,
+  val noabort: Bool = false,
+  val noabortStrict: Bool = false,
+  val cold: Bool = false,
+  val inlineAlways: Bool = false,
+  val musttail: Bool = false,
+  val preserveNone: Bool = false,
+  val isPure: Bool = false,
+  val models: Located? = null,
+  val existsProof: Located? = null,
+  val hostSymbol: String? = null,
+  val variadic: Located? = null,
+  val capOf: String? = null,
+  val capPrivate: Bool = false,
+  val tparams: Buf<Located> = Buf<Located>(),
+  val bounds: Buf<Bound> = Buf<Bound>(),
+  val traitReq: Bool = false,
+  val isOperator: Bool = false,
+  val assocConst: Bool = false)
+
+data LawDecl(val pos: Pos,
+  val name: String,
+  val params: Buf<Param>,
+  val claim: U64,
+  val proof: String? = null,
+  val proofPos: Pos = Pos(),
+  val test: Bool = false)
+
+data ConstDecl(val pos: Pos,
+  val name: String,
+  val ty: U64,
+  val value: U64)
+
+enum ProofRole {
+  Own,
+  Support,
+  Foreign
+}
+
+data DerivedProofs(val role: ProofRole = ProofRole.Own,
+  val pkg: String = "")
+
+data DataDecl(val pos: Pos,
+  val name: String,
+  val fields: Buf<FieldDecl>,
+  val capModel: Located? = null,
+  val capWorld: Bool = false,
+  val capMembers: Buf<FunDecl> = Buf<FunDecl>(),
+  val isActor: Bool = false,
+  val isLocked: Bool = false,
+  val actorMembers: Buf<FunDecl> = Buf<FunDecl>(),
+  val tparams: Buf<Located> = Buf<Located>(),
+  val derives: Buf<Located> = Buf<Located>(),
+  val delegates: Buf<LocatedPair> = Buf<LocatedPair>(),
+  val isValue: Bool = false,
+  val requires: Buf<LocatedExpr> = Buf<LocatedExpr>(),
+  val align: U64 = 0,
+  val members: Buf<FunDecl> = Buf<FunDecl>(),
+  val derivedProofs: DerivedProofs = DerivedProofs(ProofRole.Own,""))
+
+data VariantDecl(val pos: Pos,
+  val name: String,
+  val fields: Buf<FieldDecl> = Buf<FieldDecl>(),
+  val discr: String? = null)
+
+data EnumDecl(val pos: Pos,
+  val name: String,
+  val repr: U64? = null,
+  val variants: Buf<VariantDecl>,
+  val tparams: Buf<Located> = Buf<Located>(),
+  val derives: Buf<Located> = Buf<Located>(),
+  val members: Buf<FunDecl> = Buf<FunDecl>(),
+  val derivedProofs: DerivedProofs = DerivedProofs(ProofRole.Own,""))
+
+data InstanceDecl(val pos: Pos,
+  val name: String,
+  val modulePos: Pos,
+  val module: String,
+  val args: Buf<U64>)
+
+data TraitDecl(val pos: Pos,
+  val name: String,
+  val methods: Buf<FunDecl>,
+  val supers: Buf<String> = Buf<String>(),
+  val laws: Buf<LawDecl> = Buf<LawDecl>(),
+  val tparams: Buf<Located> = Buf<Located>())
+
+data ImplDecl(val pos: Pos,
+  val trait: String,
+  val head: U64,
+  val methods: Buf<FunDecl>,
+  val tparams: Buf<Located> = Buf<Located>(),
+  val bounds: Buf<Bound> = Buf<Bound>(),
+  val laws: Buf<ImplLaw> = Buf<ImplLaw>())
+
+enum Decl {
+  Const(val d: ConstDecl),
+  Data(val d: DataDecl),
+  Func(val d: FunDecl),
+  Law(val d: LawDecl),
+  Module(val pos: Pos, val name: String, val params: Buf<Param>, val decls: Buf<U64>),
+  Inst(val d: InstanceDecl),
+  Enum(val d: EnumDecl),
+  Limits(val pos: Pos, val heap: String?, val stack: String?),
+  Budget(val pos: Pos, val code: String),
+  Sandbox(val pos: Pos, val connect: Buf<U64>, val listen: Buf<U64>, val read: Buf<String>),
+  Consensus(val pos: Pos),
+  LoopHints(val hints: Buf<LoopHint>),
+  Trait(val d: TraitDecl),
+  Impl(val d: ImplDecl),
+  TypeAlias(val pos: Pos, val name: String, val ty: U64)
+}
+
+data Program(val decls: Buf<U64>,
+  val hiddenErrs: Buf<LocatedPair> = Buf<LocatedPair>(),
+  val aliasSrc: Buf<LocatedPair> = Buf<LocatedPair>())
+
+data SyntaxArena(val types: Buf<TypeExpr> = Buf<TypeExpr>(),
+  val exprs: Buf<Expr> = Buf<Expr>(),
+  val lvalues: Buf<LValue> = Buf<LValue>(),
+  val stmts: Buf<Stmt> = Buf<Stmt>(),
+  val decls: Buf<Decl> = Buf<Decl>())
+partial fun SyntaxArena.addTypeExpr(&mut this, node: TypeExpr): U64 {
+  val i = this.types.len
+  this.types.push(node)
+  i
+}
+partial fun SyntaxArena.addExpr(&mut this, node: Expr): U64 {
+  val i = this.exprs.len
+  this.exprs.push(node)
+  i
+}
+partial fun SyntaxArena.addLValue(&mut this, node: LValue): U64 {
+  val i = this.lvalues.len
+  this.lvalues.push(node)
+  i
+}
+partial fun SyntaxArena.addStmt(&mut this, node: Stmt): U64 {
+  val i = this.stmts.len
+  this.stmts.push(node)
+  i
+}
+partial fun SyntaxArena.addDecl(&mut this, node: Decl): U64 {
+  val i = this.decls.len
+  this.decls.push(node)
+  i
+}
+
+partial fun WhenPat.pos(&this, a: &SyntaxArena): Pos = when (this) {
+  is WhenPat.Name -> this.pos
+  is WhenPat.IsV -> this.pos
+  is WhenPat.Lit -> a.exprs[this.e].pos()
+}
+
+partial fun LValue.root(&this, a: &SyntaxArena): String = when (this) {
+  is LValue.Var -> this.name.share()
+  is LValue.Index -> a.lvalues[this.base].root(a)
+  is LValue.Field -> a.lvalues[this.base].root(a)
+}
+
+partial fun SyntaxArena.collectNames(&this, ss: &Buf<U64>, names: &mut Buf<String>) {
+  for (i in 0u64 until ss.len) {
+    val s = this.stmts[ss[i]].share()
+    when (s) {
+      is Stmt.ValDecl -> names.push(s.name.share())
+      is Stmt.VarDecl -> names.push(s.name.share())
+      is Stmt.ValTuple -> {
+        for (j in 0u64 until s.pats.len) {
+          val n = s.pats[j].share()
+          if (n != null) { names.push(n.share()) }
+        }
+      }
+      is Stmt.ForRange -> { names.push(s.variable.share()); this.collectNames(s.body, names) }
+      is Stmt.LanesFor -> { names.push(s.variable.share()); this.collectNames(s.body, names) }
+      is Stmt.WhileLoop -> this.collectNames(s.body, names)
+      is Stmt.ForIn -> {
+        for (j in 0u64 until s.vars.len) { names.push(s.vars[j].share()) }
+        this.collectNames(s.body, names)
+      }
+      is Stmt.ForChunks -> {
+        names.push(s.idx.share())
+        for (j in 0u64 until s.srcs.len) { names.push(s.srcs[j].name.share()) }
+        this.collectNames(s.body, names)
+      }
+      else -> {}
+    }
+  }
+}
+
+partial fun SyntaxArena.stmtNames(&this, ss: &Buf<U64>): Buf<String> {
+  var names = Buf<String>()
+  this.collectNames(ss, names)
+  names
+}
+
+partial fun Decl.pos(&this): Pos = when (this) {
+  is Decl.Const -> this.d.pos
+  is Decl.Data -> this.d.pos
+  is Decl.Func -> this.d.pos
+  is Decl.Law -> this.d.pos
+  is Decl.Module -> this.pos
+  is Decl.Inst -> this.d.pos
+  is Decl.Enum -> this.d.pos
+  is Decl.Limits -> this.pos
+  is Decl.Budget -> this.pos
+  is Decl.Sandbox -> this.pos
+  is Decl.Consensus -> this.pos
+  is Decl.LoopHints -> if (this.hints.len == 0) Pos() else this.hints[0].pos
+  is Decl.Trait -> this.d.pos
+  is Decl.Impl -> this.d.pos
+  is Decl.TypeAlias -> this.pos
+}
+
+partial fun Decl.name(&this): String = when (this) {
+  is Decl.Const -> this.d.name.share()
+  is Decl.Data -> this.d.name.share()
+  is Decl.Func -> this.d.name.share()
+  is Decl.Law -> this.d.name.share()
+  is Decl.Module -> this.name.share()
+  is Decl.Inst -> this.d.name.share()
+  is Decl.Enum -> this.d.name.share()
+  is Decl.Limits -> "@limits"
+  is Decl.Budget -> "@budget"
+  is Decl.Sandbox -> "@sandbox"
+  is Decl.Consensus -> "@consensus"
+  is Decl.LoopHints -> "@unroll"
+  is Decl.Trait -> this.d.name.share()
+  is Decl.Impl -> if (this.d.trait.len == 0) "impl" else "impl ${this.d.trait}"
+  is Decl.TypeAlias -> this.name.share()
+}
+
+partial fun Decl.expandMembers(&this): Buf<Decl> {
+  var ds = Buf<Decl>()
+  var fs = Buf<FunDecl>()
+  when (this) {
+    is Decl.Data -> {
+      var d = this.d.share()
+      fs = d.members.share()
+      d.members = Buf<FunDecl>()
+      ds.push(Decl.Data(d))
+    }
+    is Decl.Enum -> {
+      var d = this.d.share()
+      fs = d.members.share()
+      d.members = Buf<FunDecl>()
+      ds.push(Decl.Enum(d))
+    }
+    is Decl.Impl -> {
+      if (this.d.trait.len == 0) { fs = this.d.methods.share() }
+      else { ds.push(this.share()) }
+    }
+    else -> ds.push(this.share())
+  }
+  for (j in 0u64 until fs.len) { ds.push(Decl.Func(fs[j].share())) }
+  ds
+}
+
+fun syntaxArena(): SyntaxArena = SyntaxArena(Buf<TypeExpr>(),Buf<Expr>(),Buf<LValue>(),Buf<Stmt>(),Buf<Decl>())
+
+fun newDataDecl(pos: Pos, name: String, fields: Buf<FieldDecl>): DataDecl =
+  DataDecl(pos, name, fields, null, false, Buf<FunDecl>(),
+    false, false, Buf<FunDecl>(), Buf<Located>(), Buf<Located>(), Buf<LocatedPair>(),
+    false, Buf<LocatedExpr>(), 0, Buf<FunDecl>(), DerivedProofs(ProofRole.Own,""))
+
+fun newFunDecl(pos: Pos, name: String, params: Buf<Param>, ret: U64?, body: FunBody): FunDecl =
+  FunDecl(ModuleOrigin.User, pos, name, params, ret, body,
+    false, false, false, Buf<LocatedExpr>(), Buf<EnsuresDecl>(), null,
+    null, false, Buf<U64>(), Pos(), Buf<LocatedInv>(), false,
+    false, false, false, false, false, false,
+    false, false, false, false, false, false,
+    null, null, null, null, null, false,
+    Buf<Located>(), Buf<Bound>(), false, false, false)
+
+fun newProgram(decls: Buf<U64>): Program =
+  Program(decls, Buf<LocatedPair>(), Buf<LocatedPair>())
+
+fun newEnumDecl(pos: Pos, name: String, variants: Buf<VariantDecl>): EnumDecl =
+  EnumDecl(pos, name, null, variants, Buf<Located>(), Buf<Located>(),
+    Buf<FunDecl>(), DerivedProofs(ProofRole.Own,""))
+
+fun newLawDecl(pos: Pos, name: String, params: Buf<Param>, claim: U64): LawDecl =
+  LawDecl(pos, name, params, claim, null, Pos(),
+    false)

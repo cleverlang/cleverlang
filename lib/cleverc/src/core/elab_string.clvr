@@ -1,0 +1,278 @@
+package cleverc
+
+// Elab.lean 7806–7839 and 7852–7904.
+fun FState.bindView(&mut this,n: &Bytes,v: Local) {
+  if (this.scopes.len == 0u64) { this.pushScope() }
+  val i = this.scopes.len-1u64
+  this.scopes[i] = corePrepend(NamedLocal(corePart(n,0u64,n.len),v),this.scopes[i])
+}
+partial fun ElabContext.bindStrView(&mut this,n: &Bytes,l: &Local) {
+  val k = l.kind
+  val kind = when (k) {
+    is LocalKind.Param -> LocalKind.Param(if (k.m == BorrowMode.RefMut) BorrowMode.Ref else k.m)
+    else -> LocalKind.Val
+  }
+  val t = this.a.types.bytesTy()
+  this.s.f.bindView(n,Local(l.uname.share(),t,kind,l.pos))
+}
+fun SyntaxArena.valueArgs(&this,p: Pos,es: &Buf<U64>): Buf<SyntaxArg> {
+  var xs = Buf<SyntaxArg>()
+  for (i in 0u64 until es.len) { xs.push(SyntaxArg(p,null,es[i],false)) }
+  xs
+}
+fun SyntaxArena.valueCall(&mut this,p: Pos,n: Bytes,es: &Buf<U64>): U64 {
+  val args = this.valueArgs(p,es)
+  this.addExpr(SyntaxExpr.Call(p,n,args))
+}
+fun SyntaxArena.tempMember(&mut this,p: Pos,n: Bytes,r: U64,m: &Bytes,args: Buf<SyntaxArg>?): U64 {
+  val a = this.addStmt(SyntaxStmt.ValDecl(p,n.share(),null,r))
+  val x = this.addExpr(SyntaxExpr.Ident(p,n))
+  val e = this.member(p,x,m,args)
+  val b = this.addStmt(SyntaxStmt.Expr(p,e))
+  this.addExpr(SyntaxExpr.Block(p,corePair(a,b)))
+}
+partial fun ElabContext.strPlace(&mut this,h: &ResolveHooks,e: U64): Result<U64?,Bytes> {
+  if (!this.isPlaceSyntax(h,e)?) { return Ok(null) }
+  val saved = this.mark()
+  val trial = this.elabPlaceExpr(h,e)
+  var yes = false
+  if (trial is Ok) { yes = this.a.types.ts[this.a.places[trial.value.pl].typeId()].share() is Ty.Str }
+  this.rollback(saved)
+  if (!yes) { return Ok(null) }
+  val x = this.elabPlaceExpr(h,e)?
+  Ok(Some(x.pl))
+}
+fun CoreArena.sharedBytes(&mut this,p: Pos,t: U64,pl: U64): U64 =
+  this.addExpr(Expr.SliceOp(t,p,SliceOp.BufShare,coreOne(pl),Buf<U64>(),false))
+partial fun ElabContext.strOperand(&mut this,h: &ResolveHooks,p: Pos,e: U64,n: &Bytes): Result<Buf<U64>,Bytes> {
+  val x = this.sx.exprs[e].share()
+  val str = this.a.types.intern(Ty.Str)
+  val bytes = this.a.types.bytesTy()
+  if (x is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(x.pos,x.name)
+    if (l != null) {
+      if (l.ty == str) { this.bindStrView(n,l); return Ok(Buf<U64>()) }
+    }
+  }
+  if (x is SyntaxExpr.Field || x is SyntaxExpr.Index || this.smartCastLocal(e)) {
+    val pl = this.strPlace(h,e)?
+    if (pl != null) {
+      val t = this.bind(p,n,bytes,LocalKind.Val)?
+      val s = this.a.sharedBytes(p,bytes,pl)
+      return Ok(coreOne(this.a.addStmt(Stmt.Let(p,t.uname.share(),bytes,false,s))))
+    }
+  }
+  val v = this.elabExpr(h,e,Some(str))?
+  val ty = this.a.exprs[v].typeId()
+  if (ty != str && !this.a.untypedDiv(v)) { return Err(x.position().errorAt(coreCat(b"expected a String, found ",this.a.types.render(ty)))) }
+  val t = this.bind(p,n,bytes,LocalKind.Val)?
+  Ok(coreOne(this.a.addStmt(Stmt.Let(p,t.uname.share(),bytes,false,v))))
+}
+partial fun ElabContext.elabStrUtf8(&mut this,h: &ResolveHooks,p: Pos,r: U64,exp: U64?): Result<U64?,Bytes> {
+  val x = this.sx.exprs[r].share()
+  val t = this.a.types.bytesTy()
+  val str = this.a.types.intern(Ty.Str)
+  if (x is SyntaxExpr.Field || x is SyntaxExpr.Index) {
+    val pl = this.strPlace(h,r)?
+    if (pl != null) {
+      val ok = this.expect(p,exp,t)?
+      return Ok(Some(this.a.sharedBytes(p,t,pl)))
+    }
+  }
+  if (x is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(x.pos,x.name)
+    if (l == null) { return Ok(null) }
+    if (l.ty != str) { return Ok(null) }
+    val ok = this.expect(p,exp,t)?
+    val pl = this.a.addPlace(Place.Var(t,l.uname.share(),l.mode()))
+    return Ok(Some(this.a.sharedBytes(p,t,pl)))
+  }
+  if (!this.isPlaceSyntax(h,r)?) {
+    val tmp = this.elabViaTempRoot(h,p,r,TempConsumer.Field(b"utf8"),exp)?
+    if (tmp != null) { return Ok(Some(tmp)) }
+    if (this.peekTy(h,r)? == Some(str)) {
+      val e = this.sx.tempMember(p,b"utf8$tmp",r,b"utf8",null)
+      return Ok(Some(this.elabExpr(h,e,exp)?))
+    }
+  }
+  Ok(null)
+}
+partial fun ElabContext.elabStrOfBytes(&mut this,h: &ResolveHooks,p: Pos,args: &Buf<SyntaxArg>,exp: U64?,opt: Bool): Result<U64,Bytes> {
+  val what = if (opt) b"String.fromUtf8" else b"String"
+  if (args.len != 1u64) { return Err(p.errorAt(coreEnclose(b"`",what,b"` takes 1 argument: the bytes"))) }
+  val str = this.a.types.intern(Ty.Str)
+  val res = if (opt) this.a.types.intern(tyOption(str)) else str
+  val ok = this.expect(p,exp,res)?
+  val bytes = this.a.types.bytesTy()
+  val b = this.elabExpr(h,args[0].value,Some(bytes))?
+  val ty = this.a.exprs[b].typeId()
+  if (ty != bytes && !this.a.untypedDiv(b)) {
+    return Err(this.sx.exprs[args[0].value].position().errorAt(coreCat(coreEnclose(b"`",what,b"` takes Bytes, found "),this.a.types.render(ty))))
+  }
+  this.s.f.pushScope()
+  val t = this.bind(p,b"str$b",bytes,LocalKind.Val)?
+  val x = this.sx.addExpr(SyntaxExpr.Ident(p,b"str$b"))
+  val call = this.sx.valueCall(p,if (opt) b"strIsUtf8" else b"strCheckUtf8",coreOne(x))
+  val check = this.elabExpr(h,call,null)?
+  this.s.f.popScope()
+  val bind = this.a.addStmt(Stmt.Let(p,t.uname.share(),bytes,false,b))
+  val v = this.a.addExpr(Expr.Var(bytes,t.uname.share(),BorrowMode.Own))
+  if (opt) {
+    val yes = this.a.addExpr(Expr.Construct(res,1u64,coreOne(v)))
+    val no = this.a.addExpr(Expr.Construct(res,0u64,Buf<U64>()))
+    val test = this.a.addExpr(Expr.Ite(res,check,yes,no))
+    return Ok(this.a.addExpr(Expr.Block(res,coreOne(bind),test)))
+  }
+  val stmt = this.a.addStmt(Stmt.Expr(p,check))
+  Ok(this.a.addExpr(Expr.Block(res,corePair(bind,stmt),v)))
+}
+
+// Elab.lean 7840–7851 and 7905–7935.
+partial fun ElabContext.elabStrCompare(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp?,a: U64,b: U64): Result<U64,Bytes> {
+  this.s.f.pushScope()
+  var sa = this.strOperand(h,p,a,b"cmp$sa")?
+  val sb = this.strOperand(h,p,b,b"cmp$sb")?
+  val x = this.sx.ident(p,b"cmp$sa")
+  val y = this.sx.ident(p,b"cmp$sb")
+  val s = this.bufCompareSyntax(h,p,op,x,y,true)?
+  val ty = this.a.types.intern(if (op == null) Ty.Sint(Width.W32) else Ty.Bool)
+  val r = this.elabExpr(h,s,Some(ty))?
+  this.s.f.popScope()
+  sa.append(sb)
+  if (sa.len == 0u64) { return Ok(r) }
+  Ok(this.a.addExpr(Expr.Block(ty,sa,r)))
+}
+partial fun ElabContext.elabStrMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val x = this.sx.exprs[recv].share()
+  val compare = coreEq(m,b"compareTo")
+  val str = this.a.types.intern(Ty.Str)
+  val isStr = if (x is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(x.pos,x.name)
+    if (l == null) false else l.ty == str || (compare && this.localViewTy(l) == str)
+  } else if (x is SyntaxExpr.StrLit) true
+    else compare && !this.sx.needsContext(recv) && this.peekTy(h,recv)? == Some(str)
+  if (!isStr) { return Ok(null) }
+  if (coreEq(m,b"share") && args.len == 0u64) {
+    if (x is SyntaxExpr.Ident) {
+      val l = this.s.lookupLocalAt(x.pos,x.name)
+      if (l == null) { return Ok(null) }
+      val ok = this.expect(p,exp,str)?
+      val bytes = this.a.types.bytesTy()
+      val pl = this.a.addPlace(Place.Var(bytes,l.uname.share(),l.mode()))
+      return Ok(Some(this.a.sharedBytes(p,str,pl)))
+    }
+    return Err(p.errorAt(b"`share` needs a String variable"))
+  }
+  if (compare && args.len == 1u64) {
+    val t = this.a.types.intern(Ty.Sint(Width.W32))
+    val ok = this.expect(p,exp,t)?
+    return Ok(Some(this.elabStrCompare(h,p,null,recv,args[0].value)?))
+  }
+  if (this.s.findDecl(coreCat(b"String$",m)) != null) { return Ok(null) }
+  Err(p.errorAt(coreEnclose(b"unknown method `",m,b"` on String (a String has `len`, `utf8`, `share()`, `compareTo(o)`, `==` and `<`, and the extension functions in scope)")))
+}
+
+// Elab.lean 7936–7998.
+partial fun CoreArena.templateByte(&mut this,p: Pos,out: U64,b: U64): U64 {
+  val u = this.types.intern(Ty.Unit)
+  val v = this.litW(Width.W8,b.toU128())
+  val e = this.addExpr(Expr.SliceOp(u,p,SliceOp.BufPush,coreOne(out),coreOne(v),false))
+  this.addStmt(Stmt.Expr(p,e))
+}
+partial fun CoreArena.templateAppend(&mut this,p: Pos,out: U64,l: &Local): U64 {
+  val u = this.types.intern(Ty.Unit)
+  val bytes = this.types.bytesTy()
+  val pl = this.addPlace(Place.Var(bytes,l.uname.share(),l.mode()))
+  val e = this.addExpr(Expr.SliceOp(u,p,SliceOp.BufAppend,corePair(out,pl),Buf<U64>(),false))
+  this.addStmt(Stmt.Expr(p,e))
+}
+partial fun ElabContext.templateTy(&mut this,h: &ResolveHooks,e: U64): Result<U64?,Bytes> {
+  val x = this.sx.exprs[e].share()
+  if (x is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(x.pos,x.name)
+    if (l != null) { return Ok(Some(l.ty)) }
+  }
+  this.peekTy(h,e)
+}
+partial fun ElabContext.templateCall(&mut this,h: &ResolveHooks,p: Pos,q: Pos,name: Bytes,first: U64,second: U64): Result<U64,Bytes> {
+  val a = this.sx.valueArgs(p,corePair(first,second))
+  val call = this.sx.addExpr(SyntaxExpr.Call(q,name,a))
+  val u = this.a.types.intern(Ty.Unit)
+  val result = this.elabExpr(h,call,Some(u))?
+  Ok(this.a.addStmt(Stmt.Expr(p,result)))
+}
+partial fun ElabContext.templateValue(&mut this,h: &ResolveHooks,p: Pos,k: U64,e: U64,o: U64,out: U64,ss: &mut Buf<U64>): Result<Bool,Bytes> {
+  val x = this.sx.exprs[e].share()
+  val q = x.position()
+  val id = this.templateTy(h,e)?
+  if (id == null) {
+    val ignored = this.elabExpr(h,e,null)?
+    return Err(q.errorAt(b"cannot format this expression in a string template"))
+  }
+  val t = this.a.types.ts[id].share()
+  val bytes = this.a.types.bytesTy()
+  if (t is Ty.Str) {
+    val v = coreCat(b"tpl$v",coreNat(k))
+    val pre = this.strOperand(h,q,e,v)?
+    val l = this.s.f.lookupLocal(v)
+    if (l == null) { return Err(p.errorAt(b"internal: template view")) }
+    ss.append(pre)
+    ss.push(this.a.templateAppend(p,out,l))
+  } else if (id == bytes) {
+    var arg = e
+    if (!(x is SyntaxExpr.Ident)) {
+      val v = coreCat(b"tpl$b",coreNat(k))
+      val value = this.elabExpr(h,e,Some(bytes))?
+      val l = this.bind(p,v,bytes,LocalKind.Val)?
+      ss.push(this.a.addStmt(Stmt.Let(p,l.uname.share(),bytes,false,value)))
+      arg = this.sx.ident(p,v)
+    }
+    ss.push(this.templateCall(h,p,q,b"strFmtHex",o,arg)?)
+  } else if (t.isInt()) {
+    val wide = if (t is Ty.Uint) t.w == Width.W128 else if (t is Ty.Sint) t.w == Width.W128 else false
+    val n = if (t.isUInt()) b"toU64$" else b"toI64$"
+    val arg = if (wide) e else this.sx.addExpr(SyntaxExpr.MethodCall(q,e,n,Buf<SyntaxArg>()))
+    val name = if (t.isUInt()) { if (wide) b"strFmtU128" else b"strFmtU64" }
+      else { if (wide) b"strFmtI128" else b"strFmtI64" }
+    ss.push(this.templateCall(h,p,q,name,o,arg)?)
+  } else if (t.isBool()) {
+    ss.push(this.templateCall(h,p,q,b"strFmtBool",o,e)?)
+  } else if (t.isUnit()) {
+    val value = this.elabExpr(h,e,Some(id))?
+    ss.push(this.a.addStmt(Stmt.Expr(p,value)))
+    ss.push(this.a.templateByte(p,out,40u64))
+    ss.push(this.a.templateByte(p,out,41u64))
+  } else if (this.s.findDecl(b"Show.show") != null && this.implements(h,id,b"Show")?) {
+    ss.push(this.templateCall(h,p,q,b"Show.show",e,o)?)
+  } else { return Err(q.errorAt(coreCat(b"a string template formats integers, Bool, String, Bytes (as hex), Unit and types with a `Show` impl, found ",this.a.types.render(id)))) }
+  Ok(true)
+}
+partial fun ElabContext.elabTemplate(&mut this,h: &ResolveHooks,p: Pos,texts: &Buf<Buf<U64>>,es: &Buf<U64>,exp: U64?): Result<U64,Bytes> {
+  val str = this.a.types.intern(Ty.Str)
+  val ok = this.expect(p,exp,str)?
+  if (es.len == 0u64) {
+    val bs = if (texts.len == 0u64) Buf<U64>() else texts[0].share()
+    return Ok(this.a.addExpr(Expr.SliceOp(str,p,SliceOp.BufLit(bs),Buf<U64>(),Buf<U64>(),false)))
+  }
+  this.s.f.pushScope()
+  val bytes = this.a.types.bytesTy()
+  val out = this.bind(p,b"tpl$out",bytes,LocalKind.Var)?
+  val pl = this.a.addPlace(Place.Var(bytes,out.uname.share(),BorrowMode.Own))
+  val o = this.sx.ident(p,b"tpl$out")
+  val empty = this.a.addExpr(Expr.SliceOp(bytes,p,SliceOp.BufNew,Buf<U64>(),Buf<U64>(),false))
+  var ss = coreOne(this.a.addStmt(Stmt.Let(p,out.uname.share(),bytes,true,empty)))
+  for (i in 0u64 until texts.len) {
+    if (texts[i].len <= 4u64) {
+      for (j in 0u64 until texts[i].len) { ss.push(this.a.templateByte(p,pl,texts[i][j])) }
+    } else {
+      val l = this.bind(p,coreCat(b"tpl$lit",coreNat(i)),bytes,LocalKind.Val)?
+      val lit = this.a.addExpr(Expr.SliceOp(bytes,p,SliceOp.BufLit(texts[i].share()),Buf<U64>(),Buf<U64>(),false))
+      ss.push(this.a.addStmt(Stmt.Let(p,l.uname.share(),bytes,false,lit)))
+      ss.push(this.a.templateAppend(p,pl,l))
+    }
+    if (i < es.len) { val done = this.templateValue(h,p,i,es[i],o,pl,ss)? }
+  }
+  this.s.f.popScope()
+  val v = this.a.addExpr(Expr.Var(bytes,out.uname.share(),BorrowMode.Own))
+  Ok(this.a.addExpr(Expr.Block(str,ss,v)))
+}

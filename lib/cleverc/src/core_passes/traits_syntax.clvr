@@ -1,0 +1,234 @@
+package cleverc
+
+// Projection of the syntax shared by Traits and Actors. source identifies
+// the untouched fields of the original node. New nodes have source zero.
+data TrNode(
+  val source: U64,
+  val kind: String,
+  val pos: MpPos,
+  val name: String,
+  val kids: Buf<U64>,
+  val tys: Buf<U64>
+)
+data TrFlags(
+  val traitReq: Bool,
+  val assocConst: Bool,
+  val isExport: Bool,
+  val isExtern: Bool,
+  val hw: Bool,
+  val isConst: Bool,
+  val native: Bool,
+  val isSuspend: Bool,
+  val isPartial: Bool,
+  val isInline: Bool
+)
+data TrFun(
+  val source: U64,
+  val pos: MpPos,
+  val name: String,
+  val tparams: Buf<MdName>,
+  val bounds: Buf<MpNames>,
+  val params: Buf<MiParam>,
+  val ret: U64,
+  val body: U64,
+  val flags: TrFlags
+)
+data TrLaw(
+  val source: U64,
+  val pos: MpPos,
+  val name: String,
+  val params: Buf<MiParam>,
+  val claim: U64,
+  val proof: String?,
+  val proofPos: MpPos
+)
+data TrField(val source: U64, val pos: MpPos, val name: String, val ty: U64, val mutable: Bool)
+data TrDelegate(val pos: MpPos, val tr: String, val field: String)
+data TrDecl(
+  val source: U64,
+  val kind: String,
+  val pos: MpPos,
+  val name: String,
+  val tparams: Buf<MdName>,
+  val bounds: Buf<MpNames>,
+  val head: U64,
+  val methods: Buf<TrFun>,
+  val laws: Buf<TrLaw>,
+  val supers: Buf<String>,
+  val fields: Buf<TrField>,
+  val delegates: Buf<TrDelegate>,
+  val isActor: Bool
+)
+data TrProgram(val nodes: Buf<TrNode>, val decls: Buf<TrDecl>)
+data TrInfo(
+  val pos: MpPos,
+  val name: String,
+  val methods: Buf<MpMethod>,
+  val supers: Buf<String>,
+  val consts: Buf<String>
+)
+data TrImpl(
+  val pos: MpPos,
+  val tr: String,
+  val head: String,
+  val tparams: Buf<String>,
+  val bounds: Buf<MpNames>,
+  val headTy: U64,
+  val headName: String
+)
+data TrOutput(val prog: TrProgram, val infos: Buf<TrInfo>, val impls: Buf<TrImpl>)
+partial fun trFunc(f: TrFun): TrDecl {
+  var ms = Buf<TrFun>()
+  ms.push(f.share())
+  TrDecl(
+    f.source,
+    "func",
+    f.pos,
+    f.name.share(),
+    f.tparams.share(),
+    f.bounds.share(),
+    0,
+    ms,
+    Buf<TrLaw>(),
+    Buf<String>(),
+    Buf<TrField>(),
+    Buf<TrDelegate>(),
+    false
+  )
+}
+partial fun trLaw(l: TrLaw): TrDecl {
+  var ls = Buf<TrLaw>()
+  ls.push(l.share())
+  TrDecl(
+    l.source,
+    "law",
+    l.pos,
+    l.name.share(),
+    Buf<MdName>(),
+    Buf<MpNames>(),
+    0,
+    Buf<TrFun>(),
+    ls,
+    Buf<String>(),
+    Buf<TrField>(),
+    Buf<TrDelegate>(),
+    false
+  )
+}
+partial fun trAdd(ns: &mut Buf<TrNode>, kind: String, p: MpPos, n: String, ks: Buf<U64>): U64 {
+  ns.push(TrNode(0, kind, p, n, ks, Buf<U64>()))
+  ns.len
+}
+partial fun trLeaf(ns: &mut Buf<TrNode>, kind: String, p: MpPos, n: &String): U64 =
+  trAdd(ns, kind, p, n.share(), Buf<U64>())
+partial fun trNamed(ns: &Buf<TrNode>, id: U64, n: &String): Bool =
+  id != 0 && ns[id - 1].kind == "named" && ns[id - 1].name == n
+partial fun trHeadText(ns: &Buf<TrNode>, id: U64): String? {
+  val t = ns[id - 1].share()
+  if (t.kind == "named") { return Some(t.name.share()) }
+  if (t.kind != "app") { return null }
+  var args = Buf<String>()
+  for (i in 0u64 until t.kids.len) {
+    val a = trHeadText(ns, t.kids[i]) ?: return null
+    args.push(a)
+  }
+  val s = mpJoin(args, ", ", false)
+  Some("${t.name}<${s}>")
+}
+partial fun trUses(ns: &Buf<TrNode>, id: U64, n: &String): Bool {
+  if (id == 0) { return false }
+  val t = ns[id - 1].share()
+  if (t.kind == "named") { return t.name == n }
+  for (i in 0u64 until t.kids.len) { if (trUses(ns, t.kids[i], n)) { return true } }
+  false
+}
+partial fun trSub(ns: &mut Buf<TrNode>, s: &Buf<MpBinding>, id: U64): U64 {
+  if (id == 0) { return 0 }
+  val t = ns[id - 1].share()
+  if (t.kind == "named") {
+    val j = mpLookup(s, t.name)
+    return if (j != 0) j else id
+  }
+  if (t.kind == "intArg") { return id }
+  var ks = Buf<U64>()
+  for (i in 0u64 until t.kids.len) { ks.push(trSub(ns, s, t.kids[i])) }
+  ns.push(TrNode(t.source, t.kind.share(), t.pos, t.name.share(), ks, t.tys.share()))
+  ns.len
+}
+partial fun trThis(head: U64): Buf<MpBinding> {
+  var s = Buf<MpBinding>()
+  s.push(MpBinding("This", head))
+  s
+}
+partial fun trParams(ns: &mut Buf<TrNode>, s: &Buf<MpBinding>, ps: &Buf<MiParam>): Buf<MiParam> {
+  var out = Buf<MiParam>()
+  for (i in 0u64 until ps.len) {
+    val q = ps[i].share()
+    out.push(MiParam(q.pos, q.name.share(), q.mode.share(), trSub(ns, s, q.ty)))
+  }
+  out
+}
+// Both walkers recurse through argument nodes (one value child).
+data TrWalk(
+  val methods: Buf<MpBinding>,
+  val selfName: String,
+  val qualifier: String,
+  val subst: Bool
+)
+partial fun trWalk(ns: &mut Buf<TrNode>, w: &TrWalk, id: U64): U64 {
+  if (id == 0) { return 0 }
+  val e = ns[id - 1].share()
+  val k = e.kind.share()
+  val n = e.name.share()
+  val p = e.pos
+  var ks = Buf<U64>()
+  for (i in 0u64 until e.kids.len) {
+    val v = e.kids[i]
+    val x = ns[v - 1].share()
+    if (w.subst && i == 0 && (k == "methodCall" || k == "field") && x.kind == "ident" && x.name == "This") {
+      ks.push(trLeaf(ns, "ident", x.pos, w.selfName))
+    } else { ks.push(trWalk(ns, w, v)) }
+  }
+  var tys = e.tys.share()
+  if (w.subst) {
+    if (k == "tyCall" || k == "vecCons" || k == "bufCons" || k == "valDecl" || k == "varDecl" || k == "forRange" || k == "lanesFor") {
+      val s = trThis(trLeaf(ns, "named", p, w.selfName))
+      for (i in 0u64 until tys.len) {
+        val a = tys[i]
+        tys[i] = trSub(ns, s, a)
+      }
+    }
+  } else if (k == "call" || k == "methodCall") {
+    val tq = w.qualifier.share()
+    // A missing entry is zero, static is one, receiver arity is one plus arity.
+    val j = mpLookup(w.methods, n)
+    if (k == "call") {
+      if (j > 1 && ks.len == j - 1) {
+        if (tq != "") { return trAdd(ns, "call", p, "${tq}.${n}", ks) }
+        if (ks.len != 0) {
+          val recv = ns[ks[0] - 1].kids[0]
+          ks[0] = recv
+          return trAdd(ns, "methodCall", p, n.share(), ks)
+        }
+      } else if (j == 1) {
+        if (tq != "") {
+          val t = trLeaf(ns, "named", p, w.selfName)
+          ns.push(TrNode(0, "tyCall", p, "${tq}.${n}", ks, mpOne(t)))
+          return ns.len
+        }
+        var args = mpOne(trLeaf(ns, "ident", p, w.selfName))
+        args.append(ks)
+        return trAdd(ns, "methodCall", p, n.share(), args)
+      }
+    } else if (tq != "" && j > 1) {
+      val recv = ks[0]
+      ks[0] = trAdd(ns, "arg", p, "", mpOne(recv))
+      return trAdd(ns, "call", p, "${tq}.${n}", ks)
+    }
+  }
+  ns.push(TrNode(e.source, k.share(), p, n.share(), ks, tys))
+  ns.len
+}
+partial fun trQualBody(ns: &mut Buf<TrNode>, ms: &Buf<MpBinding>, body: U64): U64 =
+  trWalk(ns, TrWalk(ms.share(), "This", "", false), body)
+partial fun mpImplName(tr: &String, m: &String, h: &String): String = "${tr}.${m}<${h}>"

@@ -2,7 +2,8 @@
 
 An installed toolchain is a directory:
 
-    bin/clever  bin/cleverc-core  bin/cleverc
+    bin/clever (cleverc-nat)  libexec/clever-lean (Lean CLI)
+    bin/cleverc-core  bin/cleverc  Clever/Prelude/
     lib/std/  lib/runtime/  lib/tools/  lib/cleverc.wasm  lib/prelude/
     toolchain.toml
 
@@ -11,6 +12,13 @@ shim (written by `install.sh`) that execs `~/.clever/toolchains/<version>/bin/cl
 executable is `.lake/build/bin/clever` and the checkout itself is the root (it has
 `lib/std` and `runtime/`). `CLEVER_TOOLCHAIN` names a root explicitly.
 
+The native front door (lib/cleverc/src/cli_frontdoor.clvr) also searches checkout
+ancestors of lib/cleverc/out/cleverc-nat and falls back to the working directory.
+CLEVER_ENGINE=auto (default) runs native commands locally and execs the Lean CLI
+for the rest. Use lean to force delegation or nat to refuse it. CLEVER_LEAN_BIN
+overrides libexec/clever-lean, a sibling clever-lean, and .lake/build/bin/clever
+in that order. CLEVER_LEAN still names the Lean prover used by clever prove.
+
 The standard library has one version per toolchain (SPEC-v3 §8.1): every package that imports
 `std` gets the toolchain's `lib/std`, as every Rust crate gets the `std` of its compiler. -/
 
@@ -18,14 +26,14 @@ namespace Clever.Toolchain
 
 open System
 
-def version : String := "0.4.3"
+def version : String := "0.5.0"
 
 /-- The running executable, symlinks resolved. -/
 def selfPath : IO FilePath := do
   let app ← IO.appPath
   try IO.FS.realPath app catch _ => pure app
 
-/-- The toolchain root: `CLEVER_TOOLCHAIN`, else the directory above `bin/` that has a
+/-- The toolchain root: `CLEVER_TOOLCHAIN`, else the directory above `bin/` or `libexec/` that has a
 `toolchain.toml`, else the source checkout three levels above `.lake/build/bin`. -/
 def root : IO (Option FilePath) := do
   if let some r ← IO.getEnv "CLEVER_TOOLCHAIN" then

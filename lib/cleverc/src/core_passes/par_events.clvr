@@ -1,0 +1,359 @@
+package cleverc
+
+data MpEvent(val kind: String, val name: String, val ty: U64, val mode: String)
+data MpInfo(
+  val name: String,
+  val isExtern: Bool,
+  val isPure: Bool,
+  val hasPar: Bool,
+  val callees: Buf<String>
+)
+data MpParCtx(val info: Buf<MpInfo>, val owner: MpFunc, val measure: Buf<MpEvent>, val depth: U64,
+  val modes: Buf<MpPair>, val seq: Bool)
+data MpParState(
+  val counter: Buf<U64>,
+  val funcs: Buf<MpFunc>,
+  val depths: Buf<U64>,
+  val insts: Buf<MpInst>,
+  val errors: Buf<String>
+)
+data MpRecOut(val owner: MpFunc, val helper: MpFunc, val depth: U64)
+partial fun mpDisplay(n: &String): String {
+  val b = mpCopy(n).utf8
+  for (i in 0u64 until b.len) { if (b[i] == 39) { return mpPart(b, 0, i) } }
+  String(b)
+}
+partial fun mpMark(n: &String): U64 {
+  val b = n.utf8
+  for (i in 0u64 until b.len) {
+    if (i + 5 <= b.len && b[i] == 36 && b[i + 1] == 36 && b[i + 2] == 112 && b[i + 3] == 97 && b[i + 4] == 114) { return i + 1 }
+  }
+  0
+}
+partial fun mpIsParBody(ir: &MpIR, ss: &Buf<U64>): Bool {
+  if (ss.len != 1) { return false }
+  val x = ir.node(ss[0])
+  if (x.form is MpForm.Expr) {
+    val f = ir.nodes[x.kids[0] - 1].form.share()
+    if (f is MpForm.Call) { return mpMark(f.callee) != 0 }
+  }
+  false
+}
+partial fun mpIsRoot(f: &MpForm): Bool = f is MpForm.PVar || f is MpForm.PConst
+// the variable or constant a place starts from: its node, and its name
+partial fun mpRootId(ir: &MpIR, id: U64): U64 {
+  var k = id
+  while (!mpIsRoot(ir.nodes[k - 1].form)) { k = ir.nodes[k - 1].kids[0] }
+  k
+}
+partial fun mpRoot(ir: &MpIR, id: U64): String = mpFormName(ir.nodes[mpRootId(ir, id) - 1].form)
+partial fun mpFormName(f: &MpForm): String {
+  if (f is MpForm.PVar) { return mpCopy(f.name) }
+  if (f is MpForm.PConst) { return mpCopy(f.name) }
+  if (f is MpForm.Var) { return mpCopy(f.name) }
+  ""
+}
+// Is it a variable or constant, or a place that is one, with this name?
+partial fun mpNamed(f: &MpForm, n: &String): Bool {
+  if (f is MpForm.Var) { return mpSame(f.name, n) }
+  if (f is MpForm.PVar) { return mpSame(f.name, n) }
+  if (f is MpForm.PConst) { return mpSame(f.name, n) }
+  false
+}
+partial fun mpRootIs(ir: &MpIR, id: U64, n: &String): Bool =
+  mpNamed(ir.nodes[mpRootId(ir, id) - 1].form, n)
+partial fun mpSameRoot(ir: &MpIR, a: U64, b: U64): Bool =
+  mpRootNamed(ir, a, ir.nodes[mpRootId(ir, b) - 1].form)
+partial fun mpRootNamed(ir: &MpIR, a: U64, f: &MpForm): Bool {
+  if (f is MpForm.PVar) { return mpRootIs(ir, a, f.name) }
+  if (f is MpForm.PConst) { return mpRootIs(ir, a, f.name) }
+  false
+}
+partial fun mpWrites(n: &String): Bool =
+  n == "store" ||
+  n == "copyFrom" ||
+  n == "fill" ||
+  n == "vstore" ||
+  n == "bufPush" ||
+  n == "bufPushInt" || n == "bufAppend" || n == "bufResize" || n == "bufResizeUninit" ||
+  n == "bufTruncate" || n == "bufSwap" || n == "rawAlloc" || n == "rawFree" || n == "rawStore"
+partial fun mpAggregate(t: &MpTy): Bool = t.kind == "array" || t.kind == "record" || t.kind == "adt"
+partial fun mpChunkCount(ir: &MpIR, x: &MpNode): U64 {
+  for (i in 0u64 until x.kids.len) {
+    if (!mpIsChunk(ir.nodes[x.kids[i] - 1].form)) { return i }
+  }
+  x.kids.len
+}
+partial fun mpIsChunk(f: &MpForm): Bool = f is MpForm.Chunk
+partial fun mpSlicePlaces(ir: &MpIR, x: &MpNode): U64 {
+  for (i in 0u64 until x.kids.len) { if (mpIsExpr(ir.nodes[x.kids[i] - 1].form)) { return i } }
+  x.kids.len
+}
+partial fun mpKids(x: &MpNode, a: U64, b: U64): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in a until b) { out.push(x.kids[i]) }
+  out
+}
+partial fun mpEv(kind: String, name: String): MpEvent = MpEvent(kind, name, 0, "")
+partial fun mpEvents(ir: &MpIR, id: U64, out: &mut Buf<MpEvent>) {
+  if (id == 0) { return }
+  val x = ir.node(id)
+  val f = x.form.share()
+  var start = 0u64
+  when (f) {
+    is MpForm.Var -> out.push(MpEvent("use", f.name.share(), x.ty, f.mode.share()))
+    is MpForm.PVar -> out.push(MpEvent("use", f.name.share(), x.ty, f.mode.share()))
+    is MpForm.Call -> out.push(mpEv("call", f.callee.share()))
+    MpForm.Ret -> out.push(mpEv("ret", ""))
+    MpForm.RefMutArg -> out.push(mpEv("write", mpRoot(ir, x.kids[0])))
+    MpForm.Assign -> out.push(mpEv("write", mpRoot(ir, x.kids[0])))
+    is MpForm.SliceOp -> {
+      if (mpWrites(f.ops[0].kind)) {
+        val n = mpSlicePlaces(ir, x)
+        if (n > 0) { out.push(mpEv("write", mpRoot(ir, x.kids[0]))) }
+        if (n > 1 && f.ops[0].kind == "bufSwap") { out.push(mpEv("write", mpRoot(ir, x.kids[1]))) }
+      }
+    }
+    is MpForm.ForRange -> {
+      mpEvents(ir, x.kids[0], out)
+      mpEvents(ir, x.kids[1], out)
+      out.push(mpEv("bind", f.name.share()))
+      start = 2
+    }
+    is MpForm.ForChunks -> {
+      if (f.par != "seq") { out.push(mpEv("par", "")) }
+      start = mpChunkCount(ir, x)
+      for (i in 0u64 until start) { mpEvents(ir, x.kids[i], out) }
+      out.push(mpEv("bind", f.idx.share()))
+      for (i in 0u64 until start) {
+        val c = ir.nodes[x.kids[i] - 1].form.share()
+        if (c is MpForm.Chunk) { out.push(mpEv("bind", c.name.share())) }
+      }
+    }
+    else -> {}
+  }
+  for (i in start until x.kids.len) { mpEvents(ir, x.kids[i], out) }
+  if (f is MpForm.Let) { out.push(mpEv("bind", f.name.share())) }
+  if (f is MpForm.LetTuple) {
+    for (i in 0u64 until f.names.len) { if (f.names[i].name != "") { out.push(mpEv(
+      "bind",
+      f.names[i].name.share()
+    )) } }
+  }
+}
+partial fun mpPureNode(ir: &MpIR, id: U64): Bool {
+  val x = ir.node(id)
+  val f = x.form.share()
+  if (!(f is MpForm.Lit || f is MpForm.BoolLit || f is MpForm.UnitE || f is MpForm.Var || f is MpForm.Const ||
+      f is MpForm.Unary || f is MpForm.Cast || f is MpForm.Field || f is MpForm.Binary ||
+      f is MpForm.Index || f is MpForm.OfPlace ||
+      f is MpForm.PVar || f is MpForm.PConst || f is MpForm.PIndex || f is MpForm.PField ||
+      f is MpForm.PVariantField ||
+      f is MpForm.Sub || f is MpForm.Records)) { return false }
+  for (i in 0u64 until x.kids.len) { if (!mpPureNode(ir, x.kids[i])) { return false } }
+  true
+}
+// the "call" and "par" events of mpEvents
+partial fun mpCallInfo(ir: &MpIR, id: U64, par: &mut Bool, calls: &mut Buf<String>) {
+  if (id == 0) { return }
+  mpCallForm(ir.nodes[id - 1].form, par, calls)
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) { mpCallInfo(ir, ir.nodes[id - 1].kids[i], par, calls) }
+}
+partial fun mpCallForm(f: &MpForm, par: &mut Bool, calls: &mut Buf<String>) {
+  if (f is MpForm.Call) { if (!mpHas(calls, f.callee)) { calls.push(f.callee.share()) } }
+  if (f is MpForm.ForChunks) { if (f.par != "seq") { par = true } }
+}
+partial fun mpInfoOf(ir: &MpIR, fs: &Buf<MpFunc>, out: &mut Buf<MpInfo>) {
+  for (i in 0u64 until fs.len) {
+    val f = fs[i].share()
+    var par = false
+    var calls = Buf<String>()
+    mpCallInfo(ir, f.body, par, calls)
+    out.push(MpInfo(f.name.share(), f.flags.isExtern, f.flags.isPure, par, calls))
+  }
+}
+partial fun mpParFail(st: &mut MpParState, c: &MpParCtx, p: MpPos, msg: &String) {
+  val n = c.owner.name.share()
+  if (st.errors.len == 0) { st.errors.push(mpError(p, "${msg} (in `${n}`)")) }
+}
+partial fun mpParReach(
+  st: &mut MpParState,
+  c: &MpParCtx,
+  p: MpPos,
+  roots: &Buf<String>,
+  component: Bool
+) {
+  var seen = Buf<String>()
+  var todo = Buf<MpPair>()
+  for (i in 0u64 until roots.len) { todo.push(MpPair(roots[i].share(), "")) }
+  var j = 0u64
+  while (j < todo.len) {
+    val callee = todo[j].name.share()
+    val via = todo[j].value.share()
+    j = j + 1
+    if (!mpHas(seen, callee)) {
+      seen.push(callee.share())
+      for (k in 0u64 until c.info.len) {
+        val f = c.info[c.info.len - 1 - k].share()
+        if (f.name == callee) {
+          val how = if (via == "") "" else " (reached through `${via}`)"
+          if (f.isExtern && !component) {
+            mpParFail(
+              st,
+              c,
+              p,
+              "call of the extern function `${callee}` in a `par for` body${how}: a host function would see concurrent calls in any order"
+            )
+            return
+          }
+          if (f.isExtern && !f.isPure) {
+            mpParFail(
+              st,
+              c,
+              p,
+              "call of the extern function `${callee}` in a component of `par(..)`${how}: only `pure extern` functions may run in parallel (SPEC-v3 §10.4)"
+            )
+            return
+          }
+          for (i in 0u64 until f.callees.len) { todo.push(MpPair(
+            f.callees[i].share(),
+            callee.share()
+          )) }
+          break
+        }
+      }
+    }
+  }
+}
+partial fun mpParLetArms(ir: &MpIR, ss: &Buf<U64>): Buf<MpBinding> {
+  var out = Buf<MpBinding>()
+  if (ss.len != 1) { return out }
+  val stmt = ir.node(ss[0])
+  if (!(stmt.form is MpForm.Expr)) { return out }
+  var id = stmt.kids[0]
+  while (id != 0) {
+    val x = ir.node(id)
+    val b = if (x.form is MpForm.Ite) ir.node(x.kids[1]) else x.share()
+    if (!(b.form is MpForm.Block) || b.kids.len != 2) { return Buf<MpBinding>() }
+    val a = ir.node(b.kids[0])
+    if (!(a.form is MpForm.Assign)) { return Buf<MpBinding>() }
+    val pl = ir.node(a.kids[0])
+    if (!(pl.form is MpForm.PIndex)) { return Buf<MpBinding>() }
+    val r = ir.nodes[pl.kids[0] - 1].form.share()
+    if (r is MpForm.PVar) { out.push(MpBinding(r.name.share(), a.kids[1])) }
+    else { return Buf<MpBinding>() }
+    id = if (x.form is MpForm.Ite) x.kids[2] else 0u64
+  }
+  out
+}
+
+partial fun mpHasEv(evs: &Buf<MpEvent>, kind: &String, name: &String): Bool {
+  for (i in 0u64 until evs.len) { if (evs[i].kind == kind && evs[i].name == name) { return true } }
+  false
+}
+// Check a loop body or one parallel let component. Captures and call
+// roots accumulate across components. Only the local binders are reset.
+partial fun mpCapture(ir: &MpIR, st: &mut MpParState, c: &MpParCtx, p: MpPos, idx: &String, srcs: &Buf<U64>,
+  evs: &Buf<MpEvent>, gpu: Bool, results: &Buf<String>, caps: &mut Buf<MpEvent>, roots: &mut Buf<String>) {
+  val component = !gpu && srcs.len == 0
+  if (gpu && mpHasEv(evs, "par", "")) {
+    mpParFail(
+      st,
+      c,
+      p,
+      "nested `par for`: a `par(gpu) for` body may not contain a `par for` or another `par(gpu) for`"
+    )
+    return
+  }
+  if (!gpu && mpHasEv(evs, "ret", "")) {
+    mpParFail(
+      st,
+      c,
+      p,
+      if (component) "`return` inside a component of `par(..)`" else "`return` inside a `par for` body"
+    )
+    return
+  }
+  var bound = Buf<String>()
+  if (!component) { bound.push(idx.share()) }
+  for (i in 0u64 until srcs.len) {
+    val x = ir.node(srcs[i])
+    val f = x.form.share()
+    if (f is MpForm.Chunk) {
+      if (!gpu && i == 0 && f.mode != "refMut") {
+        mpParFail(
+          st,
+          c,
+          p,
+          "the first source of a `par for` must be writable (a `var` or a `&mut` parameter)"
+        )
+        return
+      }
+      bound.push(f.name.share())
+      val r = mpRoot(ir, x.kids[0])
+      if (mpHasEv(evs, "use", r)) {
+        val n = mpDisplay(r)
+        val a = mpDisplay(f.name)
+        if (gpu) { mpParFail(
+          st,
+          c,
+          p,
+          "par(gpu): `${n}` is a source of this loop and may not be named in its body; use its chunk variable"
+        ) }
+        else { mpParFail(
+          st,
+          c,
+          p,
+          "`${n}` is a source of this `par for` and may not be named in its body; use the chunk variable `${a}`"
+        ) }
+        return
+      }
+    }
+  }
+  for (i in 0u64 until evs.len) { if (evs[i].kind == "bind") { bound.push(evs[i].name.share()) } }
+  for (i in 0u64 until evs.len) {
+    val e = evs[i].share()
+    if (e.kind == "write" && !mpHas(bound, e.name)) {
+      val n = mpDisplay(e.name)
+      if (gpu) {
+        for (j in 0u64 until evs.len) {
+          val v = evs[j].share()
+          if (v.kind == "use" && v.name == e.name) {
+            val t = ir.ty(v.ty)
+            if (mpAggregate(t) || t.kind == "slice" || mpIsHeap(ir, v.ty) || v.mode != "own") {
+              mpParFail(
+                st,
+                c,
+                p,
+                "par(gpu): the body writes `${n}`, which is declared outside the loop; memory from outside is read-only in a kernel (SPEC-v3 §5.3: the only `&mut` a kernel sees is its own chunks)"
+              )
+              return
+            }
+          }
+        }
+      } else if (component) {
+        mpParFail(
+          st,
+          c,
+          p,
+          "`${n}` is declared outside this `par(..)`: a component may read it, but not assign it, write through it or borrow it as `&mut` (SPEC-v3 §10.4)"
+        )
+        return
+      } else {
+        mpParFail(
+          st,
+          c,
+          p,
+          "`${n}` is declared outside the `par for` body: the body may read it, but not assign it, write through it or borrow it as `&mut`"
+        )
+        return
+      }
+    }
+    if (e.kind == "call" && !mpHas(roots, e.name)) { roots.push(e.name.share()) }
+    if (e.kind == "use" && !mpHas(bound, e.name) && !mpHasEv(
+      caps,
+      "use",
+      e.name
+    ) && !mpHas(results, e.name)) { caps.push(e.share()) }
+  }
+}

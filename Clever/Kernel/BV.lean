@@ -1,5 +1,6 @@
 import Clever.Kernel.Term
 import Std.Data.HashSet.Lemmas
+import Std.Data.TreeMap.Lemmas
 
 /-!
 # Clever.Kernel.BV — the `bv` rule: certificate-checked bit-blasting (SPEC-v3 §9.3 K2)
@@ -35,6 +36,9 @@ circuit has the size of the graph only if equal subterms become one expression, 
   their depth, and one object is a pointer comparison.
 * The value and the trap condition are built in one pass over the term (`trans`), so a value
   that a trap condition mentions is not built again.
+
+* The right-hand side of a `letE` is translated once and its expression looked up at every read
+  of the variable (`Binds`), so a term that names what it shares is never expanded.
 
 So the work is linear in the size of the term as a tree, which `fromCore` bounds
 (`FromCore.maxSize`), and the circuit is linear in its size as a graph.
@@ -355,62 +359,98 @@ abbrev enc : (t : Ty) → t.den → BitVec (width t)
 theorem enc_ite (t : Ty) (c : Bool) (x y : t.den) :
     enc t (if c then x else y) = if c then enc t x else enc t y := by cases c <;> rfl
 
-/-- The value of a term, and whether its evaluation does not trap, as word expressions. -/
-def trans : {t : Ty} → (x : Tm t) →
-    Build (Meaning (fun A => enc t (val A x)) × Bit (fun A => ok A x))
-  | _, .var i w => return (← varE i w, ← bitE true)
+/-- What the enclosing `letE`s bind: the expression each bound variable was translated to, and
+the assignment under the binders as a function of the one outside them. -/
+structure Binds where
+  map : Std.TreeMap Nat BVExpr.Cache.Key
+  env : Env → Env
+  spec : ∀ A i, (env A).get i = match map[i]? with
+    | some k => ⟨k.expr.eval A⟩
+    | none => A.get i
+
+def Binds.empty : Binds := ⟨{}, id, fun A i => by simp⟩
+
+/-- Bind variable `i` to an expression already built. -/
+def Binds.push (σ : Binds) (i : Nat) {f : Env → BitVec w} (e : Meaning f) : Binds where
+  map := σ.map.insert i ⟨w, e.1⟩
+  env A := (σ.env A).set i (f A)
+  spec A j := by
+    rw [Env.set_get, Std.TreeMap.getElem?_insert]
+    by_cases h : i = j
+    · subst h; simp [e.2 A]
+    · have h' : ¬ j = i := fun e => h e.symm
+      simp only [h', ite_false, Nat.compare_eq_eq, h]
+      exact σ.spec A j
+
+/-- Read variable `i` at width `w`: the expression it is bound to, or an input. -/
+def readE (σ : Binds) (i w : Nat) : Build (Meaning fun A => ((σ.env A).get i).bv.truncate w) :=
+  match h : σ.map[i]? with
+  | some ⟨_, e⟩ => do
+    let m : Meaning fun A => e.eval A := ⟨e, fun _ => rfl⟩
+    return (← castE w m).as fun A => by rw [σ.spec A i, h]
+  | none => do return (← varE i w).as fun A => by rw [σ.spec A i, h]
+
+/-- The value of a term, and whether its evaluation does not trap, as word expressions. The
+right-hand side of a `letE` is translated once, however often its variable is read. -/
+def trans (σ : Binds) : {t : Ty} → (x : Tm t) →
+    Build (Meaning (fun A => enc t (val (σ.env A) x)) × Bit (fun A => ok (σ.env A) x))
+  | _, .var i w => return (← readE σ i w, ← bitE true)
   | _, .lit w n => return (← constE (BitVec.ofNat w n), ← bitE true)
   | _, .blit b => return (← bitE b, ← bitE true)
   | _, .bin op a b => do
-    let (va, oa) ← trans a
-    let (vb, ob) ← trans b
+    let (va, oa) ← trans σ a
+    let (vb, ob) ← trans σ b
     return (← opE op va vb, ← bandE oa ob)
   | _, .not a => do
-    let (va, oa) ← trans a
+    let (va, oa) ← trans σ a
     return (← notE va, oa)
   | _, .cast v a => do
-    let (va, oa) ← trans a
+    let (va, oa) ← trans σ a
     return (← castE v va, oa)
   | _, .extract lo len a => do
-    let (va, oa) ← trans a
+    let (va, oa) ← trans σ a
     return (← extractE lo len va, oa)
   | _, .cmp op a b => do
-    let (va, oa) ← trans a
-    let (vb, ob) ← trans b
+    let (va, oa) ← trans σ a
+    let (vb, ob) ← trans σ b
     return (← cmpE op va vb, ← bandE oa ob)
   | _, .bnot a => do
-    let (va, oa) ← trans a
+    let (va, oa) ← trans σ a
     return (← bnotE va, oa)
   | _, .band a b => do
-    let (va, oa) ← trans a
-    let (vb, ob) ← trans b
+    let (va, oa) ← trans σ a
+    let (vb, ob) ← trans σ b
     return (← bandE va vb, ← bandE oa (← borE (← bnotE va) ob))
   | _, .bor a b => do
-    let (va, oa) ← trans a
-    let (vb, ob) ← trans b
+    let (va, oa) ← trans σ a
+    let (vb, ob) ← trans σ b
     return (← borE va vb, ← bandE oa (← borE va ob))
   | _, .beq a b => do
-    let (va, oa) ← trans a
-    let (vb, ob) ← trans b
+    let (va, oa) ← trans σ a
+    let (vb, ob) ← trans σ b
     return (← beqE va vb, ← bandE oa ob)
   | t, .ite c a b => do
-    let (vc, oc) ← trans c
-    let (va, oa) ← trans a
-    let (vb, ob) ← trans b
+    let (vc, oc) ← trans σ c
+    let (va, oa) ← trans σ a
+    let (vb, ob) ← trans σ b
     return ((← iteE vc va vb).as fun _ => (enc_ite t _ _ _).symm,
       ← bandE oc ((← iteE vc oa ob).as fun _ => (apply_ite BitVec.ofBool _ _ _).symm))
   | _, .assert c a => do
-    let (vc, oc) ← trans c
-    let (va, oa) ← trans a
+    let (vc, oc) ← trans σ c
+    let (va, oa) ← trans σ a
     return (va, ← bandE (← bandE oc vc) oa)
   | _, .seq a b => do
-    let (_, oa) ← trans a
-    let (vb, ob) ← trans b
+    let (_, oa) ← trans σ a
+    let (vb, ob) ← trans σ b
+    return (vb, ← bandE oa ob)
+  | _, .letE i a b => do
+    let (va, oa) ← trans σ a
+    let (vb, ob) ← trans (σ.push i va) b
     return (vb, ← bandE oa ob)
 
 /-- One bit: the claim evaluates, without trapping, to `true`. -/
 def claimBit (claim : Tm .bool) : Build (Bit fun A => ok A claim && val A claim) := do
-  let (v, o) ← trans claim
+  let (v, o) ← trans .empty claim
   bandE o v
 
 end Blast
@@ -436,6 +476,29 @@ def checkBV (claim : Tm .bool) (cert : String) : Bool :=
 theorem checkBV_sound (claim : Tm .bool) (cert : String) (h : checkBV claim cert = true) :
     Valid claim := by
   have hu := Reflect.unsat_of_verifyBVExpr_eq_true _ _ h
+  rw [valid_iff]
+  intro A
+  have := hu A
+  rw [goal_eval] at this
+  simpa using this
+
+/-- The kernel's check of a binary (or textual) LRAT `bv` proof directly from raw bytes. -/
+def checkBVBin (claim : Tm .bool) (cert : ByteArray) : Bool :=
+  match Std.Tactic.BVDecide.LRAT.parseLRATProof cert with
+  | .ok lratProof =>
+    Std.Tactic.BVDecide.LRAT.check lratProof (Std.Sat.AIG.toCNF (goal claim).bitblast.relabelNat)
+  | .error _ => false
+
+theorem checkBVBin_sound (claim : Tm .bool) (cert : ByteArray)
+    (h : checkBVBin claim cert = true) : Valid claim := by
+  have hu : (goal claim).Unsat := by
+    apply BVLogicalExpr.unsat_of_bitblast
+    rw [← Std.Sat.AIG.Entrypoint.relabelNat_unsat_iff]
+    rw [← Std.Sat.AIG.toCNF_equisat]
+    unfold checkBVBin at h
+    split at h
+    · exact Std.Tactic.BVDecide.LRAT.check_sound _ _ h
+    · contradiction
   rw [valid_iff]
   intro A
   have := hu A

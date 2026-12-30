@@ -1,0 +1,418 @@
+package cleverc
+
+// The relocatable 64-bit module printer. All indices in the symbol tables
+// are one-based, in module order. The call graph includes parallel thunks.
+// A symbol is that of the body: an export of the application has a wrapper of its own.
+// One byte per function (used: per import):
+//   callbacks  escapes through a raw pointer, or is an export of the platform unit
+//   guarded    checks the stack; limited: takes the limit as its last parameter
+//   fresh      returns storage that no other pointer reaches; aligned: 16-byte aligned storage
+//   leaves     has a `.hw` twin; vecs: uses vector primitives
+// shards: other modules refer to the functions (--cgu N).
+data LUnit(val names: FlowIndex, val dataNames: FlowIndex, val imports: FlowIndex,
+  val symbols: Buf<Bytes>, val cc: Buf<Bytes>, val cold: Bytes, val callbacks: Bytes,
+  val callees: Buf<Buf<U64>>, val fma: Bytes, val graph: LGraph, val system: Bool, val tag: Bytes,
+  val guarded: Bytes, val limited: Bytes, val fresh: Bytes, val aligned: Bytes, val leaves: Bytes,
+  val vecs: Bytes, val used: Bytes, val shards: Bool)
+
+partial fun lscan(u: &mut LUnit, m: &FModule, f: U64, body: U64) {
+  for (j in 0u64 until m.bodies[body].len) { lscanOne(u,m,f,m.bodies[body][j]) }
+}
+partial fun lscanOne(u: &mut LUnit,m: &FModule,f: U64,i: &FI) {
+  var d = 0u64
+  if (i is FI.Direct) { d = u.names.find(i.name) }
+  if (i is FI.Par) {
+    d = u.names.find(i.name)
+    if (d > 0u64) { u.callbacks[d-1u64] = 1u8 }
+  }
+  if (d > 0u64) { u.callees[f].push(d-1u64) }
+  if (i is FI.Extern) {
+    val im = u.imports.find(i.name)
+    if (im > 0u64) { u.used[im-1u64] = 1u8 }
+  }
+  if (i is FI.Prim) {
+    if (lcontains(i.prim,b"FloatPrim.fma")) { u.fma[f] = 1u8 }
+    if (lcontains(i.prim,b"VecPrim.")) { u.vecs[f] = 1u8 }
+  }
+  if (i is FI.Block) { lscan(u,m,f,i.body) }
+  if (i is FI.Loop) { lscan(u,m,f,i.body) }
+  if (i is FI.Ite) { lscan(u,m,f,i.yes); lscan(u,m,f,i.no) }
+  if (i is FI.Switch) {
+    for (j in 0u64 until i.arms.len) { lscan(u,m,f,i.arms[j].body) }
+    lscan(u,m,f,i.fallback)
+  }
+}
+
+// What the bodies say (lscan), if they were scanned before.
+partial fun LUnit.scanned(&mut this, s: &LScan) {
+  for (j in 0u64 until s.flags.len) {
+    if ((s.flags[j] & LS_FMA) != 0u32) { this.fma[j] = 1u8 }
+    if ((s.flags[j] & LS_VEC) != 0u32) { this.vecs[j] = 1u8 }
+    for (k in 0u64 until s.calls[j].len) {
+      val c = s.calls[j][k]
+      if (c % 4u32 == 2u32) { continue }
+      val d = (c / 4u32).toU64()
+      if (c % 4u32 == 1u32) { this.callbacks[d] = 1u8 }
+      this.callees[j].push(d)
+    }
+    for (k in 0u64 until s.externs[j].len) { this.used[s.externs[j][k].toU64()] = 1u8 }
+  }
+}
+
+partial fun lunit(m: &FModule, p: &LL, system: Bool, shards: Bool, scan: &LScan, ok: &mut Bool): LUnit {
+  val n = m.funcs.len
+  val tag = if (system) b"os" else b"app"
+  var u = LUnit(flowIndex(n),flowIndex(m.datas.len),flowIndex(m.imports.len),Buf<Bytes>(),Buf<Bytes>(),
+    Bytes.zeros(n),Bytes.zeros(n),Buf<Buf<U64>>(),Bytes.zeros(n),
+    LGraph(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U64>(),Buf<U64>.zeros(n),Bytes.zeros(n)),system,tag.share(),
+    Bytes.zeros(n),Bytes.zeros(n),Bytes.zeros(n),Bytes.zeros(n),Bytes.zeros(n),Bytes.zeros(n),
+    Bytes.zeros(m.imports.len),shards)
+  for (j in 0u64 until m.imports.len) { u.imports.add(m.imports[j].name) }
+  for (j in 0u64 until m.datas.len) { u.dataNames.add(m.datas[j].name) }
+  var exports = flowIndex(16u64)
+  for (j in 0u64 until n) { if (m.funcs[j].exportName.present) { exports.add(m.funcs[j].exportName.text) } }
+  for (j in 0u64 until n) {
+    val name = lcopy(m.funcs[j].name)
+    val local = ll4(b"@", tag, b".f", lnum(j))
+    u.names.add(name)
+    u.callees.push(Buf<U64>())
+    if (m.funcs[j].exportName.present) {
+      val ex = lcopy(m.funcs[j].exportName.text)
+      if (!lvalid(ex)) { ok = false }
+      val body = ll2(b"clv_f_", ex)
+      u.symbols.push(if (system) lsym(ex) else if (exports.find(body) != 0u64) local else ll2(b"@", body))
+      if (system) { u.callbacks[j] = 1u8 }
+    } else { u.symbols.push(local) }
+    if (feq(name,b"clv$dispatch")) { u.callbacks[j] = 1u8 }
+    // growing or copying a buffer is the rare arm of every push and write
+    if (m.funcs[j].cold || feq(name,b"clv$buf$reserve") ||
+        (system && (feq(name,b"die") || feq(name,b"mapPages") || feq(name,b"unmap")))) { u.cold[j] = 1u8 }
+    if (p.crypto && !system && !p.darwin && lgroup(p.arm,m.funcs[j].hw.text) != 0u8) { u.leaves[j] = 1u8 }
+  }
+  if (scan.flags.len != 0u64) { u.scanned(scan) }
+  else { for (j in 0u64 until n) { lscan(u,m,j,m.funcs[j].body) } }
+  var counter = 0u64
+  val edges = u.callees.share()
+  for (j in 0u64 until n) { if (u.graph.numbers[j] == 0u64) { u.graph.visit(edges,j,counter) } }
+  var preserve = true
+  for (j in 0u64 until n) {
+    if ((m.funcs[j].musttail || m.funcs[j].preserveNone) && u.callbacks[j] != 0u8) { preserve = false }
+  }
+  for (j in 0u64 until n) {
+    if (u.callbacks[j] != 0u8) { u.cc.push(Bytes()) }
+    else if (m.funcs[j].musttail || m.funcs[j].preserveNone) { u.cc.push(if (preserve) b"cc 21 " else b"") }
+    else { u.cc.push(if (!p.arm && u.cold[j] != 0u8 && lcoldResults(m.funcs[j].results)) b"coldcc " else b"fastcc ") }
+  }
+  // the members of a @musttail cycle replace each other's frame
+  var framed = Bytes.zeros(n+1u64)
+  for (j in 0u64 until n) { if (!m.funcs[j].musttail) { framed[u.graph.group[j]] = 1u8 } }
+  for (j in 0u64 until n) {
+    if (u.graph.recursive[j] != 0u8 && framed[u.graph.group[j]] != 0u8 && !feq(m.funcs[j].name,b"clv$sched$run")) {
+      u.guarded[j] = 1u8
+      if (!p.bare && !m.funcs[j].musttail && u.callbacks[j] == 0u8) { u.limited[j] = 1u8 }
+    }
+  }
+  // helpers call helpers: two rounds reach `clv_bytes_new` through `alloc`
+  if (!system) {
+    for (round in 0u64 until 2u64) {
+      for (j in 0u64 until n) { if (u.fresh[j] == 0u8 && lfresh(u,m,m.funcs[j])) { u.fresh[j] = 1u8 } }
+    }
+  }
+  if (p.bare) {
+    for (j in 0u64 until n) {
+      if (u.fresh[j] != 0u8 || lblockFn(m.funcs[j].name)) { u.aligned[j] = 1u8 }
+    }
+  }
+  u
+}
+
+// On x86-64 coldcc keeps every register but RAX, also the others a result comes back in.
+partial fun lcoldResults(ts: &Buf<FTy>): Bool =
+  ts.len == 0u64 || (ts.len == 1u64 && ts[0].lanes == 0u64 && ts[0].w <= 64u64)
+partial fun lblockFn(s: &Bytes): Bool = feq(s,b"clv$buf$reserve") || feq(s,b"clv$buf$clone") || feq(s,b"clv$buf$unique")
+
+// Does every return give storage that no other pointer reaches: an allocation made here or by
+// a fresh function, whose address goes nowhere but the result? The shared empty block counts,
+// since nothing writes it.
+partial fun lfresh(u: &LUnit,m: &FModule,f: &FFunc): Bool {
+  if (f.results.len != 1u64 || f.results[0].w != 0u64) { return false }
+  var bad = Bytes.zeros(mfNext(f))
+  var rets = Buf<U64>()
+  for (j in 0u64 until f.params.len) { bad[f.params[j]] = 1u8 }
+  if (!lfreshBody(u,m,f.body,bad,rets) || rets.len == 0u64) { return false }
+  for (j in 0u64 until rets.len) { if (bad[rets[j]] != 0u8) { return false } }
+  true
+}
+partial fun lfreshBody(u: &LUnit,m: &FModule,body: U64,bad: &mut Buf<U8>,rets: &mut Buf<U64>): Bool {
+  for (j in 0u64 until m.bodies[body].len) { if (!lfreshOne(u,m,m.bodies[body][j],bad,rets)) { return false } }
+  true
+}
+partial fun lfreshOne(u: &LUnit,m: &FModule,i: &FI,bad: &mut Buf<U8>,rets: &mut Buf<U64>): Bool {
+  when (i) {
+    is FI.Block -> { return lfreshBody(u,m,i.body,bad,rets) }
+    is FI.Loop -> { return lfreshBody(u,m,i.body,bad,rets) }
+    is FI.Ite -> { lmark(bad,i.cond); return lfreshBody(u,m,i.yes,bad,rets) && lfreshBody(u,m,i.no,bad,rets) }
+    is FI.Switch -> {
+      lmark(bad,i.cond)
+      for (j in 0u64 until i.arms.len) { if (!lfreshBody(u,m,i.arms[j].body,bad,rets)) { return false } }
+      return lfreshBody(u,m,i.fallback,bad,rets)
+    }
+    is FI.Ret -> {
+      if (i.args.len != 1u64) { return true }
+      if (i.args[0].w != 0u64) { return false }
+      rets.push(i.args[0].v.truncU64())
+    }
+    is FI.Load -> { lmark(bad,i.addr.index); bad[i.d] = 1u8 }
+    is FI.Store -> { lmark(bad,i.addr.index); lmark(bad,i.v) }
+    is FI.Halloc -> { lmark(bad,i.size) }
+    is FI.DataAddr -> { if (!feq(i.name,b"clv$empty")) { bad[i.d] = 1u8 } }
+    else -> {
+      luse(bad,m,i,true)
+      var source = i is FI.Hrealloc && i.p.w == 255u64
+      if (i is FI.Direct) {
+        val fn = u.names.find(i.name)
+        source = fn != 0u64 && u.fresh[fn-1u64] != 0u8
+      }
+      if (!source) {
+        var ds = Buf<U64>()
+        mfWritesI(i,ds)
+        for (j in 0u64 until ds.len) { bad[ds[j]] = 1u8 }
+      }
+    }
+  }
+  true
+}
+
+// `sysabi_darwin_NAME` and `sysabi_loader_NAME` of the platform unit are foreign functions.
+data LForeign(val name: Bytes,val fixed: U64)
+partial fun LL.foreign(&this,im: &FImport): LForeign {
+  if (lprefix(im.name,b"sysabi_loader_")) { return LForeign(lpart(im.name,14u64,im.name.len),im.fixed) }
+  if (this.darwin && lprefix(im.name,b"sysabi_darwin_")) {
+    val name = lpart(im.name,14u64,im.name.len)
+    val fixed = ldarwinFixed(name,im.params.len)
+    return LForeign(name,fixed)
+  }
+  LForeign(Bytes(),0u64)
+}
+
+// What the unit declares and defines in front of its functions, but for its data.
+partial fun LL.preamble(&mut this, m: &FModule, u: &LUnit) {
+  if (u.system) {
+    for (j in 0u64 until m.imports.len) {
+      val x = this.foreign(m.imports[j])
+      if (x.name.len != 0u64) {
+        this.declare(ll5(b"declare ", lresult(m.imports[j].results), b" @", x.name, lprototype(m.imports[j],x.fixed)))
+      }
+    }
+  }
+  if (this.bare) { return }
+  // The embedder's heap traps when it is out of memory: it never returns null.
+  this.declare(b"declare noalias noundef nonnull ptr @sysio_alloc(i64 noundef, i32 noundef) nounwind allocsize(0)")
+  this.declare(b"declare noalias noundef nonnull ptr @sysio_resize(ptr noundef, i64 noundef) nounwind allocsize(1)")
+  this.declare(b"declare void @sysio_free(ptr) nounwind")
+  this.declare(b"declare i32 @sysio_enter() nounwind")
+  this.declare(b"declare void @sysio_leave(i32) nounwind")
+  this.declare(b"declare void @sysio_parallel(i64, i64, i64) nounwind")
+  for (j in 0u64 until m.funcs.len) { if (u.guarded[j] != 0u8) { this.stackLimit(); break } }
+  for (j in 0u64 until m.imports.len) {
+    if (u.used[j] != 0u8) {
+      if (!lvalid(m.imports[j].name)) { this.fail() }
+      if (m.imports[j].fixed != 0u64) {
+        if (m.imports[j].results.len > 1u64) { this.fail() }
+        this.declare(ll6(b"declare ", lresult(m.imports[j].results), b" @", m.imports[j].name, lproto(m.imports[j]), b" nobuiltin"))
+      } else { this.importShim(m.imports[j]) }
+    }
+  }
+}
+partial fun LL.unit(&mut this, m: &FModule, system: Bool, shards: Bool): LUnit {
+  var ok = true
+  val u = lunit(m,this,system,shards,LScan(),ok)
+  if (!ok) { this.fail() }
+  for (j in 0u64 until m.datas.len) {
+    this.out.append(ll7(b"@", u.tag, b".d", lnum(j), b" = private unnamed_addr constant [", lnum(m.datas[j].bytes.len), b" x i8] c\""))
+    this.byteString(m.datas[j].bytes)
+    this.line(ll2(b"\", align ", lnum(lalign(m.datas[j].align))))
+  }
+  this.preamble(m,u)
+  u
+}
+
+partial fun lsecret(m: &FModule, name: &Bytes): Bool {
+  var stem = Bytes()
+  for (j in 0u64 until name.len) {
+    if (name[j] == 36u8) { break }
+    stem.push(name[j])
+  }
+  for (j in 0u64 until m.secretFns.len) {
+    if (feq(m.secretFns[j],name) || feq(m.secretFns[j],stem)) { return true }
+  }
+  false
+}
+partial fun lfunc(m: &FModule, idx: U64, f: &FFunc): LFunc {
+  val n = mfNext(f)
+  var c = LFunc(Buf<FTy>(),Bytes.zeros(n),Bytes.zeros(n),Buf<U128>.zeros(n),Buf<Bytes>(),
+    Buf<U64>.zeros(n),Buf<Bytes>(),Buf<U128>(),Buf<LLabel>(),lsecret(m,f.name),Buf<LBuffer>(),Buf<Bytes>(),idx,
+    Bytes.zeros(n),Bytes.zeros(n),Bytes.zeros(n),Buf<LRed>(),Bytes(),false)
+  for (j in 0u64 until n) {
+    c.types.push(FTy(0u64,0u64))
+    c.values.push(Bytes())
+    c.metadata.push(Bytes())
+    c.multiples.push(1u128)
+    c.flags.push(Bytes())
+  }
+  for (j in 0u64 until f.locals.len) {
+    val d = f.locals[j].id
+    c.types[d] = f.locals[j].t
+    if (f.locals[j].mutable) { c.mutable[d] = 1u8 }
+    c.hints[d] = f.locals[j].hint
+  }
+  // Both !range and the arithmetic flags derived from it require the
+  // specific single-assignment load, not later writes to the same slot.
+  for (j in 0u64 until f.loadBounds.len) {
+    val d = f.loadBounds[j].id
+    val hi = f.loadBounds[j].hi
+    if (d < n && c.mutable[d] == 0u8 && c.types[d].w != 0u64 && c.types[d].lanes == 0u64 && hi > 0u128 && hi <= lmask(c.types[d].w)) {
+      c.bounds[d] = if (c.bounds[d] == 0u128) hi else lmin(hi,c.bounds[d])
+    }
+  }
+  c
+}
+// Routines LLVM may synthesize from a loop. The body of an export with such a name must not be
+// turned into a call of itself.
+fun lsynthesized(s: &Bytes): Bool =
+  feq(s,b"memcpy") || feq(s,b"memmove") || feq(s,b"memset") || feq(s,b"memcmp") || feq(s,b"bcmp") ||
+  feq(s,b"bzero") || feq(s,b"strlen") || feq(s,b"wcslen") || feq(s,b"memchr")
+
+partial fun LL.function(&mut this, m: &FModule, u: &LUnit, idx: U64, f: &FFunc) {
+  // Alias scopes are numbered across the module, with a range for each function.
+  val scopes = this.reg[1]
+  var c = lfunc(m,idx,f)
+  if (u.vecs[idx] != 0u8) { c.scanLanes(m,f.body,this.arm) }
+  val b = this.borrows(m,u,f,c)
+  val limited = u.limited[idx] != 0u8
+  var params = lcommas(b.params)
+  if (limited) { lcomma(params); params.append(b"i64 %clv.sl") }
+  val shared = if (this.darwin) b"nounwind \"target-cpu\"=\"apple-m1\"" else b"nounwind"
+  val name = lcopy(f.exportName.text)
+  val allocates = u.system && feq(name,b"sysio_alloc")
+  val fresh = u.fresh[idx] != 0u8
+  var attr = lcopy(if (u.cold[idx] != 0u8) b"cold noinline" else if (f.noinlineHint || fresh) b"noinline" else if (f.alwaysInline) b"alwaysinline" else b"")
+  attr.push(32u8)
+  attr.append(shared)
+  if (u.system && feq(f.name,b"die")) { attr.append(b" noreturn") }
+  if (u.system || lsynthesized(name)) { attr.append(b" \"no-builtins\"") }
+  // Darwin loop idiom recognition can otherwise introduce a libSystem
+  // pattern fill even though the checked module supplies the byte routines.
+  else if (this.darwin && this.bare) { attr.append(b" \"no-builtin-memset_pattern16\"") }
+  if (allocates) { attr.append(b" noinline") }
+  val own = if (fresh || allocates) (if (this.bare) b"noalias noundef nonnull align 16 " else b"noalias noundef nonnull ")
+    else if (this.bare && (lblockFn(f.name) || (u.system && feq(name,b"sysio_resize")))) b"align 16 " else b""
+  val link = if (u.system) (if (lsystemExport(name) || (u.shards && f.exportName.present)) b"hidden " else b"internal ")
+    else if (u.shards) b"hidden " else b"internal "
+  val ret = ll2(own,lresult(f.results))
+  val sym = lcopy(u.symbols[idx])
+  val group = if (this.crypto && !u.system) lgroup(this.arm,f.hw.text) else 0u8
+  if (group != 0u8) {
+    val inner = if (u.shards) b"hidden " else b"internal "
+    // every Mac has these instructions: no copy, no test, and LLVM can inline the leaf
+    if (this.darwin) {
+      this.leaf(group,inner,sym,params,shared,f)
+      this.reg[1] = scopes+f.params.len+1u64
+      return
+    }
+    this.leaf(group,inner,ll2(sym,b".hw"),params,shared,f)
+  }
+  val fma = !this.arm && u.fma[idx] != 0u8
+  // Linux: a function that uses accelerated leaves is printed twice, so that the test for
+  // the CPU runs once and the leaves are inlined into the copy which has their features.
+  var groups = Bytes()
+  if (group != 0u8) { groups.push(group) }
+  else if (u.guarded[idx] == 0u8 && !f.musttail) {
+    for (n in 1u64 until 4u64) {
+      val g = n.truncU8()
+      for (j in 0u64 until u.callees[idx].len) {
+        val d = u.callees[idx][j]
+        if (u.leaves[d] != 0u8 && lgroup(this.arm,m.funcs[d].hw.text) == g) { groups.push(g); break }
+      }
+    }
+    if (groups.len > 0u64) {
+      var features = Bytes()
+      for (j in 0u64 until groups.len) { lplus(features,lfeatures(this.arm,groups[j])) }
+      if (fma) { lplus(features,b"+fma") }
+      var hw = c.share()
+      hw.hw = true
+      val head = ll11(b"define internal fastcc ", ret, b" ", sym, b".hw(", params, b") ", attr, b" \"target-features\"=\"", features, b"\" {")
+      this.body(m,u,f,hw,b,head,Bytes())
+    }
+  }
+  if (fma) { attr.append(b" \"target-features\"=\"+fma\"") }
+  this.body(m,u,f,c,b,ll11(b"define ", link, u.cc[idx], ret, b" ", sym, b"(", params, b") ", attr, b" {"),groups)
+  if (f.exportName.present && !u.system) {
+    // An executable shows the linker nothing but its entry.
+    if (!this.bare) { this.exportWrapper(m,u,idx,f,b"",shared,b.params) }
+    else if (feq(name,b"clever_main")) { this.exportWrapper(m,u,idx,f,b"hidden ",shared,b.params) }
+  }
+  this.reg[1] = scopes+f.params.len+1u64
+}
+fun lplus(s: &mut Buf<U8>, x: &Bytes) { if (s.len > 0u64) { s.push(44u8) }; s.append(x) }
+partial fun lcommas(xs: &Buf<Bytes>): Bytes {
+  var r = Bytes()
+  for (j in 0u64 until xs.len) { lcomma(r); r.append(xs[j]) }
+  r
+}
+
+partial fun LL.stackLimitArg(&mut this,c: &LFunc): Bytes =
+  if (c.limit.len != 0u64) c.limit.share() else this.bind(b"call i64 @clv.stack.limit()")
+
+// One copy of the function, behind the test for the instruction groups if there are any.
+partial fun LL.body(&mut this,m: &FModule,u: &LUnit,f: &FFunc,c: &mut LFunc,b: &LBorrows,head: &Bytes,groups: &Bytes) {
+  val idx = c.index
+  this.line(head)
+  this.line(b"entry:")
+  this.reg[0] = 0u64
+  this.reg[2] = 0u64
+  if (groups.len > 0u64) { this.dispatch(groups,u.symbols[idx],f,c) }
+  if (this.crypto && !this.darwin && u.system && feq(f.exportName.text,b"sysio_boot")) {
+    this.emit(ll3(b"call void @clv.detect(ptr %a", lnum(f.params[0]), b")"))
+  }
+  if (this.runtimeBody(u,f)) { this.line(b"}\n"); return }
+  var k = b.decls.len
+  while (k > 0u64) { k = k-1u64; this.emit(b.decls[k]) }
+  for (j in 0u64 until f.locals.len) {
+    if (f.locals[j].mutable) {
+      val d = f.locals[j].id
+      val t = lty(f.locals[j].t)
+      this.emit(ll4(b"%slot", lnum(d), b" = alloca ", t))
+      this.emit(ll4(b"store ", t, b" zeroinitializer, ptr %slot", lnum(d)))
+    }
+  }
+  for (j in 0u64 until f.params.len) {
+    val d = f.params[j]
+    this.assign(c,d,ll2(b"%a", lnum(d)))
+  }
+  if (u.guarded[idx] != 0u8) {
+    if (this.bare) { this.stackCheck(u.system) }
+    else {
+      c.limit = if (u.limited[idx] != 0u8) b"%clv.sl" else this.stackLimitArg(c)
+      this.libraryStackCheck(c.limit)
+    }
+  }
+  var fs = lfacts(c.types.len)
+  k = b.limits.len
+  while (k > 0u64) {
+    k = k-1u64
+    val d = b.limits[k].id
+    val n = FOp(0u64,d.toU128())
+    val hi = lmin(b.limits[k].hi,fs.getRange(64u64,n).hi)
+    val x = this.value(c,n)
+    val fits = this.bind(ll4(b"icmp ule i64 ", x, b", ", lwide(hi)))
+    this.unary(b"assume",b"void",b"i1",fits)
+    fs.set(d,LRange(0u128,hi),lnone(),false)
+  }
+  this.instructions(m,u,c,fs,m.bodies[f.body])
+  if (this.reg[2] == 0u64) {
+    if (f.results.len == 0u64 && !(u.system && feq(f.name,b"die"))) { this.wipe(c); this.endBlock(b"ret void") }
+    else { this.trap() }
+  }
+  this.line(b"}\n")
+}

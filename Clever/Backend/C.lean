@@ -2063,7 +2063,7 @@ def plainString (s : String) : Bool :=
   !s.isEmpty && s.all fun c => c.toNat ≥ 0x20 && c.toNat < 0x7f && c != '"' && c != '\\'
 
 /-- The heap runtime of `--trap=return` / `--heap=host` builds
-(`runtime/clever_heap_host.h`, SPEC-v3 §2.4; rev 3). -/
+(`runtime/clever_heap_host.h`, SPEC-v3 §2.4; rev 4). -/
 def heapHostRuntime : String := include_str "../../runtime/clever_heap_host.h"
 
 def heapHostPrelude (m : Flow.Module) (host : HostOpts) (arenas : Bool := false) : List String :=
@@ -2962,7 +2962,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       (extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
         | some k => variadicImportDecl im k
         | none =>
-          if darwinBare && systemUnit && im.name.startsWith "sysabi_darwin_" then
+          if darwinBare && systemUnit && (im.name.startsWith "sysabi_darwin_" || im.name.startsWith "sysabi_loader_") then
             let symbol := (im.name.drop 14).toString
             let decl := if ["openat", "fcntl"].contains symbol then
               let parts := sig.splitOn ", "
@@ -3086,6 +3086,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
        (if hwPlan.isEmpty then [] else Prim.Hw.rtPrelude) ++
        (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
        (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
+       (if hws.any (·.usesSme) then Prim.Hw.smeInclude else []) ++
        (if hws.any (fun h => h.x86.any (!·.usesImmintrin)) then Prim.Hw.wmmInclude else []) ++
        (if hws.any (fun h => h.x86.any (·.usesImmintrin)) then VecPrim.immintrinInclude else []) ++
        (if hws.any (·.usesSse42) then Prim.Hw.nmmInclude else []) ++
@@ -3453,6 +3454,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       (if hws.isEmpty then [] else
         (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
         (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
+        (if hws.any (·.usesSme) then Prim.Hw.smeInclude else []) ++
         (if hws.any (fun h => h.x86.any (!·.usesImmintrin)) then Prim.Hw.wmmInclude else []) ++
         (if hws.any (fun h => h.x86.any (·.usesImmintrin)) then VecPrim.immintrinInclude else []) ++
         (if hws.any (·.usesSse42) then Prim.Hw.nmmInclude else []) ++

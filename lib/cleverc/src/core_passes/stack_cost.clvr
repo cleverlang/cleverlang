@@ -1,0 +1,364 @@
+package cleverc
+
+data MpStackPoint(
+  val name: String,
+  val pos: MpPos,
+  val frame: U64,
+  val chain: U64,
+  val path: Buf<String>,
+  val isExport: Bool,
+  val recursive: Bool
+)
+data MpStack(val prog: MpProgram, val limit: U64?, val points: Buf<MpStackPoint>)
+data MpStackReport(val lines: Buf<String>, val ok: Bool)
+data MkGraph(
+  val first: Buf<U64>,
+  val edges: Buf<Buf<U64>>,
+  val frame: Buf<U64>,
+  val rec: Buf<U64>,
+  val points: Buf<U64>,
+  val order: Buf<U64>,
+  // the most bytes of arrays and records that the functions inlined into this one have at one time,
+  // and those functions, outermost first
+  val held: Buf<MkChain>
+)
+// Is a call of `f` expanded in the caller?
+partial fun mkInlined(f: &MpFunc): Bool = (f.flags.isInline || f.flags.inlineAlways) && f.body != 0
+partial fun MkGraph.isInlined(&this, p: &MpProgram, i: U64): Bool = this.points[i] == 0 && mkInlined(p.funcs[i])
+partial fun mkExport(f: &MpFunc): Bool =
+  f.name == "main" || f.name == "clever_main" || f.flags.isExport
+partial fun mpStackGraph(p: &MpProgram): MkGraph {
+  val graph = mrGraph(p.ir, p.funcs, Buf<MpPair>(), true)
+  val n = p.funcs.len
+  var sizes = mkSizes(p)
+  var frame = Buf<U64>.zeros(n)
+  var edges = Buf<Buf<U64>>()
+  var rec = Buf<U64>.zeros(n)
+  var points = Buf<U64>.zeros(n)
+  var keys = Buf<U64>()
+  for (i in 0u64 until n) {
+    var es = Buf<U64>()
+    if (graph.first[i] == i) {
+      val f = p.funcs[i].share()
+      if (f.body != 0) { frame[i] = mpFrameCost(sizes, f) }
+      if (mkExport(f)) { points[i] = 1 }
+      for (j in 0u64 until graph.edges[i].len) {
+        val c = graph.edges[i][j]
+        if (c < n && !mrHas(es, c)) { es.push(c) }
+      }
+    }
+    edges.push(es)
+  }
+  val cs = mpSccs(graph)
+  for (j in 0u64 until cs.len) {
+    val comp = cs[j].share()
+    if (mrCycle(graph, comp)) {
+      for (k in 0u64 until comp.len) {
+        val i = graph.first[comp[k]]
+        if (rec[i] == 0) { keys.push(i) }
+        rec[i] = 1
+        points[i] = 1
+      }
+    }
+  }
+  // callees come first, so that each one's own value is there
+  var held = Buf<MkChain>()
+  for (i in 0u64 until n) { held.push(MkChain(0, Buf<U64>())) }
+  for (j in 0u64 until cs.len) {
+    for (k in 0u64 until cs[j].len) {
+      val i = graph.first[cs[j][k]]
+      var best = MkChain(0, Buf<U64>())
+      for (h in 0u64 until edges[i].len) {
+        val c = edges[i][h]
+        if (rec[c] == 0 && mkInlined(p.funcs[c])) {
+          val cost = held[c].cost + mkAlign(mkMemory(sizes, p.funcs[c]), 16)
+          if (cost > best.cost) {
+            var path = mpOne(c)
+            path.append(held[c].path)
+            best = MkChain(cost, path)
+          }
+        }
+      }
+      held[i] = best
+    }
+  }
+  MkGraph(graph.first.share(), edges, frame, rec, points, mkOrder(p.funcs, keys), held)
+}
+data MkChain(val cost: U64, val path: Buf<U64>)
+// chain: the largest sum from the frame of a function on, down to the next check points. out: the
+// largest chain of a function that is not inlined and that it calls, itself or through inlined ones.
+// held: the chain has in it what is inlined into its first function.
+data MkBelow(val chain: MkChain, val out: MkChain, val held: Bool, val done: Bool)
+fun mkNoBelow(done: Bool): MkBelow = MkBelow(MkChain(0, Buf<U64>()), MkChain(0, Buf<U64>()), false, done)
+partial fun mkChains(
+  p: &MpProgram,
+  graph: &MkGraph,
+  seen: &mut Buf<U64>,
+  memo: &mut Buf<MkBelow>,
+  i: U64
+): MkBelow {
+  if (memo[i].done) { return memo[i].share() }
+  if (seen[i] != 0) { return mkNoBelow(true) }
+  seen[i] = 1
+  var best = MkChain(0, Buf<U64>())
+  var out = MkChain(0, Buf<U64>())
+  for (j in 0u64 until graph.edges[i].len) {
+    val c = graph.edges[i][j]
+    if (graph.points[c] == 0) {
+      val b = mkChains(p, graph, seen, memo, c)
+      if (b.chain.cost > best.cost) { best = b.chain.share() }
+      var o = b.chain.share()
+      if (graph.isInlined(p, c)) {
+        o = b.out.share()
+        if (o.path.len != 0) {
+          var path = mpOne(c)
+          path.append(o.path)
+          o = MkChain(o.cost, path)
+        }
+      }
+      if (o.cost > out.cost) { out = o }
+    }
+  }
+  seen[i] = 0
+  var path = mpOne(i)
+  path.append(best.path)
+  var chain = MkChain(graph.frame[i] + best.cost, path)
+  var held = false
+  // the frame of a function holds what is inlined into it during every call it makes
+  if (!graph.isInlined(p, i)) {
+    val with = graph.frame[i] + graph.held[i].cost + out.cost
+    if (graph.held[i].cost != 0 && out.path.len != 0 && with > chain.cost) {
+      var rest = mpOne(i)
+      for (j in 0u64 until out.path.len) { if (!graph.isInlined(p, out.path[j])) { rest.push(out.path[j]) } }
+      chain = MkChain(with, rest)
+      held = true
+    }
+  }
+  val result = MkBelow(chain, out, held, true)
+  memo[i] = result.share()
+  result
+}
+// The names on a chain; a function whose inlined ones count is shown with them.
+partial fun mkPath(p: &MpProgram, graph: &MkGraph, memo: &Buf<MkBelow>, path: &Buf<U64>): Buf<String> {
+  var names = Buf<String>()
+  for (i in 0u64 until path.len) {
+    val k = path[i]
+    val n = p.funcs[k].name.share()
+    if (memo[k].held) {
+      var shown = Buf<String>()
+      for (j in 0u64 until graph.held[k].path.len) { shown.push(mpDisplay(p.funcs[graph.held[k].path[j]].name)) }
+      val what = mpJoin(shown, " and ", false)
+      val d = mpDisplay(n)
+      names.push("${d} (with ${what} inline)")
+    } else { names.push(n) }
+  }
+  names
+}
+partial fun mpStackAnalyze(p: &MpProgram, graph: &MkGraph): Buf<MpStackPoint> {
+  var memo = Buf<MkBelow>()
+  var seen = Buf<U64>.zeros(p.funcs.len)
+  var out = Buf<MpStackPoint>()
+  for (i in 0u64 until p.funcs.len) { memo.push(mkNoBelow(false)) }
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    if (graph.first[i] == i && graph.points[i] != 0 && f.body != 0) {
+      val b = mkChains(p, graph, seen, memo, i)
+      out.push(MpStackPoint(
+        f.name.share(),
+        f.pos,
+        graph.frame[i],
+        b.chain.cost,
+        mkPath(p, graph, memo, b.chain.path),
+        mkExport(f),
+        graph.rec[i] != 0
+      ))
+    }
+  }
+  out
+}
+partial fun mpReaching(graph: &MkGraph): Buf<U64> {
+  var pred = mkBuckets(graph.first.len)
+  for (i in 0u64 until graph.edges.len) {
+    for (j in 0u64 until graph.edges[i].len) { pred[graph.edges[i][j]].push(i) }
+  }
+  var work = graph.order.share()
+  var reach = graph.rec.share()
+  while (work.len != 0) {
+    val i = work.pop()!!
+    for (j in 0u64 until pred[i].len) {
+      val c = pred[i][j]
+      if (reach[c] == 0) {
+        reach[c] = 1
+        work.push(c)
+      }
+    }
+  }
+  reach
+}
+partial fun mpShowPath(path: &Buf<String>): String {
+  var shown = Buf<String>()
+  for (i in 0u64 until path.len) { shown.push(mpDisplay(path[i])) }
+  mpJoin(shown, " -> ", false)
+}
+partial fun mkUnsupported(p: &MpProgram, graph: &MkGraph, reach: &Buf<U64>): String {
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    if (f.flags.isSuspend && reach[graph.first[i]] != 0) {
+      val n = mpDisplay(f.name)
+      return mpError(
+        f.pos,
+        "not implemented yet: `@limits(stack = ..)` where the task or `suspend` function `${n}` reaches a recursive function (SPEC-v3 §2.5)"
+      )
+    }
+  }
+  if (graph.order.len != 0) {
+    for (i in 0u64 until p.datas.len) {
+      val n = p.datas[i].name.share()
+      if (mpStarts(n, "Locked\$") || mpStarts(n, "ActorRef\$")) {
+        val pos = if (p.funcs.len != 0) p.funcs[0].pos else MpPos(0, 0)
+        return mpError(
+          pos,
+          "not implemented yet: `@limits(stack = ..)` in a program with recursion and actors or locked classes (SPEC-v3 §2.5)"
+        )
+      }
+    }
+  }
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val k = graph.first[i]
+    val mark = mpMark(f.name)
+    if (mark != 0 && reach[k] != 0) {
+      var r = ""
+      for (j in 0u64 until graph.order.len) {
+        val c = graph.order[j]
+        if (mrHas(graph.edges[k], c) || c == k) {
+          r = p.funcs[c].name.share()
+          break
+        }
+      }
+      val owner = mpDisplay(mpPart(f.name.utf8, 0, mark - 1))
+      val shown = mpDisplay(r)
+      val what = if (r == "") "reaches a recursive function" else "calls the recursive `${shown}`"
+      return mpError(
+        f.pos,
+        "not implemented yet: `@limits(stack = ..)` where a `par for` body of `${owner}` ${what} (a worker would start a new stack count; SPEC-v3 §2.5)"
+      )
+    }
+  }
+  ""
+}
+partial fun mpStackRun(s: &MpStack): Result<MpStack, String> {
+  val limit = s.limit ?: return Ok(s.share())
+  val p = s.prog.share()
+  val graph = mpStackGraph(p)
+  val reach = mpReaching(graph)
+  val err = mkUnsupported(p, graph, reach)
+  if (err != "") { return Err(err) }
+  val points = mpStackAnalyze(p, graph)
+  for (i in 0u64 until points.len) {
+    val sp = points[i].share()
+    if (sp.isExport && sp.chain > limit) {
+      val path = mpShowPath(sp.path)
+      return Err(mpError(
+        sp.pos,
+        "stack limit exceeded: `${sp.name}` needs ${sp.chain} B of stack, the limit is ${limit} B (`@limits(stack = ..)`, SPEC-v3 §2.5); the deepest call chain: ${path}"
+      ))
+    }
+  }
+  var fs = Buf<MpFunc>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val a = f.flags.share()
+    val alt = a.native.share()
+    if (alt != null && reach[graph.first[i]] != 0) {
+      val flags = MpFlags(
+        a.origin.share(),
+        a.isExport,
+        a.isExtern,
+        a.isInline,
+        a.hw.share(),
+        null,
+        a.isPartial,
+        a.isSuspend,
+        a.isKernel,
+        a.comptime,
+        a.noabort,
+        a.noabortStrict,
+        a.cold,
+        a.inlineAlways,
+        a.musttail,
+        a.preserveNone,
+        a.isPure,
+        a.models.share(),
+        a.existsProof.share(),
+        a.hostSymbol.share(),
+        a.varArgs,
+        a.genericBody
+      )
+      fs.push(MpFunc(
+        f.pos,
+        f.name.share(),
+        f.params.share(),
+        f.ret,
+        f.body,
+        flags,
+        f.pres.share(),
+        f.posts.share(),
+        f.loopInvs.share(),
+        f.retLabels,
+        f.bindLabels.share(),
+        f.decreasesList.share(),
+        f.recGroup.share(),
+        f.eff,
+        f.tparams.share(),
+        f.instOf.share(),
+        f.bounds.share(),
+        f.hostSig.share()
+      ))
+    } else { fs.push(f) }
+  }
+  val result = MpProgram(
+    p.ir.share(),
+    p.datas.share(),
+    fs,
+    p.consts.share(),
+    p.laws.share(),
+    p.ctFuncs.share(),
+    p.generics.share(),
+    p.instances.share(),
+    p.traits.share(),
+    p.impls.share(),
+    p.genericImpls.share(),
+    p.caps.share()
+  )
+  Ok(MpStack(result, s.limit, points))
+}
+partial fun mpStackReport(p: &MpProgram, limit: U64?): Result<MpStackReport, String> {
+  val graph = mpStackGraph(p)
+  var lines = Buf<String>()
+  if (limit != null) {
+    val err = mkUnsupported(p, graph, mpReaching(graph))
+    if (err != "") { return Err(err) }
+    val n: U64 = limit
+    lines.push("stack limit: ${n} B (@limits(stack = ..))")
+  } else { lines.push("stack limit: none (no @limits(stack = ..); costs only)") }
+  val points = mpStackAnalyze(p, graph)
+  var ok = true
+  for (i in 0u64 until points.len) {
+    val sp = points[i].share()
+    val over = sp.isExport && limit != null && sp.chain > (limit ?: 0u64)
+    if (over) { ok = false }
+    val kind =
+      if (sp.recursive && sp.isExport) "recursive export" else if (sp.recursive) "recursive" else "export"
+    var verdict = ""
+    if (over) {
+      val delta = sp.chain - (limit ?: 0u64)
+      verdict = "  EXCEEDS the limit by ${delta} B"
+    } else if (sp.recursive) { verdict = "  (checked at every call: stackUsed + chain ≤ limit)" }
+    else if (limit != null) { verdict = "  ok" }
+    val n = mpDisplay(sp.name)
+    val path = mpShowPath(sp.path)
+    lines.push("${kind} ${n}: frame ${sp.frame} B, chain ${sp.chain} B: ${path}${verdict}")
+  }
+  Ok(MpStackReport(lines, ok))
+}

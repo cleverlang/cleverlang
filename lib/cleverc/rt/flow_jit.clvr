@@ -1,0 +1,445 @@
+// Tasks share the registries under the lock in word 200. Signal actions belong to the process, so
+// guarded calls run one at a time: the lock in word 216 is held from prepare to leave. Code and
+// reservations have disjoint registries. Each slot stores address, capacity, committed
+// bytes (for guarded memory) and generation (for code).
+fun __jit_op(j: U64) { __rt_bump(j+8,1) }
+fun __jit_table(guard: Bool): U64 {
+  val p = if (guard) __global(313) else __global(314)
+  __rt_table(p,65536)
+}
+fun __jit_find(table: U64,p: U64): U64 {
+  for (i in 1u64 until 2048u64) {
+    val slot = table+i*32
+    if (__peek64(slot) == p) { return slot }
+  }
+  0
+}
+fun __jit_protect(p: U64,n: U64,mode: U64): Bool {
+  if (n == 0) { return true }
+  val r = if (TARGET_OS == 0) __syscall(74,p,n,mode) else if (TARGET_OS == 1) __syscall(10,p,n,mode) else __syscall(226,p,n,mode)
+  r == 0
+}
+fun __rt_jit_alloc_guarded(j: U64,reserve: U64,initial: U64): U64 {
+  __rt_guard(__global(200))
+  val r = __jit_alloc_guarded(j,reserve,initial)
+  __rt_unguard(__global(200))
+  r
+}
+fun __jit_alloc_guarded(j: U64,reserve: U64,initial: U64): U64 {
+  __jit_op(j)
+  if (reserve == 0 || initial > reserve || (reserve | initial) % PAGE != 0) { return 0 }
+  val s = __jit_find(__jit_table(true),0)
+  if (s == 0) { return 0 }
+  val p = __syscall(SYS_MMAP,0,reserve,0,MAP_FLAGS,FS_FAIL,0)
+  if (__rt_is_err(p)) { return 0 }
+  if (!__jit_protect(p,initial,3)) { __rt_unmap_heap(p,reserve); return 0 }
+  __poke64(s,p)
+  __poke64(s+8,reserve)
+  __poke64(s+16,initial)
+  p
+}
+fun __rt_jit_grow_guarded(j: U64,p: U64,old: U64,size: U64): Bool {
+  __rt_guard(__global(200))
+  val r = __jit_grow_guarded(j,p,old,size)
+  __rt_unguard(__global(200))
+  r
+}
+fun __jit_grow_guarded(j: U64,p: U64,old: U64,size: U64): Bool {
+  __jit_op(j)
+  val s = __jit_find(__jit_table(true),p)
+  if (p == 0 || s == 0 || old != __peek64(s+16) || size < old || size > __peek64(s+8) || size%PAGE != 0) { return false }
+  if (!__jit_protect(p+old,size-old,3)) { return false }
+  __poke64(s+16,size)
+  true
+}
+fun __jit_transfer(j: U64,p: U64,off: U64,buf: U64,n: U64,write: Bool): Bool {
+  __jit_op(j)
+  val s = __jit_find(__jit_table(true),p)
+  if (p == 0 || s == 0 || off > __peek64(s+16) || n > __peek64(s+16)-off) { return false }
+  if (write) { __rt_copy(p+off,buf,n) } else { __rt_copy(buf,p+off,n) }
+  true
+}
+fun __rt_jit_read_guarded(j: U64,p: U64,off: U64,buf: U64,n: U64): Bool = __jit_transfer(j,p,off,buf,n,false)
+fun __rt_jit_write_guarded(j: U64,p: U64,off: U64,buf: U64,n: U64): Bool = __jit_transfer(j,p,off,buf,n,true)
+fun __rt_jit_free_guarded(j: U64,p: U64,reserve: U64) {
+  __jit_op(j)
+  val s = __jit_find(__jit_table(true),p)
+  if (p != 0 && s != 0 && reserve == __peek64(s+8)) { __atst(s,0); __rt_unmap_heap(p,reserve) }
+}
+
+fun __jit_slot(h: U64): U64 {
+  val i = h & 0xffffffffu64
+  if (i == 0 || i >= 2048) { return 0 }
+  val s = __jit_table(false)+i*32
+  if (__peek64(s) == 0 || __peek64(s+24) != (h >> 32)) 0u64 else s
+}
+// Mach-O loads libSystem but has no symbol bindings. Bootstrap an AArch64
+// cache maintenance routine before allocating any guest executable pages.
+// x0 = page-aligned start, x1 = byte count. A four-byte stride covers
+// every instruction even on machines with different I and D line sizes.
+// cbz x0,done; add x1,x0,x1; mov x2,x0
+// clean: dc cvau,x2; add x2,x2,4; cmp x2,x1; b.lo clean; dsb ish
+// invalidate: ic ivau,x0; add x0,x0,4; cmp x0,x1; b.lo invalidate
+// dsb ish; isb; done: ret
+fun __rt_jit_flush_fn(): U64 = __peek64(__global(315))
+fun __jit_boot(): Bool {
+  if (__peek64(__global(316)) != 0) { return true }
+  val code = b"\xc0\x01\x00\xb4\x01\x00\x01\x8b\xe2\x03\x00\xaa\x22\x7b\x0b\xd5\x42\x10\x00\x91\x5f\x00\x01\xeb\xa3\xff\xff\x54\x9f\x3b\x03\xd5\x20\x75\x0b\xd5\x00\x10\x00\x91\x1f\x00\x01\xeb\xa3\xff\xff\x54\x9f\x3b\x03\xd5\xdf\x3f\x03\xd5\xc0\x03\x5f\xd6"
+  val p = __rt_map_heap(PAGE)
+  if (__rt_is_err(p)) { return false }
+  val rec = __rt_calloc(192)
+  val gate = p+128
+  if (TARGET_OS == 0) { __jit_darwin(gate) } else if (TARGET_OS == 1) { __jit_x86(gate) } else { __jit_arm(gate) }
+  __poke64(gate+336,rec)
+  __poke64(rec+40,gate)
+  __rt_copy(p,__peek64(code),60)
+  if (!__jit_protect(p,PAGE,5)) { __rt_unmap_heap(p,PAGE); __rt_free(rec,192); return false }
+  __poke64(__global(316),rec)
+  if (TARGET_OS != 1) { __poke64(__global(315),p) }
+  true
+}
+fun __rt_jit_code(h: U64): U64 {
+  val s = __jit_slot(h)
+  if (s == 0) 0u64 else __peek64(s)
+}
+fun __rt_jit_alloc(j: U64,code: U64,n: U64): U64 {
+  __rt_guard(__global(200))
+  val r = __jit_alloc(j,code,n)
+  __rt_unguard(__global(200))
+  r
+}
+fun __jit_alloc(j: U64,code: U64,n: U64): U64 {
+  __jit_op(j)
+  if (n == 0 || n > 0x10000000 || !__jit_boot()) { return 0 }
+  val table = __jit_table(false)
+  val s = __jit_find(table,0)
+  if (s == 0) { return 0 }
+  val p = __rt_map_heap(n)
+  if (__rt_is_err(p)) { return 0 }
+  __rt_copy(p,code,n)
+  if (!__jit_protect(p,n,5)) { __rt_unmap_heap(p,n); return 0 }
+  val gen = __peek64(table)%0x7fffffff+1
+  __poke64(table,gen)
+  __poke64(s,p)
+  __poke64(s+8,n)
+  __poke64(s+24,gen)
+  (gen << 32) | ((s-table)/32)
+}
+fun __rt_jit_write_exec(j: U64,h: U64,code: U64,n: U64): Bool {
+  __rt_guard(__global(200))
+  val r = __jit_write_exec(j,h,code,n)
+  __rt_unguard(__global(200))
+  r
+}
+fun __jit_write_exec(j: U64,h: U64,code: U64,n: U64): Bool {
+  __jit_op(j)
+  val s = __jit_slot(h)
+  if (s == 0 || n == 0 || n > __peek64(s+8)) { return false }
+  val p = __peek64(s)
+  if (!__jit_protect(p,n,3)) { return false }
+  __rt_copy(p,code,n)
+  if (!__jit_protect(p,n,5)) { __poke64(s,0); __rt_unmap_heap(p,__peek64(s+8)); return false }
+  true
+}
+fun __rt_jit_exec_addr(j: U64,h: U64): U64 {
+  __jit_op(j)
+  val s = __jit_slot(h)
+  if (s == 0) 0u64 else __peek64(s)
+}
+fun __rt_jit_entry(j: U64,fn: U64): U64 {
+  __jit_op(j)
+  if (TARGET_OS != 1 && fn%4 != 0) { return 0 }
+  fn
+}
+fun __rt_jit_free(j: U64,h: U64): U64 {
+  __rt_guard(__global(200))
+  val r = __jit_free(j,h)
+  __rt_unguard(__global(200))
+  r
+}
+fun __jit_free(j: U64,h: U64): U64 {
+  __jit_op(j)
+  val s = __jit_slot(h)
+  if (s == 0) { return FS_FAIL }
+  __rt_unmap_heap(__peek64(s),__peek64(s+8))
+  __poke64(s,0)
+  0
+}
+
+// darwin gate, handler and recovery record pointer.
+// sub sp, sp, #176
+// stp x19, x20, [sp]
+// stp x21, x22, [sp, #16]
+// stp x23, x24, [sp, #32]
+// stp x25, x26, [sp, #48]
+// stp x27, x28, [sp, #64]
+// stp x29, x30, [sp, #80]
+// stp d8, d9, [sp, #96]
+// stp d10, d11, [sp, #112]
+// stp d12, d13, [sp, #128]
+// stp d14, d15, [sp, #144]
+// mrs x9, fpcr
+// mrs x10, fpsr
+// stp x9, x10, [sp, #160]
+// mov x9, sp
+// adr x10, 1f
+// stp x9, x10, [x4]
+// mov x16, x0
+// mov x0, x1
+// mov x1, x2
+// mov x2, x3
+// blr x16
+// 1:
+// ldp x9, x10, [sp, #160]
+// msr fpcr, x9
+// msr fpsr, x10
+// ldp d14, d15, [sp, #144]
+// ldp d12, d13, [sp, #128]
+// ldp d10, d11, [sp, #112]
+// ldp d8, d9, [sp, #96]
+// ldp x29, x30, [sp, #80]
+// ldp x27, x28, [sp, #64]
+// ldp x25, x26, [sp, #48]
+// ldp x23, x24, [sp, #32]
+// ldp x21, x22, [sp, #16]
+// ldp x19, x20, [sp]
+// add sp, sp, #176
+// ret
+// .org 192
+// ldr x6,[x4,#48]
+// add x6,x6,#16
+//
+// ldr x7, record
+// ldr x8,[x6,#256]
+// ldp x9,x10,[x7,#16]
+// sub x8,x8,x9
+// cmp x8,x10
+// b.hs fail
+// ldp x8,x9,[x7]
+// stp x8,x9,[x6,#248]
+// mov x8,#4
+// str x8,[x6]
+// mov x0,x4
+// mov x2,x5
+// mov x16,#184
+// svc #128
+// fail:mov x0,#139
+// mov x16,#1
+// svc #128
+//
+// .org 336
+// record: .quad 0
+fun __jit_darwin(p: U64) {
+  val code = b"\xff\xc3\x02\xd1\xf3\x53\x00\xa9\xf5\x5b\x01\xa9\xf7\x63\x02\xa9\xf9\x6b\x03\xa9\xfb\x73\x04\xa9\xfd\x7b\x05\xa9\xe8\x27\x06\x6d\xea\x2f\x07\x6d\xec\x37\x08\x6d\xee\x3f\x09\x6d\x09\x44\x3b\xd5\x2a\x44\x3b\xd5\xe9\x2b\x0a\xa9\xe9\x03\x00\x91\xea\x00\x00\x10\x89\x28\x00\xa9\xf0\x03\x00\xaa\xe0\x03\x01\xaa\xe1\x03\x02\xaa\xe2\x03\x03\xaa\x00\x02\x3f\xd6\xe9\x2b\x4a\xa9\x09\x44\x1b\xd5\x2a\x44\x1b\xd5\xee\x3f\x49\x6d\xec\x37\x48\x6d\xea\x2f\x47\x6d\xe8\x27\x46\x6d\xfd\x7b\x45\xa9\xfb\x73\x44\xa9\xf9\x6b\x43\xa9\xf7\x63\x42\xa9\xf5\x5b\x41\xa9\xf3\x53\x40\xa9\xff\xc3\x02\x91\xc0\x03\x5f\xd6\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x86\x18\x40\xf9\xc6\x40\x00\x91\x47\x04\x00\x58\xc8\x80\x40\xf9\xe9\x28\x41\xa9\x08\x01\x09\xcb\x1f\x01\x0a\xeb\x22\x01\x00\x54\xe8\x24\x40\xa9\xc8\xa4\x0f\xa9\x88\x00\x80\xd2\xc8\x00\x00\xf9\xe0\x03\x04\xaa\xe2\x03\x05\xaa\x10\x17\x80\xd2\x01\x10\x00\xd4\x60\x11\x80\xd2\x30\x00\x80\xd2\x01\x10\x00\xd4\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  __rt_copy(p,__peek64(code),344)
+}
+
+// arm gate, handler and recovery record pointer.
+// sub sp, sp, #176
+// stp x19, x20, [sp]
+// stp x21, x22, [sp, #16]
+// stp x23, x24, [sp, #32]
+// stp x25, x26, [sp, #48]
+// stp x27, x28, [sp, #64]
+// stp x29, x30, [sp, #80]
+// stp d8, d9, [sp, #96]
+// stp d10, d11, [sp, #112]
+// stp d12, d13, [sp, #128]
+// stp d14, d15, [sp, #144]
+// mrs x9, fpcr
+// mrs x10, fpsr
+// stp x9, x10, [sp, #160]
+// mov x9, sp
+// adr x10, 1f
+// stp x9, x10, [x4]
+// mov x16, x0
+// mov x0, x1
+// mov x1, x2
+// mov x2, x3
+// blr x16
+// 1:
+// ldp x9, x10, [sp, #160]
+// msr fpcr, x9
+// msr fpsr, x10
+// ldp d14, d15, [sp, #144]
+// ldp d12, d13, [sp, #128]
+// ldp d10, d11, [sp, #112]
+// ldp d8, d9, [sp, #96]
+// ldp x29, x30, [sp, #80]
+// ldp x27, x28, [sp, #64]
+// ldp x25, x26, [sp, #48]
+// ldp x23, x24, [sp, #32]
+// ldp x21, x22, [sp, #16]
+// ldp x19, x20, [sp]
+// add sp, sp, #176
+// ret
+// .org 192
+// add x6,x2,#184
+//
+// ldr x7, record
+// ldr x8,[x6,#256]
+// ldp x9,x10,[x7,#16]
+// sub x8,x8,x9
+// cmp x8,x10
+// b.hs fail
+// ldp x8,x9,[x7]
+// stp x8,x9,[x6,#248]
+// mov x8,#4
+// str x8,[x6]
+// ret
+// fail:mov x0,#139
+// mov x8,#94
+// svc #0
+//
+// .org 336
+// record: .quad 0
+fun __jit_arm(p: U64) {
+  val code = b"\xff\xc3\x02\xd1\xf3\x53\x00\xa9\xf5\x5b\x01\xa9\xf7\x63\x02\xa9\xf9\x6b\x03\xa9\xfb\x73\x04\xa9\xfd\x7b\x05\xa9\xe8\x27\x06\x6d\xea\x2f\x07\x6d\xec\x37\x08\x6d\xee\x3f\x09\x6d\x09\x44\x3b\xd5\x2a\x44\x3b\xd5\xe9\x2b\x0a\xa9\xe9\x03\x00\x91\xea\x00\x00\x10\x89\x28\x00\xa9\xf0\x03\x00\xaa\xe0\x03\x01\xaa\xe1\x03\x02\xaa\xe2\x03\x03\xaa\x00\x02\x3f\xd6\xe9\x2b\x4a\xa9\x09\x44\x1b\xd5\x2a\x44\x1b\xd5\xee\x3f\x49\x6d\xec\x37\x48\x6d\xea\x2f\x47\x6d\xe8\x27\x46\x6d\xfd\x7b\x45\xa9\xfb\x73\x44\xa9\xf9\x6b\x43\xa9\xf7\x63\x42\xa9\xf5\x5b\x41\xa9\xf3\x53\x40\xa9\xff\xc3\x02\x91\xc0\x03\x5f\xd6\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x46\xe0\x02\x91\x67\x04\x00\x58\xc8\x80\x40\xf9\xe9\x28\x41\xa9\x08\x01\x09\xcb\x1f\x01\x0a\xeb\xc2\x00\x00\x54\xe8\x24\x40\xa9\xc8\xa4\x0f\xa9\x88\x00\x80\xd2\xc8\x00\x00\xf9\xc0\x03\x5f\xd6\x60\x11\x80\xd2\xc8\x0b\x80\xd2\x01\x00\x00\xd4\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  __rt_copy(p,__peek64(code),344)
+}
+
+// x86 gate, handler and recovery record pointer.
+// pushq %rbp
+// pushq %rbx
+// pushq %r12
+// pushq %r13
+// pushq %r14
+// pushq %r15
+// subq $8, %rsp
+// stmxcsr (%rsp)
+// fnstcw 4(%rsp)
+// movq %rsp, (%r8)
+// leaq 1f(%rip), %rax
+// movq %rax, 8(%r8)
+// movq %rdi, %rax
+// movq %rsi, %rdi
+// movq %rdx, %rsi
+// movq %rcx, %rdx
+// callq *%rax
+// 1:
+// cld
+// ldmxcsr (%rsp)
+// fldcw 4(%rsp)
+// addq $8, %rsp
+// popq %r15
+// popq %r14
+// popq %r13
+// popq %r12
+// popq %rbx
+// popq %rbp
+// retq
+// .org 192
+//
+// movq record(%rip), %rax
+// movq 168(%rdx), %rcx
+// subq 16(%rax), %rcx
+// cmpq 24(%rax), %rcx
+// jae fail
+// movq (%rax), %rcx
+// movq %rcx, 160(%rdx)
+// movq 8(%rax), %rcx
+// movq %rcx, 168(%rdx)
+// movq $4, %rcx
+// cmp $8, %edi
+// jne 2f
+// movq $2, %rcx
+// 2:movq %rcx, 144(%rdx)
+// retq
+// fail:mov $231, %eax
+// mov $139, %edi
+// syscall
+// .org 320
+// mov $15,%eax
+// syscall
+//
+// .org 336
+// record: .quad 0
+fun __jit_x86(p: U64) {
+  val code = b"\x55\x53\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xec\x08\x0f\xae\x1c\x24\xd9\x7c\x24\x04\x49\x89\x20\x48\x8d\x05\x12\x00\x00\x00\x49\x89\x40\x08\x48\x89\xf8\x48\x89\xf7\x48\x89\xd6\x48\x89\xca\xff\xd0\xfc\x0f\xae\x14\x24\xd9\x6c\x24\x04\x48\x83\xc4\x08\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5b\x5d\xc3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x48\x8b\x05\x89\x00\x00\x00\x48\x8b\x8a\xa8\x00\x00\x00\x48\x2b\x48\x10\x48\x3b\x48\x18\x73\x30\x48\x8b\x08\x48\x89\x8a\xa0\x00\x00\x00\x48\x8b\x48\x08\x48\x89\x8a\xa8\x00\x00\x00\x48\xc7\xc1\x04\x00\x00\x00\x83\xff\x08\x75\x07\x48\xc7\xc1\x02\x00\x00\x00\x48\x89\x8a\x90\x00\x00\x00\xc3\xb8\xe7\x00\x00\x00\xbf\x8b\x00\x00\x00\x0f\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xb8\x0f\x00\x00\x00\x0f\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  __rt_copy(p,__peek64(code),344)
+}
+
+// A guest may fault while its stack pointer is outside writable memory.
+// Each thread keeps a separate signal stack.
+fun __jit_altstack(): Bool {
+  if (__peek64(__rt_self()+936) != 0) { return true }
+  val p = __rt_map_heap(65536)
+  if (__rt_is_err(p)) { return false }
+  val stack = __rt_calloc(24)
+  __poke64(stack,p)
+  __poke64(stack+(if (TARGET_OS == 0) 8u64 else 16u64),65536)
+  val r = if (TARGET_OS == 0) __syscall(53,stack,0) else if (TARGET_OS == 1) __syscall(131,stack,0) else __syscall(132,stack,0)
+  __rt_free(stack,24)
+  if (r != 0) { __rt_unmap_heap(p,65536); return false }
+  __poke64(__rt_self()+936,p)
+  true
+}
+
+// Only install the recovery gate over default dispositions, for the
+// duration of a guarded call. Preserve the signal masks on return.
+fun __jit_action(sig: U64,act: U64,old: U64): Bool {
+  val r = if (TARGET_OS == 0) __syscall(46,sig,act,old) else if (TARGET_OS == 1) __syscall(13,sig,act,old,8) else __syscall(134,sig,act,old,8)
+  r == 0
+}
+fun __jit_signal(i: U64): U64 = if (i == 0) 11u64 else if (i == 2) 8u64 else if (TARGET_OS == 0) 10u64 else 7u64
+fun __jit_restore(rec: U64) {
+  for (i in 0u64 until __peek64(rec+32)) {
+    val old = rec+96+i*32
+    if (TARGET_OS == 0) { __poke64(old+16,__peek64(old+8)); __poke64(old+8,0) }
+    if (!__jit_action(__jit_signal(i),old,0)) { __rt_exit(139) }
+  }
+  __poke64(rec+32,0)
+}
+fun __rt_jit_leave(rec: U64) {
+  __jit_restore(rec)
+  __atst(__global(217),0)
+  __rt_unguard(__global(216))
+}
+fun __rt_jit_prepare(fn: U64): U64 {
+  if (fn == 0) { return 0 }
+  // a guarded call inside another one of this thread is refused; other threads take turns
+  if (__rt_threaded()) {
+    val me = __rt_self()
+    if (__atld(__global(217)) == me) { return 0 }
+    __rt_lock(__global(216))
+    __atst(__global(217),me)
+  }
+  val rec = __jit_prepare(fn)
+  if (rec == 0 && __rt_threaded()) { __atst(__global(217),0); __rt_unlock(__global(216)) }
+  rec
+}
+fun __jit_prepare(fn: U64): U64 {
+  val table = __jit_table(false)
+  val rec = __peek64(__global(316))
+  if (rec == 0 || __peek64(rec+32) != 0) { return 0 }
+  for (i in 1u64 until 2048u64) {
+    val s = table+i*32
+    val base = __peek64(s)
+    if (base != 0 && fn -% base < __peek64(s+8)) {
+      if (!__jit_altstack()) { return 0 }
+      __poke64(rec+16,base)
+      __poke64(rec+24,__peek64(s+8))
+      val act = rec+48
+      val gate = __peek64(rec+40)
+      __poke64(act,gate+192)
+      if (TARGET_OS == 0) {
+        __poke64(act+8,gate+192)
+        __poke32(act+20,0x141)
+      } else {
+        __poke64(act+8,if (TARGET_OS == 1) 0xc000004u64 else 0x8000004u64)
+        __poke64(act+16,gate+320)
+      }
+      for (k in 0u64 until (if (TARGET_OS == 1) 3u64 else 2u64)) {
+        val old = rec+96+k*32
+        val sig = __jit_signal(k)
+        if (!__jit_action(sig,0,old) || __peek64(old) != 0 || !__jit_action(sig,act,0)) {
+          __jit_restore(rec)
+          return 0
+        }
+        __poke64(rec+32,k+1)
+      }
+      return rec
+    }
+  }
+  0
+}

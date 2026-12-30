@@ -1,0 +1,231 @@
+package cleverc
+
+import self.wire.{wireLending}
+
+// Elab.lean 3029–3343.
+data BodyResult(val body: U64?,val ret: U64,val calls: Buf<NamePos>,val labels: Buf<BindLabels>,val invs: Buf<LoopInv>)
+fun St.setSig(&mut this,n: &Bytes,sig: FunSig) { this.t.setSig(n,sig) }
+partial fun ElabContext.getSig(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl): Result<FunSig,Bytes> {
+  val prior = this.s.findSig(d.name)
+  if (prior != null) { return Ok(this.s.t.sigs[prior].sig.share()) }
+  val vs = tparamNames(d.tparams)
+  val saved = this.s.pushTvars(vs.share(),d.bounds.share(),Buf<NamedTy>())
+  val ann = d.ret
+  if (ann == null && d.body.share() is SyntaxFunBody.Expr) {
+    if (coreContains(this.s.funBusy,d.name)) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot infer the return type of `",d.name,b"`: it is recursive; declare it (`fun "),d.name,b"(...): T`)")))
+    }
+    val done = this.elabFunc(h,d)?
+    val k = this.s.findSig(d.name)
+    if (k == null) { return Err(p.errorAt(coreEnclose(b"internal error: no signature for `",d.name,b"`"))) }
+    this.s.popTvars(saved)
+    return Ok(this.s.t.sigs[k].sig.share())
+  }
+  val host = d.host()
+  val ps = this.resolveParams(h,d.params,host,false)?
+  val t = if (ann != null) this.resolveTyAt(h,TyUse.Result(host),ann)? else Labelled(this.a.types.intern(Ty.Unit),0u64)
+  val sg = FunSig(ps,t.ty,vs,t.labels)
+  this.s.setSig(d.name,sg.share())
+  this.s.popTvars(saved)
+  Ok(sg)
+}
+fun St.implOf(&this,n: &Bytes): ImplInfo? {
+  // traitImplName always ends in `>`. Most functions are not impl members.
+  if (n.len == 0u64 || n[n.len-1u64] != 62u8) { return null }
+  for (i in 0u64 until this.impls.len) {
+    val imp = this.impls[i].share()
+    val k = this.findTrait(imp.traitName)
+    if (k != null) {
+      for (j in 0u64 until this.traits[k].methods.len) {
+        val m = this.traits[k].methods[j].name.share()
+        if (coreEq(n,traitImplName(imp.traitName,m,imp.headName))) { return Some(imp) }
+      }
+    }
+  }
+  null
+}
+partial fun CoreArena.wrapDivergence(&mut this,p: Pos,b: U64,r: U64): U64 {
+  val e = this.exprs[b].share()
+  if (e is Expr.Unreachable) { return b }
+  if (e is Expr.Block) { if (this.exprs[e.result].share() is Expr.Unreachable) { return b } }
+  if (!this.divE(b)) { return b }
+  val stmt = this.addStmt(Stmt.Expr(p,b))
+  val unreachable = this.addExpr(Expr.Unreachable(r))
+  this.addExpr(Expr.Block(r,coreOne(stmt),unreachable))
+}
+partial fun ElabContext.elabFunBody(&mut this,h: &ResolveHooks,d: &FunDecl,ps: &Buf<Param>,ret: U64?,tpl: TplCtx?): Result<BodyResult,Bytes> {
+  val saved = this.s.f.share()
+  var f = emptyFState()
+  f.ctx = Ctxt.Func
+  f.ret = ret
+  f.inConstFun = d.isConst
+  f.inPartial = d.isPartial
+  f.inferTermination = d.noabort && !d.isPartial && !d.isSuspend
+  f.inComptime = d.isComptime
+  f.fname = d.name.share()
+  val si = this.s.script.share()
+  if (si != null) { f.inPrelude = si.isPrelude(d.pos,d.name) }
+  f.inSuspend = d.isSuspend
+  if (!d.isExtern) { f.capMember = d.capOf.share() }
+  f.inUnsafe = d.isUnsafe
+  for (i in 0u64 until ps.len) { f.paramLabels.push(BindLabels(ps[i].name.share(),ps[i].labels)) }
+  if (tpl != null) { f.fnParams = tpl.binds.share() }
+  f.invsAst = d.loopInvs.share()
+  this.s.f = f
+  for (i in 0u64 until ps.len) { val l = this.bindParam(ps[i],false)? }
+  var caps = Buf<U64>()
+  for (i in 0u64 until ps.len) {
+    val q = ps[i].share()
+    if (q.mode == BorrowMode.Own && this.s.isCapBinding(this.sx,this.a.types,q.ty)) {
+      if (caps.len == 0u64) { this.s.f.pushScope() }
+      val sx = this.sx.share()
+      val pool = this.a.types.share()
+      val l = this.s.bindLocal(sx,pool,q.pos,q.name,q.ty,LocalKind.Var)?
+      val x = this.a.addExpr(Expr.Var(q.ty,q.name.share(),BorrowMode.Own))
+      caps.push(this.a.addStmt(Stmt.Let(q.pos,l.uname.share(),q.ty,true,x)))
+    }
+  }
+  val bound = this.bindRoConsts(h)?
+  val body = d.body.share()
+  if (body is SyntaxFunBody.None) {
+    val t = ret ?: this.a.types.intern(Ty.Unit)
+    this.s.f = saved
+    return Ok(BodyResult(null,t,Buf<NamePos>(),Buf<BindLabels>(),Buf<LoopInv>()))
+  }
+  val old = this.s.f.tupleOk
+  this.s.f.tupleOk = true
+  var r = 0u64
+  var b = 0u64
+  when (body) {
+    is SyntaxFunBody.Expr -> {
+      val x = this.elabExpr(h,body.e,ret)?
+      this.s.f.tupleOk = old
+      r = ret ?: this.a.exprs[x].typeId()
+      val pos = this.sx.exprs[body.e].position()
+      b = this.a.wrapDivergence(pos,x,r)
+    }
+    is SyntaxFunBody.Block -> {
+      r = ret ?: this.a.types.intern(Ty.Unit)
+      b = this.elabBlock(h,body.pos,body.stmts,Some(r))?
+      this.s.f.tupleOk = old
+    }
+    is SyntaxFunBody.None -> {}
+  }
+  val calls = this.s.f.calls.share()
+  val labels = this.s.f.bindLabels.share()
+  val invs = this.s.f.invsOut.share()
+  val ro = this.wrapRoLets(h,b)
+  val x = this.a.prependLets(caps,ro)
+  this.s.f = saved
+  Ok(BodyResult(Some(x),r,calls,labels,invs))
+}
+fun optName(n: PosName?): Bytes? = if (n != null) Some(n.name.share()) else null
+fun reverseEdges(contract: &Buf<NamePos>,body: &Buf<NamePos>): Buf<NamePos> {
+  var edges = Buf<NamePos>()
+  for (i in 0u64 until body.len) { edges.push(body[body.len-1u64-i].share()) }
+  for (i in 0u64 until contract.len) { edges.push(contract[contract.len-1u64-i].share()) }
+  edges
+}
+partial fun ElabContext.elabFuncCore(&mut this,h: &ResolveHooks,d: &FunDecl,tpl: TplCtx?): Result<Bool,Bytes> {
+  var vs = tparamNames(d.tparams)
+  var bs = d.bounds.share()
+  var sub = Buf<NamedTy>()
+  var generic = false
+  var checkOnly = false
+  if (tpl != null) {
+    vs = tpl.tvars.share()
+    bs = tpl.bounds.share()
+    sub = tpl.tsubst.share()
+    generic = sub.len != 0u64
+    checkOnly = tpl.checkOnly
+  }
+  bs = this.s.closeBounds(bs)
+  val imp = this.s.implOf(d.name)
+  if (tpl == null) {
+    if (imp != null) {
+      val saved = this.s.pushTvars(vs.share(),Buf<Bounds>(),Buf<NamedTy>())
+      val ht = this.resolveTy(h,imp.headTy)?
+      this.s.popTvars(saved)
+      sub.push(NamedTy(b"This",ht))
+    }
+  }
+  val saved = this.s.pushTvars(vs.share(),bs.share(),sub)
+  val boundsErr = this.checkFunBounds(d)
+  if (boundsErr != null) { return Err(boundsErr) }
+  this.s.funBusy = corePrepend(d.name.share(),this.s.funBusy)
+  if (d.isConst) {
+    val err = this.sx.checkConstFn(d)
+    if (err != null) { return Err(err) }
+  }
+  val host = d.host()
+  var ps = this.resolveParams(h,d.params,host,false)?
+  if (tpl != null) { ps.append(tpl.extra) }
+  val capErr = this.checkCapParams(d,ps)
+  if (capErr != null) { return Err(capErr) }
+  val annotation = d.ret
+  var ann: U64? = null
+  var labels = 0u64
+  if (annotation != null) {
+    val t = this.resolveTyAt(h,TyUse.Result(host),annotation)?
+    ann = Some(t.ty)
+    labels = t.labels
+  } else if (!(d.body.share() is SyntaxFunBody.Expr)) { ann = Some(this.a.types.intern(Ty.Unit)) }
+  val attrs = checkAttributes(d)
+  if (attrs != null) { return Err(attrs) }
+  val varArgs = this.a.types.checkVariadic(d,ps)?
+  if (d.isExtern) { val checked = this.checkExtern(h,d,ps,ann)? }
+  val annotated = ann
+  if (annotated != null) {
+    if (this.s.findSig(d.name) == null) { this.s.setSig(d.name,FunSig(ps.share(),annotated,vs.share(),labels)) }
+  }
+  val bodyErr = checkBodyKind(d)
+  if (bodyErr != null) { return Err(bodyErr) }
+  val out = this.elabFunBody(h,d,ps,ann,tpl.share())?
+  if (ann == null) {
+    val err = this.checkUse(d.pos,TyUse.Result(host),out.ret)
+    if (err != null) { return Err(err) }
+  }
+  val c = this.elabContracts(h,d,ps,out.ret)?
+  val measures = this.elabMeasures(h,d,ps)?
+  var defaults = Buf<DefaultParam>()
+  var anyDefault = false
+  for (i in 0u64 until d.params.len) {
+    val q = d.params[i].share()
+    if (q.fallback != null) { anyDefault = true }
+    defaults.push(DefaultParam(q.pos,q.name.share(),q.fallback,ps[i].share()))
+  }
+  if (anyDefault) { val checked = this.checkDefaults(h,coreEnclose(b"`",displayFn(d.name),b"`"),defaults)? }
+  val fn = Func(d.origin.share(),d.pos,d.name.share(),ps.share(),out.ret,out.body,d.isExport,d.isExtern,d.isInline,
+    d.hw.share(),optName(d.nativeName.share()),c.reqs.share(),c.enss.share(),out.invs.share(),labels,out.labels.share(),
+    measures,Buf<Bytes>(),Eff(d.isPartial,false,false),d.isPartial,d.isSuspend,d.isKernel,d.isComptime,
+    d.noabort,d.noabortStrict,d.cold,d.inlineAlways,d.musttail,d.preserveNone,d.isPure,optName(d.models.share()),
+    optName(d.existsProof.share()),d.hostSymbol.share(),varArgs,vs.share(),null,generic,bs,null)
+  if (d.isSuspend) {
+    val body = out.body
+    if (body != null) {
+      val ok = wireLending(this.a,this.s.spawnTbl,body,this.s.datas)?
+    }
+  }
+  if (!checkOnly) {
+    this.s.setSig(d.name,FunSig(ps,out.ret,vs,labels))
+    this.s.t.funcs.push(fn)
+    this.s.t.funcNames.addNew(d.name)
+    val edges = reverseEdges(c.calls,out.calls)
+    this.s.t.callGraph.push(CallEdges(d.name.share(),edges))
+    if (tpl != null) { this.s.t.genFuncs.push(d.name.share()) }
+  }
+  this.s.funBusy = eraseName(this.s.funBusy,d.name)
+  this.s.popTvars(saved)
+  Ok(true)
+}
+partial fun ElabContext.elabFunc(&mut this,h: &ResolveHooks,d: &FunDecl): Result<Bool,Bytes> {
+  val tpl = this.s.tplCtx.share()
+  this.s.tplCtx = null
+  if (tpl == null && this.sx.isTemplate(funcDecl(0u64,d.share()))) {
+    return this.checkTemplate(h,d)
+  }
+  if (this.s.t.funcNames.has(d.name)) { return Ok(true) }
+  val r = this.elabFuncCore(h,d,tpl)
+  if (r is Err) { return Err(inInstance(d.name,r.error)) }
+  r
+}

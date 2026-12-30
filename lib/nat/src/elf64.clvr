@@ -1,0 +1,190 @@
+package nat
+import isa.*
+
+// =============================================================================================
+// Direct ELF64 static executable writer for Linux x86-64 and ARM64 (no assembler, no linker, no libc, no
+// dynamic loader). Layout (base 0x400000):
+//   [ELF header][2 program headers][.text: _start stub + functions][.rodata]   PT_LOAD R+X
+//   [.data: runtime globals]                                                   PT_LOAD R+W
+//   [.shstrtab][section headers]  (sections only for tools such as objdump)
+// _start: rdi <- argc, rsi <- argv (from the initial stack), call __nat_start, exit(eax).
+// =============================================================================================
+
+const ELF_BASE: U64 = 0x400000u64
+const ELF_PAGE: U64 = 0x1000u64
+
+// Linux AArch64 enters with argc at SP, followed by argv. Keep SP aligned.
+partial fun emitStartLinuxA64(m: &M, o: &mut Obj) {
+  o.w32(encLdrImm(3u32, 0u32, 31u32, 0u32))
+  o.w32(encAddImm(1u32, 1u32, 31u32, 8u32, 0u32))
+  o.fixOff.push(o.text.len)
+  o.fixKind.push(FX_BL)
+  o.fixTgt.push(m.findFn(b"__nat_start").toU64())
+  o.w32(encBl(0u32))
+  o.w32(encMovz(1u32, 8u32, 94u32, 0u32))  // exit_group(x0)
+  o.w32(encSvc(0u32))
+}
+
+// the process entry; the call to __nat_start is a rel32 fixup
+partial fun emitStartX64(m: &M, o: &mut Obj) {
+  o.wb(0x243C8B48u64, 4u64)                 // mov rdi, [rsp]
+  o.wb(0x0824748D48u64, 5u64)               // lea rsi, [rsp + 8]
+  o.wb(xCall32(0u32), 5u64)
+  o.fixOff.push(o.text.len - 4u64)
+  o.fixKind.push(FX_REL32)
+  o.fixTgt.push(m.findFn(b"__nat_start").toU64())
+  o.wb(xRR(0u32, 0x89u32, 0u32, 7u32).toU64(), 3u64)   // mov edi, eax
+  o.wb(xMovRI32(0u32, 231u32), 6u64)                    // mov eax, 231 (exit_group)
+  o.wb(xSyscall().toU64(), 2u64)
+  o.wb(xUd2().toU64(), 2u64)
+}
+
+partial fun resolveX64(m: &M, o: &mut Obj, textVa: U64, constVa: U64, dataVa: U64): Bool {
+  if (!scrubSizes(m, o)) { return false }
+  for (k in 0u64 until o.fixOff.len) {
+    val at = o.fixOff[k]
+    val kind = o.fixKind[k]
+    val tgt = o.fixTgt[k]
+    if (kind == FX_REL32) {
+      val fo = o.fnOff[tgt]
+      if (fo == 0xFFFFFFFFFFFFFFFFu64) { return false }
+      patch32(o.text, at, xRel32(fo, at + 4u64).toU64())
+    } else if (kind == FX_RIPLEA || kind == FX_RIPFN) {
+      var addr = 0u64
+      if (kind == FX_RIPFN) {
+        val fo = o.fnOff[tgt]
+        if (fo == 0xFFFFFFFFFFFFFFFFu64) { return false }
+        addr = textVa + fo
+      }
+      else if (tgt >= 0xFFFF0000u64) { addr = dataVa + 8u64 * (tgt - 0xFFFF0000u64) }
+      else { addr = globalVa(m, o, tgt, constVa, dataVa) }
+      patch32(o.text, at, xRel32(addr, textVa + at + 4u64).toU64())
+    }
+  }
+  true
+}
+
+partial fun putPhdr(b: &mut Buf<U8>, flags: U64, off: U64, va: U64, filesz: U64, memsz: U64) {
+  put32(b, 1u64)
+  put32(b, flags)
+  put64(b, off)
+  put64(b, va)
+  put64(b, va)
+  put64(b, filesz)
+  put64(b, memsz)
+  put64(b, ELF_PAGE)
+}
+
+partial fun putShdr(b: &mut Buf<U8>, name: U64, ty: U64, flags: U64, addr: U64, off: U64, size: U64, align: U64) {
+  put32(b, name)
+  put32(b, ty)
+  put64(b, flags)
+  put64(b, addr)
+  put64(b, off)
+  put64(b, size)
+  put32(b, 0u64)
+  put32(b, 0u64)
+  put64(b, align)
+  put64(b, 0u64)
+}
+
+partial fun elfImage(m: &M, o: &mut Obj): Bytes {
+  val textOff = 64u64 + 2u64 * 56u64
+  val codeLen = o.text.len
+  val constOff = alignUp(textOff + codeLen, 16u64)
+  val constLen = m.gData.len
+  val dataOff = alignUp(constOff + constLen, ELF_PAGE)
+  layoutData(m, o)
+  val dataFile = o.stats[OS_DATAFILE]
+  val dataMem = alignUp(o.stats[OS_DATAMEM], ELF_PAGE)
+  val textVa = ELF_BASE + textOff
+  val constVa = ELF_BASE + constOff
+  val dataVa = ELF_BASE + dataOff
+  var img = Bytes()
+  val arm = m.regs[R_TARGET] == 2u64
+  if (arm) {
+    if (!resolveA64(m, o, textVa, constVa, dataVa)) { return img }
+  } else if (!resolveX64(m, o, textVa, constVa, dataVa)) { return img }
+  val strOff = dataOff + dataFile
+  var shstr = Bytes()
+  shstr.push(0u8)
+  shstr.append(b".text")
+  shstr.push(0u8)
+  shstr.append(b".rodata")
+  shstr.push(0u8)
+  shstr.append(b".data")
+  shstr.push(0u8)
+  shstr.append(b".shstrtab")
+  shstr.push(0u8)
+  val shOff = alignUp(strOff + shstr.len, 8u64)
+  // ELF header
+  img.push(0x7Fu8)
+  img.append(b"ELF")
+  img.push(2u8)
+  img.push(1u8)
+  img.push(1u8)
+  for (k in 0u64 until 9u64) { img.push(0u8) }
+  put16(img, 2u64)            // ET_EXEC
+  put16(img, if (arm) 183u64 else 62u64)  // EM_AARCH64 / EM_X86_64
+  put32(img, 1u64)
+  put64(img, textVa)          // entry: the _start stub at the head of .text
+  put64(img, 64u64)
+  put64(img, shOff)
+  put32(img, 0u64)
+  put16(img, 64u64)
+  put16(img, 56u64)
+  put16(img, 2u64)
+  put16(img, 64u64)
+  put16(img, 5u64)
+  put16(img, 4u64)
+  putPhdr(img, 5u64, 0u64, ELF_BASE, constOff + constLen, constOff + constLen)
+  putPhdr(img, 6u64, dataOff, dataVa, dataFile, dataMem)
+  padTo(img, textOff)
+  img.append(o.text)
+  padTo(img, constOff)
+  img.append(m.gData)
+  padTo(img, dataOff)
+  img.append(dataBytes(m, o))
+  img.append(shstr)
+  padTo(img, shOff)
+  putShdr(img, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  putShdr(img, 1u64, 1u64, 6u64, textVa, textOff, codeLen, 16u64)
+  putShdr(img, 7u64, 1u64, 2u64, constVa, constOff, constLen, 16u64)
+  putShdr(img, 15u64, 1u64, 3u64, dataVa, dataOff, dataFile, 8u64)
+  putShdr(img, 21u64, 3u64, 0u64, 0u64, strOff, shstr.len, 1u64)
+  img
+}
+
+partial fun <C: NatTime> backendX64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
+  var t = clk.natNow()
+  var lp = newLoops()
+  m.prepareSelection(f, lp)
+  var mf = newMf()
+  setupX64(mf)
+  var sel = newIsel()
+  selectX64(m, f, mf, sel, lp)
+  if (mf.regs[15u64] != 0u64) {
+    errs.append(b"x86-64 instruction selection failed (code ")
+    appendU64(errs, mf.regs[15u64])
+    errs.append(b") in ")
+    m.appendSym(errs, m.fName[f.toU64()])
+    errs.push(10u8)
+    return false
+  }
+  t = tick(clk, pt, PT_ISEL, t)
+  mf.regs[MR_FORCELS] = m.regs[R_FORCELS]
+  mf.regs[MR_LSVREGS] = m.regs[R_LSVREGS]
+  if (!mf.allocate(m.regs[R_OPT])) {
+    errs.append(b"register allocation failed in ")
+    m.appendSym(errs, m.fName[f.toU64()])
+    errs.push(10u8)
+    return false
+  }
+  o.stats[0] = o.stats[0] + mf.regs[MR_SPILLED]
+  if (mf.regs[MR_MAXV] > o.stats[1]) { o.stats[1] = mf.regs[MR_MAXV] }
+  o.stats[2] = o.stats[2] + mf.regs[MR_LINEAR]
+  t = tick(clk, pt, PT_REGALLOC, t)
+  emitX64(m, f, mf, o)
+  t = tick(clk, pt, PT_EMIT, t)
+  true
+}

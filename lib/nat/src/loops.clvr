@@ -1,0 +1,138 @@
+package nat
+
+// ---- natural loops ------------------------------------------------------------------------------
+// A back edge t -> h (h dominates t) defines the natural loop of h: h plus every block that
+// reaches t without passing through h. Loops with the same header are merged.
+
+data Loops(
+  val header: Buf<U32>,     // per loop
+  val latch: Buf<U32>,      // one latch (the last back-edge source seen)
+  val nLatch: Buf<U32>,
+  val bodyStart: Buf<U32>,  // CSR of member blocks
+  val bodyCnt: Buf<U32>,
+  val body: Buf<U32>,
+  val parent: Buf<U32>,     // innermost enclosing loop, NONE at top
+  val depth: Buf<U32>,      // per block: loop nesting depth
+  val inner: Buf<U32>       // per block: innermost loop containing it, NONE if none
+)
+
+partial fun newLoops(): Loops = Loops(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+  Buf<U32>(), Buf<U32>(), Buf<U32>())
+
+// (per-block arrays: indexed by local block number, M.lb)
+partial fun M.findLoops(&this, f: U32, c: &Cfg, lp: &mut Loops) {
+  val nb = this.nLocB(f)
+  lp.header.clear()
+  lp.latch.clear()
+  lp.nLatch.clear()
+  lp.bodyStart.clear()
+  lp.bodyCnt.clear()
+  lp.body.clear()
+  lp.parent.clear()
+  lp.depth.clear()
+  lp.inner.clear()
+  for (b in 0u64 until nb) {
+    lp.depth.push(0u32)
+    lp.inner.push(NONE)
+  }
+  var inL = Buf<U32>.zeros(nb)     // loop number + 1 of the last loop whose body has the block
+  // headers in RPO order (outer loops first)
+  for (k in 0u64 until c.rpo.len) {
+    val h = c.rpo[k]
+    var latches = Buf<U32>()
+    val hi = h.toU64()
+    for (j in 0u64 until c.pCnt[this.lb(hi)].toU64()) {
+      val p = c.preds[(c.pStart[this.lb(hi)] + j.truncU32()).toU64()]
+      // (a latch does not come before its header)
+      val pi = c.rpoIdx[this.lb(p.toU64())]
+      if (pi != NONE && pi.toU64() >= k && this.dominates(c, h, p)) { latches.push(p) }
+    }
+    if (!(latches.len == 0u64)) {
+    // collect the body
+    val mark = lp.header.len.truncU32() + 1u32
+    var work = Buf<U32>()
+    inL[this.lb(hi)] = mark
+    var members = Buf<U32>()
+    members.push(h)
+    for (j in 0u64 until latches.len) {
+      if (inL[this.lb(latches[j].toU64())] != mark) {
+        inL[this.lb(latches[j].toU64())] = mark
+        members.push(latches[j])
+        work.push(latches[j])
+      }
+    }
+    while (work.len > 0u64) {
+      val x = work[work.len - 1u64].toU64()
+      work.pop()
+      for (j in 0u64 until c.pCnt[this.lb(x)].toU64()) {
+        val p = c.preds[(c.pStart[this.lb(x)] + j.truncU32()).toU64()]
+        if (c.rpoIdx[this.lb(p.toU64())] != NONE && inL[this.lb(p.toU64())] != mark) {
+          inL[this.lb(p.toU64())] = mark
+          members.push(p)
+          work.push(p)
+        }
+      }
+    }
+    val li = lp.header.len.truncU32()
+    lp.header.push(h)
+    lp.latch.push(latches[latches.len - 1u64])
+    lp.nLatch.push(latches.len.truncU32())
+    lp.bodyStart.push(lp.body.len.truncU32())
+    lp.bodyCnt.push(members.len.truncU32())
+    for (j in 0u64 until members.len) { lp.body.push(members[j]) }
+    // parent: the innermost already-found loop containing h
+    lp.parent.push(lp.inner[this.lb(hi)])
+    for (j in 0u64 until members.len) {
+      val b = members[j].toU64()
+      lp.depth[this.lb(b)] = lp.depth[this.lb(b)] + 1u32
+      lp.inner[this.lb(b)] = li
+    }
+    }
+  }
+}
+
+// is block b in loop l? (natural loops are disjoint or nested; blocks made after findLoops: no)
+partial fun M.inLoop(&this, lp: &Loops, l: U32, b: U32): Bool {
+  val k = this.lb(b.toU64())
+  if (k >= lp.inner.len) { return false }
+  var x = lp.inner[k]
+  // an enclosing loop has a smaller number
+  while (x != NONE && x > l) { x = lp.parent[x.toU64()] }
+  x == l
+}
+
+// split critical edges (a block with several successors to a block with several predecessors)
+// so that phi copies have a block of their own
+partial fun M.splitCriticalEdges(&mut this, f: U32) {
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    val b = bs[k]
+    val t = this.bLast[b.toU64()]
+    if (!(t == NONE || this.iOp[t.toU64()] != O_CBR)) {
+    for (side in 0u64 until 2u64) {
+      val s = if (side == 0u64) this.iB[t.toU64()] else this.iC[t.toU64()]
+      // split any CBR edge into a block with phis (even 1-pred phis) since O_CBR emits no phi copies
+      val first = this.bFirst[s.toU64()]
+      if (!(first == NONE || this.iOp[first.toU64()] != O_PHI)) {
+      val nb = this.newBlock(f)
+      this.br(nb, s)
+      if (side == 0u64) { this.iB[t.toU64()] = nb } else { this.iC[t.toU64()] = nb }
+      if (!(this.iB[t.toU64()] == this.iC[t.toU64()])) {
+      // retarget phi inputs of s from b to nb
+      var j = first
+      while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+        val l = this.iX[j.toU64()]
+        for (q in 0u64 until this.listLen(l) / 2u64) {
+          val p = l.toU64() + 1u64 + 2u64 * q
+          if (this.lst[p] == b) {
+            this.lst[p] = nb
+          }
+        }
+        j = this.iNext[j.toU64()]
+      }
+      }
+      }
+    }
+    }
+  }
+}

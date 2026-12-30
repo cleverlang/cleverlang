@@ -1,0 +1,317 @@
+package cleverc
+
+import self.syntax.*
+import self.pkg.*
+import self.flow.cguSortDesc
+
+// Name resolution of the files of a combined source on several threads. The parent has only the
+// heads of the declarations: that is all the tables of names are made from. A worker reads the
+// image of a file (parse_files.clvr) and writes the image of its renamed declarations. The parent
+// loads those in the order of the files, which gives every node the id it has when one thread
+// renames all files.
+//
+// Nothing is reported from here. When there is an error the program is resolved again by one
+// thread (resolveParsed), and that finds the first one.
+
+partial fun rfStrings(xs: &Buf<String>): Buf<String> {
+  var out = Buf<String>.withCapacity(xs.len)
+  for (i in 0u64 until xs.len) { out.push(pfText(xs[i])) }
+  out
+}
+partial fun rfNumbers(xs: &Buf<U64>): Buf<U64> {
+  var out = Buf<U64>.withCapacity(xs.len)
+  for (i in 0u64 until xs.len) { out.push(xs[i]) }
+  out
+}
+partial fun rfIndex(x: &NameIndex): NameIndex {
+  var vs = Buf<Buf<U64>>.withCapacity(x.values.len)
+  for (i in 0u64 until x.values.len) { vs.push(rfNumbers(x.values[i])) }
+  NameIndex(rfNumbers(x.heads), rfNumbers(x.next), rfStrings(x.keys), vs)
+}
+partial fun rfScope(s: &Scope): Scope = Scope(pfText(s.pkg), pfText(s.mod))
+partial fun rfNames(xs: &Buf<Located>): Buf<Located> {
+  var out = Buf<Located>()
+  for (i in 0u64 until xs.len) { out.push(Located(xs[i].pos, pfText(xs[i].name))) }
+  out
+}
+partial fun rfOptNames(xs: &Buf<Located>?): Buf<Located>? {
+  when (xs) {
+    is Some -> Some(rfNames(xs.value))
+    null -> null
+  }
+}
+partial fun rfSeg(s: &Seg): Seg = Seg(pfText(s.path), pfText(s.pkg), pfText(s.mod), Buf<String>(), s.start, "", s.isEntry, "")
+// `s`: its file
+partial fun rfDecl(d: &GDecl, s: &Seg): GDecl =
+  GDecl(pfText(d.name), pfText(d.gname), s.pkg.share(), s.mod.share(), d.file, d.vis, d.transparent, d.pos)
+partial fun rfReExp(r: &ReExp): ReExp {
+  var pairs = Buf<StringPair>()
+  for (j in 0u64 until r.aliases.len) { pairs.push(StringPair(pfText(r.aliases[j].first), pfText(r.aliases[j].second))) }
+  ReExp(rfScope(r.scope), rfScope(r.target), rfOptNames(r.names), pairs)
+}
+// What renaming reads of the tables, as a copy: a task may not share what it borrows.
+partial fun rfTables(t: &Tables): Tables {
+  var files = Buf<PFile>()
+  for (i in 0u64 until t.files.len) {
+    files.push(PFile(rfSeg(t.files[i].seg), i, Header(null, Buf<Import>()), Buf<U64>(), Buf<LocatedModifier>()))
+  }
+  var decls = Buf<GDecl>.withCapacity(t.decls.len)
+  for (i in 0u64 until t.decls.len) {
+    decls.push(rfDecl(t.decls[i], files[t.decls[i].file].seg))
+  }
+  var explicit = Buf<Buf<Binding>>()
+  for (i in 0u64 until t.explicit.len) {
+    var xs = Buf<Binding>()
+    for (j in 0u64 until t.explicit[i].len) {
+      xs.push(Binding(pfText(t.explicit[i][j].name), t.explicit[i][j].index))
+    }
+    explicit.push(xs)
+  }
+  var wild = Buf<Buf<Scope>>()
+  for (i in 0u64 until t.wild.len) {
+    var xs = Buf<Scope>()
+    for (j in 0u64 until t.wild[i].len) { xs.push(rfScope(t.wild[i][j])) }
+    wild.push(xs)
+  }
+  var reexps = Buf<ReExp>()
+  for (i in 0u64 until t.reexps.len) {
+    reexps.push(rfReExp(t.reexps[i]))
+  }
+  Tables(files, decls, explicit, wild, rfIndex(t.byName), rfIndex(t.rootNames), reexps)
+}
+// `extra`: room for what is added later (the preludes)
+partial fun rfRoom(n: &Buf<U64>, extra: U64): SyntaxArena = SyntaxArena(
+  Buf<TypeExpr>.withCapacity(n[0] + extra),
+  Buf<Expr>.withCapacity(n[1] + extra),
+  Buf<LValue>.withCapacity(n[2] + extra),
+  Buf<Stmt>.withCapacity(n[3] + extra),
+  Buf<Decl>.withCapacity(n[4] + extra)
+)
+
+// A declaration without what it consists of: its kind, name, place, modifiers and, of an impl,
+// the name its type has.
+partial fun rfHeadFun(f: &FunDecl): FunDecl {
+  var h = FunDecl(pos = f.pos, name = f.name.share(), params = Buf<Param>(), ret = null, body = FunBody.None)
+  h.isExport = f.isExport
+  h.isExtern = f.isExtern
+  h
+}
+partial fun rfHead(a: &SyntaxArena, d: &Decl, out: &mut SyntaxArena): Decl {
+  when (d) {
+    is Decl.Func -> Decl.Func(rfHeadFun(d.d))
+    is Decl.Const -> Decl.Const(ConstDecl(d.d.pos, d.d.name.share(), 0, 0))
+    is Decl.Data -> Decl.Data(DataDecl(pos = d.d.pos, name = d.d.name.share(), fields = Buf<FieldDecl>()))
+    is Decl.Enum -> Decl.Enum(EnumDecl(pos = d.d.pos, name = d.d.name.share(), variants = Buf<VariantDecl>()))
+    is Decl.Law -> {
+      var l = d.d.share()
+      l.params = Buf<Param>()
+      l.claim = 0
+      Decl.Law(l)
+    }
+    is Decl.Module -> Decl.Module(d.pos, d.name.share(), Buf<Param>(), Buf<U64>())
+    is Decl.Inst -> {
+      var x = d.d.share()
+      x.args = Buf<U64>()
+      Decl.Inst(x)
+    }
+    is Decl.Trait -> Decl.Trait(TraitDecl(d.d.pos, d.d.name.share(), Buf<FunDecl>()))
+    is Decl.Impl -> {
+      val p = a.types[d.d.head].pos()
+      val n = headName(a.types[d.d.head])
+      val h = if (n != null) TypeExpr.Named(p, n.share()) else TypeExpr.Tuple(p, Buf<U64>())
+      Decl.Impl(ImplDecl(d.d.pos, d.d.trait.share(), out.addTypeExpr(h), Buf<FunDecl>()))
+    }
+    is Decl.TypeAlias -> Decl.TypeAlias(d.pos, d.name.share(), 0)
+    else -> d.share()
+  }
+}
+partial fun rfSaveHeads(o: &mut ImageOut, a: &SyntaxArena, ids: &Buf<U64>) {
+  var out = syntaxArena()
+  var hs = Buf<U64>()
+  for (i in 0u64 until ids.len) {
+    val h = rfHead(a, a.decls[ids[i]], out)
+    hs.push(out.addDecl(h))
+  }
+  saveArena(o, out)
+  saveBufU64decls(o, hs)
+}
+
+// The file's number, then nothing after an error, else its declarations as heads with what each
+// one refers to, and the image of the declarations.
+partial fun rfEncode(t: &Tables, opts: &Options, b: Bytes, stop: U64, i: U64): Bytes {
+  var o = imageOut()
+  saveU64(o, i)
+  var r = imageIn(b)
+  var src = syntaxArena()
+  r.loadArena(src)
+  val ids = r.loadBufU64decls()
+  var st = rstate(t, src)
+  st.stop = stop
+  val own = isRoot(opts, t.files[0].seg.pkg, t.files[i])
+  var all = Buf<Renamed>()
+  var from = Buf<U64>()
+  // each declaration in an arena of its own: the parent takes only those the program needs
+  var arenas = Buf<SyntaxArena>()
+  for (j in 0u64 until ids.len) {
+    if (takesDecl(opts, own, st.src.decls[ids[j]])) {
+      st.arena = syntaxArena()
+      val x = st.renamed(opts, i, ids[j])
+      if (x is Err) { saveBool(o, false); return o.finish() }
+      if (x is Ok) { all.push(x.value.share()); from.push(j); arenas.push(st.arena.share()) }
+    }
+  }
+  saveBool(o, true)
+  var heads = syntaxArena()
+  var ends = Buf<U64>()
+  for (j in 0u64 until all.len) {
+    val h = rfHead(arenas[j], arenas[j].decls[all[j].id], heads)
+    ends.push(heads.addDecl(h))
+  }
+  saveArena(o, heads)
+  saveBufU64decls(o, ends)
+  for (j in 0u64 until all.len) {
+    saveU64(o, from[j])
+    saveBufString(o, all[j].refs)
+    saveBufLocatedPair(o, all[j].hidden)
+    saveBufLocatedPair(o, all[j].aliases)
+  }
+  for (j in 0u64 until all.len) {
+    // the length, the sizes, the declaration's place, the nodes
+    val at = o.b.len
+    saveU64(o, 0)
+    saveU64(o, arenas[j].types.len)
+    saveU64(o, arenas[j].exprs.len)
+    saveU64(o, arenas[j].lvalues.len)
+    saveU64(o, arenas[j].stmts.len)
+    saveU64(o, arenas[j].decls.len)
+    saveU64(o, all[j].id)
+    saveArena(o, arenas[j])
+    o.b.storeLe32(at, (o.b.len - at).truncU32())
+  }
+  o.finish()
+}
+suspend fun rfWork(
+  t: &Tables,
+  opts: &Options,
+  images: &Buf<Bytes>,
+  stops: &Buf<U64>,
+  order: &Buf<U64>,
+  next: &Atomic<U64>,
+  done: &Channel<Bytes>
+) {
+  var k = next.fetchAdd(1u64)
+  if (k >= order.len) { return }
+  val own = rfTables(t)
+  val o = Options(opts.wholePackage, opts.depLaws, Buf<String>())
+  while (k < order.len) {
+    val i = order[k]
+    var b = Bytes.withCapacity(images[i].len)
+    b.append(images[i])
+    done.send(rfEncode(own, o, b, stops[i], i))
+    k = next.fetchAdd(1u64)
+  }
+}
+// The tables of the program's names, or null after an error.
+partial fun rfNamesOf(opts: &Options, files: &ParsedFiles): Tables? {
+  if (files.files.len == 0) { return null }
+  for (i in 0u64 until files.files.len) {
+    // two versions of one package: the check reads whole signatures
+    if (pkgBase(files.files[i].seg.pkg) != files.files[i].seg.pkg) { return null }
+  }
+  val made = tables(opts, files.files, files.arena)
+  if (made is Err) { return null }
+  val t = made!!
+  // only `public import` makes these fail
+  if (t.reexps.len != 0) {
+    if (t.crossReexports() is Err || t.publicKeys() is Err) { return null }
+  }
+  Some(t)
+}
+// What the workers write of each file, in the order of the files; nothing after an error.
+suspend fun rfRename(t: &Tables, opts: &Options, segs: &Buf<Seg>, images: &Buf<Bytes>, width: U64): Buf<Bytes> {
+  val n = images.len
+  var sizes = Buf<U64>()
+  var stops = Buf<U64>()
+  for (i in 0u64 until n) {
+    sizes.push(images[i].len)
+    stops.push(segs[i].start + lineCount(segs[i].text))
+  }
+  val order = cguSortDesc(sizes)
+  var got = Buf<Bytes>()
+  for (i in 0u64 until n) { got.push(Bytes()) }
+  var ok = true
+  val next = Atomic<U64>(0u64)
+  scope {
+    val done = Channel<Bytes>(n)
+    for (j in 0u64 until width) { spawn { rfWork(t, opts, images, stops, order, next, done) } }
+    for (k in 0u64 until n) {
+      val b = done.receive()
+      if (b.loadLe32(8) == 0) { ok = false }
+      got[b.loadLe32(4).toU64()] = b
+    }
+  }
+  if (ok) got else Buf<Bytes>()
+}
+// The program out of the renamed files, or null after an error.
+partial fun rfProgram(t: &Tables, opts: &Options, files: &ParsedFiles, got: &Buf<Bytes>): Parsed? {
+  // what each declaration refers to first: that tells which ones the program needs
+  var heads = syntaxArena()
+  var all = Buf<Renamed>()
+  var rest = Buf<ImageIn>()
+  // declarations by file
+  var counts = Buf<U64>()
+  for (i in 0u64 until got.len) {
+    var r = imageIn(got[i].share())
+    r.next()
+    r.next()
+    r.loadArena(heads)
+    val ids = r.loadBufU64decls()
+    for (j in 0u64 until ids.len) {
+      val from = files.files[i].decls[r.next()]
+      val refs = r.loadBufString()
+      val hidden = r.loadBufLocatedPair()
+      all.push(Renamed(from, ids[j], i, refs, hidden, r.loadBufLocatedPair()))
+    }
+    rest.push(r)
+    counts.push(ids.len)
+  }
+  if (checkOrphans(t, files.arena, heads, all) is Err) { return null }
+  val kept = reachable(t, heads, all, opts)
+  var size = Buf<U64>.zeros(5)
+  var at = 0u64
+  for (i in 0u64 until got.len) {
+    var r = rest[i].share()
+    for (j in 0u64 until counts[i]) {
+      val start = r.at
+      val end = start + r.next()
+      if (kept[at]) { for (k in 0u64 until 5u64) { size[k] = size[k] + r.next() } }
+      r.at = end
+      at += 1
+    }
+  }
+  var arena = rfRoom(size, 32768)
+  at = 0
+  for (i in 0u64 until got.len) {
+    var r = rest[i].share()
+    for (j in 0u64 until counts[i]) {
+      val end = r.at + r.b.loadLe32(r.at).toU64()
+      if (kept[at]) {
+        r.at = r.at + 24
+        all[at].id = arena.decls.len + r.next()
+        r.loadArena(arena)
+      }
+      r.at = end
+      at += 1
+    }
+  }
+  Some(Parsed(keptProgram(all, kept), arena, Buf<U64>()))
+}
+// The renamed declarations of all files, or null after an error.
+suspend fun resolveImages(input: &Segments, options: &Options, files: &ParsedFiles, images: &Buf<Bytes>, width: U64): WireSource? {
+  val opts = Options(options.wholePackage || input.mode == "package", options.depLaws, options.roots.share())
+  val t = rfNamesOf(opts, files) ?: return null
+  val got = rfRename(t, opts, input.segs, images, width)
+  if (got.len == 0) { return null }
+  val p = rfProgram(t, opts, files, got) ?: return null
+  Some(WireSource(p, files.toks.share(), width))
+}

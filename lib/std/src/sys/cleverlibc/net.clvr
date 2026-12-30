@@ -41,7 +41,7 @@ unsafe fun anySocketFd(h: U64): U64 {
 // a task needed it), that a poller has it (4: a hint, see watch) and
 // TCP_NODELAY (8: set by the socket's creation only, cleared for good).
 // 16: the socket is an IPv6 one (UDP and listeners). 32: an io_uring poller has it, or is it
-// (uring.clvr). 64: connectStart left it connecting.
+// (uring.clvr). 64: connectStart left it connecting. 128: a Unix domain socket.
 unsafe partial fun mark(fd: U64, bits: U64, on: Bool) {
   val p = offset(slot(fd), 24)
   while (true) {
@@ -62,6 +62,17 @@ unsafe partial fun newStream(fd: U64, nb: Bool): U64 {
   if (h != 0) { mark(fd, 8, true) }
   h
 }
+
+// A Unix domain socket (class 7 or 8), and whether a descriptor is one.
+unsafe partial fun newLocal(fd: U64, kind: U64, nb: Bool): U64 {
+  val h = newSocket(fd, kind, nb)
+  if (h != 0) { mark(fd, 128, true) }
+  h
+}
+unsafe fun isLocal(fd: U64): Bool = wordAt(slot(fd), 24) & 128 != 0
+// A connection that listener l accepted: a TCP one inherits TCP_NODELAY.
+unsafe partial fun newAccepted(l: U64, fd: U64, nb: Bool): U64 =
+  if (isLocal(l)) newLocal(fd, 7, nb) else newStream(fd, nb)
 
 unsafe fun ipv4(host: RawPtr, n: U64): U64 {
   if (n < 7 || n > 15) { return sysFail }
@@ -197,7 +208,7 @@ unsafe partial fun clever_net_udp_bind_reuseport(
 unsafe fun clever_net_port(net: RawPtr, h: U64): U64 {
   netOp(net)
   val fd = anySocketFd(h)
-  if (fd == sysFail) { return 0 }
+  if (fd == sysFail || isLocal(fd)) { return 0 }
   put32(tls(1376), 0, 28)
   if (k3(nr(204, 51), fd, addr(tls(1344)), addr(tls(1376))) != 0) { return 0 }
   readBE(tls(1344), sockaddr_in_port)
@@ -220,7 +231,8 @@ unsafe partial fun acceptFd(net: RawPtr, h: U64, report: Bool): U64 {
   val ring = ringOf(fd)
   if (ring != 0) {
     val c = ringAccept(ptr(ring), fd)
-    if (c != sysFail) { return if (c != sysAgain) newStream(
+    if (c != sysFail) { return if (c != sysAgain) newAccepted(
+      fd,
       c,
       true
     ) else if (report) sysAgain else 0u64 }
@@ -230,7 +242,7 @@ unsafe partial fun acceptFd(net: RawPtr, h: U64, report: Bool): U64 {
     val c = kernel(nr(242, 288), fd, 0, 0, (if (nb) 2048u64 else 0u64) | 0x80000, 0, 0)
     if (!failed(c)) {
       if (polled && targetOs() == "darwin") { nonblock(c, false) }
-      return newStream(c, nb)
+      return newAccepted(fd, c, nb)
     }
     if (c == wouldBlock) {
       if (!polled) {
@@ -527,11 +539,71 @@ unsafe partial fun clever_net_set_nodelay(net: RawPtr, h: U64, on: U64): U64 {
   if (on == 0) { mark(fd, 8, false) } else if (wordAt(slot(fd), 24) & 8 != 0) { return 0 }
   if (sockOpt(fd, 6, 1, on) == 0) 0u64 else sysFail
 }
+// SO_KEEPALIVE would succeed on a local socket and do nothing. The limits are those of Linux,
+// everywhere, and the times are set first: keepalive never runs with others.
+unsafe partial fun clever_net_set_keepalive(
+  net: RawPtr,
+  h: U64,
+  idle: U64,
+  interval: U64,
+  count: U64
+): U64 {
+  netOp(net)
+  val fd = streamFd(h)
+  if (fd == sysFail || isLocal(fd)) { return sysFail }
+  if (idle != 0) {
+    if (idle > 32767 || interval -% 1 >= 32767 || count -% 1 >= 127) { return sysFail }
+    // TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT
+    if (sockOpt(fd, 6, 4, idle) != 0 || sockOpt(fd, 6, 5, interval) != 0 ||
+        sockOpt(fd, 6, 6, count) != 0) { return sysFail }
+  }
+  if (sockOpt(fd, 1, 9, if (idle == 0) 0u64 else 1u64) == 0) 0u64 else sysFail
+}
+
+// Unix domain sockets. The socket's file is named through an Fs view: its directory is opened
+// with the rules of fs.clvr, and the system's half, localAt, gives the kernel only the last
+// component, below that directory.
+unsafe partial fun localSocket(net: RawPtr, fs: RawPtr, p: RawPtr, n: U64, serve: Bool): U64 {
+  realNet()
+  netOp(net)
+  if (serve && wordAt(fs, 8) != 0) { return 0 }
+  val name = tls(25600)
+  val dir = parentAt(viewFd(fs), p, n, name)
+  if (failed(dir)) { return 0 }
+  val fd = k3(nr(198, 41), 1, 0x80001, 0)
+  var h = 0u64
+  if (!failed(fd)) {
+    noSigPipe(fd)
+    // A full backlog blocks connect on Linux: a task gives up its worker.
+    val wait = !serve && inTask()
+    if (wait) { beginBlocking() }
+    val r = localAt(fd, dir, name, serve)
+    if (wait) { endBlocking() }
+    if (r != 0) { closeFd(fd) }
+    else {
+      if (!serve) { h = newLocal(fd, 7, false) }
+      else if (k3(nr(201, 50), fd, 4096, 0) == 0) { h = newLocal(fd, 8, false) }
+      else { closeFd(fd) }
+      if (serve) {
+        if (h == 0) { k3(nr(35, 263), dir, addr(name), 0) }
+        dirChanged()
+      }
+    }
+  }
+  closeFd(dir)
+  h
+}
+unsafe partial fun clever_net_connect_unix(net: RawPtr, fs: RawPtr, p: RawPtr, n: U64): U64 =
+  localSocket(net, fs, p, n, false)
+unsafe partial fun clever_net_listen_unix(net: RawPtr, fs: RawPtr, p: RawPtr, n: U64): U64 =
+  localSocket(net, fs, p, n, true)
+
 // Closing a descriptor removes its kernel registrations. Resume any
 // blocked operations so they observe the close rather than sleep forever.
 unsafe partial fun closeSocket(fd: U64, kind: U64): U64 {
   if (ringed(fd)) {
     if (kind == 0 || !sysabi_cas(slot(fd), kind, 0, acqRel)) { return sysFail }
+    if (kind == 8) { hangUp(fd) }
     val ring = ringOf(fd)
     if (ring == 0) { return if (closeFd(fd) == 0) 0u64 else sysFail }
     if (kind == 9) { return ringDrop(ptr(ring), fd) }
@@ -849,6 +921,12 @@ unsafe fun clever_net_peer_addr(net: RawPtr, h: U64, dst: RawPtr, cap: U64): U64
   netOp(net)
   put32(tls(1376), 0, 28)
   val fd = streamFd(h)
+  if (fd != sysFail && isLocal(fd)) {
+    val text = tls(1344)
+    put32(text, 0, 0x78696e75)
+    sysio_memcpy(dst, text, smaller(cap, 4))
+    return 4
+  }
   if (fd == sysFail || k3(
     nr(205, 52),
     fd,
@@ -903,13 +981,13 @@ unsafe partial fun clever_net_send2(
   sysFail
 }
 
-unsafe fun clever_net_pair(net: RawPtr): U64 {
+unsafe partial fun clever_net_pair(net: RawPtr): U64 {
   realNet()
   netOp(net)
   val p = tls(1408)
   if (kernel(nr(199, 53), 1, 0x80001, 0, addr(p), 0, 0) != 0) { return 0 }
-  val a = newSocket(get32(p, 0), 7, false)
-  val b = newSocket(get32(p, 4), 7, false)
+  val a = newLocal(get32(p, 0), 7, false)
+  val b = newLocal(get32(p, 4), 7, false)
   if (a == 0 || b == 0) {
     if (a != 0) { dropFd((a & 0x3fffff) -% 1, 7) }
     if (b != 0) { dropFd((b & 0x3fffff) -% 1, 7) }
@@ -923,9 +1001,11 @@ unsafe fun clever_net_pair(net: RawPtr): U64 {
 
 unsafe partial fun clever_net_send_file(net: RawPtr, h: U64, file: U64, off: U64, n: U64): U64 {
   netOp(net)
-  val mode = kindOf(file -% 1)
+  val src = handleFd(file, 1, 4)
   val fd = streamFd(h)
-  if (fd == sysFail || (mode != 1 && mode != 4) || off > sysMax) { return sysFail }
+  if (fd == sysFail || src == sysFail || off > sysMax) { return sysFail }
+  val mode = kindOf(src)
+  if (mode != 1 && mode != 4) { return sysFail }
   val ring = ringOf(fd)
   if (ring != 0) {
     val k = ringFlush(ptr(ring), fd)
@@ -938,7 +1018,7 @@ unsafe partial fun clever_net_send_file(net: RawPtr, h: U64, file: U64, off: U64
   val wait = mayWait(fd)
   if (wait) { beginBlocking() }
   var k = interrupted
-  while (k == interrupted) { k = kernel(nr(71, 40), fd, file -% 1, addr(tls(1408)), n, 0, 0) }
+  while (k == interrupted) { k = kernel(nr(71, 40), fd, src, addr(tls(1408)), n, 0, 0) }
   if (wait) { endBlocking() }
   if (k == wouldBlock) {
     val at = ringOf(fd)

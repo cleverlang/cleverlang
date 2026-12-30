@@ -6,7 +6,7 @@ import Clever.Core.Recursion
 import Clever.Core.ParOutline
 import Clever.Core.MapGen
 import Clever.Backend.LeanKeywords
-import Clever.Kernel.Script
+import Clever.Kernel.WordLaw
 
 /-!
 # Clever.Backend.LeanModel — typed Core → Lean 4 model
@@ -1037,6 +1037,15 @@ values of the `&mut` parameters. -/
 def retTuple (fc : FCtx) (v : String) : String :=
   tupleTerm ((if fc.retTy.isUnit then [] else [v]) ++ fc.mutParams.map (fc.local ·.name))
 
+/-- Render unsigned components as digits in a mixed-radix natural number. -/
+private def packedMeasure (comps : List (String × Nat)) : String :=
+  let rec weigh : List (String × Nat) → List String
+    | [] => []
+    | (t, _) :: rest =>
+      let sh := (rest.map (·.2)).sum
+      (if sh == 0 then s!"({t}).toNat" else s!"({t}).toNat * 2 ^ {sh}") :: weigh rest
+  if comps.isEmpty then "0" else " + ".intercalate (weigh comps)
+
 mutual
 /-- `if c then t else e` of compiled parts (`c` evaluated first, one branch then). -/
 partial def iteOf (fc : FCtx) (ty : Ty) (cc ct ce : CE) : CM CE := do
@@ -1354,6 +1363,22 @@ partial def compileExpr2 (fc : FCtx) : Expr → CM CE
         | _ => s!"(Array.replicate {dcur}.size {cv.term})"
       pure { lines := dl ++ cv.lines ++ [.line s!"{droot} := {setPath fc.env droot dpath filled}"],
              term := "()" }
+    | .rangesDisjoint, [], [a, n, b, m] =>
+      let cs ← [a, n, b, m].mapM (compileExpr fc)
+      let (lines, ts) ← seqCEs cs
+      let [a, n, b, m] := ([a, n, b, m].zip ts).map (fun (e, t) => natOf e t.term) |
+        throw "LeanModel: malformed disjoint predicate"
+      pure { lines, term := s!"(decide ({a} + {n} ≤ {b} ∨ {b} + {m} ≤ {a}))" }
+    | .rangeEq, [], [a, b, off, len] =>
+      let cs ← [a, b, off, len].mapM (compileExpr fc)
+      let (lines, ts) ← seqCEs cs
+      let [at', bt, ot, nt] := ts | throw "LeanModel: malformed rangeEq predicate"
+      let asArray (e : Expr) (t : CE) := convTerm e.ty (.slice .unit) t.term
+      let (a, b, o, n) := (asArray a at', asArray b bt, natOf off ot.term, natOf len nt.term)
+      let stop ← fresh
+      pure { lines, term := s!"(let {stop} := {o} + {n}; {n} == 0 || " ++
+        s!"(decide ({stop} ≤ {a}.size) && decide ({stop} ≤ {b}.size) && " ++
+        s!"({a}.extract {o} {stop} == {b}.extract {o} {stop})))" }
     | .disjoint, _, [a1, n1, a2, n2] =>
       -- the places are only for the ownership checker; the four terms are pure (v2 §4.2)
       let cs ← [a1, n1, a2, n2].mapM (compileExpr fc)
@@ -1625,19 +1650,20 @@ partial def compileStmt (fc : FCtx) : Stmt → CM (List DoS)
     pure [.loop "_" "Lean.Loop.mk" (head ++ bs.foldl (· ++ ·) [])]
   | .while _ c (some m) body => do
     -- SPEC-v2 §5.3: condition, measure, measure check, body; at most 2^w + 1 iterations
-    let w ← widthOf m.ty
+    let ms := m.measureComponents
+    let ws ← ms.mapM fun e => do pure (← widthOf e.ty).bits
     let first ← fresh
     let prev ← fresh
     let cc ← compileExpr fc c
-    let cm ← compileExpr fc m
+    let (lines, cms) ← seqCEs (← ms.mapM (compileExpr fc))
     let cur ← fresh
     let bs ← body.mapM (compileStmt { fc with brk := [] })
-    let head := cc.lines ++ [.ite s!"!({cc.term})" [.line "break" false true] []] ++ cm.lines ++
-      [.line s!"let {cur} := ({cm.term}).toNat" true,
+    let head := cc.lines ++ [.ite s!"!({cc.term})" [.line "break" false true] []] ++ lines ++
+      [.line s!"let {cur} := {packedMeasure (cms.map (·.term) |>.zip ws)}" true,
        .line s!"chkMeasure {first} {cur} {prev}",
        .line s!"{prev} := {cur}", .line s!"{first} := false"]
     pure [.line s!"let mut {first} := true" true, .line s!"let mut {prev} : Nat := 0" true,
-          .loop "_" s!"(WhileFuel.mk {2 ^ w.bits + 1})" (head ++ bs.foldl (· ++ ·) [])]
+          .loop "_" s!"(WhileFuel.mk {2 ^ ws.sum + 1})" (head ++ bs.foldl (· ++ ·) [])]
   | .brk _ => pure (fc.brk ++ [.line "break" false true])
   | .ret _ v => do
     let c ← compileExpr fc v
@@ -2000,12 +2026,7 @@ def emitMeasure (env : Env) (f : Func) : Except String String := do
     let some t := letsTerm? c.lines c.term
       | throw s!"LeanModel: the measure of `{f.name}` is not a pure term"
     pure (t, (m.ty.width?.map (·.bits)).getD 64)
-  let rec weigh : List (String × Nat) → List String
-    | [] => []
-    | (t, _) :: rest =>
-      let sh := rest.foldl (fun a (_, w) => a + w) 0
-      (if sh == 0 then s!"({t}).toNat" else s!"({t}).toNat * 2 ^ {sh}") :: weigh rest
-  let body := if comps.isEmpty then "0" else " + ".intercalate (weigh comps)
+  let body := packedMeasure comps
   let bs := binderStr env locals (pick f.params (measureIdxOf f))
   let bs := if f.tparams.isEmpty then bs else (tparamBinders env f.tparams f.bounds (env.plainFns.contains f.name) ++ " " ++ bs).trimRight
   pure s!"/-- The `decreases` measure of `{f.name}` (SPEC-v3 §3.7). -/\n\
@@ -2150,13 +2171,14 @@ def LawPart.theorem (l : LawPart) : String :=
 
 /-- Emit one law: statement, proof and `.check`. -/
 def emitLaw (env : Env) (l : Law) : Except String LawPart := do
-  let s := sumExpr {} l.claim
+  let claim := Kernel.claimOf env.prog l
+  let s := sumExpr {} claim
   let lname := env.gname l.name
   let outer := env
   let env := env.scoped lname (helper := true)
   let locals := localNames env (l.params.map (·.name) ++ s.binders)
   let fc : FCtx := { env, locals, assigned := s.assigned, mutParams := [], retTy := .bool }
-  let (ce, _) ← (compileExpr fc l.claim).run 0
+  let (ce, _) ← (compileExpr fc claim).run 0
   let traps := s.traps || s.calls.any fun c => (env.sig? c).map (·.mayTrap) |>.getD true
   let bs := binderStr env locals l.params
   let bs := if bs.isEmpty then "" else " " ++ bs
@@ -2187,7 +2209,7 @@ def emitLaw (env : Env) (l : Law) : Except String LawPart := do
   let check := s!"/-- Evaluate the claim of law `{l.name}` (`false` if it traps). -/\n" ++
     s!"def {lname}.check{bs} : Bool :=\n{checkBody}\n"
   return { name := l.name, lean := lname, kind := "law", stmt := stmtDef, proof, unproved,
-           extra := check, kernel, unfold := reachNames outer [l.claim],
+           extra := check, kernel, unfold := reachNames outer [claim],
            params := l.params.map fun q => (locals.lookup q.name).getD (quoteIdent q.name) }
 
 /-- Lean name of the theorem for the `k`-th `ensures` clause of `f` (the law
@@ -2211,7 +2233,8 @@ def emitEnsures (env : Env) (f : Func) (k : Nat) (e : Ensures) : Except String L
   let some sig := env.sig? f.name | throw s!"LeanModel: internal error ({f.name})"
   let outer := env
   let env := env.scoped sig.lname (helper := true)
-  let s := sumExpr {} e.claim
+  let shown := Kernel.ensuresClaimOf env.prog f k e
+  let s := sumExpr {} shown
   let comps := resultTys f.ret f.params
   let n := comps.length
   let base := if f.ret.isUnit then 0 else 1
@@ -2236,7 +2259,7 @@ def emitEnsures (env : Env) (f : Func) (k : Nat) (e : Ensures) : Except String L
       | _ => [("result", resTerm)]) ++
     names.filter (fun (x, _) => s.binders.contains x)
   let fc : FCtx := { env, locals, assigned := s.assigned, mutParams := [], retTy := .bool }
-  let (ce, _) ← (compileExpr fc e.claim).run 0
+  let (ce, _) ← (compileExpr fc shown).run 0
   let traps := s.traps || s.calls.any fun c => (env.sig? c).map (·.mayTrap) |>.getD true
   let body (ind : String) := renderBody ind (ce.lines ++ [.line s!"pure {ce.term}"])
   let claim :=
@@ -2262,7 +2285,7 @@ def emitEnsures (env : Env) (f : Func) (k : Nat) (e : Ensures) : Except String L
   return { name := ensuresName f.name k, lean, kind := "ensures", function := some f.name,
            index := k, stmt := stmtDef, proof, unproved, kernel := proofIsKernel e.proof,
            binders := bs, resName := binder "_r", resTy, claim,
-           unfold := reachNames outer [e.claim] [f.name],
+           unfold := reachNames outer [shown] [f.name],
            params := f.params.map (binder ·.name) ++ (if sig.mayTrap then [binder "_r"] else []) }
 
 /-- Lean names of the satisfiable contract of extern `f` (SPEC-v3 §4.7). -/

@@ -1,0 +1,338 @@
+package ssa
+
+// Standalone SSA emitter state, SIMD opcode-shape table, and target predicates for `lib/ssa/`.
+// Zero C, zero unsafe, zero Wasm VM runtime imports.
+
+const JIT_NCANON: U64      = 4u64
+const JIT_MAX_FUNCS: U64   = 32768u64
+const JIT_MAX_LOCALS: U64  = 1024u64
+const JP_TAB32: U64        = 5u64
+const JIT_NO_MASK: U64     = 0xFFFF_FFFFu64
+const JNOLOCAL: U64        = 0xFFFF_FFFFu64
+const JW_SLOW: U64         = 2097152u64
+const JW_SLOW_CAP: U64     = 32768u64
+const JW_REGION: U64       = 2162688u64
+const JW_WORDS: U64        = JW_REGION +% JIT_MAX_FN_INSNS
+const JW_TYPES_END: U64    = JW_WORDS +% 2560u64
+const JW_SUMMARY: U64      = JW_TYPES_END
+const JW_COLD: U64         = JW_SUMMARY +% (JIT_MAX_FUNCS *% 10u64)
+const JW_ARM_FEATURES: U64 = JW_COLD +% 3u64
+const OFF_FUNCS: U64       = 16928u64
+
+const SK_LOAD: U32      = 1u32
+const SK_STORE: U32     = 2u32
+const SK_LOADLANE: U32  = 3u32
+const SK_STORELANE: U32 = 4u32
+const SK_CONST: U32     = 5u32
+const SK_SHUFFLE: U32   = 6u32
+const SK_SPLAT: U32     = 7u32
+const SK_EXTRACT: U32   = 8u32
+const SK_REPLACE: U32   = 9u32
+const SK_UN: U32        = 10u32
+const SK_BIN: U32       = 11u32
+const SK_TERN: U32      = 12u32
+const SK_TEST: U32      = 13u32
+const SK_SHIFT: U32     = 14u32
+
+@noabort(strict)
+inline fun jitImm12Ok(v: U64): Bool =
+  v < 4096u64 || ((v & 0xFFFu64) == 0u64 && v < 0x100_0000u64)
+
+@noabort(strict)
+inline fun jitLoadWidth(op: U64): U64 =
+  if (op == 0x29u64 || op == 0x2Bu64) { 8u64 }
+  else if (op == 0x28u64 || op == 0x2Au64 || op == 0x34u64 || op == 0x35u64) { 4u64 }
+  else if (op == 0x2Eu64 || op == 0x2Fu64 || op == 0x32u64 || op == 0x33u64) { 2u64 }
+  else { 1u64 }
+
+@noabort(strict)
+inline fun jitStoreWidth(op: U64): U64 =
+  if (op == 0x37u64 || op == 0x39u64) { 8u64 }
+  else if (op == 0x36u64 || op == 0x38u64 || op == 0x3Eu64) { 4u64 }
+  else if (op == 0x3Bu64 || op == 0x3Du64) { 2u64 }
+  else { 1u64 }
+
+@noabort(strict)
+inline fun jitLoadShift(op: U64): U64 =
+  if (op == 0x29u64 || op == 0x2Bu64) { 3u64 }
+  else if (op == 0x28u64 || op == 0x2Au64 || op == 0x34u64 || op == 0x35u64) { 2u64 }
+  else if (op == 0x2Eu64 || op == 0x2Fu64 || op == 0x32u64 || op == 0x33u64) { 1u64 }
+  else { 0u64 }
+
+@noabort(strict)
+inline fun jitStoreShift(op: U64): U64 =
+  if (op == 0x37u64 || op == 0x39u64) { 3u64 }
+  else if (op == 0x36u64 || op == 0x38u64 || op == 0x3Eu64) { 2u64 }
+  else if (op == 0x3Bu64 || op == 0x3Du64) { 1u64 }
+  else { 0u64 }
+
+@noabort(strict)
+inline fun jitPatchPackOk(kind: U64, target: U64): Bool = kind < 4u64 && target <= 0xFF_FFFFu64
+
+@noabort(strict)
+inline fun jitPatchPack(kind: U64, target: U64): U64 = (kind << 24u64) | target
+
+@noabort(strict)
+inline fun jitPatchKind(kt: U64): U64 = kt >> 24u64
+
+@noabort(strict)
+inline fun jitPatchTarget(kt: U64): U64 = kt & 0xFF_FFFFu64
+
+@noabort(strict)
+inline fun xjitMinMaxD(cmp: U64, reversed: Bool): U64 =
+  0x39u64 | ((cmp & 1u64) << 1u64) |
+    (if (((cmp & 2u64) != 0u64) != reversed) { 4u64 } else { 0u64 })
+
+@noabort(strict)
+fun vmGet(vmBuf: &Slice<U64>, idx: U64): U64 =
+  if (idx < vmBuf.len) { vmBuf[idx] } else { 0u64 }
+
+@noabort(strict)
+inline fun jTypeMask(w: &Slice<U32>, canon: U64, widths: Bool): U64 {
+  val at = JW_WORDS +% (canon & 511u64) +% (if (widths) { 512u64 } else { 0u64 })
+  jwRead(w, at) | (jwRead(w, at +% 1536u64) << 32u64)
+}
+
+@noabort(strict)
+inline fun jResultMask(w: &Slice<U32>, canon: U64): U64 =
+  jwRead(w, JW_WORDS +% 1024u64 +% (canon & 511u64))
+
+@noabort(strict)
+inline fun jCanonType(vmBuf: &Slice<U64>, f: U64): U64 =
+  vmGet(vmBuf, OFF_FUNCS +% 2u64 *% f +% 1u64) & 511u64
+
+@noabort(strict)
+inline fun jParamFp(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 =
+  jTypeMask(work, jCanonType(vmBuf, f), false)
+
+@noabort(strict)
+inline fun jParamF64(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 =
+  jTypeMask(work, jCanonType(vmBuf, f), true)
+
+@noabort(strict)
+inline fun jResSig(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 =
+  jResultMask(work, jCanonType(vmBuf, f))
+
+@noabort(strict)
+inline fun jSummary(f: U64): U64 = JW_SUMMARY +% (f & 32767u64) *% 10u64
+
+@noabort(strict)
+inline fun jitMaskFields(width: U64, ones: U64, rot: U64): U64 {
+  val s = ((0u64 -% (width *% 2u64)) | (ones -% 1u64)) & 63u64
+  (if (width == 64u64) { 0x40_0000u64 } else { 0u64 }) | ((rot & 63u64) << (16u64 & 63u64)) | (s << (10u64 & 63u64))
+}
+
+@noabort(strict)
+fun jLogicalMask(v: U64, size: U64): U64 {
+  if (v == 0u64 || v == (0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 -% size) & 63u64))) { return JIT_NO_MASK }
+  var w = size
+  var e = v
+  for (i in 0u64 until 5u64) {
+    if (w <= 2u64) { break }
+    val h = w >> (1u64 & 63u64)
+    val half = e >> (h & 63u64)
+    if ((e & ((1u64 << (h & 63u64)) -% 1u64)) != half) { break }
+    w = h
+    e = half
+  }
+  val last = (w -% 1u64) & 63u64
+  for (r in 0u64 until 64u64) {
+    if (r >= w) { break }
+    if ((e & 1u64) != 0u64 && (e >> (last & 63u64)) == 0u64) {
+      if ((e & (e +% 1u64)) != 0u64) { return JIT_NO_MASK }
+      var n = 0u64
+      for (i in 0u64 until 63u64) {
+        if (e == 0u64) { break }
+        n = n +% 1u64
+        e = e >> (1u64 & 63u64)
+      }
+      return jitMaskFields(w, n, (w -% r) & last)
+    }
+    e = (e >> (1u64 & 63u64)) | ((e & 1u64) << (last & 63u64))
+  }
+  JIT_NO_MASK
+}
+
+@noabort(strict)
+fun jDirectClobber(work: &Slice<U32>, target: U64, argc: U64, sig: U64): U64 {
+  val at = jSummary(target)
+  val summary = jwRead(work, at)
+  if (summary == 0u64) { 0xFFFF_FFFFu64 }
+  else if (argc > 4u64 && sig != 0u64 && jwRead(work, at +% 9u64) == 0u64) { summary | 240u64 }
+  else { summary }
+}
+
+@noabort(strict)
+fun jCallTarget(st: &JitState, op: U64, v: U64): U64 {
+  if (op == 0x10u64) { return v }
+  if (v < 512u64 && st.devirtIdx[v & 511u64] < 0xFFFF_FFFEu32) { return st.devirtFn[v & 511u64].toU64() }
+  st.nFuncs
+}
+
+@noabort(strict)
+fun simdKind(sub: U32): U32 {
+  if (sub >= 0u32 && sub <= 10u32) { return 1u32 }
+  if (sub == 11u32) { return 2u32 }
+  if (sub == 12u32) { return 5u32 }
+  if (sub == 13u32) { return 6u32 }
+  if (sub == 14u32) { return 11u32 }
+  if (sub >= 15u32 && sub <= 20u32) { return 7u32 }
+  if (sub >= 21u32 && sub <= 22u32) { return 8u32 }
+  if (sub == 23u32) { return 9u32 }
+  if (sub >= 24u32 && sub <= 25u32) { return 8u32 }
+  if (sub == 26u32) { return 9u32 }
+  if (sub >= 27u32 && sub <= 28u32) { return if (sub == 27u32) { 8u32 } else { 9u32 } }
+  if (sub >= 29u32 && sub <= 30u32) { return if (sub == 29u32) { 8u32 } else { 9u32 } }
+  if (sub == 31u32 || sub == 33u32) { return 8u32 }
+  if (sub == 32u32 || sub == 34u32) { return 9u32 }
+  if (sub >= 35u32 && sub <= 76u32) { return 11u32 }
+  if (sub == 77u32) { return 10u32 }
+  if (sub >= 78u32 && sub <= 81u32) { return 11u32 }
+  if (sub == 82u32) { return 12u32 }
+  if (sub == 83u32) { return 13u32 }
+  if (sub >= 84u32 && sub <= 87u32) { return 3u32 }
+  if (sub >= 88u32 && sub <= 91u32) { return 4u32 }
+  if (sub >= 92u32 && sub <= 93u32) { return 1u32 }
+  if (sub >= 94u32 && sub <= 98u32) { return 10u32 }
+  if (sub >= 99u32 && sub <= 100u32) { return 13u32 }
+  if (sub >= 101u32 && sub <= 102u32) { return 11u32 }
+  if (sub >= 103u32 && sub <= 106u32) { return 10u32 }
+  if (sub >= 107u32 && sub <= 109u32) { return 14u32 }
+  if (sub >= 110u32 && sub <= 115u32) { return 11u32 }
+  if (sub >= 116u32 && sub <= 117u32) { return 10u32 }
+  if (sub >= 118u32 && sub <= 121u32) { return 11u32 }
+  if (sub == 122u32) { return 10u32 }
+  if (sub == 123u32) { return 11u32 }
+  if (sub >= 124u32 && sub <= 129u32) { return 10u32 }
+  if (sub == 130u32) { return 11u32 }
+  if (sub >= 131u32 && sub <= 132u32) { return 13u32 }
+  if (sub >= 133u32 && sub <= 134u32) { return 11u32 }
+  if (sub >= 135u32 && sub <= 138u32) { return 10u32 }
+  if (sub >= 139u32 && sub <= 141u32) { return 14u32 }
+  if (sub >= 142u32 && sub <= 147u32) { return 11u32 }
+  if (sub == 148u32) { return 10u32 }
+  if (sub >= 149u32 && sub <= 153u32) { return 11u32 }
+  if (sub >= 155u32 && sub <= 159u32) { return 11u32 }
+  if (sub >= 160u32 && sub <= 161u32) { return 10u32 }
+  if (sub >= 163u32 && sub <= 164u32) { return 13u32 }
+  if (sub >= 167u32 && sub <= 170u32) { return 10u32 }
+  if (sub >= 171u32 && sub <= 173u32) { return 14u32 }
+  if (sub == 174u32 || sub == 177u32) { return 11u32 }
+  if (sub >= 181u32 && sub <= 186u32) { return 11u32 }
+  if (sub >= 188u32 && sub <= 191u32) { return 11u32 }
+  if (sub >= 192u32 && sub <= 193u32) { return 10u32 }
+  if (sub >= 195u32 && sub <= 196u32) { return 13u32 }
+  if (sub >= 199u32 && sub <= 202u32) { return 10u32 }
+  if (sub >= 203u32 && sub <= 205u32) { return 14u32 }
+  if (sub == 206u32 || sub == 209u32) { return 11u32 }
+  if (sub >= 213u32 && sub <= 223u32) { return 11u32 }
+  if (sub >= 224u32 && sub <= 225u32) { return 10u32 }
+  if (sub == 227u32) { return 10u32 }
+  if (sub >= 228u32 && sub <= 235u32) { return 11u32 }
+  if (sub >= 236u32 && sub <= 237u32) { return 10u32 }
+  if (sub == 239u32) { return 10u32 }
+  if (sub >= 240u32 && sub <= 247u32) { return 11u32 }
+  if (sub >= 248u32 && sub <= 255u32) { return 10u32 }
+  0u32
+}
+
+// Machine-SSA codegen & optimization state (compatible with Wasm, JS, EVM, SQLite frontends).
+data JitState(
+  val pos: U64,
+  val failed: U64,
+  val fnFailed: U64,
+  val nFuncs: U64,
+  val nGlobals: U64,
+  val tableLim: U64,
+  val functab: U64,
+  val commonFb: U64,
+  val trapExit: U64,
+  val nCallPatches: U64,
+  val curFn: U64,
+  val codeStart: U64,
+  val codeLen: U64,
+  val nParams: U64,
+  val nLocals: U64,
+  val nResults: U64,
+  val leaf: U64,
+  val maxH: U64,
+  val maxDepth: U64,
+  val nSlots: U64,
+  val hasCalls: U64,
+  val savedRegs: U64,
+  val trapUsed: U64,
+  val epiOff: U64,
+  val fbOff: U64,
+  val callerRegMask: U64,
+  val nCanon: U64,
+  val fpPairs: U64,
+  val globalWritten: Array<U64, 4>,
+  val spillKey: Array<U64, 4>,
+  val spillVal: Array<U64, 4>,
+  val spillNext: U64,
+  val localW: Array<U32, 1024>,
+  val trapOff: Array<U64, 16>,
+  val funcEntry: Array<U64, 32768>,
+  val immValid: U64,
+  val immValue: U64,
+  val fpCallerMask: U64,
+  val literalCount: U64,
+  val literalUses: U64,
+  val literalBits: Array<U64, 64>,
+  val literalSites: Array<U32, 256>,
+  val guardChildren: U64,
+  val fastDelta: U64,
+  val skipDepthUpdate: U64,
+  val nIntParams: U64,
+  val needsDN: U64,
+  val pinGlobal0: U64,
+  val mutableTable: U64,
+  val devirtIdx: Array<U32, 512>,
+  val devirtFn: Array<U32, 512>,
+  val funcNative: Array<U8, 32768>,
+  val memPB: Array<U32, 8>,
+  val memPE: Array<U32, 8>,
+  val memPNext: U64,
+  val memPBlk: U64,
+  val lastStPos: U64,
+  val lastStBase: U64,
+  val lastStEnd: U64,
+  val lastStProof: U64,
+  val qSpare: U64,
+  val qAvx512: U64,
+  val litN: U64,
+  val litUses: U64,
+  val litLo: Array<U64, 128>,
+  val litHi: Array<U64, 128>,
+  val litSite: Array<U32, 1024>,
+  val litIdx: Array<U8, 1024>,
+  val stackCharge: U64,
+  val ipSlots: Array<U32, 2048>,
+  val calledOnce: Array<U64, 512>, val calledMore: Array<U64, 512>, val moved: Array<U64, 512>,
+  val pending: Array<U64, 512>,
+  val ehStub: U64, val ehOps: U64, val ehRegLo: U64, val ehRegHi: U64,
+  val native: Bool, val abi: SsaAbiConfig
+)
+
+// The module ABI has fixed pins. Direct graph compilation reserves the
+// embedding's pins instead, including in vector and rematerialized loads.
+@noabort(strict)
+inline fun jCtx(st: &JitState): U64 = if (st.native) { st.abi.ctxReg.toU64() } else { JR_CTX }
+
+@noabort(strict)
+inline fun jHeap(st: &JitState): U64 = if (st.native) { st.abi.memBaseReg.toU64() } else { JR_MEMBASE }
+
+@noabort(strict)
+inline fun xCtx(st: &JitState): U64 = if (st.native) { st.abi.ctxReg.toU64() } else { XR_CTX }
+
+@noabort(strict)
+inline fun xHeap(st: &JitState): U64 = if (st.native) { st.abi.memBaseReg.toU64() } else { XR_MEMBASE }
+
+@noabort(strict)
+inline fun ssaMemLimit(st: &JitState): U64 = if (st.native) { st.abi.memSizeOff.toU64() } else { JCTX_MEMLIM }
+
+@noabort(strict)
+inline fun ssaGlobalOffset(st: &JitState, g: U64): U64 =
+  if (!st.native) { jVmOff(g) }
+  else if (g == HDR_MEM_PAGES) { st.abi.memSizeOff.toU64() }
+  else { (g -% OFF_GLOBALS) *% 8u64 }

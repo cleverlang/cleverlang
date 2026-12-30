@@ -1,0 +1,296 @@
+package cleverc
+
+
+partial fun mfCollectTypes(core: &MfCore,layout: &Buf<MfLayout>,seeds: &Buf<U64>): MfTables {
+  var todo = Buf<U64>()
+  for (j in 0u64 until seeds.len) { todo.push(seeds[seeds.len-j-1]) }
+  var seen = Buf<U8>.zeros(core.types.len)
+  var heap = Buf<U64>()
+  var cells = Buf<U64>()
+  while (todo.len != 0) {
+    val t = todo[todo.len-1]
+    todo.truncate(todo.len-1)
+    if (seen[t] == 0) {
+      seen[t] = 1
+      val ty = core.types[t].share()
+      if (ty is MfTy.Array) { todo.push(ty.elem) }
+      if (ty is MfTy.Buf) {
+        if (layout[t].heapBuf) { heap.push(t) }
+        todo.push(ty.elem)
+      }
+      if (ty is MfTy.Record) {
+        val fs = layout[t].fields.share()
+        for (j in 0u64 until fs.len) { todo.push(fs[fs.len-j-1].ty) }
+      }
+      if (ty is MfTy.Adt && !feq(ty.name,b"std$Map") && !feq(ty.name,b"std$Set")) {
+        if (layout[t].heapEnum) { heap.push(t) }
+        for (j in 0u64 until layout[t].variants.len) {
+          val fs = layout[t].variants[j].defn.fields.share()
+          for (k in 0u64 until fs.len) {
+            if (fs[k].boxed && !mfHas(cells,fs[k].ty)) { cells.push(fs[k].ty) }
+            todo.push(fs[k].ty)
+          }
+        }
+      }
+    }
+  }
+  for (j in 0u64 until cells.len) { if (!mfHas(heap,cells[j])) { heap.push(cells[j]) } }
+  var listed = Buf<U64>()
+  for (j in 0u64 until heap.len) { if (mfViaList(core,layout,heap[j])) { listed.push(heap[j]) } }
+  MfTables(heap,cells,Buf<Bytes>(),listed)
+}
+// Does an element of the heap `Buf` type t hold anything but plain handles (a cell, a heap enum, a
+// `Buf` of heap elements)? Dropping it can reach further blocks, so the `Buf` goes on the worklist.
+partial fun mfViaList(core: &MfCore,layout: &Buf<MfLayout>,t: U64): Bool {
+  if (!layout[t].heapBuf) { return false }
+  val ty = core.types[t].share()
+  if (ty is MfTy.Buf) {
+    for (j in 0u64 until layout[ty.elem].items.len) { if (!(layout[ty.elem].items[j] is MfDropItem.Handle)) { return true } }
+  }
+  false
+}
+// the worklist number of a listed `Buf` type, after those of the cell types
+partial fun MfTables.bufId(&this,t: U64): FOp = lword((this.cells.len+mfIdx(this.listed,t)).toU128())
+partial fun mfHRel(tb: &MfTables,j: U64): Bytes = ll2(b"clv$hrel$",tb.name(j))
+partial fun mfHShare(tb: &MfTables,j: U64): Bytes = ll2(b"clv$hshare$",tb.name(j))
+partial fun mfHDrop(tb: &MfTables,j: U64): Bytes = ll2(b"clv$hdrop$",tb.name(j))
+partial fun mfHElems(tb: &MfTables,share: Bool,j: U64): Bytes = ll2(if (share) b"clv$eshare$" else b"clv$edrop$",tb.name(j))
+partial fun mfHBlock(tb: &MfTables,j: U64): Bytes = ll2(b"clv$helems$",tb.name(j))
+partial fun mfNilName(tb: &MfTables,j: U64,k: U64): Bytes = ll4(b"clv$nil$",tb.cellName(j),b"$",lnum(k))
+partial fun MfB.ldp(&mut this,p: FOp,off: U64): FOp {
+  val d = this.fresh(mfPtr(),b"p",false)
+  this.code.push(FI.Load(d,64,mfAddr(p,off)))
+  lloc(d)
+}
+partial fun MfB.addrOf(&mut this,p: FOp,off: U64): FOp {
+  if (off == 0) { return p }
+  val d = this.fresh(mfPtr(),b"a",false)
+  this.code.push(FI.Addr(d,mfAddr(p,off)))
+  lloc(d)
+}
+partial fun MfB.items(&mut this,tb: &MfTables,its: &Buf<MfDropItem>,a: FOp,wl: FOp) {
+  val share = wl.w == 255
+  for (j in 0u64 until its.len) {
+    val it = its[j]
+    if (it is MfDropItem.Handle) {
+      val p = this.ldp(a,it.off)
+      this.call(if (share) b"clv$buf$share" else b"clv$buf$drop",mfArg(p))
+    }
+    if (it is MfDropItem.Cell) {
+      val p = this.ldp(a,it.off)
+      if (share) { this.call(b"clv$buf$share",mfArg(p)) }
+      else { this.call(b"clv$cell$rel",mfArgs3(p,wl,lword(mfIdx(tb.cells,it.content).toU128()))) }
+    }
+    if (it is MfDropItem.Enm) {
+      if (!share && mfHas(tb.listed,it.ty)) {
+        val h = this.ldp(a,it.off)
+        this.call(b"clv$cell$rel",mfArgs3(h,wl,tb.bufId(it.ty)))
+        continue
+      }
+      val p = this.addrOf(a,it.off)
+      val k = mfIdx(tb.heap,it.ty)
+      if (share) { this.call(mfHShare(tb,k),mfArg(p)) } else { this.call(mfHRel(tb,k),mfArgs(p,wl)) }
+    }
+  }
+}
+partial fun MfB.onItems(&mut this,bs: &mut Buf<Buf<FI>>,c: &MfEnv,t: U64,a: FOp,wl: FOp) {
+  val l = c.layout[t].share()
+  if (l.tagWidth == 0) { this.items(c.heapTb,l.items,a,wl); return }
+  val tag = this.fresh(mfBv(l.tagWidth),b"tag",false)
+  this.code.push(FI.Load(tag,l.tagWidth,mfAddr(a,0)))
+  for (j in 0u64 until l.variants.len) {
+    if (l.variants[j].items.len > 0) {
+      val cond = this.bin(13,l.tagWidth,lloc(tag),FOp(l.tagWidth,l.variants[j].defn.discr))
+      val saved = this.begin()
+      this.items(c.heapTb,l.variants[j].items,a,wl)
+      val body = this.collect(saved)
+      this.ite(bs,cond,body,Buf<FI>())
+    }
+  }
+}
+partial fun MfB.loopBlock(&mut this,bs: &mut Buf<Buf<FI>>,exit: Bytes,loop: Bytes,xs: Buf<FI>) {
+  val inner = mfBody(bs,xs)
+  val outer = mfBody(bs,mfInst(FI.Loop(loop,inner)))
+  this.code.push(FI.Block(exit,outer))
+}
+partial fun MfB.forElems(&mut this,bs: &mut Buf<Buf<FI>>,c: &MfEnv,t: U64,h: FOp,lo: FOp,hi: FOp,wl: FOp) {
+  val ty = c.core.types[t].share()
+  if (ty is MfTy.Buf) {
+    val size = c.layout[ty.elem].size
+    val k = this.fresh(mfBv(64),b"k",true)
+    this.code.push(FI.Mov(k,lo))
+    val saved = this.begin()
+    val done = this.bin(18,64,lloc(k),hi)
+    this.code.push(FI.BrIf(done,b"elems_end"))
+    val ea = this.fresh(mfPtr(),b"e",false)
+    this.code.push(FI.Addr(ea,FAddr(h,lloc(k),if (size == 0) 1u64 else size,32)))
+    this.onItems(bs,c,ty.elem,lloc(ea),wl)
+    this.code.push(FI.Bin(k,0,64,lloc(k),lword(1)))
+    this.code.push(FI.Br(b"elems"))
+    val inner = this.collect(saved)
+    this.loopBlock(bs,b"elems_end",b"elems",inner)
+  }
+}
+partial fun MfB.release(&mut this,bs: &mut Buf<Buf<FI>>,c: &MfEnv,t: U64,h: FOp,wl: FOp,cell: Bool) {
+  val rc = this.ld(h,0,b"rc")
+  val imm = this.bin(18,64,rc,mfImmortal())
+  this.guard(bs,imm,FI.Ret(Buf<FOp>()))
+  val one = this.bin(13,64,rc,lword(1))
+  val saved = this.begin()
+  if (cell) {
+    val n = this.ld(wl,8,b"n")
+    val nz = this.bin(14,64,n,lword(0))
+    val outer = this.begin()
+    val head = this.ldp(wl,0)
+    this.st(h,24,head)
+    val link = this.collect(outer)
+    this.ite(bs,nz,link,Buf<FI>())
+    this.st(h,16,lloc(2))
+    this.st(wl,0,h)
+    val next = this.bin(0,64,n,lword(1))
+    this.st(wl,8,next)
+  } else {
+    val len = this.ld(h,8,b"len")
+    this.forElems(bs,c,t,h,lword(0),len,wl)
+    this.code.push(FI.Hfree(h))
+  }
+  val last = this.collect(saved)
+  val before = this.begin()
+  val r = this.bin(1,64,rc,lword(1))
+  this.st(h,0,r)
+  val dec = this.collect(before)
+  this.ite(bs,one,last,dec)
+}
+partial fun mfEnumFunc(bs: &mut Buf<Buf<FI>>,c: &MfEnv,j: U64,kind: U8): FFunc {
+  val t = c.heapTb.heap[j]
+  var b = mfBuilder()
+  val a = b.param(if (kind < 3) b"a" else b"h",0)
+  if (kind == 0) {
+    val wl = b.param(b"wl",0)
+    if (mfHas(c.heapTb.listed,t)) {
+      val h = b.ldp(a,0)
+      b.call(b"clv$cell$rel",mfArgs3(h,wl,c.heapTb.bufId(t)))
+    } else if (c.layout[t].heapBuf) {
+      val h = b.ldp(a,0)
+      b.release(bs,c,t,h,wl,false)
+    } else { b.onItems(bs,c,t,a,wl) }
+    return b.finish(bs,mfHRel(c.heapTb,j),2,255)
+  }
+  if (kind == 1) {
+    if (c.layout[t].heapBuf) {
+      val h = b.ldp(a,0)
+      b.call(b"clv$buf$share",mfArg(h))
+    } else { b.onItems(bs,c,t,a,mfAbsent()) }
+    return b.finish(bs,mfHShare(c.heapTb,j),1,255)
+  }
+  if (kind == 2) {
+    val wl = b.fresh(mfPtr(),b"wl",false)
+    b.code.push(FI.Alloca(wl,16,16))
+    b.call(mfHRel(c.heapTb,j),mfArgs(a,lloc(wl)))
+    b.call(b"clv$cells$drain",mfArg(lloc(wl)))
+    return b.finish(bs,mfHDrop(c.heapTb,j),1,255)
+  }
+  // release the elements of a block whose last reference is gone; the block is the caller's to free
+  if (kind == 5) {
+    val wl = b.param(b"wl",0)
+    val len = b.ld(a,8,b"len")
+    b.forElems(bs,c,t,a,lword(0),len,wl)
+    return b.finish(bs,mfHBlock(c.heapTb,j),2,255)
+  }
+  val lo = b.param(b"from",64)
+  val hi = b.param(b"to",64)
+  var wl = mfAbsent()
+  if (kind == 4) {
+    val d = b.fresh(mfPtr(),b"wl",false)
+    b.code.push(FI.Alloca(d,16,16))
+    wl = lloc(d)
+  }
+  b.forElems(bs,c,t,a,lo,hi,wl)
+  if (kind == 4) { b.call(b"clv$cells$drain",mfArg(wl)) }
+  b.finish(bs,mfHElems(c.heapTb,kind != 4,j),3,255)
+}
+partial fun mfCellRel(bs: &mut Buf<Buf<FI>>,c: &MfEnv): FFunc {
+  var b = mfBuilder()
+  val p = b.param(b"c",0)
+  val wl = b.param(b"wl",0)
+  b.param(b"id",64)
+  b.release(bs,c,0,p,wl,true)
+  b.finish(bs,b"clv$cell$rel",3,255)
+}
+// What releases the contents of each kind of block, a cell's value or a `Buf`'s elements. All
+// dispatch comparisons belong to the enclosing drain loop. Only the calls and nested conditionals
+// are collected into the two branch bodies.
+partial fun MfB.chainKinds(&mut this,bs: &mut Buf<Buf<FI>>,tb: &MfTables,j: U64,id: FOp,block: FOp,p: FOp,wl: FOp): Buf<FI> {
+  val n = tb.cells.len+tb.listed.len
+  if (j >= n) { return Buf<FI>() }
+  val here = mfInst(if (j < tb.cells.len) FI.Direct(Buf<U64>(),mfHRel(tb,mfIdx(tb.heap,tb.cells[j])),mfArgs(p,wl))
+    else FI.Direct(Buf<U64>(),mfHBlock(tb,mfIdx(tb.heap,tb.listed[j-tb.cells.len])),mfArgs(block,wl)))
+  if (j+1 == n) { return here }
+  val hit = this.bin(13,64,id,lword(j.toU128()))
+  val rest = this.chainKinds(bs,tb,j+1,id,block,p,wl)
+  val yes = mfBody(bs,here)
+  val no = mfBody(bs,rest)
+  mfInst(FI.Ite(hit,yes,no))
+}
+partial fun mfDrain(bs: &mut Buf<Buf<FI>>,tb: &MfTables): FFunc {
+  var b = mfBuilder()
+  val wl = b.param(b"wl",0)
+  val saved = b.begin()
+  val n = b.ld(wl,8,b"n")
+  val z = b.bin(13,64,n,lword(0))
+  b.code.push(FI.BrIf(z,b"drain_end"))
+  val cell = b.ldp(wl,0)
+  val n1 = b.bin(1,64,n,lword(1))
+  b.st(wl,8,n1)
+  val nz = b.bin(14,64,n1,lword(0))
+  val outer = b.begin()
+  val h = b.ldp(cell,24)
+  b.st(wl,0,h)
+  val pop = b.collect(outer)
+  b.ite(bs,nz,pop,Buf<FI>())
+  val id = b.ld(cell,16,b"id")
+  val p = if (tb.cells.len == 0) cell else b.addrOf(cell,32)
+  val dispatch = b.chainKinds(bs,tb,0,id,cell,p,wl)
+  b.code.append(dispatch)
+  b.code.push(FI.Hfree(cell))
+  b.code.push(FI.Br(b"drain"))
+  val inner = b.collect(saved)
+  b.loopBlock(bs,b"drain_end",b"drain",inner)
+  b.finish(bs,b"clv$cells$drain",1,255)
+}
+data MfNil(val discr: U128,val name: Bytes)
+partial fun mfNilCells(c: &MfEnv,t: U64): Buf<MfNil> {
+  var out = Buf<MfNil>()
+  if (mfHas(c.heapTb.cells,t)) {
+    val id = mfIdx(c.heapTb.cells,t)
+    for (k in 0u64 until c.layout[t].variants.len) {
+      val v = c.layout[t].variants[k].defn.share()
+      if (v.fields.len == 0) { out.push(MfNil(v.discr,mfNilName(c.heapTb,id,k))) }
+    }
+  }
+  out
+}
+partial fun mfEnumHelpers(m: &mut FModule,c: &MfEnv) {
+  for (j in 0u64 until c.heapTb.cells.len) {
+    val t = c.heapTb.cells[j]
+    val ns = mfNilCells(c,t)
+    for (k in 0u64 until ns.len) {
+      var xs = mfHeader(0)
+      for (q in 0u64 until c.layout[t].size) {
+        xs.push(if (q < mfBytes(c.layout[t].tagWidth)) (ns[k].discr >> (8u128*q.toU128())).truncU8() else 0u8)
+      }
+      m.datas.push(FData(ns[k].name.share(),xs,16))
+    }
+  }
+  for (j in 0u64 until c.heapTb.heap.len) {
+    val n = if (mfHas(c.heapTb.listed,c.heapTb.heap[j])) 6u64 else if (c.layout[c.heapTb.heap[j]].heapBuf) 5u64 else 3u64
+    for (k in 0u64 until n) {
+      val f = mfEnumFunc(m.bodies,c,j,k.truncU8())
+      m.funcs.push(f)
+    }
+  }
+  val rel = mfCellRel(m.bodies,c)
+  val drain = mfDrain(m.bodies,c.heapTb)
+  m.funcs.push(rel)
+  m.funcs.push(drain)
+}

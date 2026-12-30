@@ -1,0 +1,159 @@
+package cleverc
+
+// Elab.lean 5904–6034.
+partial fun ElabContext.elabCmpTrait(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,l: U64,r: U64): Result<U64?,Bytes> {
+  if (this.sx.needsContext(l)) { return Ok(null) }
+  val tr = if (op.equality()) b"Eq" else b"Ord"
+  val method = if (op.equality()) b"Eq.eq" else b"Ord.compare"
+  if (this.s.findDecl(method) == null) { return Ok(null) }
+  val t = this.peekTy(h,l)?
+  if (t == null) { return Ok(null) }
+  var id = t
+  val inner = this.a.types.ts[t].optionArg()
+  if (inner != null) {
+    val x = this.sx.exprs[l].share()
+    if (x is SyntaxExpr.Ident) {
+      val local = this.s.lookupLocalAt(x.pos,x.name)
+      if (local != null) {
+        val narrow = this.s.f.lookupNarrow(local.uname)
+        if (narrow != null) { val n = narrow; if (n is Narrow.Unwrapped) { id = inner } }
+      }
+    }
+  }
+  val ty = this.a.types.ts[id].share()
+  val allowed = if (ty is Ty.Adt) !coreEq(ty.name,b"Option") && !coreEq(ty.name,b"Result") else ty is Ty.Record || ty is Ty.Tvar
+  if (!allowed || !this.implements(h,id,tr)?) { return Ok(null) }
+  val args = this.sx.positional(corePair(l,r))
+  val call = this.sx.addExpr(SyntaxExpr.Call(p,method,args))
+  var e = call
+  if (op == SyntaxBinOp.Ne) { e = this.sx.addExpr(SyntaxExpr.Unary(p,SyntaxUnOp.Not,call)) }
+  else if (!op.equality()) {
+    val n = if (op == SyntaxBinOp.Lt || op == SyntaxBinOp.Ge) b"Less" else b"Greater"
+    val ord = this.sx.ident(p,b"Ordering")
+    val v = this.sx.addExpr(SyntaxExpr.Field(p,ord,n))
+    val test = if (op == SyntaxBinOp.Lt || op == SyntaxBinOp.Gt) SyntaxBinOp.Eq else SyntaxBinOp.Ne
+    e = this.sx.addExpr(SyntaxExpr.Binary(p,test,call,v))
+  }
+  val b = this.a.types.intern(Ty.Bool)
+  Ok(Some(this.elabExpr(h,e,Some(b))?))
+}
+partial fun SyntaxArena.hoistEq(&mut this,id: U64,base: U64,ss: &mut Buf<U64>): U64 {
+  val e = this.exprs[id].share()
+  if (e is SyntaxExpr.Index) {
+    val x = this.hoistEq(e.arr,base,ss)
+    val i = this.exprs[e.idx].share()
+    if (i is SyntaxExpr.Ident || i is SyntaxExpr.IntLit) { return this.addExpr(SyntaxExpr.Index(e.pos,x,e.idx)) }
+    val n = coreCat(b"heq$x",coreNat(base+ss.len))
+    ss.push(this.addStmt(SyntaxStmt.ValDecl(e.pos,n.share(),null,e.idx)))
+    val idx = this.ident(e.pos,n)
+    return this.addExpr(SyntaxExpr.Index(e.pos,x,idx))
+  }
+  if (e is SyntaxExpr.Field) {
+    val x = this.hoistEq(e.recv,base,ss)
+    return this.addExpr(SyntaxExpr.Field(e.pos,x,e.name.share()))
+  }
+  id
+}
+partial fun ElabContext.heapOperand(&mut this,h: &ResolveHooks,id: U64,left: Bool,ss: &mut Buf<U64>): Result<U64,Bytes> {
+  if (this.isPlaceSyntax(h,id)?) {
+    var binds = Buf<U64>()
+    val e = this.sx.hoistEq(id,if (left) 0u64 else 100u64,binds)
+    ss.append(binds)
+    return Ok(e)
+  }
+  val p = this.sx.exprs[id].position()
+  val n = if (left) b"heq$l" else b"heq$r"
+  ss.push(this.sx.addStmt(SyntaxStmt.ValDecl(p,n.share(),null,id)))
+  Ok(this.sx.ident(p,n))
+}
+partial fun ElabContext.elabHeapEq(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,l: U64,r: U64): Result<U64?,Bytes> {
+  if (this.sx.needsContext(l)) { return Ok(null) }
+  val saved = this.mark()
+  val trial = this.peekTy(h,l)
+  if (trial is Err) { this.rollback(saved); return Ok(null) }
+  val pool = this.a.types.share()
+  this.rollback(saved)
+  this.a.types = pool
+  val t = when (trial) { is Ok -> trial.value; is Err -> null }
+  if (t == null) { return Ok(null) }
+  if (!this.heapRecE(h,t)?) { return Ok(null) }
+  if (!op.equality()) {
+    if (this.a.types.ts[t].share() is Ty.Array) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"not implemented yet: `",op.render(),b"` on "),this.a.types.render(t),b", an array of heap values (compare the elements)")))
+    }
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"`",op.render(),b"` on "),this.a.types.render(t),b" needs an `Ord` impl (`@derive(Ord)`)")))
+  }
+  var ss = Buf<U64>()
+  val a = this.heapOperand(h,l,true,ss)?
+  val b = this.heapOperand(h,r,false,ss)?
+  val eq = this.heapEqSyntax(h,p,t,a,b,0u64)?
+  var e = if (op == SyntaxBinOp.Ne) this.sx.addExpr(SyntaxExpr.Unary(p,SyntaxUnOp.Not,eq)) else eq
+  if (ss.len != 0u64) {
+    ss.push(this.sx.addStmt(SyntaxStmt.Expr(p,e)))
+    e = this.sx.addExpr(SyntaxExpr.Block(p,ss))
+  }
+  val bool = this.a.types.intern(Ty.Bool)
+  val r0 = this.elabExpr(h,e,Some(bool))?
+  Ok(Some(this.leftUnchanged(h,p,op.render(),l,r,r0)?))
+}
+partial fun ElabContext.heapEqLeaf(&mut this,h: &ResolveHooks,p: Pos,t: U64,what: &Bytes,ft: U64,x: U64,y: U64,depth: U64): Result<U64,Bytes> {
+  val ty = this.a.types.ts[ft].share()
+  if (ty is Ty.Adt) {
+    if (coreEq(ty.name,b"std$Map") || coreEq(ty.name,b"std$Set")) {
+      return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`==` on ",this.a.types.render(t),b" needs `==` on "),what,b" of type "),this.a.types.render(ft))))
+    }
+  }
+  val inner = ty.optionArg()
+  if (inner != null) {
+    if (this.heapTyE(h,inner)?) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"not implemented yet: `==` on ",this.a.types.render(t),b": "),what,b" is an optional heap value ("),this.a.types.render(ft),b")")))
+    }
+  }
+  // Both monadic checks run before the conjunction in Elab. The second
+  // registers the generated Eq instance for array fields.
+  val heapEnum = this.heapEnumE(h,ft)?
+  val hasEq = this.implements(h,ft,b"Eq")?
+  if (heapEnum && !hasEq) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`==` on ",this.a.types.render(t),b" needs `==` on "),what,b" of type "),this.a.types.render(ft),b" (`@derive(Eq)` on it, or an `Eq` impl)")))
+  }
+  if (ty is Ty.Array && this.heapRecE(h,ft)?) { return this.heapEqSyntax(h,p,ft,x,y,depth+1u64) }
+  Ok(this.sx.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.Eq,x,y)))
+}
+partial fun ElabContext.heapEqSyntax(&mut this,h: &ResolveHooks,p: Pos,t: U64,a: U64,b: U64,depth: U64): Result<U64,Bytes> {
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Array) {
+    if (ty.len == 0u64) { return Ok(this.sx.addExpr(SyntaxExpr.BoolLit(p,true))) }
+    val rn = coreCat(b"heq$r",coreNat(depth))
+    val iv = coreCat(b"heq$i",coreNat(depth))
+    val i = this.sx.ident(p,iv)
+    val x = this.sx.addExpr(SyntaxExpr.Index(p,a,i))
+    val y = this.sx.addExpr(SyntaxExpr.Index(p,b,i))
+    val c = this.heapEqLeaf(h,p,t,b"its elements",ty.elem,x,y,depth)?
+    val cond = this.sx.addExpr(SyntaxExpr.Unary(p,SyntaxUnOp.Not,c))
+    val change = this.sx.addExpr(SyntaxExpr.BoolLit(p,false))
+    val end = this.sx.natLit(p,ty.len)
+    return Ok(this.sx.compareLoop(p,rn,iv,end,cond,change,true))
+  }
+  val d = if (ty is Ty.Record) this.getData(h,p,ty.name)? else {
+    val env = this.s.datas.share()
+    val dd = this.a.types.genericRecord(env,t)
+    if (dd == null) { return Err(p.errorAt(coreCat(b"internal error: no record definition for ",this.a.types.render(t)))) }
+    dd
+  }
+  var conj: U64? = null
+  for (k in 0u64 until d.fields.len) {
+    val f = d.fields[k].share()
+    var ft = f.ty
+    if (ty is Ty.Adt) {
+      var sigma = Buf<NamedTy>()
+      for (i in 0u64 until d.tparams.len) { sigma.push(NamedTy(d.tparams[i].share(),ty.args[i])) }
+      ft = this.a.types.subst(ft,sigma)
+    }
+    val x = this.sx.addExpr(SyntaxExpr.Field(p,a,f.name.share()))
+    val y = this.sx.addExpr(SyntaxExpr.Field(p,b,f.name.share()))
+    val c = this.heapEqLeaf(h,p,t,coreEnclose(b"its field `",f.name,b"`"),ft,x,y,depth)?
+    val prior = conj
+    conj = Some(if (prior == null) c else this.sx.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.And,prior,c)))
+  }
+  Ok(conj ?: this.sx.addExpr(SyntaxExpr.BoolLit(p,true)))
+}

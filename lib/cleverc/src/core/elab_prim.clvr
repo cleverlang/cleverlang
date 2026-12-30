@@ -1,0 +1,131 @@
+package cleverc
+
+import self.wire.{wireTypeOf}
+
+// Clever.Prim.Base 43–71. The type registry interns new types in the caller's pool.
+enum PrimForm { Call, Method, VecStatic(val lane: Width,val n: U64) }
+data PrimArgInfo(val ty: U64?,val constant: U128?)
+data PrimTyping(val prim: Prim,val argTys: Buf<U64>,val constArgs: Buf<Bool>,val ret: U64)
+enum PrimSource { Syntax(val id: U64), Core(val id: U64) }
+enum PrimUnknown { Default, Method, Help(val hint: Bytes) }
+
+// Elab.lean 7184–7253.
+fun sourceArgs(args: &Buf<SyntaxArg>): Buf<PrimSource> {
+  var out = Buf<PrimSource>()
+  for (i in 0u64 until args.len) { out.push(PrimSource.Syntax(args[i].value)) }
+  out
+}
+fun SyntaxArena.shuffleError(&this,n: &Bytes,arg: PrimSource): Bytes? {
+  if (arg is PrimSource.Syntax) {
+    val x = this.exprs[arg.id].share()
+    if (x is SyntaxExpr.ArrayLit) {
+      var ns = Buf<Bytes>()
+      for (i in 0u64 until x.elems.len) {
+        val e = this.exprs[x.elems[i]].share()
+        ns.push(if (e is SyntaxExpr.IntLit) coreNum(e.value) else b"…")
+      }
+      val ix = coreJoin(ns,b", ")
+      val call = if (coreEq(n,b"shuffle")) coreEnclose(b"a.shuffle(",ix,b")") else coreEnclose(b"shuffle2(a, b, ",ix,b")")
+      return Some(x.pos.errorAt(coreEnclose(coreEnclose(b"the indices of `",n,b"` are separate constant arguments, not an array: write `"),call,b"` (SPEC-v1 §7.1)")))
+    }
+  }
+  null
+}
+partial fun ElabContext.primOperand(&mut this,h: &ResolveHooks,arg: PrimSource,e: U64?,t: U64,p: Pos,what: &Bytes): Result<U64,Bytes> {
+  if (e != null) {
+    val actual = this.a.exprs[e].typeId()
+    if (actual != t) {
+      if (arg is PrimSource.Syntax) {
+        return Err(this.sx.exprs[arg.id].position().errorAt(coreCat(coreEnclose(b"type mismatch: expected ",this.a.types.render(t),b", found "),this.a.types.render(actual))))
+      }
+      return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"type mismatch in ",what,b": expected "),this.a.types.render(t),b", found "),this.a.types.render(actual))))
+    }
+    return Ok(e)
+  }
+  when (arg) {
+    is PrimSource.Syntax -> this.elabExpr(h,arg.id,Some(t))
+    is PrimSource.Core -> Ok(arg.id)
+  }
+}
+partial fun ElabContext.elabPrimMixed(&mut this,h: &ResolveHooks,p: Pos,name: &Bytes,form: PrimForm,
+    args: &Buf<PrimSource>,exp: U64?,desc: &Bytes,unknown: PrimUnknown): Result<U64,Bytes> {
+  val what = if (desc.len == 0u64) coreEnclose(b"`",name,b"`") else corePart(desc,0u64,desc.len)
+  if (coreEq(name,b"shuffle") || coreEq(name,b"shuffle2")) {
+    for (i in 0u64 until args.len) {
+      val err = this.sx.shuffleError(name,args[i])
+      if (err != null) { return Err(err) }
+    }
+  }
+  val decls = this.s.decls.share()
+  var pre = Buf<U64?>()
+  var infos = Buf<PrimArgInfo>()
+  val u = this.a.types.intern(tyU64())
+  var hasWord = false
+  var words = true
+  for (i in 0u64 until args.len) {
+    val arg = args[i]
+    val e = when (arg) {
+      is PrimSource.Core -> Some(arg.id)
+      is PrimSource.Syntax -> if (this.sx.needsContext(arg.id)) null else Some(this.elabExpr(h,arg.id,null)?)
+    }
+    pre.push(e)
+    if (e != null) {
+      val st = this.s.share()
+      val c = st.constNat(this.a,e,h.prims.share())
+      val t = this.a.exprs[e].typeId()
+      infos.push(PrimArgInfo(Some(t),c))
+      if (t == u) { hasWord = true } else { words = false }
+    } else if (arg is PrimSource.Syntax) {
+      val x = this.sx.exprs[arg.id].share()
+      infos.push(PrimArgInfo(null,if (x is SyntaxExpr.IntLit) Some(x.value) else null))
+    }
+  }
+  if (coreEq(name,b"eor3") && form is PrimForm.Call && args.len == 3u64 && hasWord && words) {
+    var es = Buf<U64>()
+    for (i in 0u64 until args.len) { es.push(this.primOperand(h,args[i],pre[i],u,p,what)?) }
+    val ok = this.expect(p,exp,u)?
+    val x = this.a.addExpr(Expr.Binary(u,p,BinOp.Bxor,es[0],es[1]))
+    return Ok(this.a.addExpr(Expr.Binary(u,p,BinOp.Bxor,x,es[2])))
+  }
+  val answer = wireTypeOf(this.a.types,name,form,infos)
+  val result = when (answer) {
+    is Err -> { return Err(p.errorAt(answer.error.share())) }
+    is Ok -> answer.value.share()
+  }
+  if (result == null) {
+    if (unknown is PrimUnknown.Method) { return Err(p.errorAt(coreEnclose(b"unknown method `",name,b"`"))) }
+    if (unknown is PrimUnknown.Help) {
+      val hint = if (unknown.hint.len == 0u64) methodHelpOf(decls,name,h.primNames) else null
+      return Err(p.errorAt(withHelp(coreCat(coreEnclose(b"unknown method `",name,b"`"),unknown.hint),hint)))
+    }
+    var tys = Buf<Bytes>()
+    for (i in 0u64 until infos.len) {
+      val t = infos[i].ty
+      tys.push(if (t != null) this.a.types.render(t) else b"an integer literal")
+    }
+    return Err(p.errorAt(coreCat(coreEnclose(what,b" is not defined for these operands (",coreJoin(tys,b", ")),b")")))
+  }
+  val t = result
+  if (t.argTys.len != args.len || t.constArgs.len != args.len) {
+    val primName = h.prims.name
+    return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"internal error: primitive ",primName(t.prim.share()),b" typed "),coreNat(t.argTys.len),b" of "),coreNat(args.len),b" arguments")))
+  }
+  var run = Buf<U64>()
+  for (i in 0u64 until args.len) {
+    if (!t.constArgs[i]) { run.push(this.primOperand(h,args[i],pre[i],t.argTys[i],p,what)?) }
+  }
+  val ok = this.expect(p,exp,t.ret)?
+  Ok(this.a.addExpr(Expr.Prim(t.ret,t.prim.share(),run)))
+}
+partial fun ElabContext.elabPrim(&mut this,h: &ResolveHooks,p: Pos,name: &Bytes,form: PrimForm,args: &Buf<SyntaxArg>,exp: U64?,what: &Bytes): Result<U64,Bytes> =
+  this.elabPrimMixed(h,p,name,form,sourceArgs(args),exp,what,PrimUnknown.Default)
+partial fun ElabContext.elabPrimOn(&mut this,h: &ResolveHooks,p: Pos,name: &Bytes,args: &Buf<U64>,rhs: U64?,exp: U64?): Result<U64,Bytes> {
+  var xs = Buf<PrimSource>()
+  for (i in 0u64 until args.len) { xs.push(PrimSource.Core(args[i])) }
+  if (rhs != null) { xs.push(PrimSource.Syntax(rhs)) }
+  this.elabPrimMixed(h,p,name,PrimForm.Call,xs,exp,b"",PrimUnknown.Default)
+}
+partial fun ElabContext.primMethod(&mut this,h: &ResolveHooks,p: Pos,m: &Bytes,recv: PrimSource,args: &Buf<SyntaxArg>,exp: U64?,unknown: PrimUnknown): Result<U64,Bytes> {
+  val actual = corePrepend(recv,sourceArgs(args))
+  this.elabPrimMixed(h,p,m,PrimForm.Method,actual,exp,coreEnclose(b"method `",m,b"`"),unknown)
+}

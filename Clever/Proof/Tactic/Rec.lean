@@ -95,12 +95,15 @@ partial def strictCalls (t : Tm) : List Tm :=
   | _ => []
 
 /-- Every subterm, the term itself first. -/
-partial def subterms (t : Tm) : List Tm :=
-  t :: match t with
-    | .op1 _ a | .call _ a => subterms a
-    | .op2 _ a b => subterms a ++ subterms b
-    | .ite c a b => subterms c ++ subterms a ++ subterms b
-    | _ => []
+def subterms (t : Tm) : List Tm := go t []
+where
+  /-- The subterms of `t`, then `rest`. -/
+  go (t : Tm) (rest : List Tm) : List Tm :=
+    t :: match t with
+      | .op1 _ a | .call _ a => go a rest
+      | .op2 _ a b => go a (go b rest)
+      | .ite c a b => go c (go a (go b rest))
+      | _ => rest
 
 /-- The conditions of the `if`s of a term that are not literals, outer ones first. -/
 partial def iteConds (t : Tm) : List Tm :=
@@ -128,12 +131,28 @@ partial def mtch (isPat : Nat → Bool) (pat t : Tm) (σ : Array (Option Tm)) :
   | .trap T, .trap T' => if T == T' then some σ else none
   | .op1 o a, .op1 o' a' => if o == o' then mtch isPat a a' σ else none
   | .op2 o a b, .op2 o' a' b' => if o == o' then (mtch isPat a a' σ).bind (mtch isPat b b') else none
+  | .op2 .pair a b, .lit (.pair a' b') =>
+    (mtch isPat a (.lit a') σ).bind (mtch isPat b (.lit b'))
   | .ite c a b, .ite c' a' b' =>
     ((mtch isPat c c' σ).bind (mtch isPat a a')).bind (mtch isPat b b')
   | .call f a, .call f' a' => if f == f' then mtch isPat a a' σ else none
   | _, _ => none
 
 /-! ## Contexts and goals -/
+
+structure G where
+  lemmas : List (String × Law)
+  tys : List Ty
+  names : List String
+  hyps : List Tm
+  claim : Tm
+  /-- The script's expression arguments, translated over the law's parameters. -/
+  exprs : List (String × Tm) := []
+
+deriving instance Hashable for Val, Ty, Op1, Op2, Tm
+
+/-- What a question to the solver depends on: the variables' types, the hypotheses, the claim. -/
+abbrev BVQuestion := List Ty × List Tm × Tm
 
 structure Cx where
   S : Sig
@@ -143,6 +162,9 @@ structure Cx where
   /-- The solver: a certificate the word kernel accepts for a claim over words, if it finds
   one (`Clever/Proof/Tactic/BV.lean`). -/
   bv : Clever.Kernel.Tm .bool → IO (Option String) := fun _ => pure none
+  /-- Whether `bvClose`/`boundClose` may try linear arithmetic before calling `bv`. Disabled
+  in structural `autoTotals` alongside `bv := fun _ => pure none`. -/
+  useLinear : Bool := true
   /-- The statements of the laws (the claims a mutual induction may name). -/
   stmts : List (String × FromCore.RLaw) := []
   /-- The loop invariants of the signature (SPEC-v3 §9.7): `simp` uses the exit law of a loop
@@ -150,11 +172,26 @@ structure Cx where
   with the invariant's `start` script. -/
   invs : List FromCore.InvGen := []
   /-- The `decreases` measures of the measured functions, over one variable per parameter. -/
-  measures : List (Nat × Tm) := []
+  measures : List (Nat × List Tm) := []
   /-- The steps of `simp` so far for this law, and how many it may take (a failing search can
   be long; counted, so that the verdict does not depend on the machine's speed). -/
   steps : Option (IO.Ref Nat) := none
   stepLimit : Nat := 0
+  /-- `grind` and `ext` (`Clever/Proof/Tactic/Grind.lean`), set by the driver. -/
+  grindHook : G → EM Proof := fun _ => throw "grind: not available here"
+  /-- Functions `simp` never unfolds (`grind` keeps the array functions opaque). -/
+  keepOpaque : List Nat := []
+  /-- A closing step `simp` tries on every goal without `if`s in its claim (`grind`'s engine). -/
+  closeHook : G → EM (Option Proof) := fun _ => pure none
+  /-- Frames can also close loop entry obligations, where lemma search is restricted. -/
+  frameHook : G → EM (Option Proof) := fun _ => pure none
+  /-- Answers of the solver already asked for (`grind` asks the same questions often). -/
+  memo : Option (IO.Ref (Std.HashMap BVQuestion (Option Proof))) := none
+  /-- The goals `grind` has looked at so far (it gives up after `grindLimit`: counted, so that
+  the verdict does not depend on the machine's speed). -/
+  grindSteps : Option (IO.Ref Nat) := none
+  grindLimit : Nat := 120
+  extHook : G → (G → EM Proof) → EM Proof := fun _ _ => throw "ext: not available here"
 
 /-- The functions a term calls. -/
 partial def callees (t : Tm) : List Nat :=
@@ -185,15 +222,6 @@ def mkCx (S : Sig) (fnNames : List String)
           todo := todo ++ direct[g]!
     if seen.contains f then recs := f :: recs
   return { S, fnNames, recFns := recs, bv }
-
-structure G where
-  lemmas : List (String × Law)
-  tys : List Ty
-  names : List String
-  hyps : List Tm
-  claim : Tm
-  /-- The script's expression arguments, translated over the law's parameters. -/
-  exprs : List (String × Tm) := []
 
 /-! ## Printing -/
 
@@ -237,7 +265,7 @@ def G.show (cx : Cx) (g : G) : String :=
 /-! ## Showing that a term evaluates -/
 
 def firstSome {α β} (xs : List α) (f : α → Option β) : Option β :=
-  xs.foldl (fun acc x => match acc with | some r => some r | none => f x) none
+  xs.findSome? f
 
 def freshFor (ts : List Tm) (g : G) : Nat :=
   ts.foldl (fun m t => max m t.varBound) g.tys.length + 1
@@ -264,8 +292,10 @@ partial def defP (cx : Cx) (g : G) (s : Tm) (depth : Nat := 6) : Option Proof :=
   -- an evaluated position of a lemma instance
   let viaLemma := firstSome g.lemmas.zipIdx fun ((_, L), k) =>
     firstSome (subterms L.claim) fun u =>
-      match u with
-      | .call .. =>
+      -- (`norm` keeps the function of a call, so only a call of the same one can match)
+      match u, s with
+      | .call f _, .call f' _ =>
+        if f != f' then none else
         match mtch (lemmaIsPat L) u.norm s (Array.replicate L.tys.length none) with
         | some σ0 =>
           match instP cx g k L σ0 (depth - 1) with
@@ -277,7 +307,7 @@ partial def defP (cx : Cx) (g : G) (s : Tm) (depth : Nat := 6) : Option Proof :=
             if P.strictIn y then some (Proof.defSub P y pN) else none
           | none => none
         | none => none
-      | _ => none
+      | _, _ => none
   match viaLemma with
   | some p => some p
   | none =>
@@ -289,6 +319,19 @@ partial def defP (cx : Cx) (g : G) (s : Tm) (depth : Nat := 6) : Option Proof :=
 /-- Close `target` (a claim that needs only that its calls evaluate: `s == s`, or "is a
 Boolean") by generalizing its outermost calls, larger ones first. -/
 partial def genClose (cx : Cx) (g : G) (target : Tm) (depth : Nat) : Option Proof :=
+  -- Abstract a checked measure already known to evaluate before abstracting calls
+  -- inside it. Otherwise the measure no longer matches its definedness hypothesis.
+  let fromHyp := if depth == 0 then none else
+    firstSome g.hyps.zipIdx fun (h, i) =>
+      if let .op2 .eq a b := h then
+        if a == b && !a.simple && a != target && occurs a target then do
+          let T ← wt cx.S g.tys a
+          let P := replaceT a (.var g.tys.length) target
+          let g' := { g with tys := g.tys ++ [T] }
+          return .gen P T a (.hyp i) (← genClose cx g' P (depth - 1))
+        else none
+      else none
+  if let some p := fromHyp then some p else
   let cs := (maxCalls target).toArray.qsort (fun a b => a.size > b.size) |>.toList
   match cs with
   | [] =>
@@ -513,19 +556,62 @@ def isLit : Tm → Bool
   | .lit _ => true
   | _ => false
 
-/-! ## Words: bit-blasting -/
+/-! ## Words: checked arithmetic and bit-blasting -/
+
+/-- Free variable indices occurring in a term (for relevance pruning in `wordClose`). -/
+private partial def tmVars : Tm → List Nat
+  | .var i => [i]
+  | .op1 _ a | .call _ a => tmVars a
+  | .op2 _ a b => tmVars a ++ tmVars b
+  | .ite c a b => tmVars c ++ tmVars a ++ tmVars b
+  | _ => []
+
+/-- Prune redundant and irrelevant word hypotheses before handing a goal to `linear`/`bv`:
+- drops tautologies `a == a`
+- drops split conjunctions `if a then b else false` when `a` is already a hypothesis
+- drops conditional implications/branches `if a then _ else _` when `a` or `!a` is already a hypothesis
+  (its active branch was already extracted into `g.hyps` by `simp`/`cutCond`)
+- for non-contradiction goals (`claim != false`), keeps only the connected component of hypotheses
+  sharing variables with `claim`. -/
+private def pruneWordHyps (g : G) (hsel : List (Tm × Nat)) : List (Tm × Nat) := Id.run do
+  let hypSet : Std.HashSet Tm := g.hyps.foldl (·.insert ·) {}
+  let filtered := hsel.filter fun (h, _) =>
+    match h with
+    | .op2 .eq a b => a != b
+    | .op2 (.cmp .eq) a b => a != b
+    | .ite a _ (.lit (.bool false)) => !hypSet.contains a
+    | .ite a _ _ => !hypSet.contains a && !hypSet.contains a.bnot
+    | _ => true
+  if g.claim == .ff then return filtered
+  -- Connected component of variables reachable from `g.claim`
+  let hVars := filtered.map fun (h, i) => (h, i, tmVars h)
+  let mut reach : Std.HashSet Nat := (tmVars g.claim).foldl (·.insert ·) {}
+  let mut changed := true
+  while changed do
+    changed := false
+    for (_, _, vs) in hVars do
+      if vs.any reach.contains then
+        for v in vs do
+          unless reach.contains v do
+            reach := reach.insert v
+            changed := true
+  return hVars.filterMap fun (h, i, vs) =>
+    if vs.isEmpty || vs.any reach.contains then some (h, i) else none
 
 /-- Close a goal that is, once its evaluating calls are replaced by variables, a claim over
-words and Booleans: the hypotheses of that form become premises (`mp`), the calls are
-generalized (`gen`), and the solver's certificate closes the rest (`bv`). -/
-def bvClose (cx : Cx) (g : G) : IO (Option Proof) := do
-  let cs0 := (g.hyps ++ [g.claim]).flatMap (definedCalls cx g)
+words and Booleans. The word hypotheses become premises (`mp`), and terms shown to evaluate
+are generalized (`gen`) around the checked word proof. -/
+private def wordCloseWith (cx : Cx) (g : G)
+    (prove : Clever.Kernel.Tm .bool → IO (Option Proof))
+    (hsel : List (Tm × Nat)) : IO (Option Proof) := do
+  let terms := hsel.map (·.1) ++ [g.claim]
+  let cs0 := terms.flatMap (definedCalls cx g)
   -- components of a call's tuple (a loop's answer: the locals), as words of their own
   let callsD := cs0.map (·.1)
   let rec base : Tm → Tm
     | .op1 .fst a | .op1 .snd a => base a
     | t => t
-  let projs := (g.hyps ++ [g.claim]).flatMap subterms |>.filter fun t =>
+  let projs := terms.flatMap subterms |>.filter fun t =>
     match t with
     | .op1 .fst _ | .op1 .snd _ => callsD.contains (base t)
     | _ => false
@@ -540,14 +626,14 @@ def bvClose (cx : Cx) (g : G) : IO (Option Proof) := do
   let isWord (t : Tm) : Bool := match toWord Γ' (abs t) with
     | some ⟨.bool, _⟩ => true
     | _ => false
-  let hsel := g.hyps.zipIdx.filter fun (h, _) => isWord h
+  let hsel := hsel.filter fun (h, _) => isWord h
   let F := hsel.foldr (fun (h, _) acc => Tm.imp h acc) g.claim
   match toWord Γ' (abs F) with
   | some ⟨.bool, t⟩ =>
-    let some cert ← cx.bv t | return none
+    let some p ← prove t | return none
     -- generalize the calls, outermost first; each is shown to evaluate in the goal so far
     let rec gens (j : Nat) (P : Tm) (gj : G) : List Tm → Option Proof
-      | [] => some (.bv cert)
+      | [] => some p
       | s :: rest =>
         let P' := replaceT s (.var (n + j)) P
         match defP cx gj s, wt cx.S gj.tys s with
@@ -558,6 +644,38 @@ def bvClose (cx : Cx) (g : G) : IO (Option Proof) := do
     let some pF := gens 0 F g cs | return none
     return some (hsel.foldl (fun p (h, i) => Proof.mp h p (.hyp i)) pF)
   | _ => return none
+
+private def wordClose (cx : Cx) (g : G)
+    (prove : Clever.Kernel.Tm .bool → IO (Option Proof))
+    (premises : Tm → Bool := fun _ => true) : IO (Option Proof) := do
+  let allH := g.hyps.zipIdx.filter fun (h, _) => premises h
+  let pruned := pruneWordHyps g allH
+  if pruned.length < allH.length then
+    if let some p ← wordCloseWith cx g prove pruned then return some p
+  wordCloseWith cx g prove allH
+
+def bvClose (cx : Cx) (g : G) : IO (Option Proof) :=
+  wordClose cx g fun t => do
+    if cx.useLinear then
+      if let some cert := Clever.Kernel.proveLinear? t { elim := 48, rows := 1600 } then
+        return some (.linear cert)
+    return (← cx.bv t).map Proof.bv
+
+/-- Try linear arithmetic on index bounds before bit-blasting wide words. -/
+def boundClose (cx : Cx) (g : G) : IO (Option Proof) :=
+  wordClose cx g fun t => do
+    if cx.useLinear then
+      if let some cert := Clever.Kernel.proveLinear? t { elim := 48, rows := 1600 } then
+        return some (.linear cert)
+    return (← cx.bv t).map Proof.bv
+
+/-- The unsigned comparison that expresses the negation without a Boolean `not`. -/
+private def negateOrder? : Tm → Option Tm
+  | .op2 (.cmp .ult) a b => some (.op2 (.cmp .ule) b a)
+  | .op2 (.cmp .ule) a b => some (.op2 (.cmp .ult) b a)
+  | .op1 .bnot (.op2 (.cmp .ult) a b) => some (.op2 (.cmp .ult) a b)
+  | .op1 .bnot (.op2 (.cmp .ule) a b) => some (.op2 (.cmp .ule) a b)
+  | _ => none
 
 /-- `boolPH`, with the bounds of the element reads at its condition's evaluated positions shown
 by the solver (`k <= len && (k == len || b[k] == 0)`: `b[k]` is in bounds where it is read). -/
@@ -573,7 +691,7 @@ partial def boolPE (cx : Cx) (g : G) (b : Tm) (depth : Nat := 4) : EM (Option Pr
     let some lenF := cx.fnNames.idxOf? s!"$len{d}" | continue
     let bound := Tm.op2 (.cmp .ult) i (.call lenF xs)
     if g.hyps.contains bound then continue
-    if let some pb ← bvClose cx { g with claim := bound } then
+    if let some pb ← boundClose cx { g with claim := bound } then
       if let some p ← boolPE cx { g with hyps := g.hyps ++ [bound] } b (depth - 1) then
         return some (.cut bound pb p)
   match b with
@@ -639,7 +757,7 @@ partial def simp (cx : Cx) (lemmas : List String) (g : G) (fuel : Nat := 200)
   let isHelperFn (f : Nat) : Bool := ((cx.fnNames[f]?).getD "").startsWith "$"
   -- Functions named by user-supplied `simp [L, ..]` lemmas stay opaque instead of being eagerly
   -- unfolded (for equations `l == r`, only callees in `l`; for property lemmas, callees in `L.claim`).
-  let opaqueFns : List Nat := ((g.lemmas.filter fun (n, _) => lemmas.contains n).flatMap fun (_, L) =>
+  let opaqueFns : List Nat := cx.keepOpaque ++ ((g.lemmas.filter fun (n, _) => lemmas.contains n).flatMap fun (_, L) =>
     let src := match eqSides L.claim with
       | some (l, _) => [l, l.norm]
       | none => [L.claim, L.claim.norm]
@@ -674,6 +792,9 @@ partial def simp (cx : Cx) (lemmas : List String) (g : G) (fuel : Nat := 200)
     if a == b then
       if let some p := defP cx g a then return p
       if (← IO.getEnv "CLEVER_SIMP_TRACE").isSome then IO.eprintln s!"close: no defP for {render cx g.names a}"
+  if let some p ← cx.frameHook g then return p
+  if withHyps then
+    if let some p ← cx.closeHook g then return p
   -- 1b. a conjunction among the hypotheses: its parts
   if withHyps then
     for (h, i) in g.hyps.zipIdx do
@@ -688,7 +809,20 @@ partial def simp (cx : Cx) (lemmas : List String) (g : G) (fuel : Nat := 200)
         let val? : Option (Bool × Nat) := match g.hyps.idxOf? a with
           | some j => some (true, j)
           | none => (g.hyps.idxOf? a.bnot).map (false, ·)
-        let some (val, j) := val? | continue
+        let some (val, j) := val? | do
+          -- Checked arithmetic guards can be written as negated comparisons while the
+          -- invariant states the complementary order directly. Expose the guard so its
+          -- branch can be used as a word hypothesis even when the other branch traps.
+          let order? := match a with
+            | .op1 .bnot b => some b
+            | _ => none
+          for (guard, premise?) in [(a, order?.bind negateOrder?), (a.bnot, negateOrder? a)] do
+            let some premise := premise? | continue
+            if !g.hyps.contains premise then continue
+            let p ← wordClose cx { g with claim := guard }
+              (fun t => pure ((Clever.Kernel.proveLinear? t).map Proof.linear)) (· == premise)
+            if let some pb := p then return .cut guard pb (← step { g with hyps := g.hyps ++ [guard] })
+          continue
         let y := freshFor [h] g
         let P := replaceT a (.var y) h
         let raw := P.subst1 y (.lit (.bool val))
@@ -726,10 +860,11 @@ partial def simp (cx : Cx) (lemmas : List String) (g : G) (fuel : Nat := 200)
     -- instances (`Eq.reflexive<E>`)
     let eq? := eqSides L.claim
     let isEq := eq?.isSome
-    if (name == "ih" || lemmas.contains name || (name.contains '<' && !isEq)) &&
-        (L.hyps.isEmpty || name == "ih" || lemmas.contains name) then
+    let rewrite := lemmas.contains name || (name.startsWith "$set" && name.endsWith ".inbounds")
+    if (name == "ih" || rewrite || (name.contains '<' && !isEq)) &&
+        (L.hyps.isEmpty || name == "ih" || rewrite) then
       -- Direct opaque rewrite for user-supplied equational lemmas (`==` on any type or word)
-      if lemmas.contains name then
+      if rewrite then
         if let some (lPat, _) := eq? then
           if !isLit lPat then
             for pat in [lPat, lPat.norm].eraseDups do
@@ -906,18 +1041,22 @@ partial def simp (cx : Cx) (lemmas : List String) (g : G) (fuel : Nat := 200)
         return .cut b pb (← step { g with hyps := g.hyps ++ [b] })
       if let some pb ← bvClose cx { g with claim := b.bnot } then
         return .cut b.bnot pb (← step { g with hyps := g.hyps ++ [b.bnot] })
-  -- 4a. an element read whose bound follows from the hypotheses over words: the bound as a
-  -- hypothesis, so that the in-bounds lemma shows the read evaluates
+  -- 4a. An element access whose bound follows from the hypotheses over words. Keeping it
+  -- as a hypothesis lets the checked read or write lemma prove the access evaluates.
   if withHyps then
     for u in allCalls c do
-      let .call f (.op2 .pair xs i) := u | continue
-      if !((cx.fnNames[f]?).getD "").startsWith "$get" then continue
+      let .call f (.op2 .pair xs arg) := u | continue
+      let name := (cx.fnNames[f]?).getD ""
+      let some i := (if name.startsWith "$get" then some arg else
+        match arg with
+        | .op2 .pair i _ => if name.startsWith "$set" then some i else none
+        | _ => none) | continue
       if (defP cx g u).isSome then continue
       let some (.data d) := wt cx.S g.tys xs | continue
       let some lenF := cx.fnNames.idxOf? s!"$len{d}" | continue
       let bound := Tm.op2 (.cmp .ult) i (.call lenF xs)
       if g.hyps.contains bound then continue
-      if let some pb ← bvClose cx { g with claim := bound } then
+      if let some pb ← boundClose cx { g with claim := bound } then
         return .cut bound pb (← step { g with hyps := g.hyps ++ [bound] })
   -- 3b. an implication among the hypotheses (`if a then b else true`, an induction hypothesis
   -- or a lemma instance) whose premise is a hypothesis or follows from them over words: `b`
@@ -1091,6 +1230,12 @@ def measureP (cx : Cx) (g : G) (m : Tm) (gen : List Nat) (k : G → EM Proof) : 
   let p ← k { g with lemmas := g.lemmas ++ [("ih", L)], tys := g.tys ++ [.bv w],
                      names := g.names ++ ["measure"], hyps := g.hyps ++ [.eq m (.var z)] }
   return .measure m w gen pd p
+
+/-- Lexicographic induction is nested word induction. Each inner induction keeps the
+outer rank variables rigid and records equality on the preceding components. -/
+def lexMeasureP (cx : Cx) (gen : List Nat) (k : G → EM Proof) : List Tm → G → EM Proof
+  | [], g => k g
+  | m :: ms, g => measureP cx g m gen (lexMeasureP cx gen k ms)
 
 /-- Mutual induction on `x` with the family `fam` (its first member the goal's). -/
 def minductFam (cx : Cx) (g : G) (x : Nat) (gen : List Nat) (fam : List (Nat × Tm))
@@ -1316,10 +1461,22 @@ partial def run (cx : Cx) (ts : List Clever.Kernel.Tactic) (g : G) : EM Proof :=
       | none => throw s!"bv: not a claim over words the solver refutes\n{g.show cx}"
     | .linear =>
       throw "linear: only supported for laws over words (not recursive data)"
+    | .nlinarith =>
+      throw "nlinarith: only supported for laws over words (not recursive data)"
     | .ring =>
       throw "ring: only supported for laws over words (not recursive data)"
     | .modp =>
       throw "modp: only supported for laws over words (not recursive data)"
+    | .grind =>
+      unless rest.isEmpty do throw "`grind` closes the goal: nothing may follow it"
+      cx.grindHook g
+    | .ext => cx.extHook g (run cx (if rest.isEmpty then [.grind] else rest))
+    | .acRfl =>
+      throw "ac_rfl: only supported for laws over words (not recursive data)"
+    | .tauto =>
+      throw "tauto: only supported for laws over words (not recursive data)"
+    | .byContra =>
+      throw "by_contra: only supported for laws over words (not recursive data)"
 
 /-! ## Loop invariants (SPEC-v3 §9.7)
 
@@ -1486,7 +1643,12 @@ def proveExit (cx : Cx) (lemmas : List (String × Law)) (stepIdx : Nat) (ig : Fr
               let Q := replaceT mv (.var z) g6.claim
               let some pdm := defP cx g6 mv | throw s!"invariant: cannot show the measure evaluates\n{g6.show cx}"
               let c' := Q.norm.subst (idSubst g6 [mv])
-              return .gnorm Q [mv] [pdm] (← normTo { g6 with claim := c' } fun g7 => invPassCases cx ig stepIdx simpLemmas g7 ci)
+              let claim := mv.defined
+              let prove (g : G) := normTo { g with claim := c' } fun g' =>
+                invPassCases cx ig stepIdx simpLemmas g' ci
+              let p ← if mv.simple || g6.hyps.contains claim then prove g6 else
+                pure (.cut claim pdm (← prove { g6 with hyps := g6.hyps ++ [claim] }))
+              return .gnorm Q [mv] [pdm] p
             -- the guard `first || m < prev` of the pass, by cases on `first` (the claim keeps
             -- `first` itself: the pass is called with it)
             let g2c := ((match fn.body with
@@ -1565,8 +1727,9 @@ structure ProofStore where
   failed : String → List (String × Law) → Law → IO Bool := fun _ _ _ => pure false
   putFailed : String → List (String × Law) → Law → IO Unit := fun _ _ _ => pure ()
 
-/-- The functions `roots` reach through calls, themselves included; with a list's `$get`, its
-`$len`, which the lemma about reads in bounds names (`autoTotals`). -/
+/-- The functions `roots` reach through calls, themselves included; with an operation on
+a list (`$get`, `$set`, `$rangeEq`), its `$len` and `$get`, which the lemmas about accesses in
+bounds (`autoTotals`) and `ext` name. -/
 def reachFns (cx : Cx) (roots : List Nat) : Std.HashSet Nat := Id.run do
   let bodies := cx.S.fns.toArray
   let mut seen : Std.HashSet Nat := {}
@@ -1579,9 +1742,10 @@ def reachFns (cx : Cx) (roots : List Nat) : Std.HashSet Nat := Id.run do
       seen := seen.insert f
       let some fn := bodies[f]? | continue
       todo := callees fn.body ++ todo
-      if ((cx.fnNames[f]?).getD "").startsWith "$get" then
+      if ["$get", "$set", "$rangeEq"].any (fun op => ((cx.fnNames[f]?).getD "").startsWith op) then
         if let .pair (.data d) _ := fn.arg then
-          if let some l := cx.fnNames.idxOf? s!"$len{d}" then todo := l :: todo
+          for op in ["$len", "$get"] do
+            if let some l := cx.fnNames.idxOf? s!"{op}{d}" then todo := l :: todo
   return seen
 
 /-- The totality lemmas the kernel accepts, for the functions of the signature (callees
@@ -1594,7 +1758,7 @@ def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) :
   -- no solver here: totality is structural (the bounds lemmas below use it)
   let bvSolver := cx.bv
   let cxm := { cx with steps := some (← IO.mkRef 0), stepLimit := 100000 }
-  let cx := { cx with bv := fun _ => pure none }
+  let cx := { cx with bv := fun _ => pure none, useLinear := false }
   let mut out : List (String × Law) := known
   let has (out : List (String × Law)) (n : String) : Bool := out.any (·.1 == n)
   let nameOf (f : Nat) : String := (cx.fnNames[f]?).getD s!"f{f}"
@@ -1623,22 +1787,35 @@ def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) :
    let skip (f : Nat) : Bool := match now with | some w => !w.contains f | none => false
    for round in [0, 1, 2] do
      if round == 1 then
-       -- in bounds, an element read evaluates: `i < len(xs) → get(xs, i)` (by induction on `xs`,
-       -- the index generalized), then the same with the bound a hypothesis (`defP` uses it)
+       -- in bounds, an element read evaluates and a replacement keeps the length (by induction on
+       -- the sequence, the index generalized), then the same with the bound a hypothesis (`defP`
+       -- uses it)
        for (fn, f) in cx.S.fns.zipIdx do
          let some nm := cx.fnNames[f]? | continue
-         if !nm.startsWith "$get" || skip f || has out (nm ++ ".inbounds0") then continue
-         let .pair (.data d) (.bv 64) := fn.arg | continue
+         let isWrite := nm.startsWith "$set"
+         if (!nm.startsWith "$get" && !isWrite) || skip f || has out (nm ++ ".inbounds0") then continue
+         let .pair (.data d) arg := fn.arg | continue
          let some lenF := cx.fnNames.idxOf? s!"$len{d}" | continue
          if lenF ≥ cx.S.fns.length then continue
-         let cond := Tm.op2 (.cmp .ult) (.var 1) (.call lenF (.var 0))
-         let dget := Tm.defined (.call f (.op2 .pair (.var 0) (.var 1)))
-         let L0 : Law := { tys := [.data d, .bv 64], claim := .ite cond dget .tt }
-         let g : G := { lemmas := out, tys := L0.tys, names := ["xs", "i"], hyps := [], claim := L0.claim }
-         let cxb := { cx with bv := bvSolver }
+         let len := Tm.call lenF (.var 0)
+         let cond := Tm.op2 (.cmp .ult) (.var 1) len
+         let (extra, claim) ←
+           if isWrite then
+             match arg with
+             | .pair (.bv 64) elem =>
+               let write := Tm.call f (FromCore.pairTm (.var 0) (FromCore.pairTm (.var 1) (.var 2)))
+               pure ([elem], Tm.eq (.call lenF write) len)
+             | _ => continue
+           else if arg == .bv 64 then
+             pure ([], Tm.defined (.call f (FromCore.pairTm (.var 0) (.var 1))))
+           else continue
+         let L0 : Law := { tys := [.data d, .bv 64] ++ extra, claim := .ite cond claim .tt }
+         let g : G := { lemmas := out, tys := L0.tys, names := ["xs", "i", "v"].take L0.tys.length,
+                        hyps := [], claim := L0.claim }
+         let cxb := { cx with bv := bvSolver, useLinear := true }
          -- per constructor: on `Cons`, the index zero or not first
          let byCase (g' : G) : EM Proof := do
-           if g'.tys.length ≤ 2 then return ← simp cxb [] g' 80
+           if g'.tys.length ≤ L0.tys.length then return ← simp cxb [] g' 80
            let z := Tm.eq (.var 1) (.bvLit 64 0)
            -- the bound a hypothesis first, so that the induction hypothesis's premise follows
            unfoldCall cxb g' lenF fun g1 => normTo g1 fun g1 => do
@@ -1666,8 +1843,9 @@ def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) :
            if ok then
              if kept.isNone then store.put what out L0 p
              out := out ++ [(nm ++ ".inbounds0", L0)]
-             let L1 : Law := { tys := L0.tys, hyps := [cond], claim := dget }
-             let p1 : Proof := .mp cond (.inst (out.length - 1) [.var 0, .var 1] [.simpleDef, .simpleDef] []) (.hyp 0)
+             let L1 : Law := { tys := L0.tys, hyps := [cond], claim }
+             let args := (List.range L0.tys.length).map Tm.var
+             let p1 : Proof := .mp cond (.inst (out.length - 1) args (args.map fun _ => .simpleDef) []) (.hyp 0)
              if checkLaw cx.S (out.map (·.2)) L1 p1 then out := out ++ [(nm ++ ".inbounds", L1)]
      for (fn, f) in (cx.S.fns.zipIdx).reverse do
        if done.contains f || skip f then continue
@@ -1676,6 +1854,18 @@ def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) :
        let nm := (cx.fnNames[f]?).getD ""
        let what := s!"{nm}.total"
        let accept := (cx.fnNames[f]?).getD s!"f{f}" ++ ".total"
+       if nm.startsWith "$rangeEq" && Frame.ok cx.S f then
+         if let .pair (.data d) _ := fn.arg then
+           if let (some g, some s, some l) := (cx.fnNames.idxOf? s!"$get{d}",
+               cx.fnNames.idxOf? s!"$set{d}", cx.fnNames.idxOf? s!"$len{d}") then
+             if let some getFn := cx.S.fns[g]? then
+               let h : ArrH := { d, E := getFn.ret, g, s, l }
+               let p := Proof.frame h f .defined ([0, 1, 2, 3].map Tm.var)
+                 (List.replicate 4 .simpleDef) []
+               if checkLaw cx.S (out.map (·.2)) L p then
+                 out := out ++ [(accept, L)]
+                 done := f :: done
+                 continue
        if let some p ← store.get what out L then
          if checkLaw cx.S (out.map (·.2)) L p then
            out := out ++ [(accept, L)]
@@ -1686,15 +1876,19 @@ def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) :
        if ← store.failed attempt out L then continue
        let mut proof ← autoProve cx out L names
        -- a function of the program (not one the translation made) whose element reads are in
-       -- bounds by its tests: with the solver
-       if proof.isNone && round == 2 && !nm.contains '$' && (cx.measures.lookup f).isNone then
+       -- bounds by its tests: with the solver (skip if it calls an unproven recursive function,
+       -- since `autoProve` cannot unfold it without a totality lemma)
+       if proof.isNone && round == 2 && !nm.contains '$' && (cx.measures.lookup f).isNone &&
+           !(callees fn.body).any (fun g => cx.recFns.contains g && !done.contains g) then
          proof ← autoProve { cxm with steps := some (← IO.mkRef 0), stepLimit := 400 } out L names
-       -- a measured function: induction on its measure, every parameter generalized
-       if proof.isNone then
-         if let some m := cx.measures.lookup f then
+       -- a measured function: induction on its measure, every parameter generalized.
+       -- Skip loop functions that already have an explicit loop invariant (their termination and
+       -- safety are proven under the invariant, not unconditionally).
+       if proof.isNone && !cx.invs.any (·.lf == f) then
+         if let some ms := cx.measures.lookup f then
            let g : G := { lemmas := out, tys := L.tys, names, hyps := [], claim := L.claim }
            let cxm := { cxm with steps := some (← IO.mkRef 0), stepLimit := 400 }
-           match ← (measureP cxm g m (List.range L.tys.length) (fun g' => simp cxm [] g' 80)).run with
+           match ← (lexMeasureP cxm (List.range L.tys.length) (fun g' => simp cxm [] g' 80) ms g).run with
            | .ok p => proof := some p
            | .error e => if (← IO.getEnv "CLEVER_KERNEL_DEBUG").isSome then IO.eprintln s!"total {f}: {e}"
        if let some p := proof then

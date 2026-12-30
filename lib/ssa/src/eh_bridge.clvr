@@ -1,0 +1,111 @@
+package ssa
+
+// Packed exception region and handler metadata.
+
+const JCTX_H_EH: U64 = 224u64        // uint64_t (*)(CwJitCtx *, uint64_t kind, uint64_t arg)
+const JCTX_EH_STATUS: U64 = 232u64   // nonzero after a guarded call let an exception escape
+const JCTX_EH_PAYLOAD: U64 = 240u64  // EH_BUF_WORDS words: the payload, then a caught exnref
+const EH_MAX_PAYLOAD: U64 = 8u64     // payload words of a tag compiled code raises or catches
+const EH_BUF_WORDS: U64 = 9u64
+const EH_MAX_SITE_CLAUSES: U64 = 64u64
+const JEH_THROW: U64 = 0u64
+const JEH_THROW_REF: U64 = 1u64
+const JEH_CATCH: U64 = 2u64
+
+@noabort(strict)
+inline fun jitEhKind(op: U64, n: U64): U64 = op | ((n & 255u64) << 8u64)
+
+@noabort(strict)
+inline fun jitEhPayloadOff(k: U64): U64 = JCTX_EH_PAYLOAD +% (k & 15u64) *% 8u64
+
+@noabort(strict)
+inline fun jitEhArity(kind: U64, slots: U64): U64 =
+  (if (jitEhCatchAll(kind)) { 0u64 } else { slots }) +% (if (jitEhCatchRef(kind)) { 1u64 } else { 0u64 })
+
+@noabort(strict)
+fun jitEhTag(vm: &Slice<U64>, tag: U64): U64 {
+  val tab = w3Get(vm, W3X_TAGS)
+  if (tab == 0u64 || tag >= MAX_TAGS.toU64() || tab +% tag >= vm.len) { return IR_NONE }
+  val word = vmGet(vm, tab +% tag)
+  val slots = (word >> 16u64) & 0xFFFFu64
+  if ((word & TAG_PRESENT) == 0u64) { return IR_NONE }
+  if (slots != ((word >> 32u64) & 0xFFFFu64) || slots > EH_MAX_PAYLOAD) { IR_NONE } else { word & 0xFFFF_FFFFu64 }
+}
+
+@noabort(strict)
+inline fun jitEhTagSlots(word: U64): U64 = (word >> 16u64) & 0xFFFFu64
+
+@noabort(strict)
+fun jitEhRegion(vm: &Slice<U64>, r: U64): (Bool, U64, U64, U64, U64) {
+  val tab = w3Get(vm, W3X_EH_REGIONS)
+  val nR = w3Get(vm, W3X_EH_NREGIONS)
+  if (tab == 0u64 || r >= nR || r >= MAX_EH_REGIONS.toU64()) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  val span = vmGet(vm, tab +% r *% 2u64)
+  val info = vmGet(vm, tab +% r *% 2u64 +% 1u64)
+  if ((info & EH_DELEGATE) != 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  val at = info & 0xFFFF_FFFFu64
+  val n = info >> 32u64
+  if (n > EH_MAX_SITE_CLAUSES || at +% 2u64 *% n > VM_BRTAB_CAP.toU64()) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  (true, span & 0xFFFF_FFFFu64, span >> 32u64, at, n)
+}
+
+@noabort(strict)
+fun jitEhClause(vm: &Slice<U64>, at: U64): (Bool, U64, U64, U64, U64, U64) {
+  val ent = vmGet(vm, OFF_BRTAB +% at)
+  val cl = vmGet(vm, OFF_BRTAB +% at +% 1u64)
+  val kind = cl & 0xFFu64
+  val tag = (cl >> 8u64) & 0xFFFF_FFFFu64
+  val pc = ent & 0xFFFF_FFFFu64
+  val h = (ent >> 48u64) & 0xFFFFu64
+  val arity = (ent >> 32u64) & 0xFFFFu64
+  if (ehClauseNext(cl) != 0u64 || kind > CATCH_ALL_REF.toU64()) { return (false, 0u64, 0u64, 0u64, 0u64, 0u64) }
+  if (jitEhCatchAll(kind)) { return (arity == jitEhArity(kind, 0u64), kind, 0u64, pc, h, arity) }
+  val word = jitEhTag(vm, tag)
+  (word != IR_NONE && jitEhArity(kind, jitEhTagSlots(word)) == arity, kind, tag, pc, h, arity)
+}
+
+@noabort(strict)
+inline fun jitEhCatchAll(kind: U64): Bool = kind == CATCH_ALL.toU64() || kind == CATCH_ALL_REF.toU64()
+
+@noabort(strict)
+inline fun jitEhCatchRef(kind: U64): Bool = kind == CATCH_TAG_REF.toU64() || kind == CATCH_ALL_REF.toU64()
+
+@noabort(strict)
+fun jitEhSiteClause(vm: &Slice<U64>, lo: U64, hi: U64, pc: U64, ord: U64): U64 {
+  var seen = 0u64
+  for (k in 0u64 until MAX_EH_REGIONS.toU64()) {
+    if (lo +% k >= hi) { break }
+    val r = hi -% 1u64 -% k
+    val (ok, start, end, at, n) = jitEhRegion(vm, r)
+    if (ok && start <= pc && pc < end) {
+      if (ord < seen +% n) { return at +% 2u64 *% (ord -% seen) }
+      seen = seen +% n
+    }
+  }
+  IR_NONE
+}
+
+@noabort(strict)
+fun jEhSlot(code: &mut Slice<U32>, st: &mut JitState, f: U64) {
+  val target = st.functab +% f
+  val delta = (target -% st.pos) *% 4u64
+  if (jitDispFits(delta, 21u64)) {
+    jEmit(code, st, jitEncAdr(JR_S1, delta))
+  } else {
+    val back = (st.pos -% target) *% 4u64
+    jEmit(code, st, jitEncAdr(JR_S1, 0u64))
+    jMovImm(code, st, JR_S2, back)
+    jEmit(code, st, jitEncRRR(JO_SUB_R, true, JR_S1, JR_S1, JR_S2, 0u64, 0u64))
+  }
+}
+
+const CATCH_TAG_REF: U32     = 1u32
+const CATCH_ALL: U32         = 2u32
+const CATCH_ALL_REF: U32     = 3u32
+const MAX_EH_REGIONS: U32    = 4096u32
+const MAX_TAGS: U32          = 1024u32
+
+@noabort(strict)
+fun ehClauseNext(clause: U64): U64 = clause >> 40u64
+
+const EH_DELEGATE: U64 = 0x8000_0000_0000_0000u64

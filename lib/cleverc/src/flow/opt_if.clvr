@@ -1,0 +1,168 @@
+package cleverc
+
+
+data MfConv(val locals: Buf<FLocal>,val next: U64)
+data MfArmSpec(val code: Buf<FI>,val slots: Buf<FOp>,val ok: Bool)
+partial fun MfConv.fresh(&mut this,t: FTy,name: Bytes): U64 {
+  val d = this.next
+  this.next += 1
+  this.locals.push(FLocal(d,name,t,false,0))
+  d
+}
+partial fun MfConv.find(&this,d: U64): U64 {
+  if (d < this.locals.len && this.locals[d].id == d) { return d }
+  for (j in 0u64 until this.locals.len) { if (this.locals[j].id == d) { return j } }
+  this.locals.len
+}
+partial fun mfSpeculatable(i: &FI): Bool {
+  if (i is FI.Bin) {
+    if (i.op == 4 || i.op == 5 || i.op == 19 || i.op == 20) { return false }
+    if (i.op == 9 || i.op == 10 || i.op == 21) { return i.b.w != 0 && i.b.v < i.w.toU128() }
+    return true
+  }
+  (i is FI.Not) || (i is FI.Zext) || (i is FI.Trunc) || (i is FI.Sext) || (i is FI.Select) || (i is FI.Mov)
+}
+partial fun mfGuardOnly(bs: &Buf<Buf<FI>>,t: U64,e: U64): Bool =
+  bs[t].len == 1 && bs[e].len == 0 && bs[t][0].share() is FI.Trap
+partial fun MfConv.specArm(&mut this,bs: &Buf<Buf<FI>>,cond: FOp,id: U64,n: U64): MfArmSpec {
+  var map = MfMap(Buf<FOp>(),Buf<U64>(),Bytes(),false)
+  for (j in 0u64 until n) { map.values.push(mfAbsent()) }
+  var out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    val i = map.apply(bs[id][j])
+    if (i is FI.Ite && mfGuardOnly(bs,i.yes,i.no)) {
+      val gc = this.fresh(mfBv(1),b"ifc_guard")
+      out.push(FI.Bin(gc,6,1,cond,i.cond))
+      out.push(FI.Ite(lloc(gc),i.yes,i.no))
+    } else {
+      if (!mfSpeculatable(i)) { return MfArmSpec(out,Buf<FOp>(),false) }
+      var ds = Buf<U64>()
+      mfWritesI(i,ds)
+      val d = ds[0]
+      val q = this.find(d)
+      if (q >= this.locals.len || d >= n) { return MfArmSpec(out,Buf<FOp>(),false) }
+      if (this.locals[q].mutable) {
+        val t = this.fresh(this.locals[q].t,b"ifc_slot")
+        if (i is FI.Bin) { out.push(FI.Bin(t,i.op,i.w,i.a,i.b)) }
+        if (i is FI.Not) { out.push(FI.Not(t,i.w,i.a)) }
+        if (i is FI.Zext) { out.push(FI.Zext(t,i.w,i.to,i.a)) }
+        if (i is FI.Trunc) { out.push(FI.Trunc(t,i.w,i.to,i.a)) }
+        if (i is FI.Sext) { out.push(FI.Sext(t,i.w,i.to,i.a)) }
+        if (i is FI.Select) { out.push(FI.Select(t,i.t,i.cond,i.a,i.b)) }
+        if (i is FI.Mov) { out.push(FI.Mov(t,i.a)) }
+        map.values[d] = lloc(t)
+      } else { out.push(i) }
+    }
+  }
+  MfArmSpec(out,map.values.share(),true)
+}
+partial fun mfMentionCounts(bs: &Buf<Buf<FI>>,id: U64,n: U64): Buf<U64> {
+  var counts = Buf<U64>.zeros(n)
+  var ids = mfAccess(bs,id,false)
+  ids.append(mfAccess(bs,id,true))
+  for (j in 0u64 until ids.len) { if (ids[j] < n) { counts[ids[j]] += 1 } }
+  counts
+}
+partial fun mfFirstWrite(bs: &Buf<Buf<FI>>,id: U64,d: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    var reads = Buf<U64>()
+    var writes = Buf<U64>()
+    mfReadsI(i,reads)
+    mfWritesI(i,writes)
+    val ids = mfChildren(i)
+    for (q in 0u64 until ids.len) {
+      reads.append(mfAccess(bs,ids[q],false))
+      writes.append(mfAccess(bs,ids[q],true))
+    }
+    if (mfHas(reads,d)) { return false }
+    if (mfHas(writes,d)) { return true }
+  }
+  false
+}
+partial fun MfConv.convert(&mut this,bs: &Buf<Buf<FI>>,occ: &Buf<U64>,da: &Bytes,i: &FI,
+  t: U64,e: U64,out: &mut Buf<FI>): Bool {
+  if (i is FI.Ite) {
+    if (mfGuardOnly(bs,t,e) || mfAll(bs,t).len > 12 || mfAll(bs,e).len > 12) { return false }
+    val n = this.next
+    val c = this.fresh(mfBv(1),b"ifc_cond")
+    val nc = this.fresh(mfBv(1),b"ifc_ncond")
+    val ts = this.specArm(bs,lloc(c),t,n)
+    if (!ts.ok) { return false }
+    val es = this.specArm(bs,lloc(nc),e,n)
+    if (!es.ok) { return false }
+    var sels = Buf<FI>()
+    for (sl in 0u64 until n) {
+      val a = ts.slots[sl]
+      val b = es.slots[sl]
+      if (a.w != 255 || b.w != 255) {
+        val q = this.find(sl)
+        if (q >= this.locals.len) { return false }
+        if ((a.w != 255 && b.w != 255) || (sl < da.len && da[sl] != 0)) {
+          sels.push(FI.Select(sl,this.locals[q].t,lloc(c),if (a.w == 255) lloc(sl) else a,if (b.w == 255) lloc(sl) else b))
+        } else {
+          val arm = if (a.w != 255) t else e
+          val arm0 = if (a.w != 255) i.yes else i.no
+          val cnt = mfMentionCounts(bs,arm0,n)
+          if (cnt[sl] != (if (sl < occ.len) occ[sl] else 0u64) || !mfFirstWrite(bs,arm,sl)) { return false }
+        }
+      }
+    }
+    out.push(FI.Mov(c,i.cond))
+    out.push(FI.Bin(nc,8,1,lloc(c),mfBool(true)))
+    out.append(ts.code)
+    out.append(es.code)
+    out.append(sels)
+    return true
+  }
+  false
+}
+partial fun mfHasBranch(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  val ps = mfAll(bs,id)
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    if ((i is FI.Br) || (i is FI.BrIf)) { return true }
+  }
+  false
+}
+partial fun MfConv.body(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,occ: &Buf<U64>,da: &mut Bytes): U64 {
+  var out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    var ids = mfChildren(i)
+    if (ids.len == 0) {
+      var ds = Buf<U64>()
+      mfWritesI(i,ds)
+      for (q in 0u64 until ds.len) { da[ds[q]] = 1 }
+      out.push(i)
+    } else {
+      var branch = false
+      var common = Bytes()
+      for (q in 0u64 until ids.len) {
+        var child = lcopy(da)
+        branch = branch || mfHasBranch(bs,ids[q])
+        ids[q] = this.body(bs,ids[q],occ,child)
+        if (q == 0) { common = child }
+        else { for (k in 0u64 until common.len) { if (child[k] == 0) { common[k] = 0 } } }
+      }
+      var converted = false
+      if (i is FI.Ite) {
+        val next = this.next
+        val n = this.locals.len
+        converted = this.convert(bs,occ,da,i,ids[0],ids[1],out)
+        if (!converted) { this.locals.truncate(n); this.next = next }
+      }
+      if (!converted) { out.push(mfRebuild(i,ids)) }
+      if ((i is FI.Ite) || (!(i is FI.Loop) && !branch)) { for (k in 0u64 until da.len) { da[k] = common[k] } }
+    }
+  }
+  mfBody(bs,out)
+}
+partial fun mfIfConvert(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
+  var s = MfConv(f.locals.share(),mfNext(f))
+  var da = Buf<U8>.zeros(s.next)
+  for (j in 0u64 until f.params.len) { da[f.params[j]] = 1 }
+  val occ = mfMentionCounts(bs,f.body,s.next)
+  f.body = s.body(bs,f.body,occ,da)
+  f.locals = s.locals.share()
+}

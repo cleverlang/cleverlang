@@ -1,0 +1,176 @@
+package cleverc
+
+// Recursion.callsOf and callArgsOf. Each call retains its node id, so
+// positions, callee spelling and arguments remain available together.
+partial fun mrCalls(ir: &MpIR, id: U64, out: &mut Buf<U64>) {
+  if (id == 0) { return }
+  if (mpIsCall(ir.nodes[id - 1].form)) { out.push(id) }
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) { mrCalls(ir, ir.nodes[id - 1].kids[i], out) }
+}
+partial fun mrCallee(ir: &MpIR, id: U64): String {
+  val f = ir.nodes[id - 1].form.share()
+  if (f is MpForm.Call) { return f.callee.share() }
+  ""
+}
+// gpu: by function, may it have a `par(gpu)` loop?
+data MrGraph(
+  val first: Buf<U64>,
+  val calls: Buf<Buf<U64>>,
+  val edges: Buf<Buf<U64>>,
+  val occ: Buf<Buf<U64>>,
+  val gpu: Buf<Bool>
+)
+partial fun mrNodes(fs: &Buf<MpFunc>, ix: &MpNameMap): MrGraph {
+  var g = MrGraph(Buf<U64>(), Buf<Buf<U64>>(), Buf<Buf<U64>>(), Buf<Buf<U64>>(), Buf<Bool>())
+  for (i in 0u64 until fs.len) {
+    val k = ix.find(fs[i].name) - 1
+    g.first.push(k)
+    g.occ.push(Buf<U64>())
+    g.occ[k].push(i)
+  }
+  g
+}
+// scan: MQ_CALLS with the names of these functions
+partial fun mrGraphOf(fs: &Buf<MpFunc>, ix: &MpNameMap, scan: &MpRecs): MrGraph {
+  var g = mrNodes(fs, ix)
+  for (i in 0u64 until fs.len) {
+    val k = g.first[i]
+    var ids = Buf<U64>()
+    var es = Buf<U64>()
+    for (j in 0u64 until scan.size(k) / 2) {
+      val to = scan.get(k, 2 + 2 * j)
+      ids.push(scan.get(k, 1 + 2 * j))
+      es.push(if (to == 0) fs.len else to - 1)
+    }
+    g.calls.push(ids)
+    g.edges.push(es)
+    g.gpu.push(scan.get(k, 0) != 0)
+  }
+  g
+}
+suspend fun mpGraph(ir: &MpIR, fs: &Buf<MpFunc>, requiresToo: Bool, jobs: U64): MrGraph {
+  val ix = mpFuncMap(fs)
+  val scan = mpScan(ir, fs, MpQuery(MQ_CALLS, ix.share(), Buf<U8>(), requiresToo), jobs)
+  mrGraphOf(fs, ix, scan)
+}
+// norm: names of callees that stand for others
+partial fun mrGraph(ir: &MpIR, fs: &Buf<MpFunc>, norm: &Buf<MpPair>, requiresToo: Bool): MrGraph {
+  val ix = mpFuncMap(fs)
+  if (norm.len == 0) {
+    val scan = mpScanSeq(ir, fs, MpQuery(MQ_CALLS, ix.share(), Buf<U8>(), requiresToo))
+    return mrGraphOf(fs, ix, scan)
+  }
+  val normIx = mpPairMap(norm)
+  var g = mrNodes(fs, ix)
+  for (i in 0u64 until fs.len) {
+    val f = fs[g.first[i]].share()
+    var ids = Buf<U64>()
+    mrCalls(ir, f.body, ids)
+    if (requiresToo) {
+      for (j in 0u64 until f.pres.len) { mrCalls(ir, f.pres[j].clause, ids) }
+    }
+    var es = Buf<U64>()
+    for (j in 0u64 until ids.len) {
+      val n = mrCallee(ir, ids[j])
+      val k = normIx.find(n)
+      val to = if (k == 0) ix.find(n) else ix.find(norm[k - 1].value)
+      es.push(if (to == 0) fs.len else to - 1)
+    }
+    g.calls.push(ids)
+    g.edges.push(es)
+    g.gpu.push(true)
+  }
+  g
+}
+partial fun mrCycle(graph: &MrGraph, comp: &Buf<U64>): Bool {
+  if (comp.len != 1) { return true }
+  val i = comp[0]
+  val es = graph.edges[i].share()
+  for (j in 0u64 until es.len) { if (es[j] == i) { return true } }
+  false
+}
+// Iterative Tarjan, including every occurrence of a name, sorted in
+// declaration order inside its component.
+partial fun mpSccs(graph: &MrGraph): Buf<Buf<U64>> {
+  val n = graph.first.len
+  var index = Buf<U64>.zeros(n)
+  var low = Buf<U64>.zeros(n)
+  var onStack = Buf<U64>.zeros(n)
+  var stack = Buf<U64>()
+  var frames = Buf<U64>()
+  var cursor = Buf<U64>.zeros(n)
+  var next = 1u64
+  var out = Buf<Buf<U64>>()
+  for (i in 0u64 until n) {
+    val root = graph.first[i]
+    if (index[root] == 0) {
+      frames.push(root)
+      index[root] = next
+      low[root] = next
+      next = next + 1
+      stack.push(root)
+      onStack[root] = 1
+      while (frames.len != 0) {
+        val v = frames[frames.len - 1]
+        val j = cursor[v]
+        if (j < graph.edges[v].len) {
+          val w = graph.edges[v][j]
+          cursor[v] = j + 1
+          if (w < n) {
+            if (index[w] == 0) {
+              index[w] = next
+              low[w] = next
+              next = next + 1
+              stack.push(w)
+              onStack[w] = 1
+              frames.push(w)
+            } else if (onStack[w] != 0 && index[w] < low[v]) { low[v] = index[w] }
+          }
+        } else {
+          val popped = frames.pop()
+          if (frames.len != 0) {
+            val u = frames[frames.len - 1]
+            if (low[v] < low[u]) { low[u] = low[v] }
+          }
+          if (low[v] == index[v]) {
+            var comp = Buf<U64>()
+            while (stack.len != 0) {
+              val a = stack.pop()!!
+              onStack[a] = 0
+              comp.append(graph.occ[a])
+              if (a == v) { break }
+            }
+            for (k in 1u64 until comp.len) {
+              val a = comp[k]
+              var h = k
+              while (h > 0 && comp[h - 1] > a) { comp[h] = comp[h - 1]
+                h = h - 1 }
+              comp[h] = a
+            }
+            out.push(comp)
+          }
+        }
+      }
+    }
+  }
+  out
+}
+partial fun mrHas(xs: &Buf<U64>, a: U64): Bool {
+  for (i in 0u64 until xs.len) { if (xs[i] == a) { return true } }
+  false
+}
+partial fun mrNames(fs: &Buf<MpFunc>, comp: &Buf<U64>): Buf<String> {
+  var names = Buf<String>()
+  for (i in 0u64 until comp.len) { names.push(fs[comp[i]].name.share()) }
+  names
+}
+partial fun mpJoin(names: &Buf<String>, sep: &String, quote: Bool): String {
+  var b = Bytes()
+  for (i in 0u64 until names.len) {
+    if (i != 0) { b.append(sep.utf8) }
+    if (quote) { b.push(96) }
+    b.append(names[i].utf8)
+    if (quote) { b.push(96) }
+  }
+  String.fromUtf8(b)!!
+}

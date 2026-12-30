@@ -1,0 +1,79 @@
+package natwasm
+import nat.*
+
+// Binary format. Bytes of a float constant are already IEEE bits in iImm.
+partial fun wu(o: &mut Buf<U8>, n: U64) {
+  var x = n
+  while (x >= 128u64) {
+    o.push((x.truncU8() & 127u8) | 128u8)
+    x = x >> 7u64
+  }
+  o.push(x.truncU8())
+}
+
+partial fun wsigned(o: &mut Buf<U8>, n: U64, wide: Bool) {
+  var x = n
+  if (!wide) { x = ((n & 0xffffffffu64) ^ 0x80000000u64) -% 0x80000000u64 }
+  while (true) {
+    val low = x.truncU8() & 127u8
+    if (x +% 64u64 < 128u64) { o.push(low); return }
+    o.push(low | 128u8)
+    x = (x >> 7u64) | ((0u64 -% (x >> 63u64)) << 57u64)
+  }
+}
+
+partial fun wi(o: &mut Buf<U8>, v: U64) { o.push(65u8); wsigned(o, v, false) }
+partial fun wl(o: &mut Buf<U8>, v: U64) { o.push(66u8); wsigned(o, v, true) }
+partial fun widx(o: &mut Buf<U8>, op: U8, x: U64) { o.push(op); wu(o, x) }
+partial fun wvec(o: &mut Buf<U8>, op: U64) { widx(o, 253u8, op) }
+partial fun wstr(o: &mut Buf<U8>, s: &Bytes) { wu(o, s.len); o.append(s) }
+partial fun wsection(o: &mut Buf<U8>, id: U8, count: U64, payload: &Bytes) {
+  if (count == 0u64) { return }
+  var size = 1u64
+  var n = count
+  while (n >= 128u64) { size = size + 1u64; n = n >> 7u64 }
+  widx(o, id, size + payload.len)
+  wu(o, count)
+  o.append(payload)
+}
+
+partial fun wt(t: U8): U8 =
+  if (t <= T_I32) 127u8 else if (t == T_I64) 126u8 else if (t == T_F32) 125u8 else if (t == T_F64) 124u8 else 123u8
+
+partial fun wconst(o: &mut Buf<U8>, t: U8, v: U64) {
+  if (t == T_F32) { o.push(67u8); put32(o, v) }
+  else if (t == T_F64) { o.push(68u8); put64(o, v) }
+  else if (t == T_I64) { wl(o, v) }
+  else if (isVecTy(t)) { wvec(o, 12u64); put64(o, v); put64(o, v) }
+  else { wi(o, v & tyMask(t)) }
+}
+
+// Natural maximum alignment is a hint for ordinary Wasm accesses.
+partial fun wmem(o: &mut Buf<U8>, t: U8, store: Bool, sign: Bool, wide: Bool, off: U64) {
+  val size = tySize(t)
+  if (isVecTy(t)) { wvec(o, if (store) 11u64 else 0u64) }
+  else if (size < 4u64) {
+    if (store) { o.push(if (size == 1u64) 58u8 else 59u8) }
+    else {
+      val base = if (wide) 48u8 else 44u8
+      o.push(base + (if (size == 1u64) 0u8 else 2u8) + (if (sign) 0u8 else 1u8))
+    }
+  } else if (t == T_I32 && wide && !store) { o.push(if (sign) 52u8 else 53u8) }
+  else { o.push((if (store) 54u8 else 40u8) + (127u8 - wt(t))) }
+  o.push(if (size == 1u64) 0u8 else if (size == 2u64) 1u8 else if (size == 4u64) 2u8 else if (size == 8u64) 3u8 else 4u8)
+  wu(o, off)
+}
+
+partial fun wmask(o: &mut Buf<U8>, t: U8) {
+  if (t > T_VOID && t < T_I32) { wi(o, tyMask(t)); o.push(113u8) }
+}
+
+partial fun wsign(o: &mut Buf<U8>, t: U8) {
+  if (t == T_I8) { o.push(192u8) }
+  if (t == T_I16) { o.push(193u8) }
+  if (t == T_I1) { wi(o, 31u64); o.push(116u8); wi(o, 31u64); o.push(117u8) }
+}
+
+partial fun wtrapIf(o: &mut Buf<U8>) {
+  o.push(4u8); o.push(64u8); o.push(0u8); o.push(11u8)
+}

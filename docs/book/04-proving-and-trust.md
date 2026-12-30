@@ -173,7 +173,7 @@ clever gate F.clvr -o receipt.json
 
 runs every check at once (`@noabort`, all laws proven, axioms, no trap or heap identifier in the
 C, no wasm import or live `unreachable`, no `unsafe` / `sorry` / `axiom`, the `declassify`
-inventory) and writes a deterministic JSON receipt. `--allow CHECK` relaxes a check and is
+inventory, the functions that use a `cap class` of your own) and writes a deterministic JSON receipt. `--allow CHECK` relaxes a check and is
 recorded. [The guide](../guides/GATE.md) has the checks, the exit codes and the receipt.
 
 ---
@@ -186,6 +186,7 @@ recorded. [The guide](../guides/GATE.md) has the checks, the exit codes and the 
 clever prove F.clvr --incremental     # cached verdicts are marked `cached`; writes no manifest
 clever prove F.clvr                   # Clever's kernel checks every law; writes the manifest
 clever prove F.clvr --verify F.proofs.json   # no cache at all, Lean included
+clever prove F.clvr --strict          # for CI: exit 4 if any law is not proven, `unproven` ones included
 ```
 
 Only runs without `--incremental` write a manifest, and in them Clever's kernel checks every law again (from cached certificates and proof objects, so without the search). `CLEVER_PROVE_CACHE` names a directory shared by several checkouts; whoever can write it can make `--incremental` print a wrong verdict, but not license an assumption (SPEC-v1 §11.4).
@@ -202,12 +203,14 @@ clever trust F.clvr --target c --use-proofs F.proofs.json
 clever c F.clvr -o out.c --use-proofs F.proofs.json --trust-report out.trust.json
 ```
 
+`--use-proofs` removes run-time checks, so the manifest is proven again first, without a cache, and any difference is an error: whoever can edit the JSON cannot switch a bounds check off. This takes as long as `clever prove` with an empty cache. `--no-verify` skips it and trusts the file; use it only for a manifest from the same build. The trust report then lists its laws and the removed checks under `assumed`, as `claimed, not verified`.
+
 Every report itemizes:
 - **`build` / `target`** — Core content hash (`clever hash`), compiler binary SHA-256, route, `@limits`
 - **`proven`** — Proven laws (by kernel vs. Lean), checks removed by proof, discharged preconditions, `@noabort` functions, proven legalization lemmas
 - **`checked`** — Remaining runtime trap sites by reason, validated instruction-scheduling regions, translation-validated optimizer functions (`--tv=on`)
 - **`tested`** — Unproven compiler passes (differentially tested across interp, C, Wasm, JS, Lean)
-- **`assumed`** — Unproven laws, `extern` contracts, capability refinements, `@hw` intrinsics, `@native` alternatives, `unsafe`, host FFI obligations
+- **`assumed`** — Unproven laws, every `declassify` with its place, `extern` contracts, capability refinements, the functions that use a custom capability, `@hw` intrinsics, `@native` alternatives, `unsafe`, host FFI obligations
 - **`trusted`** — Lean kernel, Clever kernel, C compiler + version/SHA-256, linker, runtime, CPU
 
 ### Dependency Trust-Surface Pinning (`clever.lock`)

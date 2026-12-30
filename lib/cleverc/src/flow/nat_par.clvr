@@ -1,0 +1,665 @@
+package cleverc
+
+import nat.{M,NONE,PackMaps,shardModule,putWords,takeWords,FF_MAYALIAS,O_STORE,T_VOID,T_I64,O_ZEXT}
+
+// From lowered Flow to lib/nat's SSA module on several threads. For each function one task does
+// everything between the two: Linear, ghost code and zero fills, validation, tail calls,
+// legalization, NatIR. What crosses the threads is flat: a task writes a function as a record of
+// words (packFn), and the parent reads the records in the order of the functions.
+//
+// Tasks may read the parent's module but not share what is in it (SPEC-v3 10.2), so a task first
+// copies its function through the serial form. What it does then depends on that function, the
+// signatures and the facts of the scan only: neither the thread nor the number of jobs shows.
+//
+// The scalarizer numbers its lookup tables over the module, so the parent finds them first
+// (natTables), in the order of the functions, and a task meets only tables it knows.
+
+const NS_TRAPS: U64 = 1u64     // Linear has something to remove
+const NS_WIDE: U64 = 2u64      // 128-bit integers: legalize it
+const NS_PRIMS: U64 = 4u64
+const NS_SCALAR: U64 = 8u64    // its vectors become scalar code (natNativeVec)
+const NS_VECSIG: U64 = 16u64
+const NS_VEC: U64 = 32u64
+const NS_LOOKUP: U64 = 64u64
+
+// Below this many instructions for each worker a thread costs more than it saves.
+const NP_GRAIN: U64 = 1500u64
+const NP_MOST: U64 = 16u64
+fun natWidth(jobs: U64,weight: U64,n: U64): U64 = mfMin64(mfMin64(jobs,NP_MOST),mfMin64(weight/NP_GRAIN+1,n))
+
+// ---- the scan: calls, weight and flags of each function ----
+// A call: 2 times the place of its name, plus 1 for a host function. Places go on from names in more.
+data NatScan(val flags: U64,val weight: U64,val calls: Buf<U64>)
+partial fun NatScan.call(&mut this,names: &FlowIndex,more: &FlowIndex,n: &Bytes,host: U64) {
+  val z = names.find(n)
+  if (z != 0) { this.calls.push(2*(z-1)+host) }
+  else if (more.keys.len != 0) {
+    val y = more.find(n)
+    if (y != 0) { this.calls.push(2*(names.keys.len+y-1)+host) }
+  }
+}
+partial fun NatScan.inst(&mut this,bs: &Buf<Buf<FI>>,names: &FlowIndex,more: &FlowIndex,i: &FI) {
+  when (i) {
+    is FI.Trap -> this.flags = this.flags | NS_TRAPS
+    is FI.Prim -> {
+      this.flags = this.flags | NS_PRIMS
+      if (lcontains(i.prim,b"lookup")) { this.flags = this.flags | NS_LOOKUP }
+    }
+    is FI.Direct -> this.call(names,more,i.name,0)
+    is FI.Par -> this.call(names,more,i.name,0)
+    is FI.Extern -> this.call(names,more,i.name,1)
+    is FI.Block -> this.body(bs,names,more,i.body)
+    is FI.Loop -> this.body(bs,names,more,i.body)
+    is FI.Ite -> { this.body(bs,names,more,i.yes); this.body(bs,names,more,i.no) }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) { this.body(bs,names,more,i.arms[k].body) }
+      this.body(bs,names,more,i.fallback)
+    }
+    else -> {}
+  }
+}
+partial fun NatScan.body(&mut this,bs: &Buf<Buf<FI>>,names: &FlowIndex,more: &FlowIndex,id: U64) {
+  this.weight += bs[id].len
+  for (k in 0u64 until bs[id].len) { this.inst(bs,names,more,bs[id][k]) }
+}
+partial fun NatScan.func(&mut this,m: &FModule,names: &FlowIndex,more: &FlowIndex,f: &FFunc) {
+  if (natNeed(m,f).wide) { this.flags = this.flags | NS_WIDE }
+  this.body(m.bodies,names,more,f.body)
+  for (k in 0u64 until f.locals.len) {
+    if (f.locals[k].t.lanes != 0) { this.flags = this.flags | NS_VEC }
+  }
+}
+// a private copy of function j: a module with this function and its code only
+partial fun natOwn(m: &FModule,j: U64): FModule {
+  if (m.funcs[j].packed != 0) { return mfUnpack(m.packed[m.funcs[j].packed-1]) }
+  var b = Bytes()
+  putFunc(b,m,m.funcs[j])
+  var r = mfReader(b)
+  val f = r.readFunc(512)
+  var own = mfEmptyModule(Bytes())
+  if (!r.failed()) { own.funcs.push(f); own.bodies = r.bodies.share() }
+  own
+}
+// records of function, flags, weight, number of calls, calls
+partial fun natScanWork(m: &FModule,names: &FlowIndex,skip: &Bytes,next: &Atomic<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  val none = flowIndex(0)
+  val n = m.funcs.len
+  while (true) {
+    val lo = next.fetchAdd(16)
+    if (lo >= n) { return out }
+    for (j in lo until mfMin64(lo+16,n)) {
+      if (skip.len != 0 && skip[j] != 0) { continue }
+      var s = NatScan(0,0,Buf<U64>())
+      if (m.funcs[j].packed == 0) { s.func(m,names,none,m.funcs[j]) }
+      else {
+        val own = natOwn(m,j)
+        if (own.funcs.len != 0) { s.func(own,names,none,own.funcs[0]) }
+      }
+      if ((s.flags & NS_VEC) != 0) {
+        if (mfVecSignature(m.funcs[j])) { s.flags = s.flags | NS_VECSIG }
+        val own = natOwn(m,j)
+        if (own.funcs.len == 0 || !natNativeVec(own,own.funcs[0])) { s.flags = s.flags | NS_SCALAR }
+      }
+      out.push(j); out.push(s.flags); out.push(s.weight); out.push(s.calls.len)
+      out.append(s.calls)
+    }
+  }
+  out
+}
+suspend fun natScan(m: &FModule,names: &FlowIndex,jobs: U64): Buf<NatScan> = natScanOf(m,names,Bytes(),jobs)
+// skip, by function if it is not empty: leave out those with 1
+suspend fun natScanOf(m: &FModule,names: &FlowIndex,skip: &Bytes,jobs: U64): Buf<NatScan> {
+  var all = Buf<NatScan>.withCapacity(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) { all.push(NatScan(0,0,Buf<U64>())) }
+  // what lowering has found out
+  var known = Bytes.zeros(m.funcs.len)
+  var ids = Buf<U64>.withCapacity(m.callees.len)
+  for (j in 0u64 until m.callees.len) { ids.push(names.find(m.callees[j])) }
+  var most = 0u64
+  for (j in 0u64 until m.funcs.len) {
+    if (skip.len != 0 && skip[j] != 0) { known[j] = 1; continue }
+    val at = m.funcs[j].packed
+    if (at == 0) { most += 1; continue }
+    if (!m.packed[at-1].scanned) { most += 1; continue }
+    known[j] = 1
+    var s = NatScan(m.packed[at-1].flags,m.packed[at-1].weight,Buf<U64>.withCapacity(m.packed[at-1].calls.len))
+    if ((s.flags & NS_VEC) != 0 && mfVecSignature(m.funcs[j])) { s.flags = s.flags | NS_VECSIG }
+    for (k in 0u64 until m.packed[at-1].calls.len) {
+      val x = m.packed[at-1].calls[k]
+      if (ids[x/2] != 0) { s.calls.push(2*(ids[x/2]-1)+x%2) }
+    }
+    all[j] = s
+  }
+  if (most == 0) { return all }
+  val next = Atomic<U64>(0u64)
+  val width = natWidth(jobs,m.bodies.len+most*4,most/16+1)
+  var parts = Buf<Buf<U64>>()
+  if (width <= 1) { parts.push(natScanWork(m,names,known,next)) }
+  else {
+    scope {
+      val done = Channel<Buf<U64>>(width)
+      for (w in 0u64 until width) {
+        spawn {
+          val r = natScanWork(m,names,known,next)
+          done.send(r)
+        }
+      }
+      for (w in 0u64 until width) {
+        val r = done.receive()
+        parts.push(r)
+      }
+    }
+  }
+  for (p in 0u64 until parts.len) {
+    var at = 0u64
+    while (at < parts[p].len) {
+      var s = NatScan(parts[p][at+1],parts[p][at+2],Buf<U64>())
+      val n = parts[p][at+3]
+      for (k in 0u64 until n) { s.calls.push(parts[p][at+4+k]) }
+      all[parts[p][at]] = s
+      at += 4+n
+    }
+  }
+  all
+}
+
+// ---- one function ----
+// heads: the functions to compile in their order, without code, as their callers see them. Only the
+// functions with 128-bit values are legalized (natMeet in natir.clvr); legal: the heads that those
+// see until then, their own and those of their callees. src: the numbers in the lowered module.
+// names: of the lowered module. rep: by function of it, the one that stands for it (nat_fold.clvr).
+// moved, by function to compile: 1 if it calls one that another stands for. secret: its
+// natSecretFlags. hits: cached results.
+data NatPar(val heads: FModule,val legal: FModule,val src: Buf<U64>,val flags: Buf<U64>,val names: FlowIndex,val u: NatNames,val recursive: Bytes,
+  val rep: Buf<U64>,val moved: Bytes,val secret: Buf<U64>,val stack: U64,val scalar: Bytes,val tidy: Bool,val keep: Bool,val tables: Buf<FData>,val hits: Buf<Bytes>)
+fun natWideCfg(): MfCfg = MfCfg(64,true,true,false,true,true,true)
+
+// Linear (when there is a check to remove), then ghost code and zero fills. A cached result is
+// used as it is. piece: the result in serial form, if it is to be cached.
+partial fun natTidy(p: &NatPar,own: &mut FModule,q: U64,piece: &mut Buf<U8>): Bool {
+  if (p.hits[q].len != 0) {
+    var r = mfReader(lcopy(p.hits[q]))
+    val key = r.readNat()
+    val f = r.readFunc(512)
+    if (!r.failed()) {
+      own.funcs[0] = f
+      own.bodies = r.bodies.share()
+      return true
+    }
+  }
+  var f = own.funcs[0].share()
+  val linear = (p.flags[q] & NS_TRAPS) != 0
+  if (linear) {
+    val res = mfLinearRunFunc(own.bodies,f,false)
+    if (res.errors.len != 0) { return false }
+    f = res.func.share()
+  }
+  f.body = mfPruneBody(own.bodies,f.body,Bytes(),true)
+  mfDropZeroFills(own.bodies,f)
+  if (linear && p.keep) {
+    val done = mfPiece(f.share(),own.bodies,Buf<FSite>())
+    mfPack(done.func,done.bodies,piece)
+  }
+  own.funcs[0] = f
+  true
+}
+partial fun natCheckLegal(p: &NatPar,own: &FModule): Bytes {
+  val bad = mfValidateFunc(own.bodies,p.legal,p.u.names,p.u.segments,own.funcs[0],MfValidation(64,true,true))
+  if (bad.len == 0) bad else ll4(b"invalid Flow in `",own.funcs[0].name,b"`: ",bad)
+}
+// call the functions that stand for others
+partial fun natMove(m: &FModule,p: &NatPar,own: &mut FModule) {
+  for (j in 0u64 until own.bodies.len) {
+    for (k in 0u64 until own.bodies[j].len) {
+      val i = own.bodies[j][k].share()
+      if (i is FI.Direct) {
+        val z = p.names.find(i.name)
+        if (z != 0) { if (p.rep[z-1] != z-1) { own.bodies[j][k] = FI.Direct(i.ds.share(),lcopy(m.funcs[p.rep[z-1]].name),i.args.share()) } }
+      } else if (i is FI.Par) {
+        val z = p.names.find(i.name)
+        if (z != 0) { if (p.rep[z-1] != z-1) { own.bodies[j][k] = FI.Par(lcopy(m.funcs[p.rep[z-1]].name),i.ctx,i.count) } }
+      }
+    }
+  }
+}
+partial fun natLegal(p: &NatPar,own: &mut FModule,q: U64): Bytes {
+  var f = own.funcs[0].share()
+  if (p.scalar[q] != 0) {
+    var tables = Buf<FData>()
+    for (k in 0u64 until p.tables.len) { tables.push(FData(lcopy(p.tables[k].name),lcopy(p.tables[k].bytes),p.tables[k].align)) }
+    val err = mfScalarizeFunc(own.bodies,f,tables)
+    own.funcs[0] = f.share()
+    if (err.len != 0) { return err }
+    if (tables.len != p.tables.len) { return b"a table outside of the scan" }
+  } else if (mfHasVec(f)) {
+    val err = mfSplit128(own.bodies,f,false)
+    own.funcs[0] = f.share()
+    if (err.len != 0) { return err }
+  }
+  val need = natNeed(own,f)
+  if (need.wide) {
+    mfUnswitchFunc(own.bodies,f,Buf<U64>())
+    var one = mfEmptyModule(Bytes())
+    one.funcs.push(f)
+    one.bodies = own.bodies.share()
+    own = mfEmptyModule(Bytes())
+    val err = mfLegalizeFunc(one,natWideCfg())
+    own = one
+    if (err.len != 0) { return err }
+    val bad = natCheckLegal(p,own)
+    if (bad.len != 0) { return bad }
+    var g = own.funcs[0].share()
+    natMeet(p.heads,p.u.names,own.bodies,g,mfParams(p.heads.funcs[q]),p.heads.funcs[q].results)
+    own.funcs[0] = g
+    return Bytes()
+  }
+  if (need.prim) {
+    mfExpandPrims(own.bodies,f,true,false)
+    own.funcs[0] = f.share()
+  }
+  Bytes()
+}
+// function q of the plan as NatIR in w; the text of an error, or nothing
+partial fun natBuildOne(m: &FModule,p: &NatPar,w: &mut M,q: U64,piece: &mut Buf<U8>): String {
+  var own = mfEmptyModule(Bytes())
+  if (q == p.src.len) {
+    var st = mfLeg(natWideCfg(),Buf<Buf<FI>>())
+    own.funcs.push(st.s.divHelper())
+    own.bodies = st.s.bodies.share()
+    val bad = natCheckLegal(p,own)
+    if (bad.len != 0) { return String(bad) }
+  } else {
+    own = natOwn(m,p.src[q])
+    if (own.funcs.len == 0) { return "Flow of a function is nested too deeply" }
+    val name = own.funcs[0].name.share()
+    if (p.tidy && !natTidy(p,own,q,piece)) { return "Flow.Linear worker failed" }
+    own.funcs[0].name = name.share()
+    if (p.moved[q] != 0) { natMove(m,p,own) }
+    var bad = mfCheckMulhi(own)
+    if (bad.len == 0) {
+      bad = mfValidateFunc(own.bodies,m,p.names,p.u.segments,own.funcs[0],MfValidation(0,false,false))
+      if (bad.len != 0) { bad = ll4(b"invalid Flow in `",name,b"`: ",bad) }
+    }
+    if (bad.len != 0) { return String(bad) }
+    mfTailRec(own,true)
+    val err = natLegal(p,own,q)
+    if (err.len != 0) { return String(err) }
+  }
+  own.limits = p.heads.limits
+  val s = natFunction(w,own,p.u,0,p.u.first+q,p.stack,p.recursive[q] != 0,false)
+  if (s is Err) { return s.error.share() }
+  w.fFlags[p.u.first+q] = w.fFlags[p.u.first+q] | p.secret[q]
+  ""
+}
+// Records: number, length, 1, attributes and borrow facts, the piece to cache, putRefs, packFn's record;
+// or number, length, 0, the error.
+partial fun natBuildWork(m: &FModule,p: &NatPar,g: &M,queue: &Buf<U64>,next: &Atomic<U64>): Buf<U32> {
+  var out = Buf<U32>()
+  var k = next.fetchAdd(1u64)
+  if (k >= queue.len) { return out }
+  var w = shardModule(g)
+  var mp = PackMaps(Buf<U32>(),Buf<U32>(),Buf<U32>(),Buf<U64>.zeros(1u64))
+  var seen = Bytes()
+  val base = g.gOff.len
+  while (k < queue.len) {
+    val q = queue[k]
+    val id = p.u.first+q
+    val start = out.len
+    w.clearCode()
+    w.copySignature(g,id)
+    var piece = Bytes()
+    var err = natBuildOne(m,p,w,q,piece)
+    out.push(q.truncU32()); out.push(0); out.push(1)
+    if (err == "") {
+      natPut64(out,w.fFlags[id]); natPut64(out,w.fParRO[id]); natPut64(out,w.fParNA[id])
+      val ext = w.fExt[id]
+      out.push(w.listLen(ext).truncU32())
+      for (j in 0u64 until w.listLen(ext)) { out.push(w.listAt(ext,j)) }
+      putWords(out,piece,0,piece.len)
+      w.putRefs(id.truncU32(),seen,out)
+      if (!w.packFn(id.truncU32(),base,mp,out)) { err = "NatIR: a dangling reference" }
+    }
+    if (err != "") {
+      out.truncate(start)
+      out.push(q.truncU32()); out.push(0); out.push(0)
+      putWords(out,err.utf8,0,err.len)
+    }
+    out[start+1] = (out.len-start).truncU32()
+    k = next.fetchAdd(1u64)
+  }
+  out
+}
+fun natPut64(out: &mut Buf<U32>,x: U64) { out.push(x.truncU32()); out.push((x >> 32).truncU32()) }
+fun natGet64(xs: &Buf<U32>,at: U64): U64 = xs[at].toU64() | (xs[at+1].toU64() << 32)
+suspend fun natBuildRun(m: &FModule,p: &NatPar,g: &M,queue: &Buf<U64>,width: U64): Buf<Buf<U32>> {
+  var parts = Buf<Buf<U32>>()
+  val next = Atomic<U64>(0u64)
+  if (width <= 1) { parts.push(natBuildWork(m,p,g,queue,next)); return parts }
+  scope {
+    val done = Channel<Buf<U32>>(width)
+    for (j in 0u64 until width) {
+      spawn {
+        val r = natBuildWork(m,p,g,queue,next)
+        done.send(r)
+      }
+    }
+    for (j in 0u64 until width) {
+      val r = done.receive()
+      parts.push(r)
+    }
+  }
+  parts
+}
+
+// ---- the cache of Linear's results ----
+partial fun natKeyWork(m: &FModule,p: &NatPar,next: &Atomic<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  while (true) {
+    val q = next.fetchAdd(1u64)
+    if (q >= p.src.len) { return out }
+    if ((p.flags[q] & NS_TRAPS) != 0) { 
+      var own = natOwn(m,p.src[q])
+      // the serial form is without them
+      if (own.funcs.len != 0) { own.funcs[0].secretParams = ownIds(m.funcs[p.src[q]].secretParams) }
+      out.push(q); out.push(if (own.funcs.len == 0) 0u64 else natFlowKey(m,own,own.funcs[0]))
+    }
+  }
+  out
+}
+suspend fun natKeys(m: &FModule,p: &NatPar,width: U64): Buf<U64> {
+  var keys = Buf<U64>.zeros(p.src.len)
+  val next = Atomic<U64>(0u64)
+  scope {
+    val done = Channel<Buf<U64>>(width)
+    for (j in 0u64 until width) {
+      spawn {
+        val r = natKeyWork(m,p,next)
+        done.send(r)
+      }
+    }
+    for (j in 0u64 until width) {
+      val r = done.receive()
+      for (k in 0u64 until r.len/2) { keys[r[2*k]] = r[2*k+1] }
+    }
+  }
+  keys
+}
+
+// ---- the module ----
+// The signature of a function, with its code gone. wide: as legalization leaves it.
+partial fun natHead(f: &FFunc,scalar: Bool,wide: Bool): FFunc {
+  var h = f.share()
+  h.locals = Buf<FLocal>()
+  for (k in 0u64 until f.params.len) { h.locals.push(FLocal(f.params[k],b"p",mfType(f,f.params[k]),false,0)) }
+  h.body = 0
+  if (scalar) {
+    // the scalarizer passes over a function without vector locals, and results are not locals here
+    val r = mfNext(h)
+    for (k in 0u64 until f.results.len) {
+      if (f.results[k].lanes != 0) { h.locals.push(FLocal(r+k,b"r",f.results[k],false,0)) }
+    }
+    var bs = Buf<Buf<FI>>()
+    bs.push(Buf<FI>())
+    var tables = Buf<FData>()
+    val err = mfScalarizeFunc(bs,h,tables)
+    h.body = 0
+  }
+  if (wide) {
+    var bs = Buf<Buf<FI>>()
+    bs.push(Buf<FI>())
+    var st = mfLeg(natWideCfg(),Buf<Buf<FI>>())
+    st.func(bs,h)
+    h.body = 0
+  }
+  h
+}
+// the head of a function as its callers see it: only 128-bit values are split
+partial fun natSplitHead(f: &FFunc): FFunc {
+  val ts = natFlat(mfParams(f))
+  var h = f.share()
+  h.params = Buf<U64>()
+  h.locals = Buf<FLocal>()
+  for (k in 0u64 until ts.len) { h.params.push(k); h.locals.push(FLocal(k,b"p",ts[k],false,0)) }
+  h.results = natFlat(f.results)
+  h
+}
+partial fun natTables(m: &FModule,j: U64,tables: &mut Buf<FData>) {
+  var own = natOwn(m,j)
+  if (own.funcs.len == 0) { return }
+  var f = own.funcs[0].share()
+  val err = mfScalarizeFunc(own.bodies,f,tables)
+}
+// What natModuleJobs decides before it builds a function. The functions that the entry reaches are
+// numbered as in p.src; if one has 128-bit integers, the division function follows them. The module g has
+// the data segments, the arguments (from global `args`) and the declarations.
+data NatPlan(val p: NatPar,val datas: Buf<FData>,val stack: Bool,val args: U64,val main: U32,val scan: Buf<NatScan>,val sec: NatSec)
+partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,rep: Buf<U64>,args: &Buf<Bytes>,tidy: Bool,keep: Bool,sec: &NatSec): Result<NatPlan,String> {
+  // only what the entry reaches is compiled
+  val entry = names.find(b"clever_main")
+  if (entry == 0) { return Err("expected main(io: Io)") }
+  var place = natReached(scan,rep,entry-1)
+  var src = Buf<U64>()
+  var flags = Buf<U64>()
+  var all = 0u64
+  for (j in 0u64 until m.funcs.len) {
+    if (place[j] != 0) {
+      src.push(j)
+      place[j] = src.len
+      flags.push(scan[j].flags)
+      all = all | scan[j].flags
+    }
+  }
+  val wide = (all & NS_WIDE) != 0
+  val n = src.len
+  var scalar = Bytes.zeros(n+1)
+  var tables = Buf<FData>()
+  if ((all & NS_SCALAR) != 0) {
+    for (q in 0u64 until n) {
+      if ((flags[q] & NS_SCALAR) != 0) {
+        scalar[q] = 1
+        if ((flags[q] & NS_LOOKUP) != 0) { natTables(m,src[q],tables) }
+      }
+    }
+  }
+  var heads = mfEmptyModule(Bytes())
+  heads.limits = m.limits
+  heads.imports = m.imports.share()
+  for (q in 0u64 until n) { heads.funcs.push(mfHead128(natHead(m.funcs[src[q]],scalar[q] != 0,false))) }
+  var legal = mfEmptyModule(Bytes())
+  if (wide) {
+    legal = heads.share()
+    var seen = Bytes.zeros(n)
+    for (q in 0u64 until n) {
+      if ((flags[q] & NS_WIDE) != 0) {
+        seen[q] = 1
+        for (k in 0u64 until scan[src[q]].calls.len) {
+          val z = place[rep[scan[src[q]].calls[k]/2]]
+          if (z != 0) { seen[z-1] = 1 }
+        }
+      }
+    }
+    for (q in 0u64 until n) {
+      if (seen[q] != 0) { legal.funcs[q] = mfHead128(natHead(m.funcs[src[q]],scalar[q] != 0,true)) }
+      if ((flags[q] & NS_WIDE) != 0) { val h = natSplitHead(heads.funcs[q]); heads.funcs[q] = h }
+    }
+    for (k in 0u64 until heads.imports.len) {
+      heads.imports[k].params = natFlat(heads.imports[k].params)
+      heads.imports[k].results = natFlat(heads.imports[k].results)
+    }
+    if (names.find(mfDivName(64)) != 0) { return Err("Legalize: function name ${String(mfDivName(64))} is reserved") }
+    var st = mfLeg(natWideCfg(),Buf<Buf<FI>>())
+    val div = natHead(st.s.divHelper(),false,false)
+    heads.funcs.push(div.share())
+    legal.funcs.push(div)
+    val err = mfLegalizeImports(legal,natWideCfg())
+    if (err.len != 0) { return Err(String(err)) }
+    val msg = mfValidateImports(legal,MfValidation(64,true,true))
+    if (msg.len != 0) { return Err(String(msg)) }
+  }
+  val hidden = natSecrets(m)
+  var secret = Buf<U64>()
+  var moved = Bytes.zeros(n+1)
+  var succ = Buf<Buf<U64>>()
+  for (q in 0u64 until heads.funcs.len) {
+    var ids = Buf<U64>()
+    if (q < n) {
+      for (k in 0u64 until scan[src[q]].calls.len) {
+        val x = scan[src[q]].calls[k]
+        if (x%2 == 0) { ids.push(place[rep[x/2]]-1) }
+        if (rep[x/2] != x/2) { moved[q] = 1 }
+      }
+      secret.push(natSecretFlags(m.funcs[src[q]],hidden[src[q]] != 0))
+    }
+    if (q == n) { secret.push(0) }
+    succ.push(ids)
+  }
+  // clever_main is called by the entry, which is public
+  natMarkEntries(m,src,succ,place[entry-1]-1,sec,secret)
+  val edges = MfEdges(mfNames(heads),succ)
+  val graph = mfGraph(edges)
+  var u = NatNames(edges.names.share(),flowIndex(m.datas.len),true,g.fName.len,g.gOff.len,natOps(),false)
+  var datas = m.datas.share()
+  datas.append(tables)
+  val stack = natDeclareAll(g,u,heads,datas,graph.out,true)?
+  val at = natArgs(g,datas.len,stack,args,u)?
+  val main = g.newFn(b"main",T_I64,Buf<U32>())
+  var p = NatPar(heads.share(),legal,src.share(),flags.share(),names,u.share(),graph.out.share(),rep,moved,secret,u.globals+datas.len,scalar,tidy,keep,tables,Buf<Bytes>())
+  for (q in 0u64 until n) { p.hits.push(Bytes()) }
+  Ok(NatPlan(p,datas,stack,at,main,scan,sec.share()))
+}
+// Build the functions of the queue, largest first: it never ends on a long one.
+partial fun NatPlan.queue(&this,skip: &Bytes,weight: &mut U64): Buf<U64> {
+  val n = this.p.src.len
+  var costs = Buf<U64>()
+  var ids = Buf<U64>()
+  for (q in 0u64 until this.p.heads.funcs.len) {
+    if (skip.len == 0 || skip[q] == 0) {
+      val w = if (q < n) this.scan[this.p.src[q]].weight else 0u64
+      weight += w
+      ids.push(q)
+      costs.push(if (this.p.tidy && q < n && (this.p.flags[q] & NS_TRAPS) != 0) 64+4*w+w*w/256 else 16+w)
+    }
+  }
+  val order = cguSortDesc(costs)
+  var out = Buf<U64>()
+  for (k in 0u64 until order.len) { out.push(ids[order[k]]) }
+  out
+}
+partial fun NatPlan.finish(&this,g: &mut M,args: U64): Result<Bool,String> {
+  val s = natMain(g,this.p.u,this.p.heads,this.main,if (this.stack) this.p.stack else NONE.toU64(),this.args,args,true,this.sec)?
+  Ok(true)
+}
+// Add the program to g, as natModule does.
+// tidy: Flow has not been optimized, so run Linear and what follows it.
+suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: &Buf<Bytes>,tidy: Bool,dir: &String,jobs: U64,sec: &NatSec,stats: &mut MfStats): Result<Bool,String> {
+  val names = mfNames(m)
+  val scan = natScan(m,names,jobs)
+  val rep = natFoldScan(m,names,scan.share(),jobs)
+  val folded = natFolded(rep)
+  val plan = natPlan(g,m,names,scan,rep,args,tidy,tidy && dir != "",sec)?
+  var p = plan.p.share()
+  val n = p.src.len
+  // otherwise they are the counts of the Flow optimizer
+  if (tidy) { stats = MfStats(n,0,0,0) }
+  stats.folded += folded
+  var weight = 0u64
+  val queue = plan.queue(Bytes(),weight)
+  val width = natWidth(jobs,weight,queue.len)
+  var keys = Buf<U64>()
+  if (p.keep) {
+    keys = natKeys(m,p,width)
+    for (q in 0u64 until n) {
+      if ((p.flags[q] & NS_TRAPS) != 0) {
+        val b = mfLoadImage(fs,"$dir/n-${keys[q]}.bin",keys[q])
+        if (b.len != 0) { p.hits[q] = b; stats.hits += 1 }
+      }
+    }
+  }
+  val parts = natBuildRun(m,p,g,queue,width)
+  natJoinPacked(fs,c,g,p,parts,keys,dir,stats)?
+  plan.finish(g,args.len)
+}
+// The records in the order of the functions, so g and the error do not depend on the workers.
+// natJoin reads the code into g. natJoinPacked leaves it to those that compile it (packs.clvr in lib/nat).
+// skip, by function if it is not empty: 1 was not built (nat_incr.clvr)
+data NatPlace(val part: Buf<U64>,val start: Buf<U64>)
+partial fun natPlaces(parts: &Buf<Buf<U32>>,n: U64): NatPlace {
+  var r = NatPlace(Buf<U64>.zeros(n),Buf<U64>.zeros(n))
+  for (k in 0u64 until parts.len) {
+    var at = 0u64
+    while (at < parts[k].len) {
+      r.part[parts[k][at].toU64()] = k+1
+      r.start[parts[k][at].toU64()] = at
+      at += parts[k][at+1].toU64()
+    }
+  }
+  r
+}
+// the declaration of function q from its record, and the piece to cache; the position of putRefs
+partial fun natTakeHead(fs: &mut Fs,g: &mut M,p: &NatPar,src: &Buf<U32>,q: U64,start: U64,keys: &Buf<U64>,dir: &String,suffix: &String,stats: &mut MfStats): U64 {
+  val id = p.u.first+q
+  g.fDefined[id] = 1
+  g.fFlags[id] = natGet64(src,start+3)
+  g.fParRO[id] = natGet64(src,start+5)
+  g.fParNA[id] = natGet64(src,start+7)
+  val count = src[start+9].toU64()
+  if (count == 0) { g.fExt[id] = 0 }
+  else {
+    var ext = Buf<U32>()
+    for (j in 0u64 until count) { ext.push(src[start+10+j]) }
+    val l = g.newList(ext)
+    g.fExt[id] = l
+  }
+  if (src[start+10+count] == 0) { return start+11+count }
+  var piece = Bytes()
+  val at = takeWords(src,start+10+count,piece)
+  if (mfStoreImage(fs,"$dir/n-${keys[q]}.bin",keys[q],piece,suffix)) { stats.stored += 1 }
+  at
+}
+partial fun natTakeError(src: &Buf<U32>,start: U64): String {
+  var msg = Bytes()
+  val at = takeWords(src,start+3,msg)
+  String(msg)
+}
+partial fun natJoin(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<Buf<U32>>,keys: &Buf<U64>,dir: &String,skip: &Bytes,stats: &mut MfStats): Result<Bool,String> {
+  val n = p.heads.funcs.len
+  val x = natPlaces(parts,n)
+  // the instructions of all functions; growing copies them again and again
+  var count = 0u64
+  for (q in 0u64 until n) {
+    if (x.part[q] != 0) {
+      val k = x.part[q]-1
+      if (parts[k][x.start[q]+2] != 0) {
+        val piece = x.start[q]+10+parts[k][x.start[q]+9].toU64()
+        val refs = piece+1+(parts[k][piece].toU64()+3)/4
+        count += parts[k][refs+1+parts[k][refs].toU64()+4].toU64()
+      }
+    }
+  }
+  g.reserveInsts(count+1000)   // and main
+  val suffix = ".tmp${c.now()}"
+  for (q in 0u64 until n) {
+    if (skip.len != 0 && skip[q] != 0) { continue }
+    if (x.part[q] == 0) { return Err("NatIR: a function is missing") }
+    val k = x.part[q]-1
+    if (parts[k][x.start[q]+2] == 0) { return Err(natTakeError(parts[k],x.start[q])) }
+    val refs = natTakeHead(fs,g,p,parts[k],q,x.start[q],keys,dir,suffix,stats)
+    g.unpackFn(parts[k],refs+1+parts[k][refs].toU64())
+  }
+  Ok(true)
+}
+partial fun natJoinPacked(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<Buf<U32>>,keys: &Buf<U64>,dir: &String,stats: &mut MfStats): Result<Bool,String> {
+  val n = p.heads.funcs.len
+  val x = natPlaces(parts,n)
+  g.pk.recs = parts.share()
+  val suffix = ".tmp${c.now()}"
+  for (q in 0u64 until n) {
+    if (x.part[q] == 0) { return Err("NatIR: a function is missing") }
+    val k = x.part[q]-1
+    if (parts[k][x.start[q]+2] == 0) { return Err(natTakeError(parts[k],x.start[q])) }
+    val refs = natTakeHead(fs,g,p,parts[k],q,x.start[q],keys,dir,suffix,stats)
+    g.keepPacked(p.u.first+q,k,refs,refs+1+parts[k][refs].toU64())
+  }
+  Ok(true)
+}

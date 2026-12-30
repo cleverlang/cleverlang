@@ -1,0 +1,130 @@
+package cleverc
+
+
+partial fun mfLaneAddr(a: FAddr,l: U64,k: U64): FAddr = FAddr(a.base,a.index,a.scale,a.offset+k*mfBytes(l))
+partial fun MfScalarize.inst(&mut this,i: &FI) {
+  if (i is FI.Prim) {
+    val p = lprim(i.prim)
+    if (feq(p.words[0],b"vec")) { this.prim(i.ds,p,i.args); return }
+    if (p.sub(b"vec") && (p.op(b"select") || p.op(b"ctSelect") || p.op(b"declassify"))) {
+      val head = if (p.op(b"select")) b"Clever.Prim.scalar (Clever.ScalarPrim." else b"Clever.Prim.ct (Clever.CtPrim."
+      val l = p.num(0)
+      val op = ll5(head,p.words[1],b" (Clever.Flow.VTy.bv ",mfPrimW(l),b"))")
+      val xs = this.readArgs(i.ds,i.args)
+      val ds = this.lanes[i.ds[0]].share()
+      for (k in 0u64 until ds.len) {
+        var args = Buf<FOp>()
+        for (j in 0u64 until xs.len) { args.push(if (xs[j].len == 1) xs[j][0] else if (k < xs[j].len) xs[j][k] else FOp(l,0)) }
+        this.out.push(FI.Prim(mfOne(ds[k]),op.share(),args))
+      }
+      return
+    }
+    for (q in 0u64 until i.ds.len) { if (this.vec(i.ds[q])) { this.error = ll2(b"Scalarize: vector result from ",i.prim); return } }
+    for (q in 0u64 until i.args.len) {
+      if (i.args[q].w == 0 && this.vec(i.args[q].v.truncU64())) { this.error = ll2(b"Scalarize: vector argument to ",i.prim); return }
+    }
+  }
+  if (i is FI.Mov && this.vec(i.d)) {
+    val xs = this.readArgs(mfOne(i.d),mfArg(i.a))
+    for (k in 0u64 until mfMin64(xs[0].len,this.lanes[i.d].len)) { this.out.push(FI.Mov(this.lanes[i.d][k],xs[0][k])) }
+    if (i.a.w == 0 && mfHas(this.temps,i.d) && this.consts[i.a.v.truncU64()].len != 0) {
+      val vals = this.consts[i.a.v.truncU64()].share()
+      this.consts[i.d] = vals
+    }
+    return
+  }
+  if (i is FI.Select && i.t.lanes != 0) {
+    val xs = this.readArgs(mfOne(i.d),mfArgs(i.a,i.b))
+    for (k in 0u64 until this.lanes[i.d].len) {
+      this.out.push(FI.Select(this.lanes[i.d][k],mfBv(i.t.w),i.cond,mfLane(xs,0,k),mfLane(xs,1,k)))
+    }
+    return
+  }
+  if (i is FI.Vload) {
+    for (k in 0u64 until this.lanes[i.d].len) { this.out.push(FI.Load(this.lanes[i.d][k],i.w,mfLaneAddr(i.addr,i.w,k))) }
+    return
+  }
+  if (i is FI.Vstore) {
+    if (i.v.w != 0 || !this.vec(i.v.v.truncU64())) { this.error = b"Scalarize: expected a vector"; return }
+    val ds = this.lanes[i.v.v.truncU64()].share()
+    for (k in 0u64 until ds.len) { this.out.push(FI.Store(i.w,mfLaneAddr(i.addr,i.w,k),lloc(ds[k]))) }
+    return
+  }
+  if (i is FI.Direct) { this.out.push(FI.Direct(this.flatIds(i.ds),i.name.share(),this.flatOps(i.args))); return }
+  if (i is FI.Extern) { this.out.push(FI.Extern(this.flatIds(i.ds),i.name.share(),this.flatOps(i.args))); return }
+  if (i is FI.Ret) { this.out.push(FI.Ret(this.flatOps(i.args))); return }
+  this.out.push(i.share())
+}
+partial fun MfScalarize.body(&mut this,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val saved = this.out.share()
+  this.out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    if (this.error.len > 0) { break }
+    val i = bs[id][j].share()
+    var ids = mfChildren(i)
+    if (ids.len == 0) { this.inst(i) }
+    else {
+      for (q in 0u64 until ids.len) { ids[q] = this.body(bs,ids[q]) }
+      this.out.push(mfRebuild(i,ids))
+    }
+  }
+  val result = mfBody(bs,this.out.share())
+  this.out = saved
+  result
+}
+partial fun mfHasVec(f: &FFunc): Bool {
+  for (j in 0u64 until f.locals.len) { if (f.locals[j].t.lanes != 0) { return true } }
+  false
+}
+partial fun mfScalarizeFunc(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,tables: &mut Buf<FData>): Bytes {
+  if (!mfHasVec(f)) { return Bytes() }
+  val n = mfNext(f)
+  var s = MfScalarize(Buf<FLocal>(),n,Buf<Buf<U64>>(),Buf<U64>.zeros(n),Buf<FI>(),Buf<U64>(),
+    Buf<Bytes>(),tables.share(),Buf<U64>(),Buf<MfLaneByte>(),Bytes())
+  for (j in 0u64 until n) {
+    s.lanes.push(Buf<U64>())
+    s.consts.push(Bytes())
+    s.bytesOf.push(MfLaneByte(mfAbsent(),0,0))
+  }
+  for (j in 0u64 until f.locals.len) {
+    val l = f.locals[j].share()
+    val temp = !l.mutable && !mfHas(f.params,l.id)
+    if (temp) { s.temps.push(l.id) }
+    if (l.t.lanes == 0) { s.locals.push(l) }
+    else {
+      var ds = Buf<U64>()
+      for (k in 0u64 until l.t.lanes) { ds.push(s.fresh(l.t.w,ll3(l.name,b"_",lnum(k)),l.mutable)) }
+      if (temp) { s.stable.append(ds) }
+      s.lanes[l.id] = ds
+      s.widths[l.id] = l.t.w
+    }
+  }
+  f.params = s.flatIds(f.params)
+  var rs = Buf<FTy>()
+  for (j in 0u64 until f.results.len) {
+    val t = f.results[j]
+    if (t.lanes == 0) { rs.push(t) }
+    else { for (k in 0u64 until t.lanes) { rs.push(mfBv(t.w)) } }
+  }
+  f.results = rs
+  f.body = s.body(bs,f.body)
+  f.locals = s.locals.share()
+  tables = s.tables.share()
+  s.error.share()
+}
+partial fun mfScalarize(m: &mut FModule,keep: &Buf<Bytes>): Bytes {
+  var tables = Buf<FData>()
+  for (j in 0u64 until m.funcs.len) {
+    if (!mfNamed(keep,m.funcs[j].name)) {
+      var f = m.funcs[j].share()
+      val err = mfScalarizeFunc(m.bodies,f,tables)
+      if (err.len != 0) { return err }
+      m.funcs[j] = f
+    }
+  }
+  m.datas.append(tables)
+  mfCompact(m)
+  val table = mfPrimTable(m)
+  m.primitives = table
+  Bytes()
+}

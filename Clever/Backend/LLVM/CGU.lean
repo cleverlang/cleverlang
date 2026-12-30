@@ -16,7 +16,8 @@ that an edit changes few modules:
   module, so that a new function or literal does not rename anything else.
 * With `mirror`, a small function of another module is also printed here as
   `available_externally`, so that LLVM can inline it without link-time optimization.
-* When `numShards ≤ 1` callers use `emitLLVM`, so hello-world pays no sharding overhead.
+* `numShards ≤ 1` is one module from `emitLLVM`: a small program's release build. Its other
+  builds have two, so that an edit does not compile the runtime again (`Cli.LLVM.plan`).
 -/
 
 namespace Clever.Backend.LLVM.CGU
@@ -168,15 +169,45 @@ private def scanRuntimeHook (bare : Bool) (f : Func) (acc : ShardNeeds) : ShardN
     | _ => acc
 
 /-- Canonical `declare` for a `cleverlibc` system export referenced from shard `k > 0`. -/
-private def declareSysExport (name : String) (params results : List VTy) : M Unit := do
+private def sysDeclaration (name : String) (params results : List VTy) : String :=
   match name with
   | "sysio_alloc" =>
-    declare "declare hidden noalias noundef nonnull align 16 ptr @sysio_alloc(i64, i32) nounwind allocsize(0)"
+    "declare hidden noalias noundef nonnull align 16 ptr @sysio_alloc(i64, i32) nounwind allocsize(0)"
   | "sysio_resize" =>
-    declare "declare hidden align 16 ptr @sysio_resize(ptr, i64) nounwind"
+    "declare hidden align 16 ptr @sysio_resize(ptr, i64) nounwind"
   | _ =>
     let ps := ", ".intercalate (params.map ty)
-    declare s!"declare hidden {resultTy results} {symbol name}({ps}) nounwind"
+    s!"declare hidden {resultTy results} {symbol name}({ps}) nounwind"
+
+private def declareSysExport (name : String) (params results : List VTy) : M Unit :=
+  declare (sysDeclaration name params results)
+
+/-- What an application module has to know of the runtime: the declaration of each export. -/
+abbrev RuntimeAbi := Std.HashMap String String
+
+def runtimeAbi (rt : Flow.Module) : RuntimeAbi :=
+  rt.funcs.foldl (init := {}) fun h f => match f.export_ with
+    | some n => h.insert n (sysDeclaration n f.paramTys f.results)
+    | none => h
+
+/-- The parts of the runtime a program may do without, by the names of their exports: they are
+most of it, and most programs use none. -/
+private def runtimeGroups : List String := ["clever_fs_", "clever_net_", "clever_io_proc_"]
+
+/-- The groups that the exports `asked` for are in. -/
+private def groupsOf (asked : Std.HashSet String) : List String :=
+  runtimeGroups.filter fun g => asked.any (·.startsWith g)
+
+/-- `RuntimeAbi` as text, a line `NAME DECLARATION` for each export, and back. -/
+def RuntimeAbi.render (abi : RuntimeAbi) : String :=
+  "\n".intercalate (abi.toList.map fun (n, d) => s!"{n} {d}").mergeSort ++ "\nend\n"
+
+def RuntimeAbi.parse? (text : String) : Option RuntimeAbi :=
+  match (text.splitOn "\n").reverse with
+  | "" :: "end" :: lines => some <| lines.foldl (init := {}) fun h l =>
+    let n := (l.takeWhile (· != ' ')).toString
+    h.insert n (l.drop (n.length + 1)).toString
+  | _ => none
 
 /-- Rewrite `internal ` lines emitted by helpers (`Crypto.probe`, `stackLimit`, `scrubber`)
 to `dso_local hidden ` in shard 0 so shards `k > 0` can reference them. -/
@@ -228,6 +259,8 @@ Without a key, the text itself is the key. -/
 structure Part where
   key : Option String := none
   text : Unit → Except String String
+  /-- Of a program that loads addons: linked dynamically (`Cli.LLVM.link`). -/
+  addon : Bool := false
 
 /-- `xs` with every data segment named by `sym`: lowering numbers literals in program order. -/
 private partial def renameData (sym : String → String) (xs : List Inst) : List Inst :=
@@ -246,18 +279,24 @@ private def tyKey (ts : List VTy) : String :=
 /-! ## Multi-module emission -/
 
 /-- Emit `app` and the `cleverlibc` runtime as `numShards` LLVM IR modules that link into one
-executable: the runtime module and `numShards - 1` application modules. When `numShards ≤ 1`
-or `app` has one function, a 1-element array from `emitLLVM`.
+executable: the runtime module and `numShards - 1` application modules. When `numShards ≤ 1`,
+or `app` has one function and not `fullRuntime`, a 1-element array from `emitLLVM`.
 
 `runtime` is lowered only if a module is printed that needs it, in a task of its own: a thread
 that waits for a thunk keeps its place in the pool, so when the thunk itself waited for tasks
 (`Par.parMap`) and the modules printed in parallel all waited for it, nothing could run them. `envKey` must determine it,
-`single` is its field of that name, and `args` and `sandbox` are its others. -/
+`single` is its field of that name, and `args` and `sandbox` are its others.
+
+With `fullRuntime` the runtime module exports whole groups (`runtimeGroups`), not only what this
+program asks for (the linker leaves the rest out): its key, and so its object, is then the same
+for every program that starts alike and uses the same groups. `abi?`: what `runtimeAbi` said of the same runtime before; then
+the application modules do not need it lowered. -/
 def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Except String Runtime)))
     (envKey : String) (single : Bool) (args : List (Array UInt8)) (sandbox : Option Sandbox)
-    (darwin := false) (opts : Options := {}) (numShards : Nat := 1) (mirror := true) :
+    (darwin := false) (opts : Options := {}) (numShards : Nat := 1) (mirror := true)
+    (fullRuntime := false) (abi? : Option RuntimeAbi := none) :
     Except String (Array Part) := do
-  if numShards ≤ 1 || app.funcs.length ≤ 1 then
+  if numShards ≤ 1 || (app.funcs.length ≤ 1 && !fullRuntime) then
     return #[{ text := fun _ => do emitLLVM app arm (some (← runtime.get.get)) darwin opts }]
   let eff := min (numShards - 1) app.funcs.length
   let shardOf := partition app eff
@@ -317,10 +356,9 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
   -- The functions of every module, in the order of their symbols.
   let mut shardFuncs : Array (Array Nat) := Array.replicate eff #[]
   let syms := funcs.map fun f => names.getD f.name ""
-  let order := (Array.range n).qsort fun i j => syms[i]! < syms[j]!
-  for i in order do
-    let k := shardOf[i]!
-    shardFuncs := shardFuncs.set! k (shardFuncs[k]!.push i)
+  for i in [:n] do
+    shardFuncs := shardFuncs.modify shardOf[i]! (·.push i)
+  shardFuncs := Par.parMap (·.qsort fun i j => syms[i]! < syms[j]!) shardFuncs (minChunk := 1)
   -- Scan what each module needs, mirrored bodies included.
   let scanShard (k : Nat) : Array Nat × ShardNeeds := Id.run do
     let scan (needs : ShardNeeds) (i : Nat) : ShardNeeds := Id.run do
@@ -411,20 +449,22 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
       line s!"@{gname} = internal global [{bytes} x i8] zeroinitializer, align 64"
     if rt.single then line "@clv.local = dso_local hidden global ptr null, align 8"
     else if darwin then line "@clv.local = dso_local hidden thread_local global ptr null, align 8"
-    unit rt.flow arm darwin true true rt.single crypto (rt.globals.map Prod.fst) {} (cguSystem := true) (cguCross := crossSys)
+    unit rt.flow arm darwin true true rt.single crypto (rt.globals.map Prod.fst) {} (cguSystem := true)
+      (cguCross := if !fullRuntime then crossSys else
+        let out := runtimeGroups.filter (!(groupsOf crossSys).contains ·)
+        Std.HashSet.ofList <| (rt.flow.funcs.filterMap (·.export_)).filter fun n => !out.any (n.startsWith ·))
     entry arm darwin rt.args main.results rt.sandbox
     let ps := ", ".intercalate (rt.args.map fun _ => "ptr")
     declare s!"declare hidden {resultTy main.results} @clever_main({ps}) nounwind"
   let appModule (k : Nat) : M Unit := do
     -- What the runtime exports, for the declarations of this module.
-    let mut sysExports : Std.HashMap String Func := {}
+    let mut sysExports : RuntimeAbi := {}
     unless shardNeeds[k]!.externs.isEmpty do
-      let rt ← match runtime.get.get with
-        | .ok rt => pure rt
-        | .error e => throw e
-      for sf in rt.flow.funcs do
-        if let some exp := sf.export_ then
-          sysExports := sysExports.insert exp sf
+      sysExports ← match abi? with
+        | some abi => pure abi
+        | none => match runtime.get.get with
+          | .ok rt => pure (runtimeAbi rt.flow)
+          | .error e => throw e
     let needs := shardNeeds[k]!
     let mirrored := Std.HashSet.ofList (shardMirrors[k]!.toList.map fun i => funcs[i]!.name)
     header
@@ -460,8 +500,10 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
         declareSysExport h [.ptr, .bv .w64] []
       | _ => pure ()
     for ext in needs.externs.toList do
-      if let some sf := sysExports.get? ext then
-        declareSysExport ext sf.paramTys sf.results
+      -- (what `Driver.linuxModules` says when it lowers the runtime for the program's imports)
+      let some d := (sysExports.get? ext).filter fun _ => !ext.startsWith "sysio_"
+        | throw s!"cleverlibc: unavailable foreign import {ext}"
+      declare d
     -- Declare the functions of other modules that this one calls and does not print.
     for callee in needs.funcs.toList do
       if let some (ci, g) := funcByName.get? callee then
@@ -498,7 +540,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
       match (function c app opts f).run { nextScope := scope } with
       | .error e => throw s!"in {f.name}: {e}"
       | .ok (_, st) =>
-        if st.nextScope > scope + f.extents.length + 1 then
+        if st.nextScope > scope + f.params.length + 1 then
           throw s!"in {f.name}: LLVM: alias scope count"
         let out := if !copy then st.out else st.out.map fun ln =>
           if ln.startsWith "define dso_local hidden " then
@@ -506,7 +548,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
           else ln
         modify fun s => {
           s with
-          nextScope := scope + f.extents.length + 1
+          nextScope := scope + f.params.length + 1
           out := s.out.push ("\n".intercalate out.toList),
           decls := st.decls.fold (·.insert ·) s.decls }
   -- What the text of a module depends on. Keep in step with `appModule` and `runtimeModule`.
@@ -551,7 +593,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
         { f with body := renameData dataSym f.body, locals := f.locals.map ({ · with name := "" }) })
     return Hash.Fast.hexBytes b
   let runtimeKey := Hash.Fast.hexStr
-    s!"{shared}|runtime|{sorted crossSys}|{args}|{reprStr main.results}|{sandbox.map fun x => (x.fs, x.net, x.profile)}"
+    s!"{shared}|runtime|{if fullRuntime then s!"groups {groupsOf crossSys}" else sorted crossSys}|{args}|{reprStr main.results}|{sandbox.map fun x => (x.fs, x.net, x.profile)}"
   -- numbered from 0: the key of a module does not change with the number before it
   let keys := (Array.range eff).map fun k => Task.spawn fun _ => keyOf k
   let render (m : M Unit) : Except String String := do

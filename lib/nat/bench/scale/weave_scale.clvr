@@ -1,0 +1,248 @@
+package natscale
+
+import nat.*
+import weave.*
+import isa.*
+
+// =============================================================================================
+// natWeaveVerifyAll at Linux-SMP scale: a synthetic NatIR module of N noinline functions, each
+// calling the previous one (one call fixup per function), compiled with the runtime for darwin-arm64
+// and linux-x86_64. The unit preparation (bounds, call sites, __rt_trap) is timed both ways on the
+// same build:
+//   before  the algorithm of fd66269c (kept here only as the reference): per unit, natWeaveEnd
+//           scans every function start, findFn searches __rt_trap by name and every call
+//           instruction scans every fixup: O(F * (F + X))
+//   after   natWeaveIndex + natWeaveDeclare: O(F + X + text)
+// Both must give byte-identical units and effect tables; then natWeaveVerifyAll lifts and checks
+// every unit (all must be accepted).
+// =============================================================================================
+
+// the synthetic module: N noinline functions g_i(x) of four shapes, each calling g_{i-1} (g_0 returns
+// x), and main calling g_{N-1}:
+//   0  straight line: g_{i-1}(x + i) ^ x
+//   1  a counted loop (trip count x & 15) folding x, then the call
+//   2  a two-way join: the call on one side, arithmetic on the other
+//   3  twelve values live across the call (spills)
+partial fun scaleSrc(n: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) {
+    b.append(b"fun @g")
+    appendU64(b, i)
+    b.append(b"(i64): i64 noinline export {\nb0:\n  %0 = param i64 #0\n")
+    val k = i % 4u64
+    if (i == 0u64) {
+      b.append(b"  ret %0\n}\n")
+    } else if (k == 0u64) {
+      b.append(b"  %1 = const i64 #")
+      appendU64(b, i)
+      b.append(b"\n  %2 = add i64 %0, %1\n  %3 = call i64 @g")
+      appendU64(b, i - 1u64)
+      b.append(b" %2\n  %4 = xor i64 %3, %0\n  ret %4\n}\n")
+    } else if (k == 1u64) {
+      b.append(b"  %1 = const i64 #0\n  %2 = const i64 #1\n  %3 = const i64 #15\n  %4 = and i64 %0, %3\n  %5 = const i64 #")
+      appendU64(b, i)
+      b.append(b"\n  br b1\nb1:\n  %6 = phi i64 [b0: %1], [b2: %9]\n  %7 = phi i64 [b0: %0], [b2: %11]\n")
+      b.append(b"  %8 = icmp i1 ult %6, %4\n  cbr %8, b2, b3\nb2:\n  %9 = add i64 %6, %2\n  %10 = mul i64 %7, %5\n")
+      b.append(b"  %11 = add i64 %10, %6\n  br b1\nb3:\n  %12 = call i64 @g")
+      appendU64(b, i - 1u64)
+      b.append(b" %7\n  ret %12\n}\n")
+    } else if (k == 2u64) {
+      b.append(b"  %1 = const i64 #1\n  %2 = and i64 %0, %1\n  %3 = icmp i1 eq %2, %1\n  cbr %3, b1, b2\n")
+      b.append(b"b1:\n  %4 = call i64 @g")
+      appendU64(b, i - 1u64)
+      b.append(b" %0\n  %5 = add i64 %4, %0\n  br b3\nb2:\n  %6 = const i64 #")
+      appendU64(b, i)
+      b.append(b"\n  %7 = xor i64 %0, %6\n  %8 = lshr i64 %7, %1\n  br b3\nb3:\n  %9 = phi i64 [b1: %5], [b2: %8]\n  ret %9\n}\n")
+    } else {
+      // x * c_j for j = 1..12 live across the call, then summed
+      for (j in 1u64 until 13u64) {
+        b.append(b"  %")
+        appendU64(b, 2u64 * j - 1u64)
+        b.append(b" = const i64 #")
+        appendU64(b, i * 13u64 + j)
+        b.append(b"\n  %")
+        appendU64(b, 2u64 * j)
+        b.append(b" = mul i64 %0, %")
+        appendU64(b, 2u64 * j - 1u64)
+        b.append(b"\n")
+      }
+      b.append(b"  %30 = call i64 @g")
+      appendU64(b, i - 1u64)
+      b.append(b" %0\n")
+      var acc = 30u64
+      for (j in 1u64 until 13u64) {
+        b.append(b"  %")
+        appendU64(b, 30u64 + j)
+        b.append(b" = add i64 %")
+        appendU64(b, acc)
+        b.append(b", %")
+        appendU64(b, 2u64 * j)
+        b.append(b"\n")
+        acc = 30u64 + j
+      }
+      b.append(b"  ret %42\n}\n")
+    }
+  }
+  b.append(b"fun @main(): i64 {\nb0:\n  %0 = const i64 #1\n  %1 = call i64 @g")
+  appendU64(b, n - 1u64)
+  b.append(b" %0\n  ret %1\n}\n")
+  b
+}
+
+// ---- the reference (fd66269c): O(F * (F + X)) ---------------------------------------------------
+partial fun refUnit(m: &M, o: &Obj, f: U64, t: U64, code: &mut Buf<U8>, tab: &mut WeaveTables, cmps: &mut U64): WrAbi {
+  code.clear()
+  wtClear(tab)
+  val s = o.fnOff[f]
+  var e = o.text.len
+  for (g in 0u64 until o.fnOff.len) {
+    val x = o.fnOff[g]
+    if (x != 0xFFFFFFFFFFFFFFFFu64 && x > s && x < e) { e = x }
+  }
+  cmps = cmps + o.fnOff.len
+  for (i in s until e) { code.push(o.text[i]) }
+  val abi = natWeaveAbi(m, o, f, t)
+  val trap = m.findFn(b"__rt_trap").toU64()
+  var u = uNew()
+  var pc = 0u64
+  while (pc < code.len) decreases (code.len - pc) {
+    rdUop(abi.arch, code, pc, code.len, u)
+    val l = if (u.len == 0u32) { 1u64 } else { u.len.toU64() }
+    if (u.cls == UC_CALL || u.cls == UC_B) {
+      cmps = cmps + o.fixOff.len
+      for (j in 0u64 until o.fixOff.len) {
+        val fo = o.fixOff[j]
+        val kd = o.fixKind[j]
+        if (fo >= s + pc && fo < s + pc + l && (kd == FX_BL || kd == FX_REL32 || kd == FX_B)) {
+          val callee = o.fixTgt[j]
+          natWeaveCall(m, tab, abi.arch, pc.truncU32(), callee, callee == trap)
+        }
+      }
+    }
+    pc = pc + l
+  }
+  abi
+}
+
+// a digest of a prepared unit: its bytes and its effects (site, resource, kind)
+partial fun unitDigest(h0: U64, code: &Buf<U8>, tab: &WeaveTables): U64 {
+  var h = h0
+  for (i in 0u64 until code.len) { h = (h ^ code[i].toU64()) *% 0x100000001B3u64 }
+  for (e in 0u64 until wtNumEffects(tab)) {
+    h = (h ^ weSite(tab, e).toU64()) *% 0x100000001B3u64
+    h = (h ^ weResource(tab, e).toU64()) *% 0x100000001B3u64
+    h = (h ^ weKind(weTail(tab, e)).toU64()) *% 0x100000001B3u64
+  }
+  h
+}
+
+partial fun putDec(out: &mut Out, x: U64) {
+  var b = Buf<U8>()
+  appendU64(b, x)
+  out.print(b)
+}
+
+partial fun putMs(out: &mut Out, ns: U64) {
+  putDec(out, ns / 1000000u64)
+  out.print(b".")
+  val f = (ns % 1000000u64) / 1000u64
+  if (f < 100u64) { out.print(b"0") }
+  if (f < 10u64) { out.print(b"0") }
+  putDec(out, f)
+  out.print(b" ms")
+}
+
+// one target: returns the number of failures
+partial fun weaveScale(out: &mut Out, clock: &mut Clock, n: U64, tg: U64, policy: U64): U64 {
+  var m = natNewModule(tg, 2u64)
+  m.regs[R_FORCELS] = policy
+  var o = newObj()
+  val c0 = clock.now()
+  if (!natWeaveBuild(scaleSrc(n), tg, m, o)) {
+    out.println(b"  FAIL build")
+    return 1u64
+  }
+  val c1 = clock.now()
+  var units = 0u64
+  for (f in 0u64 until o.fnOff.len) { if (o.fnOff[f] != 0xFFFFFFFFFFFFFFFFu64) { units = units + 1u64 } }
+  out.print(if (tg == 0u64) { b"darwin-arm64: " } else { b"linux-x86_64: " })
+  putDec(out, units)
+  out.print(b" units, ")
+  putDec(out, o.text.len)
+  out.print(b" B of text, ")
+  putDec(out, o.fixOff.len)
+  out.print(b" fixups; build ")
+  putMs(out, c1 - c0)
+  out.println(b"")
+  var code = Buf<U8>()
+  var tab = wtNew()
+  // before: the O(F * (F + X)) preparation of every unit
+  var cmps = 0u64
+  var hRef = 0xCBF29CE484222325u64
+  val r0 = clock.now()
+  for (f in 0u64 until o.fnOff.len) {
+    if (o.fnOff[f] != 0xFFFFFFFFFFFFFFFFu64) {
+      val abi = refUnit(m, o, f, tg, code, tab, cmps)
+      hRef = unitDigest(hRef, code, tab) +% f
+    }
+  }
+  val r1 = clock.now()
+  // after: the index, then every unit in index order (digested in function order for the compare)
+  val ix = natWeaveIndex(m, o)
+  var hs = Buf<U64>.zeros(o.fnOff.len)
+  var fc = 0u64
+  for (i in 0u64 until ix.order.len) {
+    val f = ix.order[i].toU64()
+    val s = o.fnOff[f]
+    while (fc < ix.fix.len && o.fixOff[ix.fix[fc].toU64()] < s) decreases (ix.fix.len - fc) { fc = fc + 1u64 }
+    val abi = natWeaveAbi(m, o, f, tg)
+    natWeaveDeclare(m, o, s, ix.end[f], ix.fix, fc, ix.trap, abi.arch, code, tab)
+    hs[f] = unitDigest(0u64, code, tab)
+  }
+  val r2 = clock.now()
+  // the same per-unit digests in function order
+  var hIx = 0xCBF29CE484222325u64
+  var h2 = 0xCBF29CE484222325u64
+  for (f in 0u64 until o.fnOff.len) {
+    if (o.fnOff[f] != 0xFFFFFFFFFFFFFFFFu64) {
+      val abi = refUnit(m, o, f, tg, code, tab, cmps)
+      h2 = unitDigest(0u64, code, tab)
+      if (h2 != hs[f]) { hIx = hIx +% 1u64 }
+    }
+  }
+  val same = hIx == 0xCBF29CE484222325u64
+  out.print(b"  unit preparation  before (fd66269c, O(F^2)) ")
+  putMs(out, r1 - r0)
+  out.print(b" [")
+  putDec(out, cmps / 2u64)
+  out.print(b" scans]   after (natWeaveIndex, O(F)) ")
+  putMs(out, r2 - r1)
+  out.print(b"   speedup ")
+  putDec(out, (r1 - r0) / (if (r2 - r1 == 0u64) { 1u64 } else { r2 - r1 }))
+  out.println(if (same) { b"x; units and effect tables identical" } else { b"x; FAIL: units differ" })
+  // the whole-module check with the index (lift + check every unit)
+  var k = wkNew()
+  var r = wrNew()
+  var bad = 0u64
+  var badRes = 0u64
+  val v0 = clock.now()
+  val rej = natWeaveVerifyAll(m, o, tg, k, tab, r, code, bad, badRes)
+  val v1 = clock.now()
+  out.print(b"  natWeaveVerifyAll (index + lift + check of every unit) ")
+  putMs(out, v1 - v0)
+  out.print(b": ")
+  putDec(out, rej)
+  out.println(b" rejected")
+  if (rej != 0u64) {
+    out.print(b"  first rejected: ")
+    var nm = Buf<U8>()
+    m.appendSym(nm, m.fName[bad])
+    out.print(nm)
+    out.print(b": ")
+    out.print(wrClassName(wrErrClass(badRes)))
+    out.print(b" at pc ")
+    putDec(out, wrErrPc(badRes))
+    out.println(b"")
+  }
+  (if (same) { 0u64 } else { 1u64 }) + (if (rej == 0u64) { 0u64 } else { 1u64 })
+}

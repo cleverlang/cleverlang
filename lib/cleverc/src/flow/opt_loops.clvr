@@ -1,0 +1,178 @@
+package cleverc
+
+// What CoWHoist, PushStrip and ByteLoop share: counted loops, fresh locals and labels, clones.
+
+data MfLoops(val locals: Buf<FLocal>,val next: U64,val label: U64,val loadBounds: Buf<FBound>,val changed: Bool,
+  val f: FFunc,val allocas: Bytes,val frames: Buf<MfPos>)
+partial fun mfLoops(bs: &Buf<Buf<FI>>,f: &FFunc): MfLoops {
+  val n = mfNext(f)
+  var s = MfLoops(f.locals.share(),n,0,f.loadBounds.share(),false,f.share(),Bytes.zeros(n),Buf<MfPos>())
+  mfAllocas(bs,f.body,s.allocas)
+  s
+}
+partial fun mfAllocas(bs: &Buf<Buf<FI>>,id: U64,out: &mut Buf<U8>) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Alloca) { out[i.d] = 1 }
+    else if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { mfAllocas(bs,ids[k],out) }
+    }
+  }
+}
+partial fun MfLoops.done(&this,f: &mut FFunc,body: U64): Bool {
+  if (!this.changed) { return false }
+  f.body = body
+  f.locals = this.locals.share()
+  f.loadBounds = this.loadBounds.share()
+  true
+}
+partial fun mfCalls(bs: &Buf<Buf<FI>>,id: U64,name: &Bytes): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Direct) { if (feq(i.name,name)) { return true } }
+    else if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { if (mfCalls(bs,ids[k],name)) { return true } }
+    }
+  }
+  false
+}
+partial fun MfLoops.fresh(&mut this,t: FTy,name: Bytes,mutable: Bool): U64 {
+  val d = this.next
+  this.next = d+1
+  this.locals.push(FLocal(d,name,t,mutable,0))
+  d
+}
+partial fun MfLoops.word(&mut this,name: Bytes): U64 = this.fresh(mfBv(64),name,false)
+partial fun MfLoops.bit(&mut this,name: Bytes): U64 = this.fresh(mfBv(1),name,false)
+partial fun MfLoops.freshLabel(&mut this,s: &Bytes,suffix: &Bytes): Bytes {
+  val n = this.label
+  this.label = n+1
+  ll3(s,suffix,lnum(n))
+}
+partial fun MfLoops.alloca(&this,d: U64): Bool = mfFlag(this.allocas,d)
+// The index of local d, or the number of locals.
+partial fun MfLoops.at(&this,d: U64): U64 {
+  if (d < this.locals.len && this.locals[d].id == d) { return d }
+  for (j in 0u64 until this.locals.len) { if (this.locals[j].id == d) { return j } }
+  this.locals.len
+}
+partial fun MfLoops.isMutable(&this,d: U64): Bool {
+  val k = this.at(d)
+  k < this.locals.len && this.locals[k].mutable
+}
+partial fun mfSameAddr(a: FAddr,b: FAddr): Bool =
+  leq(a.base,b.base) && leq(a.index,b.index) && a.scale == b.scale && a.offset == b.offset
+// The word at offset off of the block at h.
+partial fun mfAtWord(a: FAddr,h: U64,off: U64): Bool = mfSameAddr(a,mfAddr(lloc(h),off))
+
+partial fun mfBit(xs: &mut Buf<U8>,d: U64) {
+  while (xs.len <= d) { xs.push(0) }
+  xs[d] = 1
+}
+partial fun mfBits(ids: &Buf<U64>): Bytes {
+  var out = Buf<U8>()
+  for (j in 0u64 until ids.len) { mfBit(out,ids[j]) }
+  out
+}
+partial fun mfSetReads(bs: &Buf<Buf<FI>>,id: U64,from: U64,out: &mut Buf<U8>) {
+  var ids = Buf<U64>()
+  for (j in from until bs[id].len) { mfAccessInst(bs,bs[id][j],false,ids) }
+  for (j in 0u64 until ids.len) { mfBit(out,ids[j]) }
+}
+// The locals read after the loop being looked at: behind it and behind each instruction around it.
+partial fun MfLoops.after(&this,bs: &Buf<Buf<FI>>): Bytes {
+  var out = Buf<U8>()
+  for (j in 0u64 until this.frames.len) { mfSetReads(bs,this.frames[j].id,this.frames[j].index+1,out) }
+  out
+}
+// i := i+1; back to the loop
+partial fun mfCounted(xs: &Buf<FI>,exit: &Bytes,back: &Bytes): MfLvDef {
+  val none = MfLvDef(0,255,0,mfAbsent(),mfAbsent())
+  if (xs.len < 4) { return none }
+  val t = xs[0].share()
+  val b = xs[1].share()
+  val s = xs[xs.len-2].share()
+  val r = xs[xs.len-1].share()
+  if (t is FI.Bin && b is FI.BrIf && s is FI.Bin && r is FI.Br) {
+    if (t.op == 18 && t.w == 64 && t.a.w == 0 && lis(b.cond,t.d) && feq(b.label,exit) && feq(r.label,back)) {
+      val iv = t.a.v.truncU64()
+      if (s.d == iv && s.op == 0 && s.w == 64 && leq(s.a,t.a) && leq(s.b,lword(1))) {
+        return MfLvDef(iv,t.op,64,t.a,t.b)
+      }
+    }
+  }
+  none
+}
+partial fun mfStep(iv: U64,by: U64): FI = FI.Bin(iv,0,64,lloc(iv),lword(by.toU128()))
+partial fun mfMapBody(bs: &mut Buf<Buf<FI>>,map: &MfMap,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = map.apply(xs[j])
+    if (mfIsCompound(i)) {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { ids[k] = mfMapBody(bs,map,ids[k]) }
+      out.push(mfRebuild(i,ids))
+    } else { out.push(i) }
+  }
+  mfBody(bs,out)
+}
+// The renaming of a copy of code that writes ws: new temps, except those in keep. Slots stay.
+partial fun MfLoops.cloneMap(&mut this,ws: &Buf<U64>,keep: &Bytes,prefix: &Bytes,bounds: Bool): MfMap {
+  val old = this.loadBounds.share()
+  var ids = Buf<U64>.withCapacity(this.next)
+  for (d in 0u64 until this.next) { ids.push(d) }
+  for (j in 0u64 until ws.len) {
+    val d = ws[j]
+    val k = this.at(d)
+    if (!mfFlag(keep,d) && k < this.locals.len && !this.locals[k].mutable && ids[d] == d) {
+      val name = this.locals[k].name.share()
+      val e = this.fresh(this.locals[k].t,name,false)
+      ids[d] = e
+      if (bounds) {
+        var q = old.len
+        while (q > 0) {
+          q -= 1
+          if (old[q].id == d) { this.loadBounds.push(FBound(e,old[q].hi)); break }
+        }
+      }
+    }
+  }
+  MfMap(Buf<FOp>(),ids,ll2(prefix,b"_"),false)
+}
+partial fun mfReserveName(): Bytes = b"clv$buf$reserve"
+
+// CoWHoist and PushStrip: rewrite the loops of xs, inner ones first.
+partial fun MfLoops.go(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,push: Bool,escaping: &Bytes,names: &FlowIndex,pure: &Bytes): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (!mfIsCompound(i)) { out.push(i.share()); continue }
+    this.frames.push(MfPos(id,j))
+    var done = false
+    if (i is FI.Block && bs[i.body].len == 1) {
+      val l = bs[i.body][0].share()
+      if (l is FI.Loop) {
+        val zs = this.go(bs,l.body,push,escaping,names,pure)
+        done = if (push) this.strip(bs,i.label,l.label,zs,escaping,names,pure,out) else this.hoist(bs,i.label,l.label,zs,out)
+        if (!done) { out.push(FI.Block(i.label.share(),mfBody(bs,mfInst(FI.Loop(l.label.share(),zs))))); done = true }
+      }
+    }
+    if (!done) {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { ids[k] = this.go(bs,ids[k],push,escaping,names,pure) }
+      out.push(mfRebuild(i,ids))
+    }
+    this.frames.truncate(this.frames.len-1)
+  }
+  mfBody(bs,out)
+}
+// block exit [loop back body]
+partial fun mfLoopAt(bs: &mut Buf<Buf<FI>>,exit: Bytes,back: Bytes,body: U64): FI = FI.Block(exit,mfBody(bs,mfInst(FI.Loop(back,body))))
+partial fun mfLoopOf(bs: &mut Buf<Buf<FI>>,exit: Bytes,back: Bytes,xs: Buf<FI>): FI {
+  val body = mfBody(bs,xs)
+  mfLoopAt(bs,exit,back,body)
+}

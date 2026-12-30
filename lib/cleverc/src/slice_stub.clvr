@@ -1,0 +1,247 @@
+package cleverc
+
+import self.pkg.*
+import self.core.*
+import self.core_passes.*
+import self.flow.*
+import self.wire.*
+
+// A slice with stubs (slice.clvr). Without them it has the bodies of all that the edited functions call,
+// directly or not, and for `main` that is the program. But callers see little of a function besides its
+// declaration, and a full build writes that down for every function (sliceFact). So a slice can have the
+// declaration of a plain function with a stub for its body, and the passes that look into callees get what
+// was written down: MpFlags.known for the moves and for `par`, MfKnown for the lowering and the stack slots.
+//
+// The rest of what they could learn decides who may have a stub (SliceNeed.stubbed): not a function that
+// reaches an edited one, for the slice would miss a recursion; nor one that constants are computed with, or
+// that uses shared state, cannot trap, or suspends. The old slice proves the facts too: what it says of
+// the functions that it has whole must be what the full build said (sliceUpdate).
+
+const SF_PARTIAL: U8 = 1
+const SF_SUSPEND: U8 = 2
+const SF_ABORT: U8 = 4
+const SF_SHARED: U8 = 8
+const SF_HEAP: U8 = 16
+const SF_COW: U8 = 32       // then MfCowSum
+const SF_COST: U8 = 64      // then MfEnv.callCost
+const SF_PARAMS: U8 = 128   // then MfParamSets
+partial fun putNames(b: &mut Buf<U8>,xs: &Buf<Buf<Bytes>>) {
+  putNat(b,xs.len)
+  for (j in 0u64 until xs.len) { putStrings(b,xs[j]) }
+}
+partial fun FReader.readNames(&mut this): Buf<Buf<Bytes>> {
+  val n = this.readCount()
+  var xs = Buf<Buf<Bytes>>()
+  for (j in 0u64 until n) { if (this.failed()) { break }; xs.push(this.readBlobs()) }
+  xs
+}
+// What is known of the functions of a program or a slice, by name, besides their code.
+data SliceFacts(val at: FlowIndex,val shared: FlowIndex,val heap: FlowIndex)
+partial fun sliceFacts(p: &Program,facts: &PassFacts): SliceFacts {
+  var x = SliceFacts(flowIndex(p.funcs.len),flowIndex(16),flowIndex(16))
+  for (j in 0u64 until p.funcs.len) { x.at.add(p.funcs[j].name) }
+  for (j in 0u64 until facts.shared.len) { x.shared.add(facts.shared[j].utf8) }
+  for (j in 0u64 until facts.heap.len) { x.heap.add(facts.heap[j].utf8) }
+  x
+}
+// What others can learn of function j of module m other than from its declaration.
+partial fun SliceFacts.of(&this,p: &Program,facts: &PassFacts,t: &PhaseTimes,m: &FModule,j: U64): Bytes {
+  var b = Bytes()
+  val z = this.at.find(m.funcs[j].name)
+  val params = j < t.params.kept.len
+  if (z == 0) {
+    b.push(if (params) SF_PARAMS else 0u8)
+    putIds(b,Buf<U64>())
+    putIds(b,Buf<U64>())
+  } else {
+    val f = p.funcs[z-1].share()
+    var bits = 0u8
+    if (f.eff.isPartial) { bits |= SF_PARTIAL }
+    if (f.eff.isSuspend) { bits |= SF_SUSPEND }
+    if (f.eff.abort) { bits |= SF_ABORT }
+    if (this.shared.find(f.name) != 0) { bits |= SF_SHARED }
+    if (this.heap.find(f.name) != 0) { bits |= SF_HEAP }
+    if (t.sums.len != 0) { bits |= SF_COW }
+    if (t.costs.len != 0) { bits |= SF_COST }
+    if (params) { bits |= SF_PARAMS }
+    b.push(bits)
+    var shared = Buf<U64>()
+    var keeps = Buf<U64>()
+    val k = facts.moves.funcs.find(String(f.name.share()))
+    if (k != 0) { for (q in 0u64 until f.params.len) { shared.push(facts.moves.shared[facts.moves.at[k-1]+q]); keeps.push(facts.moves.keeps[facts.moves.at[k-1]+q]) } }
+    putIds(b,shared)
+    putIds(b,keeps)
+    if (t.sums.len != 0) {
+      putBool(b,t.sums[z-1].top)
+      putNames(b,t.sums[z-1].kills)
+      putNames(b,t.sums[z-1].est)
+    }
+    if (t.costs.len != 0) { putNat(b,t.costs[z-1]) }
+  }
+  if (params) { putBlob(b,t.params.kept[j]); putBlob(b,t.params.written[j]) }
+  putStrings(b,if (z == 0) Buf<Bytes>() else p.funcs[z-1].recGroup.share())
+  b
+}
+// The stubs of a slice, for the passes. flow: also of the other functions that were not edited. They have
+// bodies, but in a recursion the lowering's facts depend on where the program enters it.
+data SliceStubs(val at: FlowIndex,val names: Buf<String>,val moves: Buf<MpKnown>,val flow: MfKnown)
+partial fun noStubs(): SliceStubs = SliceStubs(flowIndex(16),Buf<String>(),Buf<MpKnown>(),mfNoKnown())
+partial fun SliceStubs.add(&mut this,name: &Bytes,fact: &Bytes,stub: Bool): Bool {
+  var r = mfReader(fact.toBuf())
+  val bits = r.byte()
+  val shared = r.readIds()
+  val keeps = r.readIds()
+  if (stub) {
+    this.at.add(name)
+    this.names.push(String(name.toBuf()))
+    this.moves.push(MpKnown((bits & SF_HEAP) != 0,shared,keeps))
+  }
+  // the lists go with the names; nothing asks for what a fact does not have
+  if (this.flow.names.add(name) <= this.flow.cow.len) { return false }
+  var cow = mfCowUnknown()
+  if ((bits & SF_COW) != 0) {
+    val top = r.readBool()
+    val kills = r.readNames()
+    cow = MfCowSum(top,kills,r.readNames())
+  }
+  this.flow.cow.push(cow)
+  this.flow.cost.push(if ((bits & SF_COST) != 0) r.readNat() else 0u64)
+  this.flow.kept.push(if ((bits & SF_PARAMS) != 0) r.readStr() else Bytes())
+  this.flow.written.push(if ((bits & SF_PARAMS) != 0) r.readStr() else Bytes())
+  !r.failed()
+}
+
+// ---- calls in the snapshot ----
+
+// The calls between core functions as numbers of the snapshot's functions + 1. to: by core function, 0 if
+// the code has no such function; then its callees stand for it.
+data CoreCalls(val at: MpNameMap,val to: Buf<U64>)
+partial fun Snap.coreCalls(&this,facts: &PassFacts): CoreCalls {
+  var x = CoreCalls(mpNameMap(facts.names.share()),Buf<U64>())
+  for (k in 0u64 until facts.names.len) { x.to.push(this.names.find(facts.names[k].utf8)) }
+  x
+}
+partial fun CoreCalls.of(&this,facts: &PassFacts,name: &Bytes): Buf<U64> {
+  var out = Buf<U64>()
+  val k = this.at.find(String(name.toBuf()))
+  if (k == 0) { return out }
+  var todo = Buf<U64>()
+  todo.push(k-1)
+  var seen = Buf<U64>()
+  while (todo.len != 0) {
+    val f = todo.pop()!!
+    for (q in 0u64 until facts.edges[f].len) {
+      val e = facts.edges[f][q]
+      if (e < this.to.len) {
+        if (this.to[e] != 0) { if (!has64(out,this.to[e])) { out.push(this.to[e]) } }
+        else if (!has64(seen,e)) { seen.push(e); todo.push(e) }
+      }
+    }
+  }
+  out
+}
+// Of a full build: what slices with stubs need of its functions.
+partial fun Snap.learn(&mut this,core: &Program,facts: &PassFacts,t: &PhaseTimes,m: &FModule) {
+  val calls = this.coreCalls(facts)
+  val x = sliceFacts(core,facts)
+  for (j in 0u64 until m.funcs.len) {
+    this.facts.push(x.of(core,facts,t,m,j))
+    this.deps.push(calls.of(facts,m.funcs[j].name))
+  }
+  // the rules for a kernel or a constant-time intrinsic hold for all that it calls
+  var seen = Bytes.zeros(facts.names.len)
+  var todo = facts.whole.share()
+  while (todo.len != 0) {
+    val f = todo.pop()!!
+    if (f < seen.len && seen[f] == 0) {
+      seen[f] = 1
+      if (!coreContains(this.fixed,facts.names[f].utf8)) { this.fixed.push(lcopy(facts.names[f].utf8)) }
+      todo.append(facts.edges[f])
+    }
+  }
+}
+partial fun Snap.factOf(&this,j: U64): Bytes {
+  if (this.facts.len != 0) { return this.facts[j].share() }
+  var r = mfReader(this.backing.share())
+  r.pos[0] = this.know[2*j+1]
+  r.readBlob()
+}
+partial fun Snap.depsOf(&this,j: U64): Buf<U64> {
+  if (this.facts.len != 0 || this.stubs[j].len != 0) { return this.deps[j].share() }
+  var r = mfReader(this.backing.share())
+  r.pos[0] = this.know[2*j]
+  r.readIds()
+}
+// By function: does it reach one of xs?
+partial fun Snap.reaching(&this,xs: &Buf<U64>): Bytes {
+  val n = this.bodies.len
+  var first = Buf<U64>.zeros(n)
+  var next = Buf<U64>()
+  var from = Buf<U64>()
+  for (j in 0u64 until n) {
+    var es = this.edges(j)
+    es.append(this.depsOf(j))
+    for (k in 0u64 until es.len) { next.push(first[es[k]-1]); from.push(j); first[es[k]-1] = next.len }
+  }
+  var out = Bytes.zeros(n)
+  var todo = xs.toBuf()
+  while (todo.len != 0) {
+    val j = todo.pop()!!
+    if (out[j] == 0) {
+      out[j] = 1
+      var k = first[j]
+      while (k != 0) { todo.push(from[k-1]); k = next[k-1] }
+    }
+  }
+  out
+}
+
+// ---- who gets a stub ----
+
+// A slice where functions may have stubs. dirty: the declarations that were edited.
+partial fun SliceNeed.allowStubs(&mut this,dirty: &Buf<U64>) {
+  this.light = true
+  this.stub = Bytes.zeros(this.chunks.len)
+  this.main = Buf<U64>.zeros(this.chunks.len)
+  var own = Buf<U64>()
+  for (k in 0u64 until dirty.len) { own.append(this.flows[dirty[k]]) }
+  val reach = this.snap.reaching(own)
+  this.bar = reach
+  for (j in 0u64 until this.snap.fixed.len) {
+    val z = this.snap.names.find(this.snap.fixed[j])
+    if (z != 0) { this.bar[z-1] = 1 }
+  }
+  for (k in 0u64 until this.at.keys.len) { this.main[this.chunkOf[k]] = this.snap.names.find(this.at.keys[k]) }
+}
+partial fun SliceNeed.stubbed(&this,c: U64): Bool {
+  val at = this.chunks[c].at
+  val f = this.main[c]
+  if (this.chunks[c].kind != SC_PLAIN || f == 0 || this.src[at] == 64) { return false }
+  for (k in 0u64 until this.flows[c].len) { if (this.bar[this.flows[c][k]] != 0) { return false } }
+  val fact = this.snap.factOf(f-1)
+  if (fact.len == 0 || (fact[0] & (SF_SUSPEND | SF_ABORT | SF_SHARED)) != SF_ABORT) { return false }
+  val to = scEnd(this.chunks,c,this.src.len)
+  stubBody(this.src,at,scBody(this.src,at,to)).len != 0
+}
+// A body for the function at p, whose own begins at `body`: one that can trap, of the type that the function has.
+partial fun stubBody(b: &Bytes,p: U64,body: U64): Bytes {
+  if (body == 0) { return Bytes() }
+  var q = p
+  while (b[q] != 40) { q += 1 }
+  q = scBlank(b,scClose(b,q))
+  val trap = b"{\n  val stub__: U64? = null\n  val trap__ = stub__!!\n"
+  if (b[q] != 58) { return if (q == body) ll2(trap,b"}\n") else Bytes() }
+  q = scBlank(b,q+1)
+  var e = body
+  while (e > q && (b[e-1] == 32 || b[e-1] == 10)) { e -= 1 }
+  // no borrowed result, no tuple, no comment
+  for (k in q until e) { if (b[k] == 38 || b[k] == 40 || b[k] == 47) { return Bytes() } }
+  if (e == q) { return Bytes() }
+  if (b[e-1] == 63) { return ll2(trap,b"  null\n}\n") }
+  ll5(trap,b"  val none__: ",lpart(b,q,e),b"? = null\n",b"  none__!!\n}\n")
+}
+partial fun SliceNeed.stubs(&this): Buf<U64> {
+  var out = Buf<U64>()
+  for (c in 0u64 until this.stub.len) { if (this.stub[c] != 0) { out.push(c) } }
+  out
+}

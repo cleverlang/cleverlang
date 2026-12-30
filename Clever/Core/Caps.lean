@@ -21,6 +21,8 @@ extension function `M.m` of the same signature (with `M` for `C`).
   becomes `M`, every call of a member `C$m` a call of `M$m`, and the capability's record
   and members disappear. What remains is ordinary Core: every backend and the Lean model
   run it unchanged, and laws about functions over `&mut C` are laws about the model.
+  Which functions used which capability is kept beside the program (`uses`,
+  `Program.capUses`), for the tools that audit authority.
 
 Owner: `effects`.
 -/
@@ -191,6 +193,58 @@ def capHolders (datas : List DataDef) (caps : List (String × String)) : List St
           changed := true
   holders
 
+/-- What every function uses of the custom capabilities `caps` (`CapUse`), for the functions
+that use any, in program order. Asked before the models take the capabilities' place. -/
+def uses (p : Program) (caps : List (String × String)) : List CapUse := Id.run do
+  if caps.isEmpty then return []
+  -- each capability with the types that are or hold it
+  let held := caps.map fun c => (c.1, c :: (capHolders p.datas [c]).map (·, ""))
+  let externs : Std.HashSet String := p.funcs.foldl (fun s f => if f.isExtern then s.insert f.name else s) {}
+  -- a `spawn` calls the extern that stands for starting the task's body
+  let target (n : String) : String :=
+    if externs.contains n && n.endsWith "$spawn" then (n.dropEnd "$spawn".length).toString else n
+  let calls (f : Func) : List String :=
+    (f.codeExprs.flatMap Expr.callees).map target ++ f.native.toList
+  let mut callers : Std.HashMap String (List String) := {}
+  let mut direct : Std.HashMap String (List String) := {}
+  for f in p.funcs do
+    let cs := calls f
+    for g in cs do callers := callers.alter g fun o => some (f.name :: o.getD [])
+    let tys := f.ret :: f.params.map (·.ty)
+    let ds := held.filterMap fun (c, types) =>
+      if tys.any (fun t => (capIn types t).isSome) || (f.name :: cs).any (·.startsWith (c ++ "$"))
+      then some c else none
+    unless ds.isEmpty do direct := direct.insert f.name ds
+  -- from the functions that use `c` directly to their callers, each visited once
+  let mut all : Std.HashMap String (List String) := {}
+  for (c, _) in caps do
+    let mut todo := (p.funcs.map (·.name)).filter fun n => (direct.getD n []).contains c
+    let mut seen : Std.HashSet String := {}
+    while !todo.isEmpty do
+      let n := todo.head!
+      todo := todo.tail
+      if seen.contains n then continue
+      seen := seen.insert n
+      all := all.alter n fun o => some (c :: o.getD [])
+      todo := callers.getD n [] ++ todo
+  let sorted (xs : List String) : List String := xs.eraseDups.mergeSort (· ≤ ·)
+  return (p.funcs.filter fun f => target f.name == f.name).filterMap fun f => (all.get? f.name).map fun cs =>
+    { func := f.name, pos := f.pos, direct := sorted (direct.getD f.name []), all := sorted cs }
+
+-- `f` calls a member of `C`, `g` and `h` call each other and `g` calls `f`, `k` holds a `D` in
+-- a record and calls `h`, `z` calls nothing: `C` reaches all but `z`, the cycle ends, and the
+-- extern member is a user too (model mode drops it)
+#guard
+  let fn (name : String) (params : List Ty) (calls : List String) : Func :=
+    { name, params := params.map fun ty => { name := "x", ty }, ret := .unit
+      body := some (.block .unit (calls.map fun c => .expr {} (.call .unit {} c [])) (.unit .unit)) }
+  let p : Program :=
+    { datas := [{ name := "R", fields := [{ name := "d", ty := .record "D" }] }]
+      funcs := [{ fn "C$m" [.record "C"] [] with body := none, isExtern := true },
+        fn "f" [] ["C$m"], fn "g" [] ["h", "f"], fn "h" [] ["g"], fn "k" [.record "R"] ["h"], fn "z" [] []] }
+  (uses p [("D", "N"), ("C", "M")]).map (fun u => (u.func, u.direct, u.all)) ==
+    [("C$m", ["C"], ["C"]), ("f", ["C"], ["C"]), ("g", [], ["C"]), ("h", [], ["C"]), ("k", ["D"], ["C", "D"])]
+
 /-- Check the original authority of a lowered entry, including parameters
 which are unused or hold the authority inside a record. World substitution
 preserves the capability/model association in `Program.caps`. -/
@@ -331,7 +385,8 @@ def runHost (p : Program) (caps : List (String × String)) : Except String Progr
     | none => funcs := funcs.push { f' with params, ensures, varArgs }
   pure { p with
     datas := p.datas.filter fun d => (affCaps.lookup d.name).isNone
-    funcs := funcs.toList, laws := [] }
+    funcs := funcs.toList, laws := []
+    capUses := p.capUses.map fun u => { u with func := callee u.func } }
 
 /-! ## World capabilities (SPEC-v3 §4.4: `Io` and its fields)
 
@@ -341,31 +396,61 @@ the host keeps up to date) and the model type for the capability. `worldModels` 
 each symbol's model function, which the Lean model calls instead (state passing). `main`
 with an `Io` parameter is the program's entry, the export `clever_main`. -/
 
-def worldSubst (p : Program) (wc : List (String × String)) : Except String Program := do
+/-- What `worldSubst` of `p` makes of a function, and of a claim: a function of the signatures
+and attributes of `p`'s functions, its types, and whether `main` calls `Threads$run`. -/
+structure WorldStep where
+  func : Func → Func
+  /-- The new name of a callee. -/
+  callee : String → String
+  toModel : Ty → Ty
+  /-- Each member with its host symbol and its model function. -/
+  syms : List (String × String × String)
+
+def worldStep (p : Program) (wc : List (String × String)) : WorldStep :=
   let toModel : Ty → Ty := fun t => match t with
     | .record n => .record (instName wc n)
     | t => t
   let isMember (f : Func) : Option (String × String) :=
-    wc.find? fun (c, _) => f.isExtern && f.name.startsWith (c ++ "$")
+    if f.isExtern then wc.find? fun (c, _) => f.name.startsWith (c ++ "$") else none
   let syms := p.funcs.filterMap fun f => (isMember f).map fun (c, m) =>
     (f.name, hostSymbol c f, modelFn c m f.name)
   let entry := p.funcs.find? fun f => f.name == "main" && f.params.any (·.ty == .record "Io")
+  -- A callback borrowing a NativeAddon environment is an entry point only
+  -- for a library or an executable granted NativeAddon. Otherwise normal
+  -- reachability removes it (including from sandboxed/Wasm-only hosts).
+  let native (t : Ty) := t == .record "NativeAddon" || t == .record "NativeModule" || match t with
+    | .record n => (p.recordEnv.find? n).any (·.fields.head?.any (·.ty == .record "NativeAddon"))
+    | _ => false
+  let noAddon := entry.any fun f => !f.params.any (native ·.ty)
+  let domains := entry.any fun f => f.params.any (·.ty == .record "Threads") &&
+    f.codeExprs.any (·.callees.contains "Threads$run")
+  -- (the first of a name, as `find?`)
+  let symIx : Std.HashMap String String :=
+    syms.foldl (fun h (n, sym, _) => if h.contains n then h else h.insert n sym) {}
   let callee : String → String := fun n =>
-    if n == "main" && entry.isSome then "clever_main"
-    else ((syms.find? (·.1 == n)).map (·.2.1)).getD n
+    if n == "main" && entry.isSome then "clever_main" else symIx.getD n n
   let rec_ : String → String := fun n => instName wc n
-  let funcs := p.funcs.map fun f =>
+  let func (f : Func) : Func :=
     let f' := substFunc toModel callee rec_ id f
+    let f' := if noAddon && f.isExport && f.params.any (native ·.ty) then { f' with isExport := false } else f'
     match isMember f with
     | some _ => { f' with name := callee f.name, isPure := false }
-    | none => if f.name == "main" && entry.isSome then { f' with name := "clever_main", isExport := true } else f'
+    | none =>
+      if f.name == "main" && entry.isSome then { f' with name := "clever_main", isExport := true }
+      else if domains && ["domainWorker", "domainIngress"].contains f.name then { f' with isExport := true }
+      else f'
+  { func, callee, toModel, syms }
+
+def worldSubst (p : Program) (wc : List (String × String)) : Except String Program := do
+  let w := worldStep p wc
   pure { p with
-    datas := substDatas wc (substTy toModel) p.datas
-    funcs
+    datas := substDatas wc (substTy w.toModel) p.datas
+    funcs := p.funcs.map w.func
     laws := p.laws.map fun l => { l with
-      params := l.params.map fun q => { q with ty := substTy toModel q.ty }
-      claim := substE toModel callee rec_ id l.claim }
-    worldModels := syms.map fun (_, sym, g) => (sym, g) }
+      params := l.params.map fun q => { q with ty := substTy w.toModel q.ty }
+      claim := substE w.toModel w.callee (instName wc) id l.claim }
+    worldModels := w.syms.map fun (_, sym, g) => (sym, g)
+    capUses := p.capUses.map fun u => { u with func := w.callee u.func } }
 
 /-- Reserve both the private ABI and the host symbols that consume world capabilities.
 Test the effective C name too, including default and explicit member symbols. -/
@@ -384,15 +469,64 @@ def checkPlatformNames (p : Program) : Except String Unit := do
         | none => f.name
       if sym == "clever_main" then
         throw (f.pos.errorAt "host symbol `clever_main` is reserved for the program's entry (`main(io: Io)`)")
-      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_"].any (sym.startsWith ·) ||
+      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_", "clever_addon_", "clever_domain_"].any (sym.startsWith ·) ||
 
           ["ioArgCount", "ioArgLen", "ioArgByte", "ioEnvLen", "ioEnvByte"].contains sym then
         throw (f.pos.errorAt s!"private platform symbol `{sym}` is reserved for compiler-embedded I/O")
+
+/-- The group is a lexical authority boundary. Check before world substitution:
+the model types themselves are ordinary user-constructible records. -/
+private def checkDomains (p : Program) : Except String Unit := do
+  if !p.worldCaps.contains "Threads" then return
+  let grants := [("Threads", ""), ("Domain", ""), ("Ports", "")]
+  if let n :: _ := capHolders p.datas grants then
+    throw s!"`{n}`: domain capabilities cannot be stored in records or enums"
+  let enabled := (p.findFunc? "main").any (·.params.any (·.ty == .record "Threads"))
+  let mut runs := false
+  for f in p.funcs do
+    if f.origin == .ioPrelude then continue
+    if f.name == "domainIngress" && !enabled && f.params.any (·.ty == .record "Io") then
+      throw (f.pos.errorAt "domainIngress requires an explicit Threads grant")
+    if (capIn grants f.ret).isSome then
+      throw (f.pos.errorAt "domain capabilities may not escape their group")
+    for q in f.params do
+      let some c := capIn grants q.ty | continue
+      let root := match c with
+        | "Domain" => "domainWorker"
+        | "Ports" => "domainIngress"
+        | _ => "main"
+      unless enabled && q.ty == .record c && !f.isExtern && !f.isExport &&
+          (f.name == root || (c != "Threads" && q.mode != .own && !f.isSuspend)) do
+        throw (q.pos.errorAt s!"`{c}` is minted only for `{root}` by a main with Threads; only synchronous reborrows are allowed")
+    for c in f.codeExprs.flatMap Expr.callees do
+      if c == "Threads$run" then
+        if f.name != "main" || f.isSuspend then throw (f.pos.errorAt "only synchronous main may call threads.run")
+        runs := true
+      if enabled && ["main", "domainWorker", "domainIngress"].contains c then
+        throw (f.pos.errorAt s!"`{c}` is a runtime entry, not a callable function")
+  if !enabled then return
+  let some main := p.findFunc? "main" | throw "Threads requires main"
+  let allowedMain := [.record "Io", .record "Threads", .record "Jit", .record "NativeAddon"]
+  unless main.params.any (·.ty == .record "Io") && main.params.any (·.ty == .record "Threads") &&
+      main.params.all (fun q => q.mode == .own && allowedMain.contains q.ty) &&
+      (main.params.map (·.ty)).eraseDups.length == main.params.length do
+    throw (main.pos.errorAt "expected main(io: Io, ..., threads: Threads) with owned unique world capabilities")
+  for (name, params, ret) in [("domainWorker", [Ty.record "Domain", .uint .w32], Ty.uint .w64),
+                               ("domainIngress", [.record "Io", .record "Ports"], .uint .w8)] do
+    let some f := p.findFunc? name | if runs then throw s!"threads.run requires `{name}`" else continue
+    unless f.params.map (·.ty) == params && f.params.all (·.mode == .own) &&
+        f.ret == ret && !f.isExtern && !f.isSuspend && !f.usesUnsafe do
+      throw (f.pos.errorAt s!"expected synchronous `{name}` with parameters {params} and result {ret}")
+
+/-- The affine types of `p` (`affine`, by `capIn`): the capabilities and what holds them. -/
+def affineCaps (p : Program) : List (String × String) :=
+  p.caps ++ (capHolders p.datas p.caps).map (·, "")
 
 /-- Check the members' model functions and affinity, then substitute the models
 (model mode). `p.caps` lists `(capability, model)`. -/
 def run (p : Program) (host : Bool := false) : Except String Program := do
   checkPlatformNames p
+  checkDomains p
   for f in p.funcs do
     if f.existsProof.isSome && !f.isPure then
       throw (f.pos.errorAt s!"extern fun {f.name}: `exists by` is only allowed on a `pure extern fun` (SPEC-v3 §4.7)")
@@ -418,17 +552,20 @@ def run (p : Program) (host : Bool := false) : Except String Program := do
       if gf.isPartial || gf.isSuspend then
         throw (gf.pos.errorAt s!"cap class {c}: the model function `{m}.{member}` must be logic (not `partial` or `suspend`)")
   -- affinity, in every body (contracts are specifications and see the model, §4.6)
-  let holders := capHolders p.datas caps
-  let aff : Ty → Bool := fun t => (capIn (caps ++ holders.map (·, "")) t).isSome
+  let holders := affineCaps p
+  let aff : Ty → Bool := fun t => (capIn holders t).isSome
   for f in p.funcs do affine aff f
   -- SPEC-v3 §4.5 rule 1: only `main` receives `Io`
   if !p.worldCaps.isEmpty then
     for f in p.funcs do
-      if f.name != "main" && f.params.any (·.ty == .record "Io") then
+      if f.name != "main" && f.name != "domainIngress" && f.origin != .ioPrelude && f.params.any (·.ty == .record "Io") then
         throw (f.pos.errorAt s!"`{f.name}` takes an `Io`: only `main(io: Io)` receives it (SPEC-v3 §4.5); pass the capability it needs, such as `io.out` as `&mut Out`")
   let world := caps.filter fun (c, _) => p.worldCaps.contains c
   let caps := caps.filter fun (c, _) => !p.worldCaps.contains c
+  let p := { p with capUses := uses p caps }
   if host then return ← worldSubst (← runHost p caps) world
+  -- (every capability is the world's: no model takes the place of one here)
+  if caps.isEmpty then return ← worldSubst { p with datas := substDatas [] id p.datas } world
   -- model mode: `C` is `M`, members are their model functions
   let toModel : Ty → Ty := fun t => match t with
     | .record n => .record (instName caps n)
@@ -444,8 +581,26 @@ def run (p : Program) (host : Bool := false) : Except String Program := do
   worldSubst { p with
     datas := substDatas caps (substTy toModel) p.datas
     funcs := funcs.map (substFunc toModel callee rec_ id)
+    -- the members are gone; an attenuation is a function like any other
+    capUses := p.capUses.filter fun u => funcs.any (·.name == u.func)
     laws := p.laws.map fun l => { l with
       params := l.params.map fun q => { q with ty := substTy toModel q.ty }
       claim := substE toModel callee rec_ id l.claim } } world
+
+/-- Do the capabilities of `p` leave its calls as they are, apart from the names of the world's
+members? (`again` is for these programs.) -/
+def onlyWorld (p : Program) : Bool :=
+  p.caps.all (p.worldCaps.contains ·.1) && p.funcs.all (·.models.isNone)
+
+/-- `run`, in model mode, of the functions `fs` of `p`: what it makes of each, where it makes of
+every other function of `p` what it made of it when `fs` had other bodies. `p` is `onlyWorld`,
+and none of `fs` is a runtime entry or calls one. -/
+def again (p : Program) (fs : List Func) : Except String (List Func × (String → String)) := do
+  if p.caps.isEmpty then return (fs, id)
+  let holders := affineCaps p
+  let aff : Ty → Bool := fun t => (capIn holders t).isSome
+  for f in fs do affine aff f
+  let w := worldStep p p.caps
+  return (fs.map w.func, w.callee)
 
 end Clever.Core.Caps

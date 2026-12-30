@@ -1,0 +1,144 @@
+package cleverc
+
+import self.flow.*
+
+
+partial fun check32(a: U32,b: U32,c: U32): Bool {
+  val f = mfFmt(32)
+  val x = f.decode(a.toU128())
+  val y = f.decode(b.toU128())
+  val z = f.decode(c.toU128())
+  val u = F32.fromBits(a)
+  val v = F32.fromBits(b)
+  val t = F32.fromBits(c)
+  f.add(x,y) == (u+v).toBits().toU128() &&
+    f.add(x,f.decode(b.toU128() ^ f.sign)) == (u-v).toBits().toU128() &&
+    f.product(x,y,z,false) == (u*v).toBits().toU128() &&
+    f.div(x,y) == (u/v).toBits().toU128() &&
+    f.sqrt(a.toU128()) == u.sqrt().toBits().toU128() &&
+    f.product(x,y,z,true) == u.fma(v,t).toBits().toU128()
+}
+partial fun check64(a: U64,b: U64,c: U64): Bool {
+  val f = mfFmt(64)
+  val x = f.decode(a.toU128())
+  val y = f.decode(b.toU128())
+  val z = f.decode(c.toU128())
+  val u = F64.fromBits(a)
+  val v = F64.fromBits(b)
+  val t = F64.fromBits(c)
+  f.add(x,y) == (u+v).toBits().toU128() &&
+    f.add(x,f.decode(b.toU128() ^ f.sign)) == (u-v).toBits().toU128() &&
+    f.product(x,y,z,false) == (u*v).toBits().toU128() &&
+    f.div(x,y) == (u/v).toBits().toU128() &&
+    f.sqrt(a.toU128()) == u.sqrt().toBits().toU128() &&
+    f.product(x,y,z,true) == u.fma(v,t).toBits().toU128()
+}
+partial fun wordTest(name: &Bytes,seed: U64): Bool {
+  val prim = ll3(b"Clever.Prim.scalar (Clever.ScalarPrim.limb (Clever.LimbPrim.",name,b"))")
+  val p = lprim(prim)
+  val sig = mfPrimSig(p)
+  var xs = Buf<FOp>()
+  var n = seed
+  for (k in 0u64 until sig.params.len) {
+    xs.push(lword(n.toU128()))
+    n = n *% 6364136223846793005u64 +% 1
+  }
+  if (lcontains(name,b"ModPM")) { xs[sig.params.len-1] = lword(19) }
+  val expected = mfConstPrim(p,xs)
+  var s = MfRewrite(Buf<FLocal>(),0,Buf<FI>())
+  val result = s.flowWords(p,xs)
+  if (expected.len != sig.results.len || result.len != expected.len) { return false }
+  var vs = Buf<U128>.zeros(s.next)
+  for (j in 0u64 until s.code.len) {
+    val i = s.code[j].share()
+    if (i is FI.Bin) {
+      val a = if (i.a.w == 0) vs[i.a.v.truncU64()] else i.a.v
+      val b = if (i.b.w == 0) vs[i.b.v.truncU64()] else i.b.v
+      vs[i.d] = mfBinNat(i.op,i.w,a,b)
+    } else if (i is FI.Zext) { vs[i.d] = vs[i.a.v.truncU64()] }
+    else { return false }
+  }
+  for (j in 0u64 until result.len) { if (vs[result[j].v.truncU64()] != expected[j].v) { return false } }
+  true
+}
+partial fun main(io: Io): U8 {
+  if (!checkGrid()) { return 5 }
+  var n = 1u64
+  for (j in 0u64 until 1024u64) {
+    val a = n
+    val b = a *% 6364136223846793005u64 +% 1
+    val c = b *% 6364136223846793005u64 +% 1
+    n = c *% 6364136223846793005u64 +% 1
+    if (!check64(a,b,c) || !check32(a.truncU32(),b.truncU32(),c.truncU32())) { io.err.println(lnum(j)); return 1 }
+  }
+  for (w in 0u64 until 2u64) {
+    val f = mfFmt(if (w == 0) 32u64 else 64u64)
+    var grid = Buf<U64>()
+    grid.push(0)
+    grid.push(1)
+    grid.push(lmask(f.mb).truncU64())
+    grid.push(mfMinBits(f.mb+1).truncU64())
+    grid.push((f.inf(false)-1).truncU64())
+    grid.push(f.inf(false).truncU64())
+    grid.push(f.qnan().truncU64())
+    for (j in 0u64 until 7u64) { val v = grid[j] | f.sign.truncU64(); grid.push(v) }
+    for (i in 0u64 until grid.len) {
+      for (k in 0u64 until grid.len) {
+        val a = grid[i]
+        val b = grid[k]
+        val c = grid[(i+k)%grid.len]
+        if (w == 0 && !check32(a.truncU32(),b.truncU32(),c.truncU32())) { return 2 }
+        if (w == 1 && !check64(a,b,c)) { return 3 }
+      }
+    }
+  }
+  var names = Buf<Bytes>()
+  names.push(b"add256c")
+  names.push(b"sub256b")
+  names.push(b"mul256")
+  names.push(b"mulAdd4x1")
+  names.push(b"sqr256")
+  names.push(b"addModPM256")
+  names.push(b"subModPM256")
+  names.push(b"halfModPM256")
+  names.push(b"mulModPM256")
+  names.push(b"sqrModPM256")
+  for (j in 0u64 until names.len) {
+    for (k in 0u64 until 16u64) {
+      if (!wordTest(names[j],n)) { io.err.println(names[j]); return 4 }
+      n = n *% 6364136223846793005u64 +% 1
+    }
+  }
+  0u8
+}
+
+partial fun checkGrid(): Bool {
+  for (j in 0u64 until 8u64) {
+    val w = 1u64 << j
+    if (w == 2 || w == 4) { continue }
+    val grid = mfGrid(w)
+    for (op in 0u64 until 27u64) {
+      var bs = Buf<Buf<FI>>()
+      var s = MfRewrite(Buf<FLocal>(),3,Buf<FI>())
+      s.signedBin(2,op.truncU8(),w,lloc(0),lloc(1))
+      s.code.push(FI.Ret(mfArg(lloc(2))))
+      val id = mfBody(bs,s.code.share())
+      for (k in 0u64 until grid.len) {
+        for (i in 0u64 until grid.len) {
+          val a = grid[k]
+          val b = grid[i]
+          val skipShift = (op == 9 || op == 10 || op == 21) && b >= w.toU128()
+          val skipDiv = (op == 4 || op == 5 || op == 19 || op == 20) && b == 0
+          if (!skipShift && !skipDiv) {
+            var args = Buf<U128>()
+            args.push(a)
+            args.push(b)
+            val ref = mfBinNat(op.truncU8(),w,a,b)
+            if (mfBinV(op.truncU8(),w,a,b) != ref || mfRetOf(bs[id],mfRun(bs,id,args)) != ref) { return false }
+          }
+        }
+      }
+    }
+  }
+  true
+}

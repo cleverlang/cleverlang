@@ -1,0 +1,512 @@
+package cleverc
+
+import self.wire.{wireElab}
+
+// Elab.lean 9949–10266. Passes are injected at their Lean call boundaries.
+data Desugared(val program: SyntaxProgram,val traits: Buf<TraitInfo>,val impls: Buf<ImplInfo>)
+data ProgramHooks(val resolve: ResolveHooks,val traits: Buf<TraitInfo>,val impls: Buf<ImplInfo>)
+data ElabOutput(val program: Program,val index: Buf<IndexEntry>,val arena: CoreArena)
+data MonoTables(val traits: Buf<TraitDef>,val impls: Buf<NamedTy>,val generics: Buf<GenericImpl>)
+
+partial fun TypePool.tyRecords(&this,id: U64): Buf<Bytes> {
+  val t = this.ts[id].share()
+  var out = Buf<Bytes>()
+  if (t is Ty.Record) { out.push(t.name.share()) }
+  if (t is Ty.Array) { return this.tyRecords(t.elem) }
+  if (t is Ty.Adt) {
+    if (!coreEq(t.name,b"Option") && !coreEq(t.name,b"Result")) { out.push(t.name.share()) }
+    for (i in 0u64 until t.args.len) { out.append(this.tyRecords(t.args[i])) }
+  }
+  out
+}
+fun cycleText(path: &Buf<Bytes>,n: &Bytes): Bytes {
+  var cycle = Buf<Bytes>()
+  for (i in 0u64 until path.len) {
+    val j = path.len-1u64-i
+    if (cycle.len != 0u64 || coreEq(path[j],n)) { cycle.push(path[j].share()) }
+  }
+  cycle.push(corePart(n,0u64,n.len))
+  coreJoin(cycle,b" → ")
+}
+fun firstPosition(table: &Buf<NamePos>,n: &Bytes): Pos? {
+  for (i in 0u64 until table.len) { if (coreEq(table[i].name,n)) { return Some(table[i].pos) } }
+  null
+}
+// done: the types known to reach no cycle
+partial fun ElabContext.visitRecord(&this,ps: &Buf<NamePos>,path: &Buf<Bytes>,n: &Bytes,done: &mut NameIndex): Result<Bool,Bytes> {
+  if (done.has(n)) { return Ok(true) }
+  if (coreContains(path,n)) {
+    val p = firstPosition(ps,n) ?: Pos(0u64,0u64)
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"record `",n,b"` contains itself ("),cycleText(path,n),b"); records must have finite size")))
+  }
+  val k = this.s.recordAt(n)
+  if (k == null) { return Ok(true) }
+  val d = this.s.datas[k].share()
+  var ts = Buf<U64>()
+  for (i in 0u64 until d.fields.len) { ts.push(d.fields[i].ty) }
+  for (i in 0u64 until d.variants.len) {
+    for (j in 0u64 until d.variants[i].fields.len) {
+      if (!d.variants[i].fields[j].boxed) { ts.push(d.variants[i].fields[j].ty) }
+    }
+  }
+  val next = corePrepend(d.name.share(),path)
+  for (i in 0u64 until ts.len) {
+    val rs = this.a.types.tyRecords(ts[i])
+    for (j in 0u64 until rs.len) { val checked = this.visitRecord(ps,next,rs[j],done)? }
+  }
+  done.addNew(n)
+  Ok(true)
+}
+partial fun ElabContext.checkRecordCycles(&this,ps: &Buf<NamePos>): Result<Bool,Bytes> {
+  var done = nameIndex()
+  for (i in 0u64 until this.s.datas.len) {
+    val checked = this.visitRecord(ps,Buf<Bytes>(),this.s.datas[i].name,done)?
+  }
+  Ok(true)
+}
+fun reservedNames(): Buf<Bytes> {
+  var xs = Buf<Bytes>()
+  xs.push(b"Bool")
+  xs.push(b"U8")
+  xs.push(b"U16")
+  xs.push(b"U32")
+  xs.push(b"U64")
+  xs.push(b"U128")
+  xs.push(b"I8")
+  xs.push(b"I16")
+  xs.push(b"I32")
+  xs.push(b"I64")
+  xs.push(b"I128")
+  xs.push(b"Unit")
+  xs.push(b"Array")
+  xs.push(b"Slice")
+  xs.push(b"Bytes")
+  xs.push(b"Vec")
+  xs.push(b"Secret")
+  xs.push(b"Option")
+  xs.push(b"Result")
+  xs
+}
+fun SyntaxArena.valueNews(&mut this,prog: SyntaxProgram): SyntaxProgram {
+  var ds = Buf<SyntaxDecl>()
+  var next = 0u64
+  for (i in 0u64 until prog.decls.len) { next = coreMax(next,prog.decls[i].id+1u64) }
+  for (i in 0u64 until prog.decls.len) {
+    val d = prog.decls[i].share()
+    ds.push(d.share())
+    val extra = d.extra.share()
+    if (extra is DeclExtra.ValueClass) {
+      if (extra.clauses.len > 0u64) {
+        val p = d.pos
+        var ps = Buf<SyntaxParam>()
+        if (d.fields.len > 0u64) {
+          ps.push(SyntaxParam(d.fields[0].pos,d.fields[0].name.share(),SyntaxBorrowKind.Own,d.fields[0].ty,null))
+        } else {
+          val none = Pos(0u64,0u64)
+          val ty = this.addType(SyntaxTypeExpr.Named(none,b""))
+          ps.push(SyntaxParam(none,b"",SyntaxBorrowKind.Own,ty,null))
+        }
+        var conj = extra.clauses[0].e
+        for (j in 1u64 until extra.clauses.len) {
+          conj = this.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.And,conj,extra.clauses[j].e))
+        }
+        val ret = this.addType(SyntaxTypeExpr.Named(p,d.name.share()))
+        val ident = this.addExpr(SyntaxExpr.Ident(p,ps[0].name.share()))
+        var args = Buf<SyntaxArg>()
+        args.push(SyntaxArg(p,null,ident,false))
+        val call = this.addExpr(SyntaxExpr.Call(p,d.name.share(),args))
+        var ctor = syntaxFunc(p,coreCat(d.name,b"$new"),ps.share(),Some(ret),SyntaxFunBody.Expr(call))
+        ctor.preconditions = extra.clauses.share()
+        ds.push(funcDecl(next,ctor))
+        val b = this.addType(SyntaxTypeExpr.Named(p,b"Bool"))
+        ds.push(funcDecl(next+1u64,syntaxFunc(p,coreCat(d.name,b"$$ok"),ps,Some(b),SyntaxFunBody.Expr(conj))))
+        next = next+2u64
+      }
+    }
+  }
+  SyntaxProgram(ds,prog.hiddenErrs.share(),prog.aliasSrc.share())
+}
+fun St.checkExtension(&this,f: &FunDecl,prims: &Buf<Bytes>): Bytes? {
+  val cap = f.capOf.share()
+  if (cap != null || f.isOperator || f.params.len == 0u64 || !coreEq(f.params[0].name,b"this")) { return null }
+  var split: U64? = null
+  for (i in 0u64 until f.name.len) {
+    if (f.name[i] == 36u8) {
+      if (split != null) { return null }
+      split = Some(i)
+    }
+  }
+  val k = split
+  if (k == null) { return null }
+  val head = corePart(f.name,0u64,k)
+  val m = corePart(f.name,k+1u64,f.name.len)
+  val i = this.findDecl(head)
+  var ofDecl = false
+  if (i != null) {
+    val kind = this.decls[i].kind
+    ofDecl = (kind == DeclKind.Data && coreEq(m,b"copy")) ||
+      (kind == DeclKind.Enum && (coreEq(m,b"copy") || coreEq(m,b"discriminant")))
+  }
+  if (builtinMethod(head,m,prims) || ofDecl) {
+    return Some(f.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"extension `",head,b"."),m,b"` would hide the built-in method `"),m,b"` of "),head,b"; choose another name")))
+  }
+  null
+}
+
+fun St.validateDecl(&this,d: &SyntaxDecl,prior: Pos?,reserved: &Buf<Bytes>,prims: &Buf<Bytes>,primIx: &NameIndex): Bytes? {
+  val extra = d.extra.share()
+  if (prior != null) {
+    if (extra is DeclExtra.Consensus) { return null }
+    if (coreFindText(d.name,b"$")) {
+      return Some(d.pos.errorAt(coreEnclose(coreEnclose(b"duplicate extension function `",displayFn(d.name),b"` (first declared at "),prior.render(),b")")))
+    }
+    return Some(d.pos.errorAt(coreEnclose(coreEnclose(b"duplicate declaration `",d.name,b"` (first declared at "),prior.render(),b")")))
+  }
+  if (extra is DeclExtra.Func) {
+    val err = this.checkExtension(extra.d,prims)
+    if (err != null) { return Some(err.share()) }
+  }
+  if (coreContains(reserved,d.name)) {
+    return Some(d.pos.errorAt(coreEnclose(b"`",d.name,b"` is a built-in type name and cannot be redeclared")))
+  }
+  if (intrinsicOfName(d.name) != null || primIx.has(d.name)) {
+    return Some(d.pos.errorAt(coreEnclose(b"`",d.name,b"` is a built-in intrinsic and cannot be redeclared")))
+  }
+  val c = convTarget(d.name)
+  if (coreEq(d.name,b"copy") || c != null) {
+    return Some(d.pos.errorAt(coreEnclose(b"`",d.name,b"` is a built-in method name and cannot be redeclared")))
+  }
+  null
+}
+fun collectReal(errs: &mut Buf<Bytes>,msg: &Bytes) {
+  var lo = 0u64
+  for (i in 0u64 until msg.len+1u64) {
+    if (i == msg.len || msg[i] == 30u8) {
+      if (lo < i) {
+        val e = corePart(msg,lo,i)
+        if (!coreEq(e,b"\x1fpoisoned")) { coreAddNew(errs,e) }
+      }
+      lo = i+1u64
+    }
+  }
+}
+partial fun ElabContext.elabLawCore(&mut this,h: &ResolveHooks,d: &LawDecl): Result<Law,Bytes> {
+  val ps = this.resolveParams(h,d.params,false,true)?
+  for (i in 0u64 until ps.len) {
+    if (ps[i].mode != BorrowMode.Own) {
+      return Err(ps[i].pos.errorAt(coreEnclose(b"law parameter `",ps[i].name,b"` must be passed by value")))
+    }
+    if (this.a.types.hasFastWith(ps[i].ty,Buf<DataDef>())) {
+      return Err(ps[i].pos.errorAt(coreEnclose(b"law parameter `",ps[i].name,b"`: a law cannot quantify over FastF32 (approximate on Metal; SPEC-v3 §5.7)")))
+    }
+  }
+  val saved = this.s.f.share()
+  this.s.f = emptyFState()
+  this.s.f.ctx = Ctxt.Law
+  for (i in 0u64 until ps.len) {
+    val sx = this.sx.share()
+    val pool = this.a.types.share()
+    val l = this.s.bindLocal(sx,pool,ps[i].pos,ps[i].name,ps[i].ty,LocalKind.Param(BorrowMode.Own))?
+  }
+  val b = this.a.types.intern(Ty.Bool)
+  val claim = this.elabExpr(h,d.claim,Some(b))?
+  this.s.f = saved
+  Ok(Law(d.pos,d.name.share(),ps,claim,d.proof.share(),d.proofPos,null))
+}
+partial fun ElabContext.elabLaw(&mut this,h: &ResolveHooks,d: &LawDecl): Result<Law,Bytes> {
+  val r = this.elabLawCore(h,d)
+  if (r is Err) { return Err(inInstance(d.name,r.error)) }
+  r
+}
+// Everything a function body is elaborated against: records, enums and constants. The errors found.
+partial fun ElabContext.elabTables(&mut this,h: &ProgramHooks): Result<Buf<Bytes>,Bytes> {
+  val ds = this.s.decls.share()
+  this.fields = Some(memberNames(ds))
+  for (i in 0u64 until ds.len) {
+    if (ds[i].extra.share() is DeclExtra.Consensus) { this.s.consensus = true; break }
+  }
+  var errs = Buf<Bytes>()
+  var seen = Buf<NamePos>()
+  var seenIx = nameIndex()
+  var primIx = nameIndex()
+  for (i in 0u64 until h.resolve.primNames.len) { primIx.add(h.resolve.primNames[i].share()) }
+  val reserved = reservedNames()
+  for (i in 0u64 until ds.len) {
+    val at = seenIx.find(ds[i].name)
+    val prior = if (at == 0u64) null else Some(seen[at-1u64].pos)
+    val err = this.s.validateDecl(ds[i],prior,reserved,h.resolve.primNames,primIx)
+    if (err != null) { collectReal(errs,err) }
+    if (at == 0u64) { seen.push(NamePos(ds[i].name.share(),ds[i].pos)); seenIx.add(ds[i].name.share()) }
+  }
+  for (i in 0u64 until ds.len) {
+    val k = ds[i].kind
+    if (k == DeclKind.Data || k == DeclKind.Enum) {
+      val saved = this.mark()
+      val r = if (k == DeclKind.Data) this.getData(h.resolve,ds[i].pos,ds[i].name)
+        else this.getEnum(h.resolve,ds[i].pos,ds[i].name)
+      if (r is Err) { this.rollback(saved); collectReal(errs,r.error) }
+    }
+  }
+  if (errs.len == 0u64) { val checked = this.checkRecordCycles(seen)? }
+  for (i in 0u64 until ds.len) {
+    if (ds[i].kind == DeclKind.Const) {
+      val saved = this.mark()
+      val r = this.getConst(h.resolve,ds[i].pos,ds[i].name)
+      if (r is Err) { this.rollback(saved); collectReal(errs,r.error) }
+    }
+  }
+  Ok(errs)
+}
+partial fun ElabContext.elabLaws(&mut this,h: &ProgramHooks,errs: &mut Buf<Bytes>): Result<Buf<Law>,Bytes> {
+  val ds = this.s.decls.share()
+  var laws = Buf<Law>()
+  for (i in 0u64 until ds.len) {
+    val extra = ds[i].extra.share()
+    if (extra is DeclExtra.Law) {
+      val saved = this.mark()
+      val r = this.elabLaw(h.resolve,extra.d)
+      when (r) {
+        is Ok -> laws.push(r.value.share())
+        is Err -> { this.rollback(saved); collectReal(errs,r.error) }
+      }
+    }
+  }
+  this.valueWrites(laws,errs)
+  if (errs.len != 0u64) { return Err(coreJoin(errs,b"\x1e")) }
+  Ok(laws)
+}
+partial fun ElabContext.generateApply(&mut this,sig: &FnType) {
+  val n = sig.name.share()
+  val ft = this.a.types.intern(Ty.Adt(n.share(),Buf<U64>()))
+  var arms = Buf<Instance>()
+  for (i in 0u64 until this.s.fnArms.len) {
+    if (coreEq(this.s.fnArms[i].name,n)) { arms.push(this.s.fnArms[i].share()) }
+  }
+  if (arms.len == 0u64) {
+    for (i in 0u64 until this.s.datas.len) {
+      if (coreEq(this.s.datas[i].name,n)) {
+        var vs = Buf<VariantDef>()
+        vs.push(VariantDef(b"F0",Buf<FieldDef>(),0u64))
+        this.s.datas[i].variants = vs
+      }
+    }
+  }
+  val pos = Pos(0u64,0u64)
+  val fv = this.a.addExpr(Expr.Var(ft,b"f",BorrowMode.Ref))
+  var ps = Buf<Param>()
+  ps.push(Param(pos,b"f",ft,BorrowMode.Ref,0u64))
+  var args = Buf<CallArg>()
+  for (i in 0u64 until sig.params.len) {
+    val q = sig.params[i]
+    val key = coreCat(b"a",coreNat(i))
+    ps.push(Param(pos,key.share(),q.ty,q.mode,0u64))
+    when (q.mode) {
+      is BorrowMode.Own -> args.push(CallArg.Val(this.a.addExpr(Expr.Var(q.ty,key,q.mode))))
+      is BorrowMode.Ref -> args.push(CallArg.Ref(this.a.addPlace(Place.Var(q.ty,key,q.mode))))
+      is BorrowMode.RefMut -> args.push(CallArg.RefMut(this.a.addPlace(Place.Var(q.ty,key,q.mode))))
+    }
+  }
+  var cases = Buf<CaseArm>()
+  for (k in 0u64 until arms.len) {
+    var xs = Buf<CallArg>()
+    for (j in 0u64 until arms[k].args.len) {
+      xs.push(CallArg.Val(this.a.addExpr(Expr.VariantField(arms[k].args[j],fv,k,j))))
+    }
+    xs.append(args)
+    val call = this.a.addExpr(Expr.Call(sig.ret,pos,arms[k].base.share(),xs))
+    cases.push(CaseArm(coreOne(k),call))
+  }
+  val e = if (arms.len == 0u64) Expr.Unreachable(sig.ret) else Expr.Cases(sig.ret,fv,cases,null)
+  val body = this.a.addExpr(e)
+  val name = fnApplyName(n)
+  this.s.t.funcs.push(coreFunc(name.share(),ps.share(),sig.ret,Some(body)))
+  this.s.t.funcNames.addNew(name)
+  this.s.t.genFuncs.push(name.share())
+  // Every declaration is elaborated by now and no other signature has this name.
+  this.s.setSig(name,FunSig(ps,sig.ret,Buf<Bytes>(),0u64))
+}
+
+fun St.orderedFuncs(&this): Buf<Func> {
+  var fs = Buf<Func>()
+  var have = nameIndex()
+  // Same first match as St.findFunc, in one pass over the results.
+  var at = nameIndex()
+  for (i in 0u64 until this.t.funcs.len) { at.add(this.t.funcs[i].name.share()) }
+  for (i in 0u64 until this.decls.len) {
+    if (this.decls[i].kind == DeclKind.Func) {
+      val k = at.find(this.decls[i].name)
+      if (k != 0u64) { fs.push(this.t.funcs[k-1u64].share()); have.add(this.decls[i].name.share()) }
+    }
+  }
+  // Each group is tested against the names before it, not against its own members.
+  val n0 = fs.len
+  for (i in 0u64 until this.t.funcs.len) {
+    if (this.t.funcs[i].isSuspend && !have.has(this.t.funcs[i].name)) { fs.push(this.t.funcs[i].share()) }
+  }
+  for (i in n0 until fs.len) { have.add(fs[i].name.share()) }
+  val n1 = fs.len
+  for (i in 0u64 until this.t.funcs.len) {
+    if (this.t.funcs[i].isExtern && corePrefix(this.t.funcs[i].name,b"clv$locked$") &&
+        !have.has(this.t.funcs[i].name)) { fs.push(this.t.funcs[i].share()) }
+  }
+  for (i in n1 until fs.len) { have.add(fs[i].name.share()) }
+  var gen = nameIndex()
+  for (i in 0u64 until this.t.genFuncs.len) { gen.add(this.t.genFuncs[i].share()) }
+  for (i in 0u64 until this.t.funcs.len) {
+    if (gen.has(this.t.funcs[i].name) && !have.has(this.t.funcs[i].name)) { fs.push(this.t.funcs[i].share()) }
+  }
+  fs
+}
+fun St.cachedConst(&this,n: &Bytes): Const? {
+  if (this.sfxIx) {
+    for (i in 0u64 until this.constIx.len) {
+      if (coreEq(this.constIx[i].name,n)) { return Some(this.constIx[i].c.share()) }
+    }
+  } else {
+    for (i in 0u64 until this.consts.len) {
+      if (coreEq(this.consts[i].name,n)) { return Some(this.consts[i].share()) }
+    }
+  }
+  null
+}
+fun programLimits(ds: &Buf<SyntaxDecl>,p: &mut Program): Result<Bool,Bytes> {
+  for (i in 0u64 until ds.len) {
+    val x = ds[i].extra.share()
+    if (x is DeclExtra.Limits) {
+      val heap = x.heap
+      val stack = x.stack
+      if (heap != null) {
+        if (heap == 0u64 || heap >= 1099511627776u64) {
+          return Err(ds[i].pos.errorAt(coreEnclose(b"the heap limit must be at least 1 B and below 1 TiB, got ",coreNat(heap),b" B")))
+        }
+        p.heapLimit = Some(heap)
+      }
+      if (stack != null) {
+        if (stack == 0u64 || stack > STACK_POINT_MAX_LIMIT) {
+          return Err(ds[i].pos.errorAt(coreEnclose(b"the stack limit must be at least 1 B and at most 1 MiB, got ",coreNat(stack),b" B")))
+        }
+        p.stackLimit = Some(stack)
+      }
+    }
+  }
+  for (i in 0u64 until ds.len) {
+    val x = ds[i].extra.share()
+    if (x is DeclExtra.Budget) {
+      if (p.codeBudget != null) { return Err(ds[i].pos.errorAt(b"`@budget` is given twice")) }
+      if (x.code == 0u64) { return Err(ds[i].pos.errorAt(b"the code budget must be at least 1 B")) }
+      p.codeBudget = Some(x.code)
+    }
+  }
+  for (i in 0u64 until ds.len) {
+    val x = ds[i].extra.share()
+    if (x is DeclExtra.Sandbox) {
+      val prior = p.netPolicy.share()
+      if (prior != null) { return Err(ds[i].pos.errorAt(b"`@sandbox` is given twice")) }
+      p.netPolicy = Some(x.policy.share())
+    }
+  }
+  Ok(true)
+}
+partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law>): Result<Program,Bytes> {
+  val fnTypes = this.s.fnTypes.share()
+  for (i in 0u64 until fnTypes.len) { this.generateApply(fnTypes[i]) }
+  val impls = this.s.impls.share()
+  for (i in 0u64 until impls.len) { val checked = this.checkImpl(h.resolve,impls[i])? }
+  val ordered = this.s.orderedFuncs()
+  var generic = Buf<Func>()
+  var concrete = Buf<Func>()
+  for (i in 0u64 until ordered.len) {
+    if (ordered[i].tparams.len != 0u64) { generic.push(ordered[i].share()) }
+    else { concrete.push(ordered[i].share()) }
+  }
+  val st = this.s.share()
+  var p = coreProgram()
+  val limits = programLimits(st.decls,p)?
+  for (i in 0u64 until st.decls.len) {
+    val d = st.decls[i].share()
+    val x = d.extra.share()
+    if (x is DeclExtra.LoopHints) { p.loopHints.append(x.hints) }
+    if (d.kind == DeclKind.Const) {
+      val c = st.cachedConst(d.name)
+      if (c != null) { if (!this.a.types.roConstTy(c.ty)) { p.consts.push(c.share()) } }
+    }
+    if (d.kind == DeclKind.Data || d.kind == DeclKind.Enum) {
+      val ix = st.recordAt(d.name)
+      if (ix != null) { p.datas.push(st.datas[ix].share()) }
+    }
+    if (d.kind == DeclKind.Data) {
+      val model = d.capModel.share()
+      if (model != null) { p.caps.push(NamePair(d.name.share(),model.share())) }
+      if (d.capWorld) { p.worldCaps.push(d.name.share()) }
+    }
+  }
+  p.loopHints.append(st.extraLoopHints)
+  for (i in 0u64 until st.datas.len) {
+    val n = st.datas[i].name.share()
+    if (concurrencyRecord(n) || corePrefix(n,b"Tuple$") || corePrefix(n,b"Fn<")) { p.datas.push(st.datas[i].share()) }
+  }
+  p.laws = laws
+  p.ctFuncs = st.ctFuncs.share()
+  p.instances = st.t.instances.share()
+  p.generics = this.a.inferMeasures(p,generic)
+  p.funcs = this.a.inferMeasures(p,concrete)
+  val tables = this.monoTables(h.resolve)?
+  p.traits = tables.traits.share()
+  p.impls = tables.impls.share()
+  p.genericImpls = tables.generics.share()
+  p.reduces = st.reduces.share()
+  p.warnings = st.warnings.share()
+  Ok(p)
+}
+fun reverseAliases(xs: &Buf<PosAlias>): Buf<PosAlias> {
+  var out = Buf<PosAlias>()
+  for (i in 0u64 until xs.len) { out.push(xs[xs.len-1u64-i].share()) }
+  out
+}
+partial fun elabStart(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
+    platform: Platform,h: &ProgramHooks): ElabContext {
+  val hidden = reverseAliases(program.hiddenErrs)
+  val aliases = reverseAliases(program.aliasSrc)
+  var sx = syntax
+  val whole = sx.completeDecls(program,h)
+  val d = Desugared(sx.valueNews(whole),h.traits.share(),h.impls.share())
+  var st = initSt(d.program.decls.share(),platform)
+  st.traits = d.traits.share()
+  st.impls = d.impls.share()
+  if (index || script.share() != null) { st.index = Some(Buf<IndexEntry>()) }
+  st.script = script
+  st.hiddenErrs = hidden
+  st.aliasSrc = aliases
+  st.fillCaps(sx)
+  ElabContext(st,coreArena(),sx)
+}
+partial fun ElabContext.elabFinish(&mut this,h: &ProgramHooks,errs: &mut Buf<Bytes>): Result<ElabOutput,Bytes> {
+  val laws = this.elabLaws(h,errs)?
+  val p = this.assembleProgram(h,laws)?
+  val entries = this.s.index.share() ?: Buf<IndexEntry>()
+  Ok(ElabOutput(p,entries,this.a.share()))
+}
+partial fun elabProgramRaw(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
+    platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> {
+  var ctx = elabStart(syntax,program,index,script,platform,h)
+  var errs = ctx.elabTables(h)?
+  ctx.elabFuncsHere(h,ctx.funcDecls(),errs)
+  ctx.elabFinish(h,errs)
+}
+// The same with the function bodies on several threads (elab_jobs.clvr).
+suspend fun elabProgramJobs(syntax: SyntaxArena,program: SyntaxProgram,platform: Platform,h: &ProgramHooks,
+    jobs: U64,script: ScriptInfo? = null): Result<ElabOutput,Bytes> {
+  var ctx = elabStart(syntax,program,false,script,platform,h)
+  // only `promote` and the editor read the index
+  ctx.s.index = null
+  var errs = ctx.elabTables(h)?
+  ctx.elabFuncs(h,jobs,errs)
+  ctx.elabFinish(h,errs)
+}
+partial fun elabProgramWith(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
+    platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> {
+  val raw = elabProgramRaw(syntax,program,index,script,platform,h)?
+  wireElab(raw)
+}
+partial fun elabProgram(syntax: SyntaxArena,program: SyntaxProgram,platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> =
+  elabProgramWith(syntax,program,false,null,platform,h)

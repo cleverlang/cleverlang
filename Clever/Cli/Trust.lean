@@ -7,7 +7,7 @@ import Clever.Sec.VerifyBin
 # Clever.Cli.Trust — `clever trust`, `clever hash`, `--trust-report` (SPEC-v3 §6.1, §6.4)
 
     clever hash F.clv        name sha256:<code> spec sha256:<spec>, one line per definition
-    clever trust F.clv [--target c|wasm] [--use-proofs M [--verify]] [--json] [--no-env]
+    clever trust F.clv [--target c|wasm] [--use-proofs M [--no-verify]] [--json] [--no-env]
                        [--no-opt] [--opt-off P1,..] [--check-elisions]
                        [--dit] [--no-zeroize-secrets] [--verify-bin] [--sandbox]
     clever c F.clv ... --trust-report R [--no-env]
@@ -29,7 +29,7 @@ open Clever.Trust
 
 def usage : List String :=
   ["clever hash F",
-   "clever trust F [--target c|wasm] [--use-proofs M [--verify]] [--json] [--no-env] [--no-opt]",
+   "clever trust F [--target c|wasm] [--use-proofs M [--no-verify]] [--json] [--no-env] [--no-opt]",
    "clever c F ... --trust-report R [--no-env]   (also clever wasm; R.json for JSON)"]
 
 /-- The value of option `name` and the remaining arguments. -/
@@ -73,8 +73,9 @@ def ccOf (r : Route) : IO String := do
 structure Opts where
   route    : Route := .c
   manifest : Option String := none
-  /-- `--verify` (SPEC-v1 §11.4): prove everything again and compare the manifest first. -/
-  verify   : Bool := false
+  /-- Prove everything again and compare the manifest first (SPEC-v1 §11.4); `--no-verify`
+  turns it off, and the report then says `claimed`, not `proven`. -/
+  verify   : Bool := true
   json     : Bool := false
   noEnv    : Bool := false
   optimize : Bool := true
@@ -103,7 +104,7 @@ def makeReport (file : String) (o : Opts) : IO (Except String String) := do
         let text ← IO.FS.readFile m
         if o.verify then
           if let some why ← Proof.verifyManifest file src lawCore m then
-            return .error s!"clever trust: --verify: {why}"
+            return .error s!"clever trust: --use-proofs: {why}"
         match Proof.accepted lawCore text src with
         | .ok ps => pure (ps, some (m, text))
         | .error e => return .error s!"clever trust: {e}"
@@ -111,6 +112,9 @@ def makeReport (file : String) (o : Opts) : IO (Except String String) := do
   let b ← match Trust.build core o.route o.optimize proven o.flow with
     | .ok b => pure b
     | .error e => return .error (Driver.formatError file e)
+  if o.host.sandbox || core.netPolicy.isSome then
+    if let .error e := Backend.Sandbox.check core (Backend.Sandbox.capsOf b.built.module) then
+      return .error (Driver.formatError file e)
   let env ← if o.noEnv then pure none else some <$> envOf (← ccOf o.route) (o.route != .c)
   let size ← if o.noEnv then pure none else
     match o.output with
@@ -139,13 +143,14 @@ def cmdTrust (args : List String) : IO UInt32 := do
   let (m, args) := takeOpt "--use-proofs" args
   let (off, args) := takeOpt "--opt-off" args
   let (json, args) := takeFlag "--json" args
-  let (verify, args) := takeFlag "--verify" args
+  let (_, args) := takeFlag "--verify" args   -- the default
+  let (noVerify, args) := takeFlag "--no-verify" args
   let (noEnv, args) := takeFlag "--no-env" args
   let (noOpt, args) := takeFlag "--no-opt" args
   let (ce, args) := takeFlag "--check-elisions" args
   let (vbin, args) := takeFlag "--verify-bin" args
   let [file] := args
-    | IO.eprintln "usage: clever trust F [--target c|wasm] [--use-proofs M] [--json] [--no-env]"
+    | IO.eprintln "usage: clever trust F [--target c|wasm] [--use-proofs M [--no-verify]] [--json] [--no-env]"
       return 2
   let some route := (t.getD "c") |> Route.ofString?
     | IO.eprintln s!"clever trust: unknown target {t.getD ""} (c, wasm)"; return 2
@@ -153,7 +158,7 @@ def cmdTrust (args : List String) : IO UInt32 := do
   -- the validator's mode as the compile commands take it (SPEC-v3 §6.12)
   let tv := (← IO.getEnv "CLEVER_TV").getD "on"
   let flow := ({ checkElisions := ce, optOff := off } : Cli.Opts).flow tv
-  let o : Opts := { route, manifest := m, verify, json, noEnv, optimize := !noOpt, flow, host }
+  let o : Opts := { route, manifest := m, verify := !noVerify, json, noEnv, optimize := !noOpt, flow, host }
   match ← makeReport file o with
   | .ok s =>
     IO.print s

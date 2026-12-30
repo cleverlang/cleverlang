@@ -1,0 +1,104 @@
+package cleverc
+
+// Append-only name tables. Entries are removed only from the end, in reverse
+// insertion order, so linear probing needs no tombstones when a trial rolls back.
+data NameIndex(val names: Buf<Bytes>,val slots: Buf<U64>)
+fun nameIndex(): NameIndex = NameIndex(Buf<Bytes>(),Buf<U64>.zeros(64u64))
+fun nameHash(n: &Bytes): U64 {
+  var h = 2166136261u64
+  for (j in 0u64 until n.len) { h = (h ^ n[j].toU64()) *% 1099511628211u64 }
+  h ^ (h >> 29u64)
+}
+// Position of the first entry named n, plus one. Zero means absent.
+fun NameIndex.find(&this,n: &Bytes): U64 {
+  val mask = this.slots.len - 1u64
+  var p = nameHash(n) & mask
+  for (step in 0u64 until this.slots.len) {
+    val k = this.slots[p]
+    if (k == 0u64) { return 0u64 }
+    if (coreEq(this.names[k-1u64],n)) { return k }
+    p = (p + 1u64) & mask
+  }
+  0u64
+}
+fun NameIndex.has(&this,n: &Bytes): Bool = this.find(n) != 0u64
+fun NameIndex.place(&mut this,k: U64) {
+  val mask = this.slots.len - 1u64
+  var p = nameHash(this.names[k]) & mask
+  for (step in 0u64 until this.slots.len) {
+    val old = this.slots[p]
+    if (old == 0u64) { this.slots[p] = k+1u64; return }
+    if (coreEq(this.names[old-1u64],this.names[k])) { return }
+    p = (p + 1u64) & mask
+  }
+}
+// Duplicates keep a position of their own but lookups return the first one.
+fun NameIndex.add(&mut this,n: Bytes) {
+  this.names.push(n)
+  if (this.names.len * 2u64 > this.slots.len) {
+    this.slots = Buf<U64>.zeros(this.slots.len * 2u64)
+    for (k in 0u64 until this.names.len) { this.place(k) }
+  } else { this.place(this.names.len-1u64) }
+}
+fun NameIndex.addNew(&mut this,n: &Bytes) { if (!this.has(n)) { this.add(corePart(n,0u64,n.len)) } }
+fun NameIndex.rewind(&mut this,len: U64) {
+  val mask = this.slots.len - 1u64
+  val extra = if (this.names.len > len) this.names.len-len else 0u64
+  for (j in 0u64 until extra) {
+    val k = this.names.len
+    var p = nameHash(this.names[k-1u64]) & mask
+    for (step in 0u64 until this.slots.len) {
+      if (this.slots[p] == 0u64) { break }
+      if (this.slots[p] == k) { this.slots[p] = 0u64; break }
+      p = (p + 1u64) & mask
+    }
+    this.names.truncate(k-1u64)
+  }
+}
+
+// Results that grow with every declaration. A backtracking mark records only
+// their lengths. sigLog restores signatures that a trial replaced in place.
+data SigUndo(val at: U64,val sig: FunSig)
+data DeclTables(val funcs: Buf<Func>,val funcNames: NameIndex,val sigs: Buf<NamedSig>,val sigIx: NameIndex,
+  val sigLog: Buf<SigUndo>,val callGraph: Buf<CallEdges>,val genFuncs: Buf<Bytes>,
+  val instances: Buf<Instance>,val instIx: NameIndex,val dataIx: NameIndex)
+data TableMark(val funcs: U64,val funcNames: U64,val sigs: U64,val sigLog: U64,val callGraph: U64,
+  val genFuncs: U64,val instances: U64,val datas: U64)
+fun declTables(): DeclTables = DeclTables(Buf<Func>(),nameIndex(),Buf<NamedSig>(),nameIndex(),
+  Buf<SigUndo>(),Buf<CallEdges>(),Buf<Bytes>(),Buf<Instance>(),nameIndex(),nameIndex())
+// Placeholder in snapshots. It is never searched.
+fun noTables(): DeclTables = DeclTables(Buf<Func>(),NameIndex(Buf<Bytes>(),Buf<U64>()),Buf<NamedSig>(),
+  NameIndex(Buf<Bytes>(),Buf<U64>()),Buf<SigUndo>(),Buf<CallEdges>(),Buf<Bytes>(),Buf<Instance>(),
+  NameIndex(Buf<Bytes>(),Buf<U64>()),NameIndex(Buf<Bytes>(),Buf<U64>()))
+fun DeclTables.mark(&this): TableMark = TableMark(this.funcs.len,this.funcNames.names.len,this.sigs.len,
+  this.sigLog.len,this.callGraph.len,this.genFuncs.len,this.instances.len,this.dataIx.names.len)
+fun DeclTables.rewind(&mut this,m: &TableMark) {
+  val undo = if (this.sigLog.len > m.sigLog) this.sigLog.len-m.sigLog else 0u64
+  for (j in 0u64 until undo) {
+    val k = this.sigLog.len-1u64
+    val old = this.sigLog[k].share()
+    this.sigs[old.at].sig = old.sig.share()
+    this.sigLog.truncate(k)
+  }
+  this.funcs.truncate(m.funcs)
+  this.funcNames.rewind(m.funcNames)
+  this.sigs.truncate(m.sigs)
+  this.sigIx.rewind(m.sigs)
+  this.callGraph.truncate(m.callGraph)
+  this.genFuncs.truncate(m.genFuncs)
+  this.instances.truncate(m.instances)
+  this.instIx.rewind(m.instances)
+  this.dataIx.rewind(m.datas)
+}
+fun DeclTables.setSig(&mut this,n: &Bytes,sig: FunSig) {
+  val k = this.sigIx.find(n)
+  if (k != 0u64) {
+    val old = this.sigs[k-1u64].sig.share()
+    this.sigLog.push(SigUndo(k-1u64,old))
+    this.sigs[k-1u64].sig = sig
+  } else {
+    val name = corePart(n,0u64,n.len)
+    this.sigIx.add(name.share())
+    this.sigs.push(NamedSig(name,sig))
+  }
+}

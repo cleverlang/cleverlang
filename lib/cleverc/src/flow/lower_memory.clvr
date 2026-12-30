@@ -1,0 +1,157 @@
+package cleverc
+
+import self.core.{CoreArena,coreArena}
+
+
+// Per-interned-type results from Core.RecordEnv. Variant entries use
+// enumDef? after instantiation, with offsets relative to the tag.
+data MfVariantLayout(val defn: MfVariantDef,val offsets: Buf<U64>,val items: Buf<MfDropItem>)
+data MfLayout(val size: U64,val align: U64,val fields: Buf<MfFieldDef>,val offsets: Buf<U64>,
+  val tagWidth: U64,val variants: Buf<MfVariantLayout>,val items: Buf<MfDropItem>,val reset: Buf<U64>,
+  val heapEnum: Bool,val heapBuf: Bool,val holdsHeap: Bool)
+// names: of the types in heap, for the names of their helpers; empty: their numbers. The numbers
+// depend on the whole program, so an incremental build names helpers by type (mfTypeNames).
+// listed: the `Buf` types whose blocks go on the drop worklist (mfViaList).
+data MfTables(val heap: Buf<U64>,val cells: Buf<U64>,val names: Buf<Bytes> = Buf<Bytes>(),val listed: Buf<U64> = Buf<U64>())
+partial fun MfTables.name(&this,j: U64): Bytes = if (j < this.names.len) this.names[j].share() else lnum(j)
+partial fun MfTables.cellName(&this,j: U64): Bytes = if (this.names.len == 0) lnum(j) else this.name(mfIdx(this.heap,this.cells[j]))
+// src: the code before its conversion to core, if there is one. lazy: core has no code yet, and
+// heapTb and lits are empty (wireFill); lowering on several threads reads src instead.
+data MfEnv(val core: MfCore,val layout: Buf<MfLayout>,val heapTb: MfTables,val lits: Buf<Bytes>,
+  val funcs: FlowIndex,val consts: FlowIndex,val opts: MfLowerOptions,val cowSums: Buf<MfCowSum>,val callCost: Buf<U64>,
+  val src: CoreArena = coreArena(),val lazy: Bool = false)
+partial fun mfIsAgg(t: &MfTy): Bool = t is MfTy.Array || t is MfTy.Record || t is MfTy.Adt
+partial fun mfIsHeap(t: &MfTy): Bool = t is MfTy.Buf || t is MfTy.Str
+partial fun mfIdx(xs: &Buf<U64>,t: U64): U64 {
+  for (j in 0u64 until xs.len) { if (xs[j] == t) { return j } }
+  0u64
+}
+partial fun MfEnv.ty(&this,id: U64): U64 = mfExprTy(this.core.exprs[id])
+partial fun MfEnv.width(&this,id: U64): U64 = mfScalarW(this.core.types[this.ty(id)])
+partial fun MfEnv.resultVTys(&this,ty: U64): Buf<FTy> {
+  val t = this.core.types[ty].share()
+  var ts = Buf<FTy>()
+  if (t is MfTy.Tuple) {
+    for (j in 0u64 until t.elems.len) {
+      val vt = mfValTy(this.core.types[t.elems[j]])
+      if (vt.w != 255) { ts.push(vt) }
+    }
+  } else {
+    val vt = mfValTy(t)
+    if (vt.w != 255) { ts.push(vt) }
+  }
+  ts
+}
+partial fun MfEnv.paramVTys(&this,p: &MfParam): Buf<FTy> {
+  val t = this.core.types[p.ty].share()
+  var ts = Buf<FTy>()
+  if (t is MfTy.Unit) { return ts }
+  if (t is MfTy.Slice) { ts.push(mfPtr()); ts.push(mfBv(64)); return ts }
+  val vt = mfValTy(t)
+  ts.push(if (p.mode is MfBorrowMode.Own && vt.w != 255) vt else mfPtr())
+  ts
+}
+partial fun MfLower.alloca(&mut this,n: U64,al: U64,name: Bytes): FOp {
+  val d = this.fresh(mfPtr(),name,false)
+  this.st.prologue.push(FI.Alloca(d,n,if (al == 0) 1u64 else al))
+  lloc(d)
+}
+partial fun MfLower.allocaTy(&mut this,c: &MfEnv,t: U64,name: Bytes): FOp =
+  this.alloca(c.layout[t].size,c.layout[t].align,name)
+partial fun MfLower.dataPtr(&mut this,name: &Bytes): FOp {
+  val k = this.st.dataPtrs.names.add(name)-1
+  if (k < this.st.dataPtrs.values.len) { return this.st.dataPtrs.values[k] }
+  val d = this.fresh(mfPtr(),lcopy(name),false)
+  this.st.prologue.push(FI.DataAddr(d,lcopy(name)))
+  this.st.dataPtrs.values.push(lloc(d))
+  lloc(d)
+}
+partial fun MfLower.materialize(&mut this,a: FAddr): FOp {
+  if (a.index.w == 255 && a.offset == 0) { return a.base }
+  val d = this.fresh(mfPtr(),b"p",false)
+  this.emit(FI.Addr(d,a))
+  lloc(d)
+}
+fun mfOffset(a: FAddr,k: U64): FAddr = FAddr(a.base,a.index,a.scale,a.offset+k)
+partial fun MfLower.indexAddr(&mut this,a: FAddr,i: FOp,scale: U64): FAddr {
+  if (a.index.w == 255) { return FAddr(a.base,i,scale,a.offset) }
+  FAddr(this.materialize(a),i,scale,0)
+}
+partial fun MfLower.constOperand(&mut this,c: &MfEnv,n: &Bytes): FOp {
+  val d = c.consts.find(n)
+  if (d == 0) { return this.fail(ll2(b"unknown const ",n)) }
+  val v = c.core.values[c.core.program.consts[d-1].value].share()
+  if (v is MfValue.Bool) { return mfBool(v.b) }
+  if (v is MfValue.Uint) { return FOp(v.w,v.n) }
+  if (v is MfValue.Sint) { return FOp(v.w,v.n) }
+  if (v is MfValue.Float) { return FOp(v.w,v.bits) }
+  if (v is MfValue.Unit) mfAbsent() else this.fail(ll3(b"const ",n,b" is not a scalar"))
+}
+partial fun MfLower.loadTy(&mut this,t: &MfTy,a: FAddr): FOp {
+  val vt = mfValTy(t)
+  if (t is MfTy.Unit) { return mfAbsent() }
+  if (vt.w == 255) { return this.fail(b"load of aggregate type") }
+  val d = this.fresh(vt,if (vt.w == 0) b"hd" else if (vt.lanes > 0) b"vld" else b"ld",false)
+  if (vt.lanes > 0) { this.emit(FI.Vload(d,vt.w,vt.lanes,a)) }
+  else { this.emit(FI.Load(d,if (vt.w == 0) 64u64 else vt.w,a)) }
+  lloc(d)
+}
+partial fun MfLower.storeTy(&mut this,t: &MfTy,a: FAddr,v: FOp) {
+  val vt = mfValTy(t)
+  if (t is MfTy.Unit) { return }
+  if (vt.w == 255) { this.fail(b"store of aggregate type"); return }
+  if (v.w == 255) { this.fail(b"store of a missing value"); return }
+  if (vt.lanes > 0) { this.emit(FI.Vstore(vt.w,vt.lanes,a,v)) }
+  else { this.emit(FI.Store(if (vt.w == 0) 64u64 else vt.w,a,v)) }
+}
+partial fun MfLower.boundsCheck(&mut this,i: FOp,w: U64,n: U64) {
+  if (n.toU128() <= lmask(w)) { this.check(18,w,i,FOp(w,n.toU128()),b"oob",2) }
+}
+partial fun MfLower.dummy(&mut this,t: &MfTy): FOp {
+  val vt = mfValTy(t)
+  if (t is MfTy.Unit) { return mfAbsent() }
+  if (vt.w == 255) { return this.fail(b"dummy of aggregate type") }
+  if (vt.w != 0 && vt.lanes == 0) { return FOp(vt.w,0) }
+  lloc(this.fresh(vt,b"dead",false))
+}
+partial fun MfLower.cellHandle(&mut this,a: FAddr): FOp {
+  val d = this.fresh(mfPtr(),b"hd",false)
+  this.emit(FI.Load(d,64,a))
+  lloc(d)
+}
+partial fun MfLower.dropScopes(&mut this,n: U64) {
+  for (j in 0u64 until n) {
+    val cells = this.st.heapScopes[this.st.heapScopes.len-j-1].share()
+    for (k in 0u64 until cells.len) {
+      val e = cells[cells.len-1-k].share()
+      if (!e.drop.present) {
+        val h = this.cellHandle(mfAddr(e.op,0))
+        this.emit(FI.Direct(Buf<U64>(),b"clv$buf$drop",mfArg(h)))
+      } else if (feq(e.drop.text,b"$arenaExit")) { this.emit(FI.ArenaExit(e.op)) }
+      else { this.emit(FI.Direct(Buf<U64>(),e.drop.text.share(),mfArg(e.op))) }
+    }
+  }
+}
+partial fun MfLower.openScope(&mut this) { this.st.heapScopes.push(Buf<MfCell>()) }
+partial fun MfLower.pushCell(&mut this,e: MfCell) {
+  if (this.st.heapScopes.len == 0) { this.openScope() }
+  val k = this.st.heapScopes.len-1
+  this.st.heapScopes[k].push(e)
+}
+partial fun MfLower.closeScope(&mut this) {
+  this.dropScopes(1)
+  this.st.heapScopes.truncate(this.st.heapScopes.len-1)
+}
+partial fun MfLower.newCell(&mut this,c: &MfEnv,h: FOp,name: Bytes,t: U64): FOp {
+  val p = this.alloca(8,8,name)
+  this.emit(FI.Store(64,mfAddr(p,0),h))
+  val drop = if (c.layout[t].heapBuf) FOptStr(true,mfHDrop(c.heapTb,mfIdx(c.heapTb.heap,t))) else FOptStr(false,Bytes())
+  this.pushCell(MfCell(p,drop))
+  p
+}
+partial fun MfLower.arena(&mut this) {
+  val a = this.fresh(mfBv(32),b"arena",false)
+  this.emit(FI.ArenaEnter(a))
+  this.openScope()
+  this.pushCell(MfCell(lloc(a),FOptStr(true,b"$arenaExit")))
+}

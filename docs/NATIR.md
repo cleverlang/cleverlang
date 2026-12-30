@@ -5,23 +5,26 @@ then writes the text accepted by `clever-nat compile-ir`. With `--exe` it runs
 that image writer. The executable path needs no C toolchain, assembler, linker,
 system C library or external signing tool.
 
-Build the two compilers once. From the Clever root on an ARM64 Mac, set
-`NAT` to the clever-nat checkout.
+The image writer is `lib/nat` in this repository. `clever` builds its program, `nat-core`, on
+first use and keeps it in the build cache.
 
 ```sh
 lake build clever
 export CLEVER="$PWD/.lake/build/bin/clever"
-export CLEVER_NAT="$NAT/bin/clever-nat"
-CLEVER="$CLEVER" sh "$NAT/scripts/build.sh"
 "$CLEVER" c tests/cleverlibc/hello_args.clvr --natir --exe --keep-natir -o hello
 RACE_VALUE=bridge ./hello world    # prints world and bridge, exits 17
 "$CLEVER" c tests/cleverlibc/hello_args.clvr --backend natir --exe --platform linux-arm64 -o hello-linux
 "$CLEVER" c tests/cases/adt_boundary.clvr --natir -o library.natir
 ```
 
-`CLEVER_NAT` takes priority. Without it, the CLI checks for the paired
-`clever-nat-04/bin/clever-nat` checkout beside the source tree and then uses
-`clever-nat` on PATH. The targets are `darwin-arm64`, `linux-arm64` and
+`CLEVER_NAT` names another `clever-nat` to run, and `NAT_CORE` another `nat-core`; otherwise the CLI takes
+`lib/nat/out/nat-core` if you built it there, else the one in the build cache. `lib/nat`'s runtime is
+compiled once per target and level and kept in `NAT_RT_CACHE` (default `~/.cache/clever-nat`). A program linked with it
+holds the whole runtime; with `NAT_RT_CACHE=` (empty) the runtime is compiled with the program, which takes
+longer and gives a smaller executable.
+
+`--dev` leaves all optimization to `lib/nat` at its fast level (`-O1`), `--release` (the default) runs
+the Flow optimizer and `-O2`, and `--no-opt` optimizes nothing. The targets are `darwin-arm64`, `linux-arm64` and
 `linux-x86_64`. The default is the host. Use `--target` to select a machine
 for text output. Without `--exe`, a source without an Io entry emits its
 exported functions and their dependencies. With `--keep-natir` the intermediate

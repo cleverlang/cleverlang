@@ -1,4 +1,5 @@
 import Clever.Driver
+import Clever.Build.AutoGc
 import Clever.Build.FrontCache
 import Clever.Flow.Cache
 import Clever.Build.AstCache
@@ -6,6 +7,7 @@ import Clever.Hash.Fast
 import Clever.Proof.Cache
 import Clever.Cli.Runtime
 import Clever.Cross
+import Clever.Pkg.Direct
 
 /-!
 # Clever.Pkg.Build — the incremental, content-addressed native build
@@ -33,6 +35,9 @@ stays the store of fetched packages):
 An executable is made by direct LLVM and `cleverlibc` when the request says so (`Request.native`,
 the default of `clever build`): caches 1 and 2 are the same, and the objects of the codegen units
 are in `llvm-obj/` (`Cli.LLVM.link`).
+
+At the end of a build the cache is brought back within its budget, if that was not done for a while
+(`Build.AutoGc`).
 
 Every entry is written to a temporary name and renamed into place, so an interrupted build
 leaves no partial entry. `--no-cache` reads and writes none of them.
@@ -139,15 +144,10 @@ def fileStamp (p : FilePath) : IO String := do
 content and last *status* change. Writing a file, or renaming another over it, always changes
 the last, and no program can set it back (`touch` sets only the first): a digest remembered
 under this is not found again for other bytes, as one under path, size and modification time
-could be. `none` where the system's `stat` cannot be asked: then nothing is remembered. -/
+could be. `none` where there is no file: then nothing is remembered. -/
 def fileIdentity (p : FilePath) : IO (Option String) := do
-  let args := if System.Platform.isOSX then #["-L", "-f", "%d %i %z %Fm %Fc", p.toString]
-    else #["-L", "-c", "%d %i %s %y %z", p.toString]
-  try
-    let r ← IO.Process.output { cmd := "/usr/bin/stat", args }
-    let t := r.stdout.trimAscii.toString
-    return if r.exitCode == 0 && !t.isEmpty then some s!"{p}|{t}" else none
-  catch _ => return none
+  let id ← Direct.identity p.toString
+  return if id == "-" then none else some s!"{p}|{id}"
 
 /-- `digest`, a function of the bytes of the file `p`, remembered in `root/tc` under `kind` and
 the file's identity (`fileIdentity`). `ok` recognizes a well-formed answer. -/
@@ -230,15 +230,11 @@ def ccInfo (cc : String) : IO (String × Bool) := do
 
 def ccId (cc : String) : IO String := do return (← ccInfo cc).1
 
+@[extern "clever_cpu_count"] private opaque cpuCountC : BaseIO UInt32
+
 def cpuCount : IO Nat := do
-  for (cmd, args) in [("sysctl", #["-n", "hw.ncpu"]), ("nproc", #[])] do
-    try
-      let r ← IO.Process.output { cmd, args }
-      if r.exitCode == 0 then
-        if let some n := r.stdout.trimAscii.toString.toNat? then
-          if n > 0 then return n
-    catch _ => pure ()
-  return 4
+  let n := (← cpuCountC).toNat
+  return if n == 0 then 4 else n
 
 /-! ## The parallel pool -/
 
@@ -278,6 +274,8 @@ in the cache for it (none without the caches). -/
 structure CodeUnit where
   ir : Option String
   obj : Option FilePath
+  /-- Of a program that loads addons (`CGU.Part.addon`). -/
+  addon : Bool := false
   deriving Inhabited
 
 /-- A backend that makes the executable without a C compiler (`Cli.LLVM.native`; it is above
@@ -321,9 +319,14 @@ structure Request where
   platform : Option String := none
   /-- Direct LLVM instead of C and the C compiler. -/
   native : Option Native := none
+  /-- Leave the artifact in the cache, where `Result.out` says, and not at `out`, which then
+  only names it (`clever run --native`). -/
+  inPlace : Bool := false
 
 structure Result where
   out : FilePath
+  /-- Made by `Request.native`, not by the C compiler. -/
+  native : Bool := false
   wholeHit : Bool := false
   units : Nat := 0
   unitsCached : Nat := 0
@@ -498,7 +501,9 @@ def readFlowHits (dir : FilePath) (keys : Array String) (jobs : Nat := 8) :
   let rs ← pool jobs chunks fun ks => do
     let mut out : Array (String × ByteArray) := #[]
     for k in ks do
-      try out := out.push (k, ← IO.FS.readBinFile (entryPath dir k ""))
+      try
+        if let some b := Flow.Cache.readEntry (← IO.FS.readBinFile (entryPath dir k "")) then
+          out := out.push (k, b)
       catch _ => pure ()
     return out
   return rs.foldl (fun h r => r.foldl (fun h (k, b) => h.insert k b) h) {}
@@ -508,46 +513,70 @@ in shards by function name, each a `Lean.CompactedRegion` mapped back in. A shar
 for the compiler that wrote it, which the directory's name covers; as in `Build.AstCache`, its
 bytes' hash is beside it and is checked before it is mapped. -/
 
-private structure SnapShard where
-  snaps : Array Flow.Cache.Snap
+@[extern "clever_zlib_compress"]
+private opaque snapZlibCompress (bytes : @& ByteArray) : ByteArray
 
-private unsafe def readShardImpl (path : FilePath) : IO SnapShard :=
-  return (← Lean.CompactedRegion.read (α := SnapShard) path #[]).1
+@[extern "clever_zlib_decompress"]
+private opaque snapZlibDecompress (bytes : @& ByteArray) : Option ByteArray
 
-@[implemented_by readShardImpl] private opaque readShard (path : FilePath) : IO SnapShard :=
-  throw (IO.userError "unreachable")
+private def encodeSnapShard (entries : Array (String × ByteArray)) : ByteArray := Id.run do
+  let mut b := Flow.Serial.pushStr .empty "CFS1"
+  b := Flow.Serial.pushNat b entries.size
+  for (k, v) in entries do
+    b := Flow.Serial.pushStr b k
+    b := Flow.Serial.pushNat b v.size
+    b := b.append v
+  let z := snapZlibCompress b
+  if z.size < b.size then z else Util.Lz4.pack b
 
-private unsafe def writeShardImpl (path : FilePath) (name : String) (s : SnapShard) : IO Unit := do
-  discard <| Lean.CompactedRegion.save path (.str .anonymous name) s #[] none
-
-@[implemented_by writeShardImpl] private opaque writeShard (path : FilePath) (name : String)
-    (s : SnapShard) : IO Unit
+private def decodeSnapShard (raw : ByteArray) : Option (Array (String × ByteArray)) := do
+  let b ←
+    if raw.size ≥ 4 && raw.extract 0 4 == "CLZ1".toUTF8 then snapZlibDecompress raw
+    else if Util.Lz4.isPacked raw then Util.Lz4.unpack? raw
+    else some raw
+  let d : Flow.Serial.D (Array (String × ByteArray)) := do
+    let magic ← Flow.Serial.str b
+    unless magic == "CFS1" do throw "bad magic"
+    let n ← Flow.Serial.nat b
+    let mut out := Array.mkEmpty n
+    for _ in [:n] do
+      let k ← Flow.Serial.str b
+      let len ← Flow.Serial.nat b
+      let pos ← get
+      if pos + len > b.size then throw "truncated"
+      set (pos + len)
+      out := out.push (k, b.extract pos (pos + len))
+    return out
+  match d.run 0 with
+  | .ok r _ => some r
+  | .error _ _ => none
 
 def snapShards (funcs : Nat) : Nat := max 1 (min 64 ((funcs + 31) / 32))
 
 def shardOf (n : Nat) (name : String) : Nat := (hash name).toNat % n
 
-/-- The shards of `dir` that are there and whole (`#[]` for the others). -/
-def readSnap (dir : FilePath) (n jobs : Nat) : IO (Array (Array Flow.Cache.Snap)) :=
+/-- The compressed binary Flow snapshot shards of `dir` that are present and intact (`#[]` for the
+others). Each entry holds `(key, rawCFC3Entry)`. -/
+def readSnap (dir : FilePath) (n jobs : Nat) : IO (Array (Array (String × ByteArray))) :=
   pool jobs (Array.range n) fun i => do
-    let path := dir / s!"{i}.reg"
+    let path := dir / s!"{i}.csnap"
     try
-      let sum ← IO.FS.readFile (dir / s!"{i}.sum")
-      unless sum == toString (Build.AstCache.sum64 (← IO.FS.readBinFile path)) do return #[]
-      return (← readShard path).snaps
+      return (decodeSnapShard (← IO.FS.readBinFile path)).getD #[]
     catch _ => return #[]
 
-/-- Write the shards whose keys changed. `snap` holds the build's entries in module order. -/
-def writeSnap (dir : FilePath) (old : Array (Array Flow.Cache.Snap))
-    (snap : Array Flow.Cache.Snap) (jobs : Nat) : IO Unit := do
+/-- Write the compressed shards whose keys changed. `snap` holds `(funcName, key, rawCFC3Entry)` in
+module order. Skips writing when `CLEVER_NO_SNAP=1`. -/
+def writeSnap (dir : FilePath) (old : Array (Array (String × ByteArray)))
+    (snap : Array (String × String × ByteArray)) (jobs : Nat) : IO Unit := do
+  if (← IO.getEnv "CLEVER_NO_SNAP") == some "1" then return
   let n := old.size
-  let mut new : Array (Array Flow.Cache.Snap) := Array.replicate n #[]
-  for s in snap do
-    new := new.modify (shardOf n s.func.name) (·.push s)
-  let dirty := (Array.range n).filter fun i => (old[i]!).map (·.key) != (new[i]!).map (·.key)
+  if n == 0 then return
+  let mut new : Array (Array (String × ByteArray)) := Array.replicate n #[]
+  for (fn, key, bytes) in snap do
+    new := new.modify (shardOf n fn) (·.push (key, bytes))
+  let dirty := (Array.range n).filter fun i => (old[i]!).map (·.1) != (new[i]!).map (·.1)
   if dirty.isEmpty then return
-  -- `dir` is one compiler's: the snapshots other compilers left of this program are tens of
-  -- megabytes each and no build of theirs is likely to come again
+  -- `dir` is one compiler's: the snapshots other compilers left of this program are not read again
   unless ← dir.pathExists do
     if let some parent := dir.parent then
       try
@@ -558,11 +587,8 @@ def writeSnap (dir : FilePath) (old : Array (Array Flow.Cache.Snap))
   discard <| pool jobs dirty fun i => do
     try
       let tmp := dir / s!"{i}.tmp{pid}"
-      writeShard tmp (Hash.Fast.hexStr s!"{dir} {i}") { snaps := new[i]! }
-      let sum := toString (Build.AstCache.sum64 (← IO.FS.readBinFile tmp))
-      IO.FS.rename tmp (dir / s!"{i}.reg")
-      IO.FS.writeFile tmp sum
-      IO.FS.rename tmp (dir / s!"{i}.sum")
+      IO.FS.writeBinFile tmp (encodeSnapShard new[i]!)
+      IO.FS.rename tmp (dir / s!"{i}.csnap")
     catch _ => pure ()
 
 def elapsedMs (t0 : Nat) : IO Nat := do return ((← IO.monoNanosNow) - t0) / 1000000
@@ -599,9 +625,32 @@ def deadStrip (os : String) : List String × List String :=
   else if os == "linux" then (["-ffunction-sections", "-fdata-sections"], ["-Wl,--gc-sections"])
   else ([], [])
 
+/-- The functions of `core` that a file of the build declares or is the reason for: all but those
+of the preludes, which `Driver.finishParse` puts after the declarations of `r`. -/
+private def ownFuncs (ast : Syntax.Program) (r : Resolved) (core : Core.Program) : Std.HashSet String := Id.run do
+  let package : Std.HashSet String := r.prog.decls.foldl (fun h d => h.insert d.name) {}
+  -- the parts of a name: an impl's method is `Trait.method$Type`, a capability's `Model$member`
+  let parts (n : String) : List String := (n.split fun c => c == '<' || c == '$' || c == '.').toList.map (·.toString)
+  let mut prelude_ : Std.HashSet (Pos × String) := {}
+  for d in ast.decls do
+    unless package.contains d.name do
+      let fs := match d with
+        | .func f => [f]
+        | .impl i => i.methods
+        | .trait t => t.methods
+        | .data d => d.capMembers ++ d.actorMembers
+        | _ => []
+      for f in fs do
+        -- (an extern has the name of its host symbol)
+        for n in (parts f.name).getLast?.toList ++ (f.hostSymbol.map parts).getD [] do
+          prelude_ := prelude_.insert (f.pos, n)
+  return core.funcs.foldl (fun h f =>
+    if (parts f.name).any fun n => prelude_.contains (f.pos, n) then h else h.insert f.name) {}
+
 /-- One program by one backend: the result, or why `rq.native`, not asked for by name, cannot
 build it. -/
-def buildBy (rq : Request) : IO (Except String Result) := do
+private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
+    (mark : IO.Ref (Option FilePath)) (late : IO.Ref (IO Unit)) : IO (Except String Result) := do
   let t0 ← IO.monoNanosNow
   let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
   let root ← cacheRoot
@@ -647,6 +696,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let artifactName := (rq.out.fileName.getD "out")
   let entryDir (key : String) : FilePath := root / "out" / (key.take 2).toString / key
   let hit (entry : FilePath) : IO Result := do
+    if rq.inPlace then return { out := entry, wholeHit := true, ms := ← elapsedMs t0 }
     phase timing "copy artifact" <| copyFile entry rq.out (rq.kind == .exe)
     return { out := rq.out, wholeHit := true, ms := ← elapsedMs t0 }
   -- a program `rq.native` left to C: why, remembered in the entry its artifact would have
@@ -672,7 +722,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let mut sameKey : Option String := none
   if rq.useCache && !rq.profile.debug && !opts.debugLines then
     sameKey ← phase timing "token key" do
-      let idx := root / "tok" / Hash.Fast.hexStr s!"tok1 {cid} {rq.out}"
+      let idx := root / "tok" / Hash.Fast.hexStr s!"tok1 {cid} {if rq.inPlace then "run " ++ rq.name else rq.out.toString}"
       pure ((← tokenHashCached idx rq.src).map (keyFor "tokens "))
     if let some key := sameKey then
       wholeEntry := entryDir key / artifactName
@@ -681,6 +731,8 @@ def buildBy (rq : Request) : IO (Except String Result) := do
       if !dump && !keepLL && (← wholeEntry.pathExists) then
         try writeAtomic sameFile key.toUTF8 catch _ => pure ()
         return .ok (← hit wholeEntry)
+  -- (no sweep of the cache takes the objects this build finds, until it has linked them)
+  if rq.useCache && (← mark.get).isNone then mark.set (← Build.AutoGc.building root)
   -- 2. front end, Lower, the optimizer through the Flow cache, the rest of the pipeline
   let fail {α} (e : String) : IO α := throw (IO.userError e)
   -- the front end: the steps of `Driver.frontend`. The checks after `ParOutline` change
@@ -698,18 +750,33 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   -- `--platform`: `targetOs()` / `targetArch()` answer for that machine (`Core.Platform`)
   let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
   -- the parsed files and elaboration snapshot of the last build of these files
-  let cached ← if rq.useCache then phase timing "  front cache" (Build.FrontCache.load root cid platform rq.src)
+  let mut start ← if rq.useCache then phase timing "  front cache" (Build.FrontCache.load root cid platform rq.src
+      (if rq.optimize then "" else " flow") (align && !rq.profile.debug && !opts.debugLines))
     else pure {}
-  let front ← phase timing "front end" (do
+  let verify := Driver.incrVerify ()
+  let frontOf (cached : Build.FrontCache.Loaded) := phase timing "front end" (do
       let (ast, r?) ← stage "parse+resolve" fun _ =>
-        Driver.parseResolved rq.src (parsed := cached.parsed)
-      let (core, _, snap) ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
-        (platform := platform) (snap := cached.snap) (keepSnap := cached.snapPath.isSome)
-      pure (core, r?, snap)).run
-  let (core0, r?, snap) ← match front with
+        Driver.parseResolved rq.src (parsed := cached.parsed) (last := cached.snap.bind (·.names))
+      let c ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
+        (platform := platform) (last := cached.snap) (keep := cached.snapPath.isSome) (verify := verify)
+        (names := r?.bind (·.kept)) (onlyAgain := cached.moved.isSome)
+        (uses := r?.bind Driver.usersOf)
+      pure (c, ast, r?)).run
+  let mut front ← frontOf start
+  -- read in the lines of the last build (`Pkg.Align`), and not to be checked alone
+  if front.toOption.isNone && start.moved.isSome then
+    if let .error e := front then
+      if Driver.incrVerifyFound e then fail e
+      Build.FrontCache.tell s!"not checked alone: {e}"
+    start ← start.inPlace
+    deferred.set #[]
+    front ← frontOf start
+  aligned.set start.moved.isSome
+  let started := start
+  let (checked, ast, r?) ← match front with
     | .ok c => pure c
     | .error e => fail (Pkg.relocate rq.src e)
-  phase timing "  snapshot write" (cached.keep snap)
+  let core0 := checked.core
   let sealT := Task.spawn fun _ => Driver.sealPackages rq.src core0 r?
   let joinFront : IO Core.Program := do
     for (name, t) in ← deferred.get do
@@ -726,15 +793,34 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     | .error e => fail (Pkg.relocate rq.src e)
   -- an error of a later step: the front end's own come first
   let failLate {α} (e : String) : IO α := do discard joinFront; fail e
-  let lw ← phase timing "lower" do
+  -- without the optimizer, an edit of a few functions has those alone lowered (`Flow.Relower`)
+  let relowered ← match started.snap.bind (·.flow), checked.changed with
+    | some b, some fs =>
+      if rq.optimize then pure none else
+        phase timing "lower again" (IO.lazyPure fun _ => Flow.Relower.again b core0 fs checked.retyped opts.debugLines opts.seed)
+    | _, _ => pure none
+  -- the trap sites go back to the lines of the source (`Pkg.Align`), but for those of the
+  -- preludes' functions, which have the lines they had
+  let place : Array Flow.Lower.Placed → Flow.Module → Flow.Module := match started.moved, r? with
+    | some moved, some r => fun placed m =>
+      let own := ownFuncs ast r core0
+      { m with sites := Flow.Relower.place placed m.sites own.contains moved.real }
+    | _, _ => fun _ m => m
+  let relowered := relowered.map fun (m, placed) => place placed m
+  let lw ← if let some m := relowered.filter fun _ => !verify then
+      pure { module := m, target := .c, enabled := false, wasmLike := false, opts : Driver.Lowered }
+    else phase timing "lower" do
     match ← IO.lazyPure (fun _ => Driver.lowerStage core0 .c rq.optimize rq.proven opts) with
-    | .ok l => pure l
+    | .ok l => pure { l with module := place l.notes.placed l.module }
     | .error e => failLate e
   let flowDir := root / "flow"
-  let entryPath_ := ((Pkg.segments rq.src).1.find? (·.isEntry)).map (·.path) |>.getD ""
-  -- one directory per program and profile, one below it per compiler (`writeSnap`)
+  let entrySeg? := (Pkg.segments rq.src).1.find? (·.isEntry)
+  let entryPkg := (entrySeg?.map (·.pkg)).getD ""
+  let entryMod := (entrySeg?.map (·.mod)).getD ""
+  let entryBase := (((entrySeg?.map (·.path)).getD "") : FilePath).fileName.getD ""
+  -- one directory per program and profile (shared across worktrees), one below it per compiler
   let snapDir := flowDir / "snap" /
-    Hash.Fast.hexStr s!"snap1\n{rq.name}\n{entryPath_}\n{reprStr rq.profile}" / Hash.Fast.hexStr cid
+    Hash.Fast.hexStr s!"snap2\n{rq.name}\n{entryPkg}\n{entryMod}\n{entryBase}\n{reprStr rq.profile}" / Hash.Fast.hexStr cid
   let (m, fst, entries, snapOld, snapNew) ← if lw.enabled then do
       let prep ← phase timing "flow keys" (IO.lazyPure fun _ =>
         -- the optimizer leaves the functions that handle secrets alone (`Module.secretFns`),
@@ -742,24 +828,35 @@ def buildBy (rq : Request) : IO (Except String Result) := do
         let secret := "\n".intercalate lw.module.secretFns
         Flow.Cache.prepare lw.module lw.wasmLike lw.opts (cid ++ " secret " ++ Hash.Fast.hexStr secret)
           (sched := lw.opts.sched))
-      let (snapOld, snaps, hits) ← phase timing "flow cache read" do
-        if !rq.useCache then pure (#[], {}, {}) else
+      let (snapOld, hits) ← phase timing "flow cache read" do
+        if !rq.useCache then pure (#[], {}) else
         let jobs ← cpuCount
         let old ← readSnap snapDir (snapShards prep.m.funcs.length) jobs
-        let snaps : Std.HashMap String Flow.Cache.Snap :=
-          old.foldl (fun h a => a.foldl (fun h s => h.insert s.key s) h) {}
-        pure (old, snaps, ← readFlowHits flowDir (prep.keys.filter (!snaps.contains ·)) jobs)
+        let snapHits : Std.HashMap String ByteArray :=
+          old.foldl (fun h a => a.foldl (fun h (k, b) => h.insert k b) h) {}
+        let diskHits ← readFlowHits flowDir (prep.keys.filter (!snapHits.contains ·)) jobs
+        let allHits := diskHits.fold (fun h k v => h.insert k v) snapHits
+        pure (old, allHits)
       -- `CLEVER_FLOW_SEQUENTIAL=1`: optimize the misses one after the other (to compare)
       let par := (← IO.getEnv "CLEVER_FLOW_SEQUENTIAL") != some "1"
       let r ← phase timing "optimize" (IO.lazyPure fun _ =>
-        Flow.Cache.optimizeCached prep hits par snaps)
+        Flow.Cache.optimizeCached prep hits par)
       match r with
       | .error e => failLate e
-      | .ok (m, _, _, st, store, snap) =>
+      | .ok (m, _, _, st, store, _) =>
+        let storeMap : Std.HashMap String ByteArray :=
+          store.foldl (fun h (k, b) => h.insert k b) {}
+        let snapNew : Array (String × String × ByteArray) := Id.run do
+          let mut out := Array.mkEmpty prep.keys.size
+          for (f, key) in prep.m.funcs.toArray.zip prep.keys do
+            if let some b := storeMap.get? key <|> hits.get? key then
+              out := out.push (f.name, key, b)
+          return out
         Runtime.forget prep
-        pure (m, st, store, snapOld, snap)
+        pure (m, st, store, snapOld, snapNew)
     else pure (lw.module, {}, #[], #[], #[])
-  let m ← phase timing "sched+legalize" do
+  let m ← if let some m := relowered.filter fun _ => !verify then pure m else
+    phase timing "sched+legalize" do
     -- the Flow cache's functions are scheduled already (`Flow.Cache`, `sched`)
     let lw' := if lw.enabled then { lw with opts := { lw.opts with sched := false } } else lw
     -- `Legalize` checks the functions that were not in the cache (`Flow.Cache.legalizeC`)
@@ -767,20 +864,56 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     match ← IO.lazyPure (fun _ => Driver.finishStage lw' m rq.optimize legal) with
     | .ok (m, _) => pure m
     | .error e => failLate e
+  if verify then
+    if let some m' := relowered then
+      if let some what := Flow.Relower.differ? m' m then
+        failLate s!"CLEVER_INCR_VERIFY: the changed functions lowered alone give another module: {what}"
+    -- read in the lines of the last build: the module of the source in its own (its functions may
+    -- have other names for locals that are named by a place; the executables are compared by tests)
+    if started.moved.isSome && !rq.optimize then
+      let own ← match ← frontOf {} with
+        | .ok (c, _, _) => pure c.core
+        | .error e => failLate s!"CLEVER_INCR_VERIFY: refused in its own lines: {Pkg.relocate rq.src e}"
+      let own ← match ← IO.lazyPure (fun _ => Driver.lowerStage own .c rq.optimize rq.proven opts) with
+        | .ok l => match Driver.finishStage l l.module rq.optimize none with
+          | .ok (m, _) => pure m
+          | .error e => failLate e
+        | .error e => failLate e
+      let what? : Option String := Id.run do
+        for (a, k) in own.sites.zipIdx do
+          unless m.sites[k]? == some a do
+            return some s!"trap site {k} ({((lw.notes.placed.find? fun q => q.base ≤ k && k < q.base + q.sites).map (·.name)).getD "?"}) is at {a.pos}, not at {(m.sites[k]?).map (·.pos)}"
+        if own.sites.size != m.sites.size then return some "another number of trap sites"
+        if own.funcs.map (·.name) != m.funcs.map (·.name) then return some "other functions"
+        if own.datas != m.datas then return some "other data"
+        return none
+      if let some what := what? then failLate s!"CLEVER_INCR_VERIFY: in the source's own lines: {what}"
+  let placed := lw.notes.placed
   -- the Flow cache's new entries and snapshot, written beside the back end. Only now: an entry
   -- says its function passed those checks. A build that found nothing writes no snapshot: it
   -- costs as much as the entries, and only a tree built a second time reads it.
   let writes ← IO.asTask (prio := Task.Priority.dedicated) do
     if rq.useCache then
-      for (k, b) in entries do
-        try writeAtomic (entryPath flowDir k "") b catch _ => pure ()
+      -- (a few threads: packing takes a fifth of a millisecond each, writing about as long)
+      discard <| pool 4 (Par.chunks 16 entries) fun es => do
+        for (k, b) in es do
+          try writeAtomic (entryPath flowDir k "") (Flow.Cache.fileOf b) catch _ => pure ()
       if !snapNew.isEmpty && fst.hits > 0 then
         writeSnap snapDir snapOld snapNew (← cpuCount)
-  let joinWrites : IO Unit := phase timing "flow cache write (joined)" do
-    discard <| IO.wait writes
+  late.set (discard <| IO.wait writes)
   -- this process ends with the build: freeing the lowered module would only delay it
   Runtime.forget lw
   let core ← phase timing "front-end checks (joined)" joinFront
+  -- what the next build's front end starts from, written beside the back end too: every check
+  -- of the program passed
+  let base ← IO.asTask (prio := Task.Priority.dedicated) (started.keep checked fun _ =>
+    if rq.optimize then none else
+      Flow.Relower.of core0 m placed (Flow.Relower.settings opts.debugLines opts.seed))
+  let waitWrites : IO Unit := do
+    discard <| IO.wait writes
+    discard <| IO.wait base
+  late.set waitWrites
+  let joinWrites : IO Unit := phase timing "cache writes (joined)" waitWrites
   if noabort then
     match Driver.checkNoAbortBuild core m with
     | .ok _ => pure ()
@@ -792,12 +925,13 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
   let jobs ← if rq.jobs == 0 then cpuCount else pure rq.jobs
   -- keep the finished executable, and remember its entry under this very source
-  let store : IO Unit := do
+  let store (made : FilePath) : IO Unit := do
     if rq.useCache then
       try
-        copyFile rq.out wholeEntry (rq.kind == .exe)
+        copyFile made wholeEntry (rq.kind == .exe)
         if let some key := sameKey then writeAtomic sameFile key.toUTF8
-      catch _ => pure ()
+      catch e => if rq.inPlace then throw e
+  let made := if rq.inPlace then wholeEntry else rq.out
   if let some nb := rq.native then
     let dump := (← IO.getEnv "CLEVER_BUILD_DUMP").filter (!·.isEmpty)
     match ← phase timing "emit LLVM" (nb.emit core m host platform rq.useCache (nb.keep || dump.isSome)) with
@@ -817,22 +951,32 @@ def buildBy (rq : Request) : IO (Except String Result) := do
         let made := dir / artifactName
         let ll := if nb.keep then some rq.out.toString else none
         let r ← phase timing "opt, llc, link" <| nb.link shards made platform ll jobs
-        copyFile made rq.out true
+        -- (the copy the cache keeps is made beside the one asked for)
+        let kept ← IO.asTask (prio := .dedicated) (phase timing "store" <| store made)
+        phase timing "copy out" <| copyFile made rq.out true
+        IO.ofExcept (← IO.wait kept)
         pure r
-      store
       joinWrites
-      return .ok { out := rq.out, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
+      -- (as `lw` above)
+      if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then Runtime.forget (started, checked, r?, core, m)
+      return .ok { out := made, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
                    flow := fst, ms := ← elapsedMs t0 }
+  let caps := Backend.Sandbox.capsOf m
   let entry ← if rq.kind == .exe then
-      match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none) with
+      match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some caps else none) with
       | .ok l => pure l
       | .error e => fail e
     else pure []
   let runtime ← if rq.kind == .exe then
-      match Driver.ioRuntimeC platform with
+      match Driver.ioRuntimeC platform caps.nativeAddon with
       | .ok c => pure c
       | .error e => fail e
     else pure ""
+  let (m, entry) ← if rq.kind == .exe && caps.nativeAddon then
+      match Driver.cAddonABI core m with
+      | .ok (m, wrappers) => pure (m, wrappers ++ entry)
+      | .error e => fail e
+    else pure (m, entry)
   -- 3. the C units
   let split ← phase timing "emit C" (IO.lazyPure fun _ =>
     if rq.split then Backend.C.emitCSplitWith .native m host rq.maxFnsPerUnit else .error "single")
@@ -887,7 +1031,8 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let linkPaths : List String := rq.links.map fun (p : FilePath) => p.toString
   let linkArgs : List String := match rq.kind with
     | .exe => (target.map (·.linkPre)).getD [] ++ flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++ stripLd ++
-        ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"] ++ (target.map (·.linkPost)).getD []
+        ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"] ++
+        (if caps.nativeAddon then Driver.addonLink platform else []) ++ (target.map (·.linkPost)).getD []
     | .object => ["-r", "-nostdlib"] ++ objPaths ++ ["-o", tmpOut.toString]
   let lr ← phase timing "link" <| IO.Process.output { cmd := cc, args := linkArgs.toArray }
   if lr.exitCode != 0 then
@@ -901,10 +1046,44 @@ def buildBy (rq : Request) : IO (Except String Result) := do
       try IO.FS.removeFile tmpOut catch _ => pure ()
       fail s!"--freestanding: the object of {rq.name} has undefined symbols: {", ".intercalate (undef.map (·.trimAscii.toString))}"
   IO.FS.rename tmpOut rq.out
-  store
+  store rq.out
   joinWrites
-  return .ok { out := rq.out, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
+  return .ok { out := made, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
                flow := fst, ms := ← elapsedMs t0, singleTU }
+
+/-- `buildOnce`, which is over only when the tasks it started beside the back end are, however it
+ends: with a result, an error, or a program left to C. They start tasks of their own (`Par`), and
+Lean runs none that is started once `main` has returned: one still at work then would wait for them
+forever, and the process for it. -/
+private def buildJoined (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
+    (mark : IO.Ref (Option FilePath)) : IO (Except String Result) := do
+  let late ← IO.mkRef (pure () : IO Unit)
+  try buildOnce rq align aligned mark late
+  finally (← late.get)
+
+/-- `buildJoined`. One that was read in the lines of the last (`Pkg.Align`) and fails, whatever for, is
+done again in its own: the message says where the source is. (Not what `CLEVER_INCR_VERIFY`
+found: that is an error of this compiler, which another try would hide.) -/
+def buildBy (rq : Request) : IO (Except String Result) := do
+  let aligned ← IO.mkRef false
+  let mark ← IO.mkRef none
+  let r ←
+    try buildJoined rq true aligned mark
+    catch e =>
+      if Driver.incrVerifyFound (toString e) || !(← aligned.get) then
+        Build.AutoGc.built (← mark.get)
+        throw e
+      try buildJoined rq false aligned mark
+      catch e =>
+        Build.AutoGc.built (← mark.get)
+        throw e
+  Build.AutoGc.built (← mark.get)
+  -- the build is done with the cache, but for an artifact it left there (`Request.inPlace`)
+  if rq.useCache then
+    let root ← cacheRoot
+    if ← Build.AutoGc.due root then
+      Build.AutoGc.maybeRun root (← compilerId root) (r.toOption.map (·.out)).toArray
+  return r
 
 /-- Say that a build went through C although LLVM is the default, and why. -/
 def noteC (what why : String) : IO Unit :=
@@ -914,7 +1093,7 @@ def noteC (what why : String) : IO Unit :=
 cannot build is built through C, unless it was asked for by name. -/
 def build (rq : Request) : IO Result := do
   match ← buildBy rq with
-  | .ok r => return r
+  | .ok r => return { r with native := rq.native.isSome }
   | .error why =>
     noteC rq.name why
     IO.ofExcept (← buildBy { rq with native := none })

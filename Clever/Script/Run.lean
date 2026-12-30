@@ -80,6 +80,26 @@ def ownText (src : String) : String :=
   if !Pkg.isCombined src then src else
     (((Pkg.segments src).1.find? (·.isEntry)).map (·.text)).getD src
 
+/-- A prelude's declaration, its functions marked `inPrelude`: a position in it is one of the
+prelude's text, which says nothing about the script's. -/
+def markPrelude : Decl → Decl
+  | .func f => .func (mark f)
+  | .data d => .data { d with members := d.members.map mark, capMembers := d.capMembers.map mark,
+                              actorMembers := d.actorMembers.map mark }
+  | .enum d => .enum { d with members := d.members.map mark }
+  | .trait d => .trait { d with methods := d.methods.map mark }
+  | .impl d => .impl { d with methods := d.methods.map mark }
+  | d => d
+where mark (f : FunDecl) : FunDecl := { f with inPrelude := true }
+
+/-- `Driver.finishParse`, which appends the preludes a program uses to its declarations, with
+those marked (`markPrelude`). -/
+private def finishScript (prog : Program) (src : String) (toks? : Option (Array Token) := none) :
+    Except String Program := do
+  let own := (Syntax.Tests.strip prog).decls.length
+  let ast ← Driver.finishParse prog src toks?
+  return { ast with decls := ast.decls.take own ++ (ast.decls.drop own).map markPrelude }
+
 /-- `elaborate`, with errors at lines of the combined source. -/
 private def elaborateCombined (src : String) : Except String Elaborated := do
   let combined := Pkg.isCombined src
@@ -107,8 +127,8 @@ private def elaborateCombined (src : String) : Except String Elaborated := do
       let named := if usesIo then #[{ tok := .ident "Io", pos := p, stop := p : Token }] else #[]
       let file : Pkg.PFile := { seg, idx := 0, hdr, decls, mods := [] }
       let r ← Pkg.resolve src { parsed := #[some (file, named ++ toks)] }
-      Driver.finishParse r.prog src r.toks
-    | _, _ => Driver.finishParse { decls } (if usesIo then src ++ "\nIo" else src)
+      finishScript r.prog src r.toks
+    | _, _ => finishScript { decls } (if usesIo then src ++ "\nIo" else src)
   let (core, index) ← Driver.checkAstWith ast true (some (infoOf toks))
   return { core, index, decls := prog.decls, stmts, usesIo }
 
@@ -205,6 +225,7 @@ def promote (src : String) : Except String String := do
   let toks := ((← Lexer.tokenize src).filter (·.tok != .newline))
   let edits : List Edit := el.index.toList.filterMap fun e =>
     if e.what == "litU64" then some { pos := e.pos, repl := (· ++ "u64") }
+    else if e.what == "litF64" then some { pos := e.pos, repl := (· ++ "f64") }
     else if e.what == "share" then some { pos := e.pos, repl := (· ++ ".share()") }
     else none
   let edited := applyEdits src toks edits

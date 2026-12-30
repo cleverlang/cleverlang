@@ -150,6 +150,7 @@ partial def qualS (ms : List (String × Option Nat)) (this : String) (tq : Strin
     .forChunks p par idx (srcs.map (qualC ms this tq)) (b.map (qualS ms this tq))
   | .forIn p vs s b => .forIn p vs (qualE ms this tq s) (b.map (qualS ms this tq))
   | .brk p => .brk p
+  | .cont p => .cont p
 end
 
 def qualBody (ms : List (String × Option Nat)) (this : String) : FunBody → FunBody
@@ -233,7 +234,7 @@ partial def substThisS (h : String) : Stmt → Stmt
   | .ret p v => .ret p (v.map (substThisE h))
   | .expr p e => .expr p (substThisE h e)
   | .valTuple p ps e => .valTuple p ps (substThisE h e)
-  | .brk p => .brk p
+  | s@(.brk _) | s@(.cont _) => s
 
 /-- `This` replaced by `h` in a type. -/
 partial def substThis (h : TypeExpr) : TypeExpr → TypeExpr

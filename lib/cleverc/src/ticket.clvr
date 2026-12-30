@@ -1,0 +1,401 @@
+package cleverc
+
+import self.syntax.{StringPair,strJoin,strMember}
+import self.pkg.*
+import self.flow.{natBuildId,feq,lpart,lprefix,FlowIndex,flowIndex}
+import self.wire.wireExpand
+import std.strings.*
+
+// The ticket of a whole `cleverc exe` build: what went in and what came out. When every
+// input still has the size and modification time it had, the output on disk is the answer.
+//
+//   CLEVER-TICKET <key, one line>
+//   S <hash of the expanded source and the preludes>
+//   O <size> <mtime> <mode> <path>      the output
+//   F <size> <mtime> 0 <path>           a file that was read
+//   D <names> <mtime> 0 <path>          a directory that was searched: no name came or went
+//
+// The output changes the directory it is in. Then `names` is a digest of what a search of it can
+// see (ticketNames), which decides when the time differs; otherwise it is 0.
+// A changed time alone is not a rebuild: the source is loaded again and its hash decides.
+// The key names the compiler by the hash of its own sources (natBuildId).
+data Ticket(val file: String,val key: String,val text: String)
+
+const ticketTick: U64 = 20000000        // the coarsest clock of a file system with ns times
+const ticketSecond: U64 = 2000000000    // and of one without
+
+partial fun ticketFor(dir: &String,key: &String): Ticket {
+  val one = strJoin(splitStrings(key,"\n")," ")
+  Ticket("$dir/ticket-${hexStr(one)}",one,"")
+}
+partial fun ticketLine(fs: &mut Fs,kind: &String,path: &String): String? {
+  val st = fs.stat(path.utf8) ?: return null
+  val want = if (kind == "D") fsKindDir else fsKindFile
+  if (st.kind != want) { return null }
+  val size = if (kind == "D") 0u64 else st.size
+  val mode = if (kind == "O") st.mode.toU64() else 0u64
+  Some("$kind $size ${st.mtime} $mode $path")
+}
+partial fun ticketTime(l: &String): U64 {
+  val b = l.split(" ").at(2)
+  var n = 0u64
+  for (c in b.codepoints()) { n = n *% 10 +% (c -% 48).toU64() }
+  n
+}
+partial fun ticketNumber(b: &Bytes,at: &mut U64): U64 {
+  var n = 0u64
+  while (at < b.len && b[at] >= 48 && b[at] <= 57) { n = n *% 10 +% (b[at] -% 48).toU64(); at += 1 }
+  at += 1
+  n
+}
+partial fun ticketEnd(b: &Bytes,from: U64): U64 {
+  var e = from
+  while (e < b.len && b[e] != 10) { e += 1 }
+  e
+}
+// The line at `at`: its fields, and where its path, the last component of that and the end are.
+data TicketLine(val kind: U8,val size: U64,val time: U64,val mode: U64,val path: U64,val leaf: U64,val end: U64,val at: U64)
+partial fun ticketRead(b: &Bytes,at: U64): TicketLine {
+  var p = at+2
+  val size = ticketNumber(b,p)
+  val time = ticketNumber(b,p)
+  val mode = ticketNumber(b,p)
+  val end = ticketEnd(b,p)
+  var leaf = p
+  for (j in p until end) { if (b[j] == 47) { leaf = j+1 } }
+  TicketLine(b[at],size,time,mode,p,leaf,end,at)
+}
+// ---- what is on the disk ----
+// A path costs a system call for each of its components, so the files of a directory are looked up
+// in one scan of it.
+
+// of: by line, the number of its directory. For each directory that was scanned (state 1), its
+// names and, for each, kind, size, time and inode.
+data TicketDisk(val paths: FlowIndex,val of: Buf<U64>,val lines: Buf<U64>,val state: Buf<U8>,val names: Buf<FlowIndex>,val stats: Buf<Buf<U64>>)
+data TicketStat(val kind: U64,val size: U64,val time: U64)
+// scan the directory; false when that fails
+partial fun ticketScan(fs: &mut Fs,dir: &String,names: &mut FlowIndex,stats: &mut Buf<U64>): Bool {
+  if (dir == "/") { return false }
+  val h = if (dir == ".") fs.scanOpen(0,b".") else sourceDir(fs,dir)
+  if (h == 0 || h >> 63 != 0) { return false }
+  var buf = Bytes.zeros(32768)
+  var ok = true
+  var more = true
+  while (ok && more) {
+    val r = fs.scanReadFull(h,buf,1)
+    val n = r & 0x1fffffffffffffff
+    if (r >> 63 != 0 || n > buf.len) { ok = false; break }
+    var p = 0u64
+    while (p < n) {
+      if (n-p < 43) { ok = false; break }
+      val len = buf[p+1].toU64()+256*buf[p+2].toU64()
+      if (len > n-p-43) { ok = false; break }
+      if (names.add(lpart(buf,p+43,p+43+len)) != stats.len/4+1) { ok = false; break }
+      stats.push(buf[p].toU64())
+      stats.push(buf.loadLe64(p+19))
+      stats.push(buf.loadLe64(p+35))
+      stats.push(buf.loadLe64(p+27))
+      p += 43+len
+    }
+    if (r >> 62 != 0) { more = false }
+    else if (n == 0) { ok = false }
+  }
+  val closed = fs.scanClose(h)
+  ok
+}
+partial fun ticketParent(b: &Bytes,l: &TicketLine): Bytes =
+  if (l.leaf == l.path) b"." else if (l.leaf == l.path+1) b"/" else lpart(b,l.path,l.leaf-1)
+partial fun ticketDisk(b: &Bytes,ls: &Buf<TicketLine>): TicketDisk {
+  var d = TicketDisk(flowIndex(64),Buf<U64>(),Buf<U64>(),Buf<U8>(),Buf<FlowIndex>(),Buf<Buf<U64>>())
+  for (j in 0u64 until ls.len) {
+    val k = d.paths.add(ticketParent(b,ls[j]))-1
+    if (k == d.lines.len) { d.lines.push(0); d.state.push(0); d.names.push(flowIndex(0)); d.stats.push(Buf<U64>()) }
+    d.lines[k] += 1
+    d.of.push(k)
+  }
+  d
+}
+// what is at the path of line j now; a scan pays when it answers for several
+partial fun TicketDisk.stat(&mut this,fs: &mut Fs,b: &Bytes,ls: &Buf<TicketLine>,j: U64): TicketStat? {
+  val k = this.of[j]
+  val l = ls[j]
+  if (this.state[k] == 0) {
+    this.state[k] = 2
+    if (this.lines[k] > 3) {
+      var names = flowIndex(64)
+      var stats = Buf<U64>()
+      if (ticketScan(fs,String(this.paths.keys[k].share()),names,stats)) { this.state[k] = 1; this.names[k] = names; this.stats[k] = stats }
+    }
+  }
+  if (this.state[k] == 1) {
+    val z = this.names[k].find(lpart(b,l.leaf,l.end))
+    if (z == 0) { return null }
+    return Some(TicketStat(this.stats[k][4*(z-1)],this.stats[k][4*(z-1)+1],this.stats[k][4*(z-1)+2]))
+  }
+  val st = fs.stat(lpart(b,l.path,l.end)) ?: return null
+  Some(TicketStat(st.kind.toU64(),st.size,st.mtime))
+}
+partial fun ticketExt(n: &Bytes,e: &Bytes): Bool = n.len >= e.len && feq(lpart(n,n.len-e.len,n.len),e)
+// A digest of the names in a directory that can matter to the search for sources: sources,
+// manifests, directories and links, not the output or a file like it. Never 0; 0: unreadable.
+partial fun ticketNames(fs: &mut Fs,dir: &String): U64 {
+  var names = flowIndex(64)
+  var stats = Buf<U64>()
+  if (!ticketScan(fs,dir,names,stats)) { return 0 }
+  var sum = 0u64
+  for (j in 0u64 until names.keys.len) {
+    val n = names.keys[j].share()
+    if (stats[4*j] == 1 && !ticketExt(n,b".clvr") && !ticketExt(n,b".clv") && !lprefix(n,b"clever")) { continue }
+    val (x,y) = ticketSum(n)
+    sum = sum +% (x ^ (y *% (2*stats[4*j]+1)))
+  }
+  sum | 1
+}
+partial fun TicketLine.holds(&this,fs: &mut Fs,b: &Bytes,st: &TicketStat): Bool {
+  if (this.kind == 68) {
+    if (st.kind != 2) { return false }
+    return st.time == this.time || (this.size != 0 && ticketNames(fs,String(lpart(b,this.path,this.end))) == this.size)
+  }
+  st.kind == 1 && st.time == this.time && st.size == this.size
+}
+partial fun Ticket.look(&mut this,fs: &mut Fs): U64 {
+  val r = readBinary(fs,this.file)
+  if (r is Err) { return 0 }
+  val b = r!!
+  val head = "CLEVER-TICKET ${this.key}\n"
+  if (b.len < head.len+8 || !feq(lpart(b,0,head.len),head.utf8) || !feq(lpart(b,b.len-4,b.len),b"\nEND")) { return 0 }
+  this.text = String.fromUtf8(b.share()) ?: return 0
+  var at = ticketEnd(b,head.len)+1
+  val out = ticketRead(b,at)
+  if (out.kind != 79) { return 0 }
+  val st = fs.stat(lpart(b,out.path,out.end)) ?: return 0
+  if (st.kind != fsKindFile || st.mtime != out.time || st.size != out.size || st.mode.toU64() != out.mode) { return 0 }
+  val ls = ticketLines(b,out.end+1)
+  var disk = ticketDisk(b,ls)
+  for (j in 0u64 until ls.len) {
+    val x = disk.stat(fs,b,ls,j) ?: return 2
+    if (!ls[j].holds(fs,b,x)) { return 2 }
+  }
+  1
+}
+// the lines from `at` on until END
+partial fun ticketLines(b: &Bytes,from: U64): Buf<TicketLine> {
+  var ls = Buf<TicketLine>()
+  var at = from
+  while (at < b.len && b[at] != 69) { val l = ticketRead(b,at); ls.push(l); at = l.end+1 }
+  ls
+}
+partial fun Ticket.source(&this): String {
+  val ls = splitStrings(this.text,"\n")
+  ls[1].share()
+}
+partial fun ticketPreludes(root: &String): Buf<String> {
+  var out = Buf<String>()
+  val ns = "hw gpu text unsafe io mmio json codec show ord ord_text".split(" ")
+  for (j in 0u64 until ns.size()) { out.push("${root}Clever/Prelude/${ns.at(j)}.clvr") }
+  out
+}
+// Two sums of b over four lanes: they tell a changed source from the same one, many times faster
+// than a cryptographic hash. The digests of functions, not this, decide what is compiled.
+partial fun ticketSum(b: &Bytes): (U64,U64) {
+  var x = 0x9E3779B97F4A7C15u64
+  var y = 0xC2B2AE3D27D4EB4Fu64
+  var z = 0x165667B19E3779F9u64
+  var w = 0x27D4EB2F165667C5u64 ^ b.len
+  var p = 0u64
+  while (p+32 <= b.len) {
+    x = (x ^ b.loadLe64(p)) *% 0x9FB21C651E98DF25u64
+    y = (y ^ b.loadLe64(p+8)) *% 0x9FB21C651E98DF25u64
+    z = (z ^ b.loadLe64(p+16)) *% 0x9FB21C651E98DF25u64
+    w = (w ^ b.loadLe64(p+24)) *% 0x9FB21C651E98DF25u64
+    x = x ^ (x >> 29)
+    y = y ^ (y >> 29)
+    z = z ^ (z >> 29)
+    w = w ^ (w >> 29)
+    p += 32
+  }
+  while (p < b.len) {
+    x = (x ^ b[p].toU64()) *% 0x9FB21C651E98DF25u64
+    x = x ^ (x >> 29)
+    p += 1
+  }
+  var h = x
+  var g = w
+  h = (h ^ y) *% 0xD6E8FEB86659FD93u64; h = h ^ (h >> 32)
+  h = (h ^ z) *% 0xD6E8FEB86659FD93u64; h = h ^ (h >> 32)
+  h = (h ^ w) *% 0xD6E8FEB86659FD93u64; h = h ^ (h >> 32)
+  g = (g ^ z) *% 0xA0761D6478BD642Fu64; g = g ^ (g >> 32)
+  g = (g ^ y) *% 0xA0761D6478BD642Fu64; g = g ^ (g >> 32)
+  g = (g ^ x) *% 0xA0761D6478BD642Fu64; g = g ^ (g >> 32)
+  (h,g)
+}
+partial fun ticketHash(fs: &mut Fs,root: &String,src: &String): String? {
+  var all = Bytes()
+  val (x,y) = ticketSum(src.utf8)
+  all.pushLe64(x)
+  all.pushLe64(y)
+  val ps = ticketPreludes(root)
+  for (j in 0u64 until ps.len) {
+    val b = readBinary(fs,ps[j])
+    if (b is Err) { return null }
+    all.append(b!!)
+  }
+  Some("S ${hexBytes(all)}")
+}
+// all directories below dir; false when one of them is a symbolic link
+partial fun ticketTree(fs: &mut Fs,dir: &String,out: &mut Buf<String>): Bool {
+  out.push(dir.share())
+  val ns = fs.readDir(dir.utf8) ?: return false
+  for (j in 0u64 until ns.len) {
+    val n = String.fromUtf8(ns[j].share()) ?: return false
+    val p = joinPath(dir,n)
+    if (!isSourceFile(n)) {
+      val st = fs.stat(p.utf8) ?: return false
+      if (st.kind == fsKindLink) { return false }
+      if (st.kind == fsKindDir && !ticketTree(fs,p,out)) { return false }
+    }
+  }
+  true
+}
+// The files and directories that decide the expanded source src of path: the files in it,
+// their manifests, and every directory from each of them up. null: a build this does not
+// describe (a symbolic link on the way, or a dependency from the store).
+partial fun ticketInputs(fs: &mut Fs,root: &String,path: &String,src: &String): Buf<StringPair>? {
+  val entry = realPath(fs,path)
+  if (entry != display(path)) { return null }
+  var files = Buf<String>()
+  files.push(entry.share())
+  val ls = src.split("\n${markerPrefix()}")
+  for (j in 1u64 until ls.size()) {
+    val l = ls.at(j).split("\n").at(0)
+    if (l.startsWith("file ")) { files.push(markerField(l,"path")) }
+  }
+  val gen = src.split("\n// ---- generated: ")
+  if (gen.size() > 1) {
+    val l = gen.at(gen.size()-1).split("\n").at(0)
+    if (!l.endsWith(" ----")) { return null }
+    files.push(l.slice(0,l.len-5) ?: "")
+  }
+  var dirs = Buf<String>()
+  for (j in 0u64 until files.len) {
+    var d = parentDir(files[j])
+    while (!strMember(dirs,d)) { dirs.push(d.share()); d = parentDir(d) }
+  }
+  val known = dirs.len
+  for (j in 0u64 until known) {
+    val d = dirs[j].share()
+    val toml = joinPath(d,manifestFile())
+    if (exists(fs,toml)) {
+      files.push(toml.share())
+      val text = readText(fs,toml)
+      if (text is Err) { return null }
+      val parsed = parseManifest(toml,text!!)
+      if (parsed is Err) { return null }
+      val m = parsed!!
+      val deps = m.deps.share()
+      if (m.overrides.len != 0) { return null }
+      for (k in 0u64 until deps.len) {
+        val p = deps[k].path.share()
+        if (p == null || deps[k].hash.share() != null) { return null }
+        val at = "$d/${p.share()}"
+        if (realPath(fs,at) != display(at)) { return null }
+      }
+      if (realDirBelow(fs,d,"src")) {
+        var below = Buf<String>()
+        if (!ticketTree(fs,joinPath(d,"src"),below)) { return null }
+        for (k in 0u64 until below.len) { if (!strMember(dirs,below[k])) { dirs.push(below[k].share()) } }
+      }
+    }
+  }
+  files.append(ticketPreludes(root))
+  var out = Buf<StringPair>()
+  for (j in 0u64 until files.len) { out.push(StringPair("F",files[j].share())) }
+  for (j in 0u64 until dirs.len) { out.push(StringPair("D",dirs[j].share())) }
+  Some(out)
+}
+fun ticketFresh(t: U64,begin: U64): Bool = t +% (if (t % 1000000000 == 0) ticketSecond else ticketTick) >= begin
+// The ticket after an edit of files that the last one lists: the same lines with new times and
+// sizes. No text when that is not known, and the inputs have to be searched for. The searched
+// directories and the manifests must be as they were, and src must consist of the listed files:
+// they are one after the other in it, each with a line that names it before it (combine).
+partial fun Ticket.edited(&this,fs: &mut Fs,r: &MirrorRequest,src: &String,hash: &String,begin: U64): Bytes {
+  val b = this.text.utf8
+  if (b.len == 0) { return Bytes() }
+  val s = src.utf8
+  val start = ticketEnd(b,ticketEnd(b,0)+1)+1
+  if (start >= b.len) { return Bytes() }
+  val first = ticketEnd(b,start)+1
+  val ls = ticketLines(b,first)
+  var disk = ticketDisk(b,ls)
+  var out = Buf<U8>.withCapacity(b.len+256)
+  out.append("CLEVER-TICKET ${this.key}\n$hash\n".utf8)
+  out.append((ticketLine(fs,"O",r.out) ?: return Bytes()).utf8)
+  out.push(10)
+  var at = 0u64
+  var sources = true
+  for (j in 0u64 until ls.len) {
+    val l = ls[j]
+    val x = disk.stat(fs,b,ls,j) ?: return Bytes()
+    if (l.kind == 68) {
+      if (!l.holds(fs,b,x) || (l.size == 0 && ticketFresh(x.time,begin))) { return Bytes() }
+      // a time that may not tell the next change is no time
+      if (l.size != 0) { out.append("D ${l.size} ${if (ticketFresh(x.time,begin)) 0u64 else x.time} 0 ".utf8); out.append(b.sub(l.path,l.end+1-l.path)) }
+      else { out.append(b.sub(l.at,l.end+1-l.at)) }
+      continue
+    }
+    if (l.kind != 70 || x.kind != 1 || ticketFresh(x.time,begin)) { return Bytes() }
+    if (sources) {
+      if (x.size > s.len-at || s.len-at-x.size < 1 || s[at+x.size] != 10) { return Bytes() }
+      val m = at+x.size+1
+      at = ticketEnd(s,m)+1
+      if (scIs(s,m,b"// ---- clever file ")) {
+        if (j+1 >= ls.len || at > s.len || markerField(String(lpart(s,m+16,at-1)),"path") != String(lpart(b,ls[j+1].path,ls[j+1].end))) { return Bytes() }
+      }
+      else if (!scIs(s,m,b"// ---- clever entry ") || at < s.len) { return Bytes() }
+      else { sources = false }
+    }
+    else if (!l.holds(fs,b,x)) { return Bytes() }
+    if (l.size == x.size && l.time == x.time) { out.append(b.sub(l.at,l.end+1-l.at)) }
+    else { out.append("F ${x.size} ${x.time} 0 ".utf8); out.append(b.sub(l.path,l.end+1-l.path)) }
+  }
+  if (sources) { return Bytes() }
+  out.append(b"END")
+  out
+}
+// Write the ticket of a build that began at wall time `begin` and read src. An input written
+// since then may not be the one that was read: no ticket. A directory may have changed only
+// because the output is in it: then the source, loaded again, must be the same.
+partial fun Ticket.save(&this,fs: &mut Fs,r: &MirrorRequest,src: &String,begin: U64,suffix: &String): Bool {
+  val hash = ticketHash(fs,r.opts.root,src) ?: return false
+  val quick = this.edited(fs,r,src,hash,begin)
+  if (quick.len != 0) { return writeCacheAtomic(fs,this.file,quick,suffix) is Ok }
+  val inputs = ticketInputs(fs,r.opts.root,r.path,src) ?: return false
+  val own = parentDir(r.out)
+  var out = Buf<String>()
+  out.push("CLEVER-TICKET ${this.key}")
+  out.push(hash)
+  out.push(ticketLine(fs,"O",r.out) ?: return false)
+  var again = false
+  for (j in 0u64 until inputs.len) {
+    val l = ticketLine(fs,inputs[j].first,inputs[j].second) ?: return false
+    val t = ticketTime(l)
+    val fresh = ticketFresh(t,begin)
+    if (fresh) {
+      if (inputs[j].first == "F") { return false }
+      again = true
+    }
+    val names = if (inputs[j].first == "D" && inputs[j].second == own) ticketNames(fs,own) else 0u64
+    out.push(if (names == 0) l else "D $names ${if (fresh) 0u64 else t} 0 $own")
+  }
+  if (again) {
+    val now = ticketSource(fs,r)
+    if (now is Err) { return false }
+    if (now!! != src) { return false }
+  }
+  out.push("END")
+  writeCacheAtomic(fs,this.file,strJoin(out,"\n").utf8,suffix) is Ok
+}
+partial fun ticketSource(fs: &mut Fs,r: &MirrorRequest): Result<String,String> {
+  val raw = loadSource(fs,r.path,r.load)?
+  wireExpand(fs,r.path,raw)
+}

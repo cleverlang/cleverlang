@@ -1,9 +1,4 @@
-import Clever.Kernel.Term
-import Clever.Kernel.Rules
-import Clever.Flow.Linear.Cert
-import Clever.Flow.Linear.CertProofs
-import Clever.Flow.Linear.Fact
-import Clever.Flow.Linear.Search
+import Clever.Kernel.LinearRules
 
 /-!
 # Clever.Kernel.Linear — verified linear integer arithmetic over `BitVec` / `Tm`
@@ -12,7 +7,11 @@ Reuses Clever's proven linear certificate checker (`Clever.Flow.Linear.Cert` and
 `Clever.Flow.Linear.CertProofs.check_sound`) to discharge word-level linear arithmetic laws
 (checked/wrapping addition, subtraction, multiplication by constants, division/modulo/shifts
 by constants, zero-extension, truncation, bit extraction, comparisons, `assert` traps,
-`ite`, `&&`, `||`, `!`) inside `Clever.Kernel` without SAT bit-blasting.
+`ite`, `&&`, `||`, `!`) inside `Clever.Kernel` without SAT bit-blasting. Division and
+remainder by a variable (Euclid with a zero flag), products of two variables (exact product
+atoms, which `nlinarith` multiplies facts into: `Clever/Kernel/Nonlinear.lean`) and the
+bounds of `&`/`|` come from `Clever/Kernel/LinearRules.lean`; atoms, branches and the
+constant-operand helpers from `Clever/Kernel/LinearBase.lean`.
 
 ## Soundness architecture
 
@@ -34,639 +33,26 @@ namespace Clever.Kernel
 
 open Clever.Flow.Linear (Atom Fact evalRow addRow scaleRow Cert)
 
-/-! ## Dense linear expressions over numbered atoms -/
+/-- If `n = 2^k - 1` with `k ≥ 1`, return `some k`. Used to translate exact low-bit masks
+`x & (2^k - 1)` as `x % 2^k` in `linWord`. -/
+private def lowMaskBits? (n : Nat) : Option Nat :=
+  if n == 0 then none
+  else
+    let k := (n + 1).log2
+    if 2 ^ k == n + 1 && k > 0 then some k else none
 
-/-- `Σ coeffs[k] · xₖ + const` over `Int`. -/
-structure LExpr where
-  coeffs : List Int := []
-  const  : Int := 0
-  deriving Repr, BEq, Inhabited
-
-def LExpr.eval (ν : Atom → Int) (e : LExpr) : Int :=
-  evalRow ν 0 e.coeffs + e.const
-
-def LExpr.ofInt (c : Int) : LExpr := { coeffs := [], const := c }
-
-def LExpr.atom (k : Nat) : LExpr := { coeffs := List.replicate k 0 ++ [1], const := 0 }
-
-def LExpr.add (a b : LExpr) : LExpr :=
-  { coeffs := addRow a.coeffs b.coeffs, const := a.const + b.const }
-
-def LExpr.scale (c : Int) (a : LExpr) : LExpr :=
-  { coeffs := scaleRow c a.coeffs, const := c * a.const }
-
-def LExpr.sub (a b : LExpr) : LExpr := a.add (b.scale (-1))
-
-/-- `a ≤ b` as a dense `Fact`. -/
-def LExpr.le (a b : LExpr) : Fact :=
-  let d := a.sub b
-  { coeffs := d.coeffs, bound := -d.const }
-
-/-- `a < b` (over `Int`, `a + 1 ≤ b`) as a dense `Fact`. -/
-def LExpr.lt (a b : LExpr) : Fact :=
-  let d := a.sub b
-  { coeffs := d.coeffs, bound := -d.const - 1 }
-
-/-- `a = b` as two inequalities `a ≤ b` and `b ≤ a`. -/
-def LExpr.eqFacts (a b : LExpr) : List Fact := [LExpr.le a b, LExpr.le b a]
-
-private theorem evalRow_replicate_zero (ν : Atom → Int) :
-    ∀ (k n : Nat), evalRow ν k (List.replicate n 0 ++ [1]) = ν (k + n)
-  | k, 0 => by simp [evalRow]
-  | k, n + 1 => by
-    simp only [List.replicate_succ, List.cons_append, evalRow, Int.zero_mul, Int.zero_add,
-      evalRow_replicate_zero ν (k + 1) n]
-    rw [show k + 1 + n = k + (n + 1) by omega]
-
-theorem LExpr.eval_ofInt (ν : Atom → Int) (c : Int) : (LExpr.ofInt c).eval ν = c := by
-  simp [LExpr.eval, LExpr.ofInt, evalRow]
-
-theorem LExpr.eval_atom (ν : Atom → Int) (k : Nat) : (LExpr.atom k).eval ν = ν k := by
-  simp [LExpr.eval, LExpr.atom, evalRow_replicate_zero]
-
-theorem LExpr.eval_add (ν : Atom → Int) (a b : LExpr) :
-    (a.add b).eval ν = a.eval ν + b.eval ν := by
-  simp only [LExpr.eval, LExpr.add, Clever.Flow.Linear.evalRow_addRow]
-  omega
-
-theorem LExpr.eval_scale (ν : Atom → Int) (c : Int) (a : LExpr) :
-    (a.scale c).eval ν = c * a.eval ν := by
-  simp only [LExpr.eval, LExpr.scale, Clever.Flow.Linear.evalRow_scaleRow, Int.mul_add]
-
-theorem LExpr.eval_sub (ν : Atom → Int) (a b : LExpr) :
-    (a.sub b).eval ν = a.eval ν - b.eval ν := by
-  simp only [LExpr.sub, LExpr.eval_add, LExpr.eval_scale]
-  omega
-
-theorem LExpr.le_holds (ν : Atom → Int) (a b : LExpr) :
-    (LExpr.le a b).holds ν ↔ a.eval ν ≤ b.eval ν := by
-  simp only [Fact.holds, LExpr.le]
-  have h := LExpr.eval_sub ν a b
-  simp only [LExpr.eval] at h ⊢
-  omega
-
-theorem LExpr.lt_holds (ν : Atom → Int) (a b : LExpr) :
-    (LExpr.lt a b).holds ν ↔ a.eval ν < b.eval ν := by
-  simp only [Fact.holds, LExpr.lt]
-  have h := LExpr.eval_sub ν a b
-  simp only [LExpr.eval] at h ⊢
-  omega
-
-/-! ## Atoms and branch state -/
-
-/-- Exact integer meaning of each atom under an assignment `A : Env`. -/
-inductive AtomDef where
-  /-- Unsigned value of a `w`-bit term: `(val A t).toNat`. -/
-  | tm (w : Nat) (t : Tm (.bv w))
-  /-- Carry bit of `a + b` at width `w`: `((val A a).toNat + (val A b).toNat) / 2^w ∈ {0, 1}`. -/
-  | addCarry (w : Nat) (a b : Tm (.bv w))
-  /-- Borrow bit of `a - b` at width `w`: `1` if `a < b` else `0`. -/
-  | subBorrow (w : Nat) (a b : Tm (.bv w))
-  /-- Wrap quotient of `k * a` at width `w`: `(k * (val A a).toNat) / 2^w`. -/
-  | mulQuot (w k : Nat) (a : Tm (.bv w))
-  /-- Quotient of `a / k` (for `k > 0`): `(val A a).toNat / k`. -/
-  | divQuot (w : Nat) (a : Tm (.bv w)) (k : Nat)
-  /-- Remainder of `a % k` (for `k > 0`): `(val A a).toNat % k`. -/
-  | remAtom (w : Nat) (a : Tm (.bv w)) (k : Nat)
-  /-- Quotient for truncating `w`-bit `a` to `v` bits (`v < w`): `(val A a).toNat / 2^v`. -/
-  | truncQuot (w v : Nat) (a : Tm (.bv w))
-  /-- Remainder for truncating `w`-bit `a` to `v` bits: `(val A a).toNat % 2^v`. -/
-  | truncRem (w v : Nat) (a : Tm (.bv w))
-  deriving Repr
-
-def AtomDef.eval (A : Env) : AtomDef → Int
-  | .tm _ t => ((val A t).toNat : Int)
-  | .addCarry w a b => ((((val A a).toNat + (val A b).toNat) / 2 ^ w : Nat) : Int)
-  | .subBorrow _ a b => if (val A a).toNat < (val A b).toNat then 1 else 0
-  | .mulQuot w k a => (((k * (val A a).toNat) / 2 ^ w : Nat) : Int)
-  | .divQuot _ a k => (((val A a).toNat / k : Nat) : Int)
-  | .remAtom _ a k => (((val A a).toNat % k : Nat) : Int)
-  | .truncQuot _ v a => (((val A a).toNat / 2 ^ v : Nat) : Int)
-  | .truncRem _ v a => (((val A a).toNat % 2 ^ v : Nat) : Int)
-
-def evalAtoms (atoms : List AtomDef) (A : Env) (k : Atom) : Int :=
-  match atoms[k]? with
-  | some d => d.eval A
-  | none => 0
-
-/-- A conjunctive branch: atom definitions and linear inequalities guaranteed to hold on it. -/
-structure Branch where
-  atoms : List AtomDef := []
-  hyps  : List Fact := []
-  deriving Repr, Inhabited
-
-/-- Every coefficient list in `cs` only references atoms `< n`. -/
-def rowBounded (n : Nat) (cs : List Int) : Prop := cs.length ≤ n
-
-theorem rowBounded_mono {n m : Nat} (h : n ≤ m) {cs : List Int} (hb : rowBounded n cs) :
-    rowBounded m cs := Nat.le_trans hb h
-
-theorem rowBounded_addRow {n : Nat} :
-    ∀ {xs ys : List Int}, rowBounded n xs → rowBounded n ys → rowBounded n (addRow xs ys)
-  | [], _, _, hy => hy
-  | _ :: _, [], hx, _ => hx
-  | _ :: xs, _ :: ys, hx, hy => by
-    cases n with
-    | zero => simp [rowBounded] at hx
-    | succ n =>
-      simp only [rowBounded, List.length_cons, Nat.succ_le_succ_iff] at hx hy ⊢
-      simp only [addRow, List.length_cons, Nat.succ_le_succ_iff]
-      exact rowBounded_addRow hx hy
-
-theorem rowBounded_scaleRow {n : Nat} {c : Int} {xs : List Int} (hx : rowBounded n xs) :
-    rowBounded n (scaleRow c xs) := by
-  simpa [rowBounded, scaleRow] using hx
-
-def LExpr.bounded (n : Nat) (e : LExpr) : Prop := rowBounded n e.coeffs
-def factBounded (n : Nat) (f : Fact) : Prop := rowBounded n f.coeffs
-def Branch.wf (b : Branch) : Prop := ∀ f ∈ b.hyps, factBounded b.atoms.length f
-
-theorem evalRow_prefix (atoms extra : List AtomDef) (A : Env) :
-    ∀ (k : Nat) (cs : List Int), k + cs.length ≤ atoms.length →
-      evalRow (evalAtoms (atoms ++ extra) A) k cs = evalRow (evalAtoms atoms A) k cs
-  | _, [], _ => rfl
-  | k, c :: cs, h => by
-    have hk : k < atoms.length := by simp at h; omega
-    have hcs : (k + 1) + cs.length ≤ atoms.length := by simp at h; omega
-    simp only [evalRow, evalRow_prefix atoms extra A (k + 1) cs hcs]
-    simp only [evalAtoms, List.getElem?_append_left hk]
-
-theorem LExpr.eval_prefix (atoms extra : List AtomDef) (A : Env) (e : LExpr)
-    (hb : e.bounded atoms.length) :
-    e.eval (evalAtoms (atoms ++ extra) A) = e.eval (evalAtoms atoms A) := by
-  simp only [LExpr.eval]
-  rw [evalRow_prefix atoms extra A 0 e.coeffs (by simpa [LExpr.bounded, rowBounded] using hb)]
-
-theorem fact_holds_prefix (atoms extra : List AtomDef) (A : Env) (f : Fact)
-    (hb : factBounded atoms.length f) :
-    f.holds (evalAtoms (atoms ++ extra) A) ↔ f.holds (evalAtoms atoms A) := by
-  simp only [Fact.holds]
-  rw [evalRow_prefix atoms extra A 0 f.coeffs (by simpa [factBounded, rowBounded] using hb)]
-
-theorem LExpr.bounded_ofInt (n : Nat) (c : Int) : (LExpr.ofInt c).bounded n := by
-  simp [LExpr.bounded, LExpr.ofInt, rowBounded]
-
-theorem LExpr.bounded_atom {n k : Nat} (hk : k < n) : (LExpr.atom k).bounded n := by
-  simp [LExpr.bounded, LExpr.atom, rowBounded]; omega
-
-theorem LExpr.bounded_add {n : Nat} {a b : LExpr} (ha : a.bounded n) (hb : b.bounded n) :
-    (a.add b).bounded n := rowBounded_addRow ha hb
-
-theorem LExpr.bounded_scale {n : Nat} {c : Int} {a : LExpr} (ha : a.bounded n) :
-    (a.scale c).bounded n := rowBounded_scaleRow ha
-
-theorem LExpr.bounded_sub {n : Nat} {a b : LExpr} (ha : a.bounded n) (hb : b.bounded n) :
-    (a.sub b).bounded n := LExpr.bounded_add ha (LExpr.bounded_scale hb)
-
-theorem LExpr.bounded_le {n : Nat} {a b : LExpr} (ha : a.bounded n) (hb : b.bounded n) :
-    factBounded n (LExpr.le a b) := LExpr.bounded_sub ha hb
-
-theorem LExpr.bounded_lt {n : Nat} {a b : LExpr} (ha : a.bounded n) (hb : b.bounded n) :
-    factBounded n (LExpr.lt a b) := LExpr.bounded_sub ha hb
-
-/-- Branch validity under `A`: every hypothesis in `b.hyps` holds for `evalAtoms b.atoms A`. -/
-def Branch.sat (b : Branch) (A : Env) : Prop :=
-  ∀ f ∈ b.hyps, f.holds (evalAtoms b.atoms A)
-
-/-- Append a new atom `d` to branch `b`, returning its index and the updated branch. -/
-def Branch.addAtom (b : Branch) (d : AtomDef) : Nat × Branch :=
-  (b.atoms.length, { b with atoms := b.atoms ++ [d] })
-
-/-- Append a linear hypothesis `f` to branch `b`. -/
-def Branch.addHyp (b : Branch) (f : Fact) : Branch :=
-  { b with hyps := b.hyps ++ [f] }
-
-def Branch.addHyps (b : Branch) (fs : List Fact) : Branch :=
-  { b with hyps := b.hyps ++ fs }
-
-theorem Branch.addAtom_spec (b : Branch) (d : AtomDef) (A : Env)
-    (hwf : b.wf) (hsat : b.sat A) :
-    let (k, b') := b.addAtom d
-    k = b.atoms.length ∧
-    b'.atoms = b.atoms ++ [d] ∧
-    b'.wf ∧
-    b'.sat A ∧
-    evalAtoms b'.atoms A k = d.eval A := by
-  refine ⟨rfl, rfl, ?_, ?_, ?_⟩
-  · intro f hf
-    exact rowBounded_mono (by simp only [List.length_append, List.length_singleton]; omega) (hwf f hf)
-  · intro f hf
-    exact (fact_holds_prefix b.atoms [d] A f (hwf f hf)).2 (hsat f hf)
-  · simp [evalAtoms]
-
-theorem Branch.addHyps_spec (b : Branch) (fs : List Fact) (A : Env)
-    (hwf : b.wf) (hsat : b.sat A)
-    (hf_wf : ∀ f ∈ fs, factBounded b.atoms.length f)
-    (hf_sat : ∀ f ∈ fs, f.holds (evalAtoms b.atoms A)) :
-    (b.addHyps fs).wf ∧ (b.addHyps fs).sat A := by
-  constructor
-  · intro f hf
-    simp only [Branch.addHyps, List.mem_append] at hf
-    rcases hf with hf | hf
-    · exact hwf f hf
-    · exact hf_wf f hf
-  · intro f hf
-    simp only [Branch.addHyps, List.mem_append] at hf
-    rcases hf with hf | hf
-    · exact hsat f hf
-    · exact hf_sat f hf
-
-def AtomDef.beq : AtomDef → AtomDef → Bool
-  | .tm w1 t1, .tm w2 t2 => if h : w1 = w2 then (h ▸ t1) == t2 else false
-  | _, _ => false
-
-theorem AtomDef.beq_tm_true {w : Nat} {t : Tm (.bv w)} :
-    ∀ {d : AtomDef}, d.beq (.tm w t) = true → d = .tm w t
-  | .tm w1 t1, h => by
-    simp only [AtomDef.beq] at h
+private theorem lowMaskBits?_spec {n k : Nat} (h : lowMaskBits? n = some k) :
+    n = 2 ^ k - 1 ∧ k > 0 := by
+  unfold lowMaskBits? at h
+  split at h
+  · cases h
+  · dsimp only at h
     split at h
-    · rename_i hw; subst hw
-      simp only [beq_iff_eq] at h; subst h; rfl
+    · rename_i hcond
+      cases h
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+      omega
     · cases h
-  | .addCarry .., h | .subBorrow .., h | .mulQuot .., h | .divQuot .., h
-  | .remAtom .., h | .truncQuot .., h | .truncRem .., h => by simp [AtomDef.beq] at h
-
-/-- Add an opaque `w`-bit term atom `t` (reusing its index if already interned), together
-with its range `[0, 2^w - 1]` when newly added. -/
-def Branch.addTmAtom (b : Branch) (w : Nat) (t : Tm (.bv w)) : LExpr × Branch :=
-  match b.atoms.findIdx? (fun d => d.beq (.tm w t)) with
-  | some k => (LExpr.atom k, b)
-  | none =>
-    let (k, b1) := b.addAtom (.tm w t)
-    let e := LExpr.atom k
-    let b2 := b1.addHyps [LExpr.le (LExpr.ofInt 0) e, LExpr.le e (LExpr.ofInt ((2 ^ w : Nat) - 1))]
-    (e, b2)
-
-theorem Branch.addTmAtom_spec (b : Branch) (w : Nat) (t : Tm (.bv w)) (A : Env)
-    (hwf : b.wf) (hsat : b.sat A) :
-    let (e, b') := b.addTmAtom w t
-    (∃ extra, b'.atoms = b.atoms ++ extra) ∧
-    b'.wf ∧
-    b'.sat A ∧
-    e.bounded b'.atoms.length ∧
-    e.eval (evalAtoms b'.atoms A) = ((val A t).toNat : Int) := by
-  unfold Branch.addTmAtom
-  cases hk : b.atoms.findIdx? (fun d => d.beq (.tm w t)) with
-  | some k =>
-    have hlt : k < b.atoms.length := (List.findIdx?_eq_some_iff_findIdx_eq.mp hk).1
-    have hpred := (List.findIdx?_eq_some_iff_getElem.mp hk).2.1
-    have hget : b.atoms[k]? = some (.tm w t) := by
-      rw [List.getElem?_eq_getElem hlt]
-      exact congrArg some (AtomDef.beq_tm_true hpred)
-    refine ⟨⟨[], by simp⟩, hwf, hsat, LExpr.bounded_atom hlt, ?_⟩
-    simp [LExpr.eval_atom, evalAtoms, hget, AtomDef.eval]
-  | none =>
-    simp only [Branch.addAtom]
-    have hw1 : ({ atoms := b.atoms ++ [AtomDef.tm w t], hyps := b.hyps } : Branch).wf :=
-      fun f hf => rowBounded_mono (by simp only [List.length_append, List.length_singleton]; omega) (hwf f hf)
-    have hs1 : ({ atoms := b.atoms ++ [AtomDef.tm w t], hyps := b.hyps } : Branch).sat A :=
-      fun f hf => (fact_holds_prefix b.atoms [AtomDef.tm w t] A f (hwf f hf)).2 (hsat f hf)
-    have hk_lt : b.atoms.length < (b.atoms ++ [AtomDef.tm w t]).length := by simp
-    have hb_e : (LExpr.atom b.atoms.length).bounded (b.atoms ++ [AtomDef.tm w t]).length :=
-      LExpr.bounded_atom hk_lt
-    have hv : (LExpr.atom b.atoms.length).eval (evalAtoms (b.atoms ++ [AtomDef.tm w t]) A) =
-        ((val A t).toNat : Int) := by
-      simp [LExpr.eval_atom, evalAtoms, AtomDef.eval]
-    have hlt := (val A t).isLt
-    let fs := [LExpr.le (LExpr.ofInt 0) (LExpr.atom b.atoms.length),
-      LExpr.le (LExpr.atom b.atoms.length) (LExpr.ofInt ((2 ^ w : Nat) - 1))]
-    have hhyps := Branch.addHyps_spec { atoms := b.atoms ++ [AtomDef.tm w t], hyps := b.hyps } fs A hw1 hs1 (by
-      intro f hf; simp only [fs, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) hb_e
-      · exact LExpr.bounded_le hb_e (LExpr.bounded_ofInt _ _)) (by
-      intro f hf; simp only [fs, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hv]; omega
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hv]; omega)
-    exact ⟨⟨[AtomDef.tm w t], rfl⟩, hhyps.1, hhyps.2, hb_e, hv⟩
-
-/-! ## Extracting linear expressions from `Tm (.bv w)` -/
-
-/-- Check whether `n` is `2^k - 1` (a low-bit mask), returning `some (2^k)` if so. -/
-def maskModulus? (n : Nat) : Option Nat :=
-  let m := n + 1
-  if m > 0 && (m &&& (m - 1)) == 0 then some m else none
-
-/-- Helper: add a division-with-remainder relation `ea = d * eq + er, 0 ≤ eq, 0 ≤ er ≤ d - 1`
-where `d > 0`, returning `(eq, er, b')`. -/
-def addDivRem (b : Branch) (ea : LExpr) (d : Nat) (qDef rDef : AtomDef) : LExpr × LExpr × Branch :=
-  let (kq, b1) := b.addAtom qDef
-  let (kr, b2) := b1.addAtom rDef
-  let eq := LExpr.atom kq
-  let er := LExpr.atom kr
-  let b3 := b2.addHyps (
-    LExpr.eqFacts ea ((eq.scale (d : Int)).add er) ++
-    [LExpr.le (LExpr.ofInt 0) eq,
-     LExpr.le (LExpr.ofInt 0) er,
-     LExpr.le er (LExpr.ofInt ((d : Int) - 1))])
-  (eq, er, b3)
-
-theorem addDivRem_spec (A : Env) (b : Branch) (ea : LExpr) (n d : Nat) (hd : 0 < d)
-    (qDef rDef : AtomDef)
-    (hwf : b.wf) (hsat : b.sat A)
-    (hea_b : ea.bounded b.atoms.length)
-    (hea_v : ea.eval (evalAtoms b.atoms A) = (n : Int))
-    (hq_def : qDef.eval A = ((n / d : Nat) : Int))
-    (hr_def : rDef.eval A = ((n % d : Nat) : Int)) :
-    (addDivRem b ea d qDef rDef).2.2.atoms = b.atoms ++ [qDef, rDef] ∧
-    (addDivRem b ea d qDef rDef).2.2.wf ∧
-    (addDivRem b ea d qDef rDef).2.2.sat A ∧
-    (addDivRem b ea d qDef rDef).1.bounded (addDivRem b ea d qDef rDef).2.2.atoms.length ∧
-    (addDivRem b ea d qDef rDef).2.1.bounded (addDivRem b ea d qDef rDef).2.2.atoms.length ∧
-    (addDivRem b ea d qDef rDef).1.eval (evalAtoms (addDivRem b ea d qDef rDef).2.2.atoms A) = ((n / d : Nat) : Int) ∧
-    (addDivRem b ea d qDef rDef).2.1.eval (evalAtoms (addDivRem b ea d qDef rDef).2.2.atoms A) = ((n % d : Nat) : Int) := by
-  simp only [addDivRem, Branch.addAtom, Branch.addHyps]
-  have hw1 : ({ atoms := b.atoms ++ [qDef], hyps := b.hyps } : Branch).wf :=
-    fun f hf => rowBounded_mono (by simp only [List.length_append, List.length_singleton]; omega) (hwf f hf)
-  have hs1 : ({ atoms := b.atoms ++ [qDef], hyps := b.hyps } : Branch).sat A :=
-    fun f hf => (fact_holds_prefix b.atoms [qDef] A f (hwf f hf)).2 (hsat f hf)
-  have hw2 : ({ atoms := b.atoms ++ [qDef] ++ [rDef], hyps := b.hyps } : Branch).wf :=
-    fun f hf => rowBounded_mono (by simp only [List.length_append, List.length_singleton]; omega) (hw1 f hf)
-  have hs2 : ({ atoms := b.atoms ++ [qDef] ++ [rDef], hyps := b.hyps } : Branch).sat A :=
-    fun f hf => (fact_holds_prefix (b.atoms ++ [qDef]) [rDef] A f (hw1 f hf)).2 (hs1 f hf)
-  have hcat : b.atoms ++ [qDef] ++ [rDef] = b.atoms ++ [qDef, rDef] := by simp [List.append_assoc]
-  have hlen : (b.atoms ++ [qDef] ++ [rDef]).length = b.atoms.length + 2 := by simp
-  have hea_b' : ea.bounded (b.atoms ++ [qDef] ++ [rDef]).length :=
-    rowBounded_mono (by omega) hea_b
-  have heq_b : (LExpr.atom b.atoms.length).bounded (b.atoms ++ [qDef] ++ [rDef]).length :=
-    LExpr.bounded_atom (by omega)
-  have her_b : (LExpr.atom (b.atoms ++ [qDef]).length).bounded (b.atoms ++ [qDef] ++ [rDef]).length :=
-    LExpr.bounded_atom (by simp)
-  have hea_v' : ea.eval (evalAtoms (b.atoms ++ [qDef] ++ [rDef]) A) = (n : Int) := by
-    rw [hcat, LExpr.eval_prefix b.atoms [qDef, rDef] A ea hea_b, hea_v]
-  have hq_v : (LExpr.atom b.atoms.length).eval (evalAtoms (b.atoms ++ [qDef] ++ [rDef]) A) =
-      ((n / d : Nat) : Int) := by
-    rw [LExpr.eval_atom, hcat, evalAtoms, List.getElem?_append_right (Nat.le_refl _)]
-    simp [hq_def]
-  have hr_v : (LExpr.atom (b.atoms ++ [qDef]).length).eval (evalAtoms (b.atoms ++ [qDef] ++ [rDef]) A) =
-      ((n % d : Nat) : Int) := by
-    rw [LExpr.eval_atom, evalAtoms, List.getElem?_append_right (Nat.le_refl _)]
-    simp [hr_def]
-  have hdiv := Nat.div_add_mod n d
-  have hmod_lt := Nat.mod_lt n hd
-  have hmul : (d : Int) * ((n / d : Nat) : Int) = ((d * (n / d) : Nat) : Int) := by
-    simp [Int.natCast_mul]
-  let fs := LExpr.eqFacts ea (((LExpr.atom b.atoms.length).scale (d : Int)).add (LExpr.atom (b.atoms ++ [qDef]).length)) ++
-    [LExpr.le (LExpr.ofInt 0) (LExpr.atom b.atoms.length),
-     LExpr.le (LExpr.ofInt 0) (LExpr.atom (b.atoms ++ [qDef]).length),
-     LExpr.le (LExpr.atom (b.atoms ++ [qDef]).length) (LExpr.ofInt ((d : Int) - 1))]
-  have hhyps := Branch.addHyps_spec { atoms := b.atoms ++ [qDef] ++ [rDef], hyps := b.hyps } fs A hw2 hs2
-    (by
-      intro f hf
-      simp only [fs, LExpr.eqFacts, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with (rfl | rfl) | (rfl | rfl | rfl)
-      · exact LExpr.bounded_le hea_b' (LExpr.bounded_add (LExpr.bounded_scale heq_b) her_b)
-      · exact LExpr.bounded_le (LExpr.bounded_add (LExpr.bounded_scale heq_b) her_b) hea_b'
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) heq_b
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) her_b
-      · exact LExpr.bounded_le her_b (LExpr.bounded_ofInt _ _))
-    (by
-      intro f hf
-      simp only [fs, LExpr.eqFacts, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with (rfl | rfl) | (rfl | rfl | rfl)
-      · rw [LExpr.le_holds, LExpr.eval_add, LExpr.eval_scale, hea_v', hq_v, hr_v, hmul]; omega
-      · rw [LExpr.le_holds, LExpr.eval_add, LExpr.eval_scale, hea_v', hq_v, hr_v, hmul]; omega
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hq_v]; exact Int.natCast_nonneg _
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hr_v]; exact Int.natCast_nonneg _
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hr_v]; omega)
-  exact ⟨hcat, hhyps.1, hhyps.2, heq_b, her_b, hq_v, hr_v⟩
-
-/-- Helper: add a constant multiplication modulo `2^w`: `res = km * ea - 2^w * eq`. -/
-def addMulConst (b : Branch) (ea : LExpr) (w km : Nat) (x : Tm (.bv w)) : LExpr × Branch :=
-  let (kq, b1) := b.addAtom (.mulQuot w km x)
-  let eq := LExpr.atom kq
-  let M : Int := (2 ^ w : Nat)
-  let res := (ea.scale (km : Int)).sub (eq.scale M)
-  let b2 := b1.addHyps [
-    LExpr.le (LExpr.ofInt 0) eq,
-    LExpr.le (LExpr.ofInt 0) res,
-    LExpr.le res (LExpr.ofInt (M - 1))]
-  (res, b2)
-
-theorem addMulConst_spec (A : Env) (b : Branch) (ea : LExpr) (w km : Nat) (x : Tm (.bv w))
-    (hwf : b.wf) (hsat : b.sat A)
-    (hea_b : ea.bounded b.atoms.length)
-    (hea_v : ea.eval (evalAtoms b.atoms A) = ((val A x).toNat : Int)) :
-    (addMulConst b ea w km x).2.atoms = b.atoms ++ [AtomDef.mulQuot w km x] ∧
-    (addMulConst b ea w km x).2.wf ∧
-    (addMulConst b ea w km x).2.sat A ∧
-    (addMulConst b ea w km x).1.bounded (addMulConst b ea w km x).2.atoms.length ∧
-    (addMulConst b ea w km x).1.eval (evalAtoms (addMulConst b ea w km x).2.atoms A) =
-      ((km * (val A x).toNat % 2 ^ w : Nat) : Int) := by
-  simp only [addMulConst, Branch.addAtom, Branch.addHyps]
-  have hw1 : ({ atoms := b.atoms ++ [AtomDef.mulQuot w km x], hyps := b.hyps } : Branch).wf :=
-    fun f hf => rowBounded_mono (by simp only [List.length_append, List.length_singleton]; omega) (hwf f hf)
-  have hs1 : ({ atoms := b.atoms ++ [AtomDef.mulQuot w km x], hyps := b.hyps } : Branch).sat A :=
-    fun f hf => (fact_holds_prefix b.atoms [AtomDef.mulQuot w km x] A f (hwf f hf)).2 (hsat f hf)
-  have hlen : (b.atoms ++ [AtomDef.mulQuot w km x]).length = b.atoms.length + 1 := by simp
-  have hea_b' : ea.bounded (b.atoms ++ [AtomDef.mulQuot w km x]).length :=
-    rowBounded_mono (by omega) hea_b
-  have heq_b : (LExpr.atom b.atoms.length).bounded (b.atoms ++ [AtomDef.mulQuot w km x]).length :=
-    LExpr.bounded_atom (by omega)
-  let res := (ea.scale (km : Int)).sub ((LExpr.atom b.atoms.length).scale ((2 ^ w : Nat) : Int))
-  have hres_b : res.bounded (b.atoms ++ [AtomDef.mulQuot w km x]).length :=
-    LExpr.bounded_sub (LExpr.bounded_scale hea_b') (LExpr.bounded_scale heq_b)
-  have hea_v' : ea.eval (evalAtoms (b.atoms ++ [AtomDef.mulQuot w km x]) A) = ((val A x).toNat : Int) := by
-    rw [LExpr.eval_prefix b.atoms [AtomDef.mulQuot w km x] A ea hea_b, hea_v]
-  have heq_v : (LExpr.atom b.atoms.length).eval (evalAtoms (b.atoms ++ [AtomDef.mulQuot w km x]) A) =
-      ((km * (val A x).toNat / 2 ^ w : Nat) : Int) := by
-    rw [LExpr.eval_atom, evalAtoms, List.getElem?_append_right (Nat.le_refl _)]
-    simp [AtomDef.eval]
-  have hdiv := Nat.div_add_mod (km * (val A x).toNat) (2 ^ w)
-  have hmod_lt := Nat.mod_lt (km * (val A x).toNat) (Nat.two_pow_pos w)
-  have hres_v : res.eval (evalAtoms (b.atoms ++ [AtomDef.mulQuot w km x]) A) =
-      ((km * (val A x).toNat % 2 ^ w : Nat) : Int) := by
-    simp only [res, LExpr.eval_sub, LExpr.eval_scale, hea_v', heq_v]
-    have h1 : (km : Int) * ((val A x).toNat : Int) = ((km * (val A x).toNat : Nat) : Int) := by
-      simp [Int.natCast_mul]
-    have h2 : ((2 ^ w : Nat) : Int) * ((km * (val A x).toNat / 2 ^ w : Nat) : Int) =
-        (((2 ^ w) * (km * (val A x).toNat / 2 ^ w) : Nat) : Int) := by
-      simp [Int.natCast_mul]
-    rw [h1, h2]; omega
-  let fs := [LExpr.le (LExpr.ofInt 0) (LExpr.atom b.atoms.length),
-    LExpr.le (LExpr.ofInt 0) res,
-    LExpr.le res (LExpr.ofInt (((2 ^ w : Nat) : Int) - 1))]
-  have hhyps := Branch.addHyps_spec { atoms := b.atoms ++ [AtomDef.mulQuot w km x], hyps := b.hyps } fs A hw1 hs1
-    (by
-      intro f hf; simp only [fs, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl | rfl
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) heq_b
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) hres_b
-      · exact LExpr.bounded_le hres_b (LExpr.bounded_ofInt _ _))
-    (by
-      intro f hf; simp only [fs, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl | rfl
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, heq_v]; exact Int.natCast_nonneg _
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hres_v]; exact Int.natCast_nonneg _
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hres_v]; omega)
-  exact ⟨trivial, hhyps.1, hhyps.2, hres_b, hres_v⟩
-
-/-- Helper: add wrapping addition `res = ea + eb - 2^w * carry`. -/
-def addWrapAdd (b : Branch) (ea eb : LExpr) (w : Nat) (a b' : Tm (.bv w)) : LExpr × Branch :=
-  let (kc, b1) := b.addAtom (.addCarry w a b')
-  let ec := LExpr.atom kc
-  let M : Int := (2 ^ w : Nat)
-  let res := (ea.add eb).sub (ec.scale M)
-  let b2 := b1.addHyps [
-    LExpr.le (LExpr.ofInt 0) ec,
-    LExpr.le ec (LExpr.ofInt 1),
-    LExpr.le (LExpr.ofInt 0) res,
-    LExpr.le res (LExpr.ofInt (M - 1))]
-  (res, b2)
-
-theorem addWrapAdd_spec (A : Env) (b : Branch) (ea eb : LExpr) (w : Nat) (a b' : Tm (.bv w))
-    (hwf : b.wf) (hsat : b.sat A)
-    (hea_b : ea.bounded b.atoms.length) (heb_b : eb.bounded b.atoms.length)
-    (hea_v : ea.eval (evalAtoms b.atoms A) = ((val A a).toNat : Int))
-    (heb_v : eb.eval (evalAtoms b.atoms A) = ((val A b').toNat : Int)) :
-    (addWrapAdd b ea eb w a b').2.atoms = b.atoms ++ [AtomDef.addCarry w a b'] ∧
-    (addWrapAdd b ea eb w a b').2.wf ∧
-    (addWrapAdd b ea eb w a b').2.sat A ∧
-    (addWrapAdd b ea eb w a b').1.bounded (addWrapAdd b ea eb w a b').2.atoms.length ∧
-    (addWrapAdd b ea eb w a b').1.eval (evalAtoms (addWrapAdd b ea eb w a b').2.atoms A) =
-      (((val A a + val A b').toNat : Nat) : Int) := by
-  simp only [addWrapAdd, Branch.addAtom, Branch.addHyps]
-  have hw1 : ({ atoms := b.atoms ++ [AtomDef.addCarry w a b'], hyps := b.hyps } : Branch).wf :=
-    fun f hf => rowBounded_mono (by simp only [List.length_append, List.length_singleton]; omega) (hwf f hf)
-  have hs1 : ({ atoms := b.atoms ++ [AtomDef.addCarry w a b'], hyps := b.hyps } : Branch).sat A :=
-    fun f hf => (fact_holds_prefix b.atoms [AtomDef.addCarry w a b'] A f (hwf f hf)).2 (hsat f hf)
-  have hlen : (b.atoms ++ [AtomDef.addCarry w a b']).length = b.atoms.length + 1 := by simp
-  have hea_b' : ea.bounded (b.atoms ++ [AtomDef.addCarry w a b']).length := rowBounded_mono (by omega) hea_b
-  have heb_b' : eb.bounded (b.atoms ++ [AtomDef.addCarry w a b']).length := rowBounded_mono (by omega) heb_b
-  have hec_b : (LExpr.atom b.atoms.length).bounded (b.atoms ++ [AtomDef.addCarry w a b']).length :=
-    LExpr.bounded_atom (by omega)
-  let res := (ea.add eb).sub ((LExpr.atom b.atoms.length).scale ((2 ^ w : Nat) : Int))
-  have hres_b : res.bounded (b.atoms ++ [AtomDef.addCarry w a b']).length :=
-    LExpr.bounded_sub (LExpr.bounded_add hea_b' heb_b') (LExpr.bounded_scale hec_b)
-  have hea_v' : ea.eval (evalAtoms (b.atoms ++ [AtomDef.addCarry w a b']) A) = ((val A a).toNat : Int) := by
-    rw [LExpr.eval_prefix b.atoms [AtomDef.addCarry w a b'] A ea hea_b, hea_v]
-  have heb_v' : eb.eval (evalAtoms (b.atoms ++ [AtomDef.addCarry w a b']) A) = ((val A b').toNat : Int) := by
-    rw [LExpr.eval_prefix b.atoms [AtomDef.addCarry w a b'] A eb heb_b, heb_v]
-  have hec_v : (LExpr.atom b.atoms.length).eval (evalAtoms (b.atoms ++ [AtomDef.addCarry w a b']) A) =
-      ((((val A a).toNat + (val A b').toNat) / 2 ^ w : Nat) : Int) := by
-    rw [LExpr.eval_atom, evalAtoms, List.getElem?_append_right (Nat.le_refl _)]
-    simp [AtomDef.eval]
-  have hlt_a := (val A a).isLt
-  have hlt_b := (val A b').isLt
-  have hpos : 0 < 2 ^ w := Nat.two_pow_pos w
-  have hdiv := Nat.div_add_mod ((val A a).toNat + (val A b').toNat) (2 ^ w)
-  have hmod_lt := Nat.mod_lt ((val A a).toNat + (val A b').toNat) hpos
-  have hmul : ((2 ^ w : Nat) : Int) * ((((val A a).toNat + (val A b').toNat) / 2 ^ w : Nat) : Int) =
-      (((2 ^ w) * (((val A a).toNat + (val A b').toNat) / 2 ^ w) : Nat) : Int) := by
-    simp [Int.natCast_mul]
-  have hres_v : res.eval (evalAtoms (b.atoms ++ [AtomDef.addCarry w a b']) A) =
-      (((val A a + val A b').toNat : Nat) : Int) := by
-    simp only [res, LExpr.eval_sub, LExpr.eval_add, LExpr.eval_scale, hea_v', heb_v', hec_v, hmul, BitVec.toNat_add]
-    omega
-  have hsum_lt := (val A a + val A b').isLt
-  let fs := [LExpr.le (LExpr.ofInt 0) (LExpr.atom b.atoms.length),
-    LExpr.le (LExpr.atom b.atoms.length) (LExpr.ofInt 1),
-    LExpr.le (LExpr.ofInt 0) res,
-    LExpr.le res (LExpr.ofInt (((2 ^ w : Nat) : Int) - 1))]
-  have hhyps := Branch.addHyps_spec { atoms := b.atoms ++ [AtomDef.addCarry w a b'], hyps := b.hyps } fs A hw1 hs1
-    (by
-      intro f hf; simp only [fs, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl | rfl | rfl
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) hec_b
-      · exact LExpr.bounded_le hec_b (LExpr.bounded_ofInt _ _)
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) hres_b
-      · exact LExpr.bounded_le hres_b (LExpr.bounded_ofInt _ _))
-    (by
-      intro f hf; simp only [fs, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl | rfl | rfl
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hec_v]; exact Int.natCast_nonneg _
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hec_v]
-        have hlt2 : ((val A a).toNat + (val A b').toNat) / 2 ^ w < 2 :=
-          (Nat.div_lt_iff_lt_mul hpos).mpr (by omega)
-        omega
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hres_v]; exact Int.natCast_nonneg _
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hres_v]; omega)
-  exact ⟨trivial, hhyps.1, hhyps.2, hres_b, hres_v⟩
-
-/-- Helper: add wrapping subtraction `res = ea - eb + 2^w * borrow`. -/
-def addWrapSub (b : Branch) (ea eb : LExpr) (w : Nat) (a b' : Tm (.bv w)) : LExpr × Branch :=
-  let (kb, b1) := b.addAtom (.subBorrow w a b')
-  let ebw := LExpr.atom kb
-  let M : Int := (2 ^ w : Nat)
-  let res := (ea.sub eb).add (ebw.scale M)
-  let b2 := b1.addHyps [
-    LExpr.le (LExpr.ofInt 0) ebw,
-    LExpr.le ebw (LExpr.ofInt 1),
-    LExpr.le (LExpr.ofInt 0) res,
-    LExpr.le res (LExpr.ofInt (M - 1))]
-  (res, b2)
-
-theorem addWrapSub_spec (A : Env) (b : Branch) (ea eb : LExpr) (w : Nat) (a b' : Tm (.bv w))
-    (hwf : b.wf) (hsat : b.sat A)
-    (hea_b : ea.bounded b.atoms.length) (heb_b : eb.bounded b.atoms.length)
-    (hea_v : ea.eval (evalAtoms b.atoms A) = ((val A a).toNat : Int))
-    (heb_v : eb.eval (evalAtoms b.atoms A) = ((val A b').toNat : Int)) :
-    (addWrapSub b ea eb w a b').2.atoms = b.atoms ++ [AtomDef.subBorrow w a b'] ∧
-    (addWrapSub b ea eb w a b').2.wf ∧
-    (addWrapSub b ea eb w a b').2.sat A ∧
-    (addWrapSub b ea eb w a b').1.bounded (addWrapSub b ea eb w a b').2.atoms.length ∧
-    (addWrapSub b ea eb w a b').1.eval (evalAtoms (addWrapSub b ea eb w a b').2.atoms A) =
-      (((val A a - val A b').toNat : Nat) : Int) := by
-  simp only [addWrapSub, Branch.addAtom, Branch.addHyps]
-  have hw1 : ({ atoms := b.atoms ++ [AtomDef.subBorrow w a b'], hyps := b.hyps } : Branch).wf :=
-    fun f hf => rowBounded_mono (by simp only [List.length_append, List.length_singleton]; omega) (hwf f hf)
-  have hs1 : ({ atoms := b.atoms ++ [AtomDef.subBorrow w a b'], hyps := b.hyps } : Branch).sat A :=
-    fun f hf => (fact_holds_prefix b.atoms [AtomDef.subBorrow w a b'] A f (hwf f hf)).2 (hsat f hf)
-  have hlen : (b.atoms ++ [AtomDef.subBorrow w a b']).length = b.atoms.length + 1 := by simp
-  have hea_b' : ea.bounded (b.atoms ++ [AtomDef.subBorrow w a b']).length := rowBounded_mono (by omega) hea_b
-  have heb_b' : eb.bounded (b.atoms ++ [AtomDef.subBorrow w a b']).length := rowBounded_mono (by omega) heb_b
-  have hebw_b : (LExpr.atom b.atoms.length).bounded (b.atoms ++ [AtomDef.subBorrow w a b']).length :=
-    LExpr.bounded_atom (by omega)
-  let res := (ea.sub eb).add ((LExpr.atom b.atoms.length).scale ((2 ^ w : Nat) : Int))
-  have hres_b : res.bounded (b.atoms ++ [AtomDef.subBorrow w a b']).length :=
-    LExpr.bounded_add (LExpr.bounded_sub hea_b' heb_b') (LExpr.bounded_scale hebw_b)
-  have hea_v' : ea.eval (evalAtoms (b.atoms ++ [AtomDef.subBorrow w a b']) A) = ((val A a).toNat : Int) := by
-    rw [LExpr.eval_prefix b.atoms [AtomDef.subBorrow w a b'] A ea hea_b, hea_v]
-  have heb_v' : eb.eval (evalAtoms (b.atoms ++ [AtomDef.subBorrow w a b']) A) = ((val A b').toNat : Int) := by
-    rw [LExpr.eval_prefix b.atoms [AtomDef.subBorrow w a b'] A eb heb_b, heb_v]
-  have hebw_v : (LExpr.atom b.atoms.length).eval (evalAtoms (b.atoms ++ [AtomDef.subBorrow w a b']) A) =
-      (if (val A a).toNat < (val A b').toNat then 1 else 0) := by
-    rw [LExpr.eval_atom, evalAtoms, List.getElem?_append_right (Nat.le_refl _)]
-    simp [AtomDef.eval]
-  have hlt_a := (val A a).isLt
-  have hlt_b := (val A b').isLt
-  have hres_v : res.eval (evalAtoms (b.atoms ++ [AtomDef.subBorrow w a b']) A) =
-      (((val A a - val A b').toNat : Nat) : Int) := by
-    simp only [res, LExpr.eval_add, LExpr.eval_sub, LExpr.eval_scale, hea_v', heb_v', hebw_v, BitVec.toNat_sub]
-    split
-    · rename_i hlt
-      have hmod : (2 ^ w - (val A b').toNat + (val A a).toNat) % 2 ^ w =
-          2 ^ w - (val A b').toNat + (val A a).toNat := Nat.mod_eq_of_lt (by omega)
-      rw [hmod]; omega
-    · rename_i hge
-      have hmod : (2 ^ w - (val A b').toNat + (val A a).toNat) % 2 ^ w =
-          (val A a).toNat - (val A b').toNat := by
-        have : 2 ^ w - (val A b').toNat + (val A a).toNat =
-            ((val A a).toNat - (val A b').toNat) + 2 ^ w := by omega
-        rw [this, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-      rw [hmod]; omega
-  have hsub_lt := (val A a - val A b').isLt
-  let fs := [LExpr.le (LExpr.ofInt 0) (LExpr.atom b.atoms.length),
-    LExpr.le (LExpr.atom b.atoms.length) (LExpr.ofInt 1),
-    LExpr.le (LExpr.ofInt 0) res,
-    LExpr.le res (LExpr.ofInt (((2 ^ w : Nat) : Int) - 1))]
-  have hhyps := Branch.addHyps_spec { atoms := b.atoms ++ [AtomDef.subBorrow w a b'], hyps := b.hyps } fs A hw1 hs1
-    (by
-      intro f hf; simp only [fs, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl | rfl | rfl
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) hebw_b
-      · exact LExpr.bounded_le hebw_b (LExpr.bounded_ofInt _ _)
-      · exact LExpr.bounded_le (LExpr.bounded_ofInt _ _) hres_b
-      · exact LExpr.bounded_le hres_b (LExpr.bounded_ofInt _ _))
-    (by
-      intro f hf; simp only [fs, List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl | rfl | rfl
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hebw_v]; split <;> omega
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hebw_v]; split <;> omega
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hres_v]; exact Int.natCast_nonneg _
-      · rw [LExpr.le_holds, LExpr.eval_ofInt, hres_v]; omega)
-  exact ⟨trivial, hhyps.1, hhyps.2, hres_b, hres_v⟩
 
 /-- Extract a linear expression (with exact integer value equal to `(val A t).toNat`) and
 any auxiliary atoms/range constraints added to `b`. -/
@@ -697,7 +83,10 @@ def linWord (b : Branch) : Tm (.bv w) → LExpr × Branch
       | x, .lit _ k =>
         let (ea, b1) := linWord b x
         addMulConst b1 ea w (k % 2 ^ w) x
-      | x, y => b.addTmAtom w (.bin .mul x y)
+      | x, y =>
+        let (ea, b1) := linWord b x
+        let (ec, b2) := linWord b1 y
+        addMulVar b2 ea ec w x y
     | .udiv =>
       match b' with
       | .lit _ k =>
@@ -708,7 +97,11 @@ def linWord (b : Branch) : Tm (.bv w) → LExpr × Branch
           let (ea, b1) := linWord b a
           let (eq, _, b2) := addDivRem b1 ea km (.divQuot w a km) (.remAtom w a km)
           (eq, b2)
-      | y => b.addTmAtom w (.bin .udiv a y)
+      | y =>
+        let (ea, b1) := linWord b a
+        let (ec, b2) := linWord b1 y
+        let (q, _, b3) := addDivVar b2 ea ec w a y
+        (q, b3)
     | .urem =>
       match b' with
       | .lit _ k =>
@@ -719,7 +112,11 @@ def linWord (b : Branch) : Tm (.bv w) → LExpr × Branch
           let (ea, b1) := linWord b a
           let (_, er, b2) := addDivRem b1 ea km (.divQuot w a km) (.remAtom w a km)
           (er, b2)
-      | y => b.addTmAtom w (.bin .urem a y)
+      | y =>
+        let (ea, b1) := linWord b a
+        let (ec, b2) := linWord b1 y
+        let (_, r, b3) := addDivVar b2 ea ec w a y
+        (r, b3)
     | .lshr =>
       match b' with
       | .lit _ s =>
@@ -742,15 +139,48 @@ def linWord (b : Branch) : Tm (.bv w) → LExpr × Branch
         else
           (LExpr.ofInt 0, b)
       | y => b.addTmAtom w (.bin .shl a y)
-    | .and => b.addTmAtom w (.bin .and a b')
-    | .or => b.addTmAtom w (.bin .or a b')
+    | .and =>
+      match a, b' with
+      | .lit _ mask, x =>
+        match lowMaskBits? (mask % 2 ^ w) with
+        | some k =>
+          let (ea, b1) := linWord b x
+          let (_, er, b2) := addDivRem b1 ea (2 ^ k) (.divQuot w x (2 ^ k)) (.remAtom w x (2 ^ k))
+          (er, b2)
+        | none =>
+          let (ea, b1) := linWord b (.lit w mask)
+          let (ec, b2) := linWord b1 x
+          addBitRel b2 ea ec w .and (.lit w mask) x
+      | x, .lit _ mask =>
+        match lowMaskBits? (mask % 2 ^ w) with
+        | some k =>
+          let (ea, b1) := linWord b x
+          let (_, er, b2) := addDivRem b1 ea (2 ^ k) (.divQuot w x (2 ^ k)) (.remAtom w x (2 ^ k))
+          (er, b2)
+        | none =>
+          let (ea, b1) := linWord b x
+          let (ec, b2) := linWord b1 (.lit w mask)
+          addBitRel b2 ea ec w .and x (.lit w mask)
+      | x, y =>
+        let (ea, b1) := linWord b x
+        let (ec, b2) := linWord b1 y
+        addBitRel b2 ea ec w .and x y
+    | .or =>
+      let (ea, b1) := linWord b a
+      let (ec, b2) := linWord b1 b'
+      addBitRel b2 ea ec w .or a b'
     | .xor => b.addTmAtom w (.bin .xor a b')
   | .assert _ a => linWord b a
   | .seq _ a => linWord b a
   | .var i v => b.addTmAtom v (.var i v)
   | .not a => b.addTmAtom w (.not a)
-  | .extract lo len a => b.addTmAtom len (.extract lo len a)
+  | .extract (w := u) lo len a =>
+    let (ea, b1) := linWord b a
+    let (e1, _, b2) := addDivRem b1 ea (2 ^ lo) (.divQuot u a (2 ^ lo)) (.remAtom u a (2 ^ lo))
+    let (_, er, b3) := addDivRem b2 e1 (2 ^ len) (.extQuot u lo len a) (.tm len (.extract lo len a))
+    (er, b3)
   | .ite c a d => b.addTmAtom w (.ite c a d)
+  | .letE i a d => b.addTmAtom w (.letE i a d)
 
 theorem linWord_spec {w : Nat} (A : Env) :
     ∀ (t : Tm (.bv w)) (b : Branch), b.wf → b.sat A →
@@ -783,9 +213,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
       rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
       have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat (2 ^ v)
         (Nat.two_pow_pos v) (.truncQuot u v a) (.truncRem u v a) hw1 hs1 hb1 hv1 rfl rfl
-      rcases hd with ⟨he2, hw2, hs2, _, hrb, _, hrv⟩
-      refine ⟨⟨e1 ++ [AtomDef.truncQuot u v a, AtomDef.truncRem u v a],
-        by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
+      rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, _, hrb, _, hrv⟩
+      refine ⟨⟨e1 ++ e2, by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
       simpa [val, BitVec.toNat_setWidth] using hrv
   | .bin op a b', b, hwf, hsat => by
     cases op with
@@ -804,8 +233,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
         rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
       have hw := addWrapAdd_spec A (linWord (linWord b a).2 b').2 (linWord b a).1
         (linWord (linWord b a).2 b').1 w a b' hw2 hs2 hea_b hb2 hea_v hv2
-      rcases hw with ⟨he3, hw3, hs3, hrb, hrv⟩
-      exact ⟨⟨e1 ++ e2 ++ [AtomDef.addCarry w a b'],
+      rcases hw with ⟨⟨e3, he3⟩, hw3, hs3, hrb, hrv⟩
+      exact ⟨⟨e1 ++ e2 ++ e3,
         by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, hrv⟩
     | sub =>
       simp only [linWord]
@@ -822,8 +251,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
         rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
       have hw := addWrapSub_spec A (linWord (linWord b a).2 b').2 (linWord b a).1
         (linWord (linWord b a).2 b').1 w a b' hw2 hs2 hea_b hb2 hea_v hv2
-      rcases hw with ⟨he3, hw3, hs3, hrb, hrv⟩
-      exact ⟨⟨e1 ++ e2 ++ [AtomDef.subBorrow w a b'],
+      rcases hw with ⟨⟨e3, he3⟩, hw3, hs3, hrb, hrv⟩
+      exact ⟨⟨e1 ++ e2 ++ e3,
         by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, hrv⟩
     | mul =>
       by_cases hl : ∃ k, a = .lit w k
@@ -832,8 +261,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
         have hx := linWord_spec A b' b hwf hsat
         rcases hx with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
         have hm := addMulConst_spec A (linWord b b').2 (linWord b b').1 w (k % 2 ^ w) b' hw1 hs1 hb1 hv1
-        rcases hm with ⟨he2, hw2, hs2, hrb, hrv⟩
-        refine ⟨⟨e1 ++ [AtomDef.mulQuot w (k % 2 ^ w) b'],
+        rcases hm with ⟨⟨e2, he2⟩, hw2, hs2, hrb, hrv⟩
+        refine ⟨⟨e1 ++ e2,
           by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
         simpa [val, BOp.eval, BitVec.toNat_mul, BitVec.toNat_ofNat] using hrv
       · by_cases hr : ∃ k, b' = .lit w k
@@ -847,17 +276,34 @@ theorem linWord_spec {w : Nat} (A : Env) :
           have hm := addMulConst_spec A (linWord b a).2 (linWord b a).1 w (k % 2 ^ w) a hw1 hs1 hb1 hv1
           rcases hmc : addMulConst (linWord b a).2 (linWord b a).1 w (k % 2 ^ w) a with ⟨res, b2⟩
           rw [hmc] at hm
-          rcases hm with ⟨he2, hw2, hs2, hrb, hrv⟩
-          refine ⟨⟨e1 ++ [AtomDef.mulQuot w (k % 2 ^ w) a],
+          rcases hm with ⟨⟨e2, he2⟩, hw2, hs2, hrb, hrv⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
           simpa [val, BOp.eval, BitVec.toNat_mul, BitVec.toNat_ofNat, Nat.mul_comm] using hrv
-        · have hlin : linWord b (.bin .mul a b') = b.addTmAtom w (.bin .mul a b') := by
+        · have hlin : linWord b (.bin .mul a b') =
+              ((addMulVar (linWord (linWord b a).2 b').2 (linWord b a).1 (linWord (linWord b a).2 b').1
+                w a b').1, (addMulVar (linWord (linWord b a).2 b').2 (linWord b a).1
+                (linWord (linWord b a).2 b').1 w a b').2) := by
             cases a <;> cases b' <;> first | exact absurd ⟨_, rfl⟩ hl | exact absurd ⟨_, rfl⟩ hr | simp [linWord]
           rw [hlin]
-          exact Branch.addTmAtom_spec b w (.bin .mul a b') A hwf hsat
+          have ha := linWord_spec A a b hwf hsat
+          rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+          have hb_res := linWord_spec A b' (linWord b a).2 hw1 hs1
+          rcases hb_res with ⟨⟨e2, he2⟩, hw2, hs2, hb2, hv2⟩
+          have hlen : (linWord b a).2.atoms.length ≤ (linWord (linWord b a).2 b').2.atoms.length := by
+            rw [he2, List.length_append]; omega
+          have hea_b : (linWord b a).1.bounded (linWord (linWord b a).2 b').2.atoms.length :=
+            rowBounded_mono hlen hb1
+          have hea_v : (linWord b a).1.eval (evalAtoms (linWord (linWord b a).2 b').2.atoms A) =
+              ((val A a).toNat : Int) := by
+            rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
+          obtain ⟨⟨⟨e3, he3⟩, hw3, hs3⟩, hrb, hrv⟩ :=
+            addMulVar_spec A _ _ _ w a b' hw2 hs2 hea_b hb2 hea_v hv2
+          refine ⟨⟨e1 ++ e2 ++ e3, by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, ?_⟩
+          simpa [val, BOp.eval, BitVec.toNat_mul] using hrv
     | udiv =>
-      cases b' with
-      | lit _ k =>
+      by_cases hr : ∃ k, b' = .lit w k
+      · obtain ⟨k, rfl⟩ := hr
         simp only [linWord]
         split
         · rename_i h0
@@ -871,14 +317,34 @@ theorem linWord_spec {w : Nat} (A : Env) :
           have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat (k % 2 ^ w)
             (Nat.pos_of_ne_zero hne) (.divQuot w a (k % 2 ^ w)) (.remAtom w a (k % 2 ^ w))
             hw1 hs1 hb1 hv1 rfl rfl
-          rcases hd with ⟨he2, hw2, hs2, hqb, _, hqv, _⟩
-          refine ⟨⟨e1 ++ [AtomDef.divQuot w a (k % 2 ^ w), AtomDef.remAtom w a (k % 2 ^ w)],
+          rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, hqb, _, hqv, _⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hqb, ?_⟩
           simpa [val, BOp.eval, BitVec.toNat_udiv, BitVec.toNat_ofNat] using hqv
-      | _ => simpa [linWord] using Branch.addTmAtom_spec b w _ A hwf hsat
+      · have hlin : linWord b (.bin .udiv a b') =
+            ((addDivVar (linWord (linWord b a).2 b').2 (linWord b a).1 (linWord (linWord b a).2 b').1
+              w a b').1, (addDivVar (linWord (linWord b a).2 b').2 (linWord b a).1
+              (linWord (linWord b a).2 b').1 w a b').2.2) := by
+          cases b' <;> first | exact absurd ⟨_, rfl⟩ hr | simp [linWord]
+        rw [hlin]
+        have ha := linWord_spec A a b hwf hsat
+        rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+        have hb_res := linWord_spec A b' (linWord b a).2 hw1 hs1
+        rcases hb_res with ⟨⟨e2, he2⟩, hw2, hs2, hb2, hv2⟩
+        have hlen : (linWord b a).2.atoms.length ≤ (linWord (linWord b a).2 b').2.atoms.length := by
+          rw [he2, List.length_append]; omega
+        have hea_b : (linWord b a).1.bounded (linWord (linWord b a).2 b').2.atoms.length :=
+          rowBounded_mono hlen hb1
+        have hea_v : (linWord b a).1.eval (evalAtoms (linWord (linWord b a).2 b').2.atoms A) =
+            ((val A a).toNat : Int) := by
+          rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
+        obtain ⟨⟨⟨e3, he3⟩, hw3, hs3⟩, hqb, hrb, hqv, hrv⟩ :=
+          addDivVar_spec A _ _ _ w a b' hw2 hs2 hea_b hb2 hea_v hv2
+        refine ⟨⟨e1 ++ e2 ++ e3, by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hqb, ?_⟩
+        simpa [val, BOp.eval, BitVec.toNat_udiv] using hqv
     | urem =>
-      cases b' with
-      | lit _ k =>
+      by_cases hr : ∃ k, b' = .lit w k
+      · obtain ⟨k, rfl⟩ := hr
         simp only [linWord]
         split
         · rename_i h0
@@ -894,11 +360,31 @@ theorem linWord_spec {w : Nat} (A : Env) :
           have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat (k % 2 ^ w)
             (Nat.pos_of_ne_zero hne) (.divQuot w a (k % 2 ^ w)) (.remAtom w a (k % 2 ^ w))
             hw1 hs1 hb1 hv1 rfl rfl
-          rcases hd with ⟨he2, hw2, hs2, _, hrb, _, hrv⟩
-          refine ⟨⟨e1 ++ [AtomDef.divQuot w a (k % 2 ^ w), AtomDef.remAtom w a (k % 2 ^ w)],
+          rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, _, hrb, _, hrv⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
           simpa [val, BOp.eval, BitVec.toNat_umod, BitVec.toNat_ofNat] using hrv
-      | _ => simpa [linWord] using Branch.addTmAtom_spec b w _ A hwf hsat
+      · have hlin : linWord b (.bin .urem a b') =
+            ((addDivVar (linWord (linWord b a).2 b').2 (linWord b a).1 (linWord (linWord b a).2 b').1
+              w a b').2.1, (addDivVar (linWord (linWord b a).2 b').2 (linWord b a).1
+              (linWord (linWord b a).2 b').1 w a b').2.2) := by
+          cases b' <;> first | exact absurd ⟨_, rfl⟩ hr | simp [linWord]
+        rw [hlin]
+        have ha := linWord_spec A a b hwf hsat
+        rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+        have hb_res := linWord_spec A b' (linWord b a).2 hw1 hs1
+        rcases hb_res with ⟨⟨e2, he2⟩, hw2, hs2, hb2, hv2⟩
+        have hlen : (linWord b a).2.atoms.length ≤ (linWord (linWord b a).2 b').2.atoms.length := by
+          rw [he2, List.length_append]; omega
+        have hea_b : (linWord b a).1.bounded (linWord (linWord b a).2 b').2.atoms.length :=
+          rowBounded_mono hlen hb1
+        have hea_v : (linWord b a).1.eval (evalAtoms (linWord (linWord b a).2 b').2.atoms A) =
+            ((val A a).toNat : Int) := by
+          rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
+        obtain ⟨⟨⟨e3, he3⟩, hw3, hs3⟩, hqb, hrb, hqv, hrv⟩ :=
+          addDivVar_spec A _ _ _ w a b' hw2 hs2 hea_b hb2 hea_v hv2
+        refine ⟨⟨e1 ++ e2 ++ e3, by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, ?_⟩
+        simpa [val, BOp.eval, BitVec.toNat_umod] using hrv
     | lshr =>
       cases b' with
       | lit _ s =>
@@ -909,8 +395,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
           let d := 2 ^ (s % 2 ^ w)
           have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat d
             (Nat.two_pow_pos _) (.divQuot w a d) (.remAtom w a d) hw1 hs1 hb1 hv1 rfl rfl
-          rcases hd with ⟨he2, hw2, hs2, hqb, _, hqv, _⟩
-          refine ⟨⟨e1 ++ [AtomDef.divQuot w a d, AtomDef.remAtom w a d],
+          rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, hqb, _, hqv, _⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hqb, ?_⟩
           simpa [val, BOp.eval, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat,
             Nat.shiftRight_eq_div_pow, d] using hqv
@@ -931,8 +417,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
         · have ha := linWord_spec A a b hwf hsat
           rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
           have hm := addMulConst_spec A (linWord b a).2 (linWord b a).1 w (2 ^ (s % 2 ^ w)) a hw1 hs1 hb1 hv1
-          rcases hm with ⟨he2, hw2, hs2, hrb, hrv⟩
-          refine ⟨⟨e1 ++ [AtomDef.mulQuot w (2 ^ (s % 2 ^ w)) a],
+          rcases hm with ⟨⟨e2, he2⟩, hw2, hs2, hrb, hrv⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
           simpa [val, BOp.eval, BitVec.shiftLeft_eq, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
             Nat.shiftLeft_eq, Nat.mul_comm] using hrv
@@ -945,11 +431,129 @@ theorem linWord_spec {w : Nat} (A : Env) :
               Nat.mul_assoc, Nat.mul_mod_right]
           simp [LExpr.eval_ofInt, val, BOp.eval, hzero]
       | _ => simpa [linWord] using Branch.addTmAtom_spec b w _ A hwf hsat
-    | and | or | xor => simpa [linWord] using Branch.addTmAtom_spec b w _ A hwf hsat
+    | and =>
+      by_cases hl : ∃ mask, a = .lit w mask
+      · obtain ⟨mask, rfl⟩ := hl
+        simp only [linWord]
+        cases hk : lowMaskBits? (mask % 2 ^ w) with
+        | some k =>
+          dsimp only
+          obtain ⟨hmask, _⟩ := lowMaskBits?_spec hk
+          have hb_res := linWord_spec A b' b hwf hsat
+          rcases hb_res with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+          have hd := addDivRem_spec A (linWord b b').2 (linWord b b').1 (val A b').toNat (2 ^ k)
+            (Nat.two_pow_pos k) (.divQuot w b' (2 ^ k)) (.remAtom w b' (2 ^ k)) hw1 hs1 hb1 hv1 rfl rfl
+          rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, _, hrb, _, hrv⟩
+          refine ⟨⟨e1 ++ e2, by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
+          rw [hrv]
+          simp only [val, BOp.eval, BitVec.toNat_and, BitVec.toNat_ofNat, hmask]
+          rw [Nat.and_comm, Nat.and_two_pow_sub_one_eq_mod]
+        | none =>
+          have hb_res := linWord_spec A b' b hwf hsat
+          rcases hb_res with ⟨⟨e2, he2⟩, hw2, hs2, hb2, hv2⟩
+          obtain ⟨⟨⟨e3, he3⟩, hw3, hs3⟩, hrb, hrv⟩ :=
+            addBitRel_spec A (linWord b b').2 (LExpr.ofInt ((mask % 2 ^ w : Nat) : Int)) (linWord b b').1 w .and
+              (.lit w mask) b' hw2 hs2 (LExpr.bounded_ofInt _ _) hb2
+              (by simp [LExpr.eval_ofInt, val, BitVec.toNat_ofNat]) hv2
+          exact ⟨⟨e2 ++ e3, by rw [he3, he2, List.append_assoc]⟩, hw3, hs3, hrb, hrv⟩
+      · by_cases hr : ∃ mask, b' = .lit w mask
+        · obtain ⟨mask, rfl⟩ := hr
+          have hlin : linWord b (.bin .and a (.lit w mask)) =
+              match lowMaskBits? (mask % 2 ^ w) with
+              | some k =>
+                ((addDivRem (linWord b a).2 (linWord b a).1 (2 ^ k) (.divQuot w a (2 ^ k)) (.remAtom w a (2 ^ k))).2.1,
+                 (addDivRem (linWord b a).2 (linWord b a).1 (2 ^ k) (.divQuot w a (2 ^ k)) (.remAtom w a (2 ^ k))).2.2)
+              | none =>
+                ((addBitRel (linWord (linWord b a).2 (.lit w mask)).2 (linWord b a).1 (linWord (linWord b a).2 (.lit w mask)).1 w .and a (.lit w mask)).1,
+                 (addBitRel (linWord (linWord b a).2 (.lit w mask)).2 (linWord b a).1 (linWord (linWord b a).2 (.lit w mask)).1 w .and a (.lit w mask)).2) := by
+            cases a <;> first | exact absurd ⟨_, rfl⟩ hl | (simp only [linWord]; try (cases lowMaskBits? (mask % 2 ^ w) <;> rfl))
+          rw [hlin]
+          cases hk : lowMaskBits? (mask % 2 ^ w) with
+          | some k =>
+            dsimp only
+            obtain ⟨hmask, _⟩ := lowMaskBits?_spec hk
+            have ha := linWord_spec A a b hwf hsat
+            rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+            have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat (2 ^ k)
+              (Nat.two_pow_pos k) (.divQuot w a (2 ^ k)) (.remAtom w a (2 ^ k)) hw1 hs1 hb1 hv1 rfl rfl
+            rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, _, hrb, _, hrv⟩
+            refine ⟨⟨e1 ++ e2, by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
+            rw [hrv]
+            simp only [val, BOp.eval, BitVec.toNat_and, BitVec.toNat_ofNat, hmask]
+            rw [Nat.and_two_pow_sub_one_eq_mod]
+          | none =>
+            dsimp only
+            have ha := linWord_spec A a b hwf hsat
+            rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+            have hb_res := linWord_spec A (.lit w mask) (linWord b a).2 hw1 hs1
+            rcases hb_res with ⟨⟨e2, he2⟩, hw2, hs2, hb2, hv2⟩
+            have hlen : (linWord b a).2.atoms.length ≤ (linWord (linWord b a).2 (.lit w mask)).2.atoms.length := by
+              rw [he2, List.length_append]; omega
+            have hea_b : (linWord b a).1.bounded (linWord (linWord b a).2 (.lit w mask)).2.atoms.length :=
+              rowBounded_mono hlen hb1
+            have hea_v : (linWord b a).1.eval (evalAtoms (linWord (linWord b a).2 (.lit w mask)).2.atoms A) =
+                ((val A a).toNat : Int) := by
+              rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
+            obtain ⟨⟨⟨e3, he3⟩, hw3, hs3⟩, hrb, hrv⟩ :=
+              addBitRel_spec A _ _ _ w .and a (.lit w mask) hw2 hs2 hea_b hb2 hea_v hv2
+            exact ⟨⟨e1 ++ e2 ++ e3, by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, hrv⟩
+        · have hlin : linWord b (.bin .and a b') =
+              ((addBitRel (linWord (linWord b a).2 b').2 (linWord b a).1 (linWord (linWord b a).2 b').1 w .and a b').1,
+               (addBitRel (linWord (linWord b a).2 b').2 (linWord b a).1 (linWord (linWord b a).2 b').1 w .and a b').2) := by
+            cases a <;> cases b' <;> first | exact absurd ⟨_, rfl⟩ hl | exact absurd ⟨_, rfl⟩ hr | simp only [linWord]
+          rw [hlin]
+          have ha := linWord_spec A a b hwf hsat
+          rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+          have hb_res := linWord_spec A b' (linWord b a).2 hw1 hs1
+          rcases hb_res with ⟨⟨e2, he2⟩, hw2, hs2, hb2, hv2⟩
+          have hlen : (linWord b a).2.atoms.length ≤ (linWord (linWord b a).2 b').2.atoms.length := by
+            rw [he2, List.length_append]; omega
+          have hea_b : (linWord b a).1.bounded (linWord (linWord b a).2 b').2.atoms.length :=
+            rowBounded_mono hlen hb1
+          have hea_v : (linWord b a).1.eval (evalAtoms (linWord (linWord b a).2 b').2.atoms A) =
+              ((val A a).toNat : Int) := by
+            rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
+          obtain ⟨⟨⟨e3, he3⟩, hw3, hs3⟩, hrb, hrv⟩ :=
+            addBitRel_spec A _ _ _ w .and a b' hw2 hs2 hea_b hb2 hea_v hv2
+          exact ⟨⟨e1 ++ e2 ++ e3, by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, hrv⟩
+    | or =>
+      simp only [linWord]
+      have ha := linWord_spec A a b hwf hsat
+      rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+      have hb_res := linWord_spec A b' (linWord b a).2 hw1 hs1
+      rcases hb_res with ⟨⟨e2, he2⟩, hw2, hs2, hb2, hv2⟩
+      have hlen : (linWord b a).2.atoms.length ≤ (linWord (linWord b a).2 b').2.atoms.length := by
+        rw [he2, List.length_append]; omega
+      have hea_b : (linWord b a).1.bounded (linWord (linWord b a).2 b').2.atoms.length :=
+        rowBounded_mono hlen hb1
+      have hea_v : (linWord b a).1.eval (evalAtoms (linWord (linWord b a).2 b').2.atoms A) =
+          ((val A a).toNat : Int) := by
+        rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
+      obtain ⟨⟨⟨e3, he3⟩, hw3, hs3⟩, hrb, hrv⟩ :=
+        addBitRel_spec A _ _ _ w .or a b' hw2 hs2 hea_b hb2 hea_v hv2
+      exact ⟨⟨e1 ++ e2 ++ e3, by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, hrv⟩
+    | xor => simpa [linWord] using Branch.addTmAtom_spec b w _ A hwf hsat
   | .var .., b, hwf, hsat => by simpa [linWord] using Branch.addTmAtom_spec b _ _ A hwf hsat
   | .not .., b, hwf, hsat => by simpa [linWord] using Branch.addTmAtom_spec b _ _ A hwf hsat
-  | .extract .., b, hwf, hsat => by simpa [linWord] using Branch.addTmAtom_spec b _ _ A hwf hsat
+  | .extract (w := u) lo len a, b, hwf, hsat => by
+    simp only [linWord]
+    have ha := linWord_spec A a b hwf hsat
+    rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
+    have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat (2 ^ lo)
+      (Nat.two_pow_pos lo) (.divQuot u a (2 ^ lo)) (.remAtom u a (2 ^ lo)) hw1 hs1 hb1 hv1 rfl rfl
+    rcases hB : addDivRem (linWord b a).2 (linWord b a).1 (2 ^ lo) (.divQuot u a (2 ^ lo))
+      (.remAtom u a (2 ^ lo)) with ⟨q1, r1, b2⟩
+    rw [hB] at hd
+    rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, hqb, _, hqv, _⟩
+    have hd2 := addDivRem_spec A b2 q1 ((val A a).toNat / 2 ^ lo) (2 ^ len) (Nat.two_pow_pos len)
+      (.extQuot u lo len a) (.tm len (.extract lo len a)) hw2 hs2 hqb hqv rfl
+      (by simp [AtomDef.eval, val, BitVec.extractLsb'_toNat, Nat.shiftRight_eq_div_pow])
+    rcases hd2 with ⟨⟨e3, he3⟩, hw3, hs3, _, hrb, _, hrv⟩
+    refine ⟨⟨e1 ++ e2 ++ e3,
+      by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, ?_⟩
+    simpa [val, BitVec.extractLsb'_toNat, Nat.shiftRight_eq_div_pow] using hrv
   | .ite .., b, hwf, hsat => by simpa [linWord] using Branch.addTmAtom_spec b _ _ A hwf hsat
+  | .letE .., b, hwf, hsat => by simpa [linWord] using Branch.addTmAtom_spec b _ _ A hwf hsat
 
 /-! ## Extracting branches for `val A t = want` and `ok A t = false` -/
 
@@ -979,6 +583,8 @@ def valBranches (b : Branch) (want : Bool) : Tm .bool → List Branch
     (valBranches b false c).flatMap (fun b' => valBranches b' want d)
   | .assert _ a => valBranches b want a
   | .seq _ a => valBranches b want a
+  -- opaque: no fact, which covers every assignment
+  | .letE .. => [b]
   | .cmp op a c =>
     let (ea, b1) := linWord b a
     let (ec, b2) := linWord b1 c
@@ -1071,6 +677,7 @@ theorem valBranches_complete (A : Env) :
       exact ⟨b2, by simp only [valBranches, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
   | .assert _ a, b, want, hwf, hsat, hv => by simpa [valBranches] using valBranches_complete A a b want hwf hsat hv
   | .seq _ a, b, want, hwf, hsat, hv => by simpa [valBranches] using valBranches_complete A a b want hwf hsat hv
+  | .letE .., b, want, hwf, hsat, hv => ⟨b, by simp [valBranches], hwf, hsat⟩
   | .cmp op a c, b, want, hwf, hsat, hv => by
     have ha := linWord_spec A a b hwf hsat
     rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
@@ -1165,6 +772,7 @@ def trapBranches (b : Branch) : Tm ty → List Branch
     (valBranches b false c).flatMap (fun b' => trapBranches b' d)
   | .assert c a =>
     trapBranches b c ++ valBranches b false c ++ trapBranches b a
+  | .letE _ a c => if a.total && c.total then [] else [b]
 
 theorem trapBranches_complete (A : Env) :
     ∀ {ty : Ty} (t : Tm ty) (b : Branch),
@@ -1228,28 +836,263 @@ theorem trapBranches_complete (A : Env) :
       exact ⟨b', by simp [trapBranches, hb'], hw', hs'⟩
     · obtain ⟨b', hb', hw', hs'⟩ := iha b hwf hsat ha
       exact ⟨b', by simp [trapBranches, hb'], hw', hs'⟩
+  | letE i a c =>
+    intro b hwf hsat h
+    by_cases ht : (a.total && c.total) = true
+    · rw [ok_total A (.letE i a c) ht] at h; cases h
+    · exact ⟨b, by simp only [trapBranches, ht]; simp, hwf, hsat⟩
+
+/-- Bounded AST size of a `Tm`, stopping once `lim` is exceeded. -/
+private def tmSizeUpTo (lim : Nat) : Tm ty → Nat
+  | .var .. | .lit .. | .blit _ => 1
+  | .not a | .cast _ a | .extract _ _ a | .bnot a => 1 + tmSizeUpTo lim a
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b
+  | .letE _ a b =>
+    let sa := tmSizeUpTo lim a
+    if sa > lim then sa else 1 + sa + tmSizeUpTo lim b
+  | .ite c a b =>
+    let sc := tmSizeUpTo lim c
+    if sc > lim then sc else
+      let sa := tmSizeUpTo lim a
+      if sc + sa > lim then sc + sa else 1 + sc + sa + tmSizeUpTo lim b
+
+private def liftIteCmpR (op : COp) (a b : Tm (.bv w)) : Tm .bool :=
+  match b with
+  | .ite c x y => .ite c (.cmp op a x) (.cmp op a y)
+  | _ => .cmp op a b
+
+private def liftIteCmp (op : COp) (a b : Tm (.bv w)) : Tm .bool :=
+  match a with
+  | .ite c x y => .ite c (.cmp op x b) (.cmp op y b)
+  | _ => liftIteCmpR op a b
+
+private def liftIteBinR (op : BOp) (a b : Tm (.bv w)) : Tm (.bv w) :=
+  match b with
+  | .ite c x y => .ite c (.bin op a x) (.bin op a y)
+  | _ => .bin op a b
+
+private def liftIteBin (op : BOp) (a b : Tm (.bv w)) : Tm (.bv w) :=
+  match a with
+  | .ite c x y => .ite c (.bin op x b) (.bin op y b)
+  | _ => liftIteBinR op a b
+
+private def liftIteCast (v : Nat) (a : Tm (.bv w)) : Tm (.bv v) :=
+  match a with
+  | .ite c x y => .ite c (.cast v x) (.cast v y)
+  | _ => .cast v a
+
+private def liftIteExtract (lo len : Nat) (a : Tm (.bv w)) : Tm (.bv len) :=
+  match a with
+  | .ite c x y => .ite c (.extract lo len x) (.extract lo len y)
+  | _ => .extract lo len a
+
+private def liftIteNot (a : Tm (.bv w)) : Tm (.bv w) :=
+  match a with
+  | .ite c x y => .ite c (.not x) (.not y)
+  | _ => .not a
+
+private def liftIteAssert (p : Tm .bool) (a : Tm ty) : Tm ty :=
+  match a with
+  | .ite c x y => .ite c (.assert p x) (.assert p y)
+  | _ => .assert p a
+
+private def liftIteSeq (a : Tm s) (b : Tm ty) : Tm ty :=
+  match b with
+  | .ite c x y => .ite c (.seq a x) (.seq a y)
+  | _ => .seq a b
+
+private theorem den_liftIteCmpR (A : Env) (op : COp) (a b : Tm (.bv w)) :
+    den A (liftIteCmpR op a b) = den A (.cmp op a b) := by
+  cases b with
+  | ite c x y =>
+    simp only [liftIteCmpR, den]
+    cases den A a <;> cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteCmp (A : Env) (op : COp) (a b : Tm (.bv w)) :
+    den A (liftIteCmp op a b) = den A (.cmp op a b) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteCmp, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => exact den_liftIteCmpR A op _ b
+
+private theorem den_liftIteBinR (A : Env) (op : BOp) (a b : Tm (.bv w)) :
+    den A (liftIteBinR op a b) = den A (.bin op a b) := by
+  cases b with
+  | ite c x y =>
+    simp only [liftIteBinR, den]
+    cases den A a <;> cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteBin (A : Env) (op : BOp) (a b : Tm (.bv w)) :
+    den A (liftIteBin op a b) = den A (.bin op a b) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteBin, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => exact den_liftIteBinR A op _ b
+
+private theorem den_liftIteCast (A : Env) (v : Nat) (a : Tm (.bv w)) :
+    den A (liftIteCast v a) = den A (.cast v a) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteCast, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteExtract (A : Env) (lo len : Nat) (a : Tm (.bv w)) :
+    den A (liftIteExtract lo len a) = den A (.extract lo len a) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteExtract, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteNot (A : Env) (a : Tm (.bv w)) :
+    den A (liftIteNot a) = den A (.not a) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteNot, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteAssert (A : Env) (p : Tm .bool) (a : Tm ty) :
+    den A (liftIteAssert p a) = den A (.assert p a) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteAssert, den]
+    cases den A p with
+    | none =>
+      cases den A c with
+      | none => rfl
+      | some vc => cases vc <;> rfl
+    | some vp =>
+      cases vp with
+      | false =>
+        cases den A c with
+        | none => rfl
+        | some vc => cases vc <;> rfl
+      | true =>
+        cases den A c with
+        | none => rfl
+        | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteSeq (A : Env) (a : Tm s) (b : Tm ty) :
+    den A (liftIteSeq a b) = den A (.seq a b) := by
+  cases b with
+  | ite c x y =>
+    simp only [liftIteSeq, den]
+    cases den A a <;> cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+/-- One bottom-up pass lifting word-valued `ite` subterms out of surrounding operations. -/
+def liftItePass : Tm ty → Tm ty
+  | .bin op a b => liftIteBin op (liftItePass a) (liftItePass b)
+  | .not a => liftIteNot (liftItePass a)
+  | .cast v a => liftIteCast v (liftItePass a)
+  | .extract lo len a => liftIteExtract lo len (liftItePass a)
+  | .cmp op a b => liftIteCmp op (liftItePass a) (liftItePass b)
+  | .bnot a => .bnot (liftItePass a)
+  | .band a b => .band (liftItePass a) (liftItePass b)
+  | .bor a b => .bor (liftItePass a) (liftItePass b)
+  | .beq a b => .beq (liftItePass a) (liftItePass b)
+  | .ite c a b => .ite (liftItePass c) (liftItePass a) (liftItePass b)
+  | .assert c a => liftIteAssert (liftItePass c) (liftItePass a)
+  | .seq a b => liftIteSeq (liftItePass a) (liftItePass b)
+  | x => x
+
+theorem den_liftItePass (A : Env) {ty : Ty} (t : Tm ty) : den A (liftItePass t) = den A t := by
+  induction t with
+  | var | lit | blit => rfl
+  | bin op a b iha ihb => simp only [liftItePass]; rw [den_liftIteBin]; simp only [den, iha, ihb]
+  | not a ih => simp only [liftItePass]; rw [den_liftIteNot]; simp only [den, ih]
+  | cast v a ih => simp only [liftItePass]; rw [den_liftIteCast]; simp only [den, ih]
+  | extract lo len a ih => simp only [liftItePass]; rw [den_liftIteExtract]; simp only [den, ih]
+  | cmp op a b iha ihb => simp only [liftItePass]; rw [den_liftIteCmp]; simp only [den, iha, ihb]
+  | bnot a ih => simp only [liftItePass, den, ih]
+  | band a b iha ihb | bor a b iha ihb | beq a b iha ihb => simp only [liftItePass, den, iha, ihb]
+  | ite c a b ihc iha ihb => simp only [liftItePass, den, ihc, iha, ihb]
+  | assert c a ihc iha => simp only [liftItePass]; rw [den_liftIteAssert]; simp only [den, ihc, iha]
+  | seq a b iha ihb => simp only [liftItePass]; rw [den_liftIteSeq]; simp only [den, iha, ihb]
+  | letE => rfl
+
+/-- Lift word-valued `ite` subterms up to `n` passes, stopping early if the term grows past
+`maxNodes` (prevents exponential blowup on deeply nested `ite` expressions). -/
+def liftIte (maxNodes : Nat) : Nat → Tm .bool → Tm .bool
+  | 0, x => x
+  | n + 1, x =>
+    if tmSizeUpTo maxNodes x > maxNodes then x
+    else
+      let y := liftItePass x
+      if y = x || tmSizeUpTo maxNodes y > maxNodes then x else liftIte maxNodes n y
+
+theorem den_liftIte (A : Env) (maxNodes : Nat) :
+    ∀ (n : Nat) (x : Tm .bool), den A (liftIte maxNodes n x) = den A x
+  | 0, _ => rfl
+  | n + 1, x => by
+    simp only [liftIte]
+    split
+    · rfl
+    · split
+      · rfl
+      · rw [den_liftIte A maxNodes n, den_liftItePass]
+
+/-- Lift word-valued `ite` subterms per top-level conjunct (`&&`) so independent conjuncts
+do not share a single AST size cap, stopping early if any conjunct grows past `maxNodes`. -/
+def liftIteConj (maxNodes n : Nat) : Tm .bool → Tm .bool
+  | .band a b => .band (liftIteConj maxNodes n a) (liftIteConj maxNodes n b)
+  | x => liftIte maxNodes n x
+
+theorem den_liftIteConj (A : Env) (maxNodes n : Nat) :
+    ∀ (x : Tm .bool), den A (liftIteConj maxNodes n x) = den A x
+  | .band a b => by
+    simp only [liftIteConj, den, den_liftIteConj A maxNodes n a, den_liftIteConj A maxNodes n b]
+  | .blit _ | .cmp .. | .bnot _ | .bor .. | .beq .. | .ite .. | .assert .. | .seq ..
+  | .letE .. => by
+    simp only [liftIteConj]; exact den_liftIte A maxNodes n _
 
 /-- Every assignment that refutes `claim` (either traps or evaluates to `false`) satisfies
 at least one branch of `negBranches claim`. -/
 def negBranches (claim : Tm .bool) : List Branch :=
-  trapBranches {} claim ++ valBranches {} false claim
+  let c := liftIteConj 2048 8 claim
+  trapBranches {} c ++ valBranches {} false c
 
 theorem negBranches_complete (claim : Tm .bool) (A : Env)
     (hne : den A claim ≠ some true) :
-    ∃ b ∈ negBranches claim, b.sat A := by
+    ∃ b ∈ negBranches claim, b.wf ∧ b.sat A := by
   have hwf0 : ({} : Branch).wf := fun _ h => by cases h
   have hsat0 : ({} : Branch).sat A := fun _ h => by cases h
-  rw [den_eq] at hne
-  cases hok : ok A claim with
+  let c := liftIteConj 2048 8 claim
+  have hne' : den A c ≠ some true := by simpa [c, den_liftIteConj] using hne
+  rw [den_eq] at hne'
+  cases hok : ok A c with
   | false =>
-    obtain ⟨b, hb, _, hs⟩ := trapBranches_complete A claim {} hwf0 hsat0 hok
-    exact ⟨b, by simp [negBranches, hb], hs⟩
+    obtain ⟨b, hb, hw, hs⟩ := trapBranches_complete A c {} hwf0 hsat0 hok
+    exact ⟨b, by simp [negBranches, c, hb], hw, hs⟩
   | true =>
-    cases hval : val A claim with
-    | true => simp [hok, hval] at hne
+    cases hval : val A c with
+    | true => simp [hok, hval] at hne'
     | false =>
-      obtain ⟨b, hb, _, hs⟩ := valBranches_complete A claim {} false hwf0 hsat0 hval
-      exact ⟨b, by simp [negBranches, hb], hs⟩
+      obtain ⟨b, hb, hw, hs⟩ := valBranches_complete A c {} false hwf0 hsat0 hval
+      exact ⟨b, by simp [negBranches, c, hb], hw, hs⟩
 
 /-! ## The verified certificate checker and soundness theorem -/
 
@@ -1284,7 +1127,7 @@ theorem checkLinear_sound (claim : Tm .bool) (cert : LinearCert)
     (h : checkLinear claim cert = true) : Valid claim := by
   intro A
   exact Classical.byContradiction fun hne => by
-    obtain ⟨b, hb, hsat⟩ := negBranches_complete claim A hne
+    obtain ⟨b, hb, _, hsat⟩ := negBranches_complete claim A hne
     obtain ⟨c, hc⟩ := checkBranches_sound (negBranches claim) cert h b hb
     exact Clever.Flow.Linear.check_sound b.hyps c (evalAtoms b.atoms A) hc hsat
 
@@ -1300,8 +1143,9 @@ private def factToLFact (f : Fact) : Clever.Flow.Linear.LFact :=
 /-- Untrusted Fourier–Motzkin search that eliminates non-quotient/carry atoms before
 integer-scaled quotient/carry/borrow atoms so GCD tightening fires on `2^w · c` and `d · q`. -/
 private def AtomDef.isDivisorAtom : AtomDef → Bool
-  | .addCarry .. | .subBorrow .. | .mulQuot .. | .divQuot .. | .truncQuot .. => true
-  | .tm .. | .remAtom .. | .truncRem .. => false
+  | .addCarry .. | .subBorrow .. | .mulQuot .. | .divQuot .. | .truncQuot .. | .prodQuot ..
+  | .zeroFlag .. | .extQuot .. => true
+  | .tm .. | .remAtom .. | .truncRem .. | .prod .. => false
 
 private partial def searchOrdered (atoms : List AtomDef) (hyps : Array Clever.Flow.Linear.LFact)
     (lim : Clever.Flow.Linear.Limits := {}) : Clever.Flow.Linear.Outcome := Id.run do
@@ -1364,20 +1208,35 @@ private partial def searchOrdered (atoms : List AtomDef) (hyps : Array Clever.Fl
     if active.isEmpty then return .unknown false
   return .unknown true
 
-/-- Search for a verified `LinearCert` refuting `claim`, or `none` if any branch is not refuted. -/
-def proveLinear? (claim : Tm .bool) (lim : Clever.Flow.Linear.Limits := {}) : Option LinearCert := do
-  let bs := negBranches claim
-  let certs ← bs.mapM fun b =>
-    let lfacts := (b.hyps.map factToLFact).toArray
-    let tryOutcome (out : Clever.Flow.Linear.Outcome) : Option Cert :=
-      match out with
-      | .refuted rows last =>
-        let cert := Clever.Flow.Linear.extractCert rows last
-        if Clever.Flow.Linear.check b.hyps cert then some cert else none
-      | .unknown _ => none
-    match tryOutcome (Clever.Flow.Linear.search lfacts lim) with
-    | some cert => some cert
-    | none => tryOutcome (searchOrdered b.atoms lfacts lim)
-  if checkLinear claim certs then some certs else none
+/-- Search for a Farkas certificate refuting one branch (checked before it is returned).
+When the branch contains carry/borrow/quotient divisor atoms, run the fast flat-array tiered
+search first so 0/1 carries pin immediately and GCD tightening fires before fallback. -/
+def proveBranch? (b : Branch) (lim : Clever.Flow.Linear.Limits := {}) : Option Cert :=
+  let lfacts := (b.hyps.map factToLFact).toArray
+  let tryOutcome (out : Clever.Flow.Linear.Outcome) : Option Cert :=
+    match out with
+    | .refuted rows last =>
+      let cert := Clever.Flow.Linear.extractCert rows last
+      if Clever.Flow.Linear.check b.hyps cert then some cert else none
+    | .unknown _ => none
+  let hasDiv := b.atoms.any AtomDef.isDivisorAtom
+  if hasDiv then
+    let tiers : Array Nat := (b.atoms.map fun d => if d.isDivisorAtom then 1 else 0).toArray
+    match Clever.Flow.Linear.searchTiered lfacts tiers lim with
+    | .refuted rows last =>
+      let cert := Clever.Flow.Linear.extractCert rows last
+      if Clever.Flow.Linear.check b.hyps cert then some cert else none
+    | .unknown false =>
+      -- Exhausted with dominance: retry once with small budget without dominance (for rare integer cases)
+      tryOutcome (Clever.Flow.Linear.searchTiered lfacts tiers { lim with rows := min lim.rows 256 } false)
+    | .unknown true =>
+      tryOutcome (Clever.Flow.Linear.search lfacts { lim with rows := min lim.rows 512 })
+  else
+    tryOutcome (Clever.Flow.Linear.search lfacts lim)
+
+/-- Search for a verified `LinearCert` refuting `claim`, or `none` if any branch is not refuted.
+Every branch certificate is already checked by `Clever.Flow.Linear.check` inside `proveBranch?`. -/
+def proveLinear? (claim : Tm .bool) (lim : Clever.Flow.Linear.Limits := {}) : Option LinearCert :=
+  (negBranches claim).mapM fun b => proveBranch? b lim
 
 end Clever.Kernel

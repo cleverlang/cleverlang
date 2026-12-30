@@ -1,0 +1,1084 @@
+package nat
+
+// ---- the .clvr frontend: declarations, source types, scopes ----------------------------------
+// A single pass over tokens lowers each function body straight to NatIR (no AST): locals are
+// pre-SSA variables (VGET / VSET) that mem2reg turns into SSA values.
+
+// source types (fixed ids; composite types are appended)
+const ST_UNIT: U32 = 0u32
+const ST_BOOL: U32 = 1u32
+const ST_U8: U32 = 2u32
+const ST_U16: U32 = 3u32
+const ST_U32: U32 = 4u32
+const ST_U64: U32 = 5u32
+const ST_I8: U32 = 6u32
+const ST_I16: U32 = 7u32
+const ST_I32: U32 = 8u32
+const ST_I64: U32 = 9u32
+const ST_F32: U32 = 10u32
+const ST_F64: U32 = 11u32
+const ST_LIT: U32 = 12u32     // an untyped integer literal
+const ST_IO: U32 = 13u32
+const ST_OUT: U32 = 14u32
+const ST_U128: U32 = 15u32
+const ST_BYTES: U32 = 16u32   // Buf<U8>
+const ST_LITF: U32 = 17u32    // an untyped float literal
+const ST_NEVER: U32 = 18u32   // a diverging expression (return / break)
+const ST_I128: U32 = 19u32
+const ST_FIXED: U32 = 20u32
+const ST_STR: U32 = 21u32     // String: a byte buffer of its own type
+const ST_NULL: U32 = 22u32    // the literal `null`
+const ST_UNBOUND: U32 = 0xFFFFFFFDu32 // a type parameter without a type yet
+const ST_INFER: U32 = 0xFFFFFFF1u32  // a result type inferred from an expression body
+
+// kinds of source types
+const SK_SCALAR: U8 = 0u8
+const SK_ARRAY: U8 = 1u8      // stA elem, stN length
+const SK_BUF: U8 = 2u8        // stA elem (heap header: data, len, cap)
+const SK_TUPLE: U8 = 3u8      // elements tupEl[stA .. stA + stN)
+const SK_CAP: U8 = 4u8
+const SK_SLICE: U8 = 5u8      // stA elem (a header: data, len)
+const SK_REC: U8 = 7u8        // stN the instance (fe_data.clvr)
+const SK_ENUM: U8 = 8u8
+const SK_NUM: U8 = 9u8        // a constant type argument: stN its value
+const SK_CHUNKS: U8 = 6u8     // `x.chunksExact(k)`: only a `for` source (P_CHB / P_CHT / P_CHK)
+
+// local kinds
+const LK_VAL: U8 = 0u8        // a scalar in IR variable lVar
+const LK_REF: U8 = 1u8        // a `&mut` scalar parameter: lVar holds its address
+const LK_AGG: U8 = 2u8        // array / buffer / slice: lVar holds its address / header
+const LK_CAP: U8 = 3u8
+
+// registers of the frontend
+const P_POS: U64 = 0u64
+const P_FN: U64 = 1u64        // the IR function being built
+const P_BLK: U64 = 2u64       // the current block
+const P_TY: U64 = 3u64        // source type of the last lowered expression
+const P_SFN: U64 = 4u64       // frontend function index
+const P_NERR: U64 = 5u64
+const P_RT: U64 = 6u64        // compiling the runtime (raw memory intrinsics allowed)
+const P_LITI: U64 = 7u64      // the CONST instruction of the last untyped literal
+const P_HARNESS: U64 = 8u64
+const P_RETST: U64 = 9u64     // the current function's result type
+const P_LOOPPRE: U64 = 13u64  // the block that branches into the loop being lowered
+const P_RETPTR: U64 = 14u64   // the IR variable holding the array-result pointer
+const P_USERLEN: U64 = 12u64  // bytes of user source at the start of the text (the rest is runtime)
+const P_COUNT: U64 = 44u64
+const P_TB: U64 = 24u64       // the base of the current type environment
+const P_LB: U64 = 25u64       // the first local visible
+const P_PLV: U64 = 26u64      // place(): the local, when the place is one
+const P_UNB: U64 = 27u64      // parseType met an unbound type parameter
+const P_INST: U64 = 28u64     // scanning an instance
+const P_IMPL: U64 = 29u64     // the impl being scanned
+const P_NWB: U64 = 30u64      // the first narrowing visible
+const P_NARV: U64 = 31u64     // the last `is` test: key + 1, variant, negated
+const P_NARQ: U64 = 32u64
+const P_NARN: U64 = 33u64
+const P_LOCKED: U64 = 41u64
+const P_MID: U64 = 42u64      // evalArgs starts after the first argument
+const P_NOSHR: U64 = 39u64    // in a type: `>>` closes two lists
+const P_INL: U64 = 35u64      // `return` in an expanded function: index in inl, + 1
+const P_DEPTH: U64 = 36u64    // expansions open
+const P_FMT: U64 = 37u64      // rendering into this buffer (+ 1); 0: standard output
+const P_CMP: U64 = 38u64      // genEq makes a comparison
+const P_CHB: U64 = 18u64      // chunksExact: the aggregate
+const P_CHT: U64 = 19u64      // its type
+const P_CHK: U64 = 20u64      // the chunk length value
+const P_CHEX: U64 = 21u64     // 1 exact, 0 with a final partial chunk
+const P_FLAG: U64 = 17u64     // a runtime call's third result (128-bit operator status)
+
+data Fe(
+  val regs: Buf<U64>,
+  val stK: Buf<U8>,
+  val stA: Buf<U32>,
+  val stB: Buf<U32>,
+  val stN: Buf<U64>,
+  val fnSym: Buf<U32>,
+  val fnBody: Buf<U32>,
+  val fnRet: Buf<U32>,
+  val fnPar0: Buf<U32>,
+  val fnNPar: Buf<U32>,
+  val fnIr: Buf<U32>,
+  val fnExport: Buf<U8>,
+  val fnExprBody: Buf<U8>,
+  val parSym: Buf<U32>,
+  val parSt: Buf<U32>,
+  val parMode: Buf<U8>,
+  val cSym: Buf<U32>,
+  val cSt: Buf<U32>,
+  val cVal: Buf<U64>,
+  val cTok: Buf<U32>,
+  val cDone: Buf<U8>,
+  val lSym: Buf<U32>,
+  val lSt: Buf<U32>,
+  val lKind: Buf<U8>,
+  val lVar: Buf<U32>,
+  val lMut: Buf<U8>,
+  val brk: Buf<U32>,
+  val tupEl: Buf<U32>,
+  val tupH: Buf<U32>,
+  val litInst: Buf<U32>,
+  val litHi: Buf<U64>,
+  val argHi: Buf<U32>,
+  val reqFn: Buf<U32>,
+  val reqPos: Buf<U32>,
+  val tupV: Buf<U32>,
+  val cont: Buf<U32>,
+  val sgMode: Buf<U8>,
+  val fnHeap: Buf<U8>,
+  val fnLow: Buf<U8>,
+  val vrDis: Buf<U64>,
+  val iSize: Buf<U64>,
+  val dSym: Buf<U32>,
+  val dKind: Buf<U32>,
+  val dTok: Buf<U32>,
+  val dRepr: Buf<U32>,
+  val dSg0: Buf<U32>,
+  val dSgN: Buf<U32>,
+  val dV0: Buf<U32>,
+  val dVN: Buf<U32>,
+  val vrSym: Buf<U32>,
+  val vrSg0: Buf<U32>,
+  val vrSgN: Buf<U32>,
+  val sgSym: Buf<U32>,
+  val sgTok: Buf<U32>,
+  val sgDef: Buf<U32>,
+  val iDecl: Buf<U32>,
+  val iTy: Buf<U32>,
+  val iE0: Buf<U32>,
+  val iEN: Buf<U32>,
+  val iF0: Buf<U32>,
+  val iV0: Buf<U32>,
+  val iAlign: Buf<U32>,
+  val iBusy: Buf<U32>,
+  val iTag: Buf<U32>,
+  val ivF0: Buf<U32>,
+  val fdSym: Buf<U32>,
+  val fdSt: Buf<U32>,
+  val fdOff: Buf<U32>,
+  val fdBox: Buf<U32>,
+  val envSym: Buf<U32>,
+  val envTy: Buf<U32>,
+  val peSym: Buf<U32>,
+  val peTy: Buf<U32>,
+  val gSym: Buf<U32>,
+  val gTok: Buf<U32>,
+  val gRecv: Buf<U32>,
+  val gOut: Buf<U32>,
+  val gTrait: Buf<U32>,
+  val gImpl: Buf<U32>,
+  val gSg0: Buf<U32>,
+  val gSgN: Buf<U32>,
+  val gRet: Buf<U32>,
+  val gnG: Buf<U32>,
+  val gnE0: Buf<U32>,
+  val gnN: Buf<U32>,
+  val gnFi: Buf<U32>,
+  val trSym: Buf<U32>,
+  val trG0: Buf<U32>,
+  val trGN: Buf<U32>,
+  val imTr: Buf<U32>,
+  val imRecv: Buf<U32>,
+  val imOut: Buf<U32>,
+  val mgB: Buf<U32>,
+  val mgV: Buf<U32>,
+  val mgH: Buf<U32>,
+  val mgT: Buf<U32>,
+  val nwKey: Buf<U32>,
+  val nwVar: Buf<U32>,
+  val dfK: Buf<U32>,
+  val dfT: Buf<U32>,
+  val dfF: Buf<U32>,
+  val meV: Buf<U32>,
+  val fnE0: Buf<U32>,
+  val fnEN: Buf<U32>,
+  val fnMeas: Buf<U32>,
+  val fnEnd: Buf<U32>,
+  val fnSg0: Buf<U32>,
+  val fv: Buf<U64>,
+  val inl: Buf<U32>,
+  val dReq: Buf<U32>,
+  val byD: Buf<U32>,
+  val byT: Buf<U32>,
+  val byF: Buf<U32>,
+  val alSym: Buf<U32>,
+  val alTok: Buf<U32>,
+  val gAuto: Buf<U32>,
+  val dLock: Buf<U32>,
+  val fnG: Buf<U32>,
+  val errs: Bytes
+)
+
+partial fun newFe(): Fe {
+  var regs = Buf<U64>()
+  for (i in 0u64 until P_COUNT) { regs.push(0u64) }
+  var fe = Fe(regs, Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
+    Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
+    Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+    Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U64>(), Buf<U64>(),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+    Bytes())
+  for (i in 0u64 until 23u64) {
+    fe.stK.push(if (i == 13u64 || i == 14u64) SK_CAP else SK_SCALAR)
+    fe.stA.push(NONE)
+    fe.stB.push(NONE)
+    fe.stN.push(0u64)
+  }
+  fe.stK[16] = SK_BUF
+  fe.stA[16] = ST_U8
+  fe.stK[21] = SK_BUF
+  fe.stA[21] = ST_U8
+  fe.stB[21] = 1u32
+  fe
+}
+
+partial fun Fe.mkType(&mut this, k: U8, a: U32, b: U32, n: U64): U32 {
+  for (i in 0u64 until this.stK.len) {
+    if (this.stK[i] == k && this.stA[i] == a && this.stB[i] == b && this.stN[i] == n && i >= 16u64) { return i.truncU32() }
+  }
+  this.stK.push(k)
+  this.stA.push(a)
+  this.stB.push(b)
+  this.stN.push(n)
+  (this.stK.len - 1u64).truncU32()
+}
+
+// tuple types: element lists
+partial fun Fe.mkTuple(&mut this, el: &Buf<U32>): U32 {
+  for (i in 23u64 until this.stK.len) {
+    if (this.stK[i] == SK_TUPLE && this.stN[i] == el.len) {
+      var same = true
+      for (k in 0u64 until el.len) {
+        if (this.tupEl[this.stA[i].toU64() + k] != el[k]) { same = false }
+      }
+      if (same) { return i.truncU32() }
+    }
+  }
+  this.stK.push(SK_TUPLE)
+  this.stA.push(this.tupEl.len.truncU32())
+  this.stB.push(NONE)
+  this.stN.push(el.len)
+  for (k in 0u64 until el.len) { this.tupEl.push(el[k]) }
+  (this.stK.len - 1u64).truncU32()
+}
+partial fun Fe.mkTuple2(&mut this, a: U32, b: U32): U32 {
+  var el = Buf<U32>()
+  el.push(a)
+  el.push(b)
+  this.mkTuple(el)
+}
+partial fun Fe.tupN(&this, t: U32): U64 = this.stN[t.toU64()]
+partial fun Fe.tupAt(&this, t: U32, k: U64): U32 = this.tupEl[this.stA[t.toU64()].toU64() + k]
+partial fun Fe.isTuple(&this, t: U32): Bool = t < ST_INFER && this.kd(t) == SK_TUPLE
+
+@noabort(strict)
+fun stIsInt(t: U32): Bool = (t >= ST_U8 && t <= ST_I64) || t == ST_LIT || t == ST_U128 || t == ST_I128
+
+@noabort(strict)
+fun stIsSigned(t: U32): Bool = (t >= ST_I8 && t <= ST_I64) || t == ST_I128
+
+@noabort(strict)
+fun stIsFloat(t: U32): Bool = t == ST_F32 || t == ST_F64 || t == ST_LITF
+
+@noabort(strict)
+fun stIsScalar(t: U32): Bool = t <= ST_F64 || t == ST_LIT || t == ST_LITF || t == ST_U128 || t == ST_I128
+
+// the IR type of a source type
+partial fun Fe.irTy(&this, t: U32): U8 {
+  if (t == ST_UNIT || t == ST_NEVER || t == ST_INFER) { return T_VOID }
+  if (t == ST_BOOL) { return T_I1 }
+  if (t == ST_U8 || t == ST_I8) { return T_I8 }
+  if (t == ST_U16 || t == ST_I16) { return T_I16 }
+  if (t == ST_U32 || t == ST_I32) { return T_I32 }
+  if (t == ST_U64 || t == ST_I64 || t == ST_LIT) { return T_I64 }
+  if (t == ST_F32) { return T_F32 }
+  if (t == ST_F64 || t == ST_LITF) { return T_F64 }
+  T_I64
+}
+
+// the kind of type t; 255 for the types without one (ST_INFER and above)
+partial fun Fe.kd(&this, t: U32): U8 = if (t >= ST_UNBOUND || t == ST_INFER || t >= ST_INFER) 255u8 else this.stK[t.toU64()]
+
+partial fun Fe.isAgg(&this, t: U32): Bool {
+  val k = this.kd(t)
+  k == SK_ARRAY || k == SK_BUF || k == SK_SLICE || k == SK_REC || k == SK_ENUM || k == SK_TUPLE
+}
+
+// element type / byte size
+partial fun Fe.elemSt(&this, t: U32): U32 = this.stA[t.toU64()]
+partial fun Fe.stSize(&this, t: U32): U64 {
+  if (t == ST_BOOL || t == ST_U8 || t == ST_I8) { return 1u64 }
+  if (t == ST_U16 || t == ST_I16) { return 2u64 }
+  if (t == ST_U32 || t == ST_I32 || t == ST_F32) { return 4u64 }
+  if (this.kd(t) == SK_ARRAY) { return this.stN[t.toU64()] * this.stSize(this.stA[t.toU64()]) }
+  if (t == ST_U128 || t == ST_I128) { return 16u64 }
+  if (t == ST_UNIT) { return 0u64 }
+  if (this.kd(t) == SK_REC || this.kd(t) == SK_ENUM) { return this.iSize[this.stN[t.toU64()]] }
+  if (this.kd(t) == SK_TUPLE) { return this.tupOff(t, this.tupN(t)) }
+  8u64
+}
+
+partial fun Fe.err(&mut this, lx: &Lx, msg: &Bytes) {
+  if (this.regs[P_NERR] > 0u64) { return }
+  this.regs[P_NERR] = this.regs[P_NERR] + 1u64
+  this.errs.append(msg)
+  val p = this.regs[P_POS]
+  if (p < lx.kind.len) {
+    this.errs.append(b" (at byte ")
+    appendU64(this.errs, lx.start[p].toU64())
+    this.errs.append(b")")
+  }
+  this.errs.push(10u8)
+}
+
+// ---- token cursor ----
+partial fun Fe.pk(&this, lx: &Lx): U8 = lx.kind[this.regs[P_POS]]
+partial fun Fe.pkAt(&this, lx: &Lx, k: U64): U8 {
+  val p = this.regs[P_POS] + k
+  if (p < lx.kind.len) lx.kind[p] else K_EOF
+}
+partial fun Fe.bump(&mut this) { this.regs[P_POS] = this.regs[P_POS] + 1u64 }
+partial fun Fe.skipNl(&mut this, lx: &Lx) {
+  while (lx.kind[this.regs[P_POS]] == K_NL || lx.kind[this.regs[P_POS]] == K_SEMI) { this.bump() }
+}
+partial fun Fe.skipNlOnly(&mut this, lx: &Lx) {
+  while (lx.kind[this.regs[P_POS]] == K_NL) { this.bump() }
+}
+partial fun Fe.isId(&this, lx: &Lx, t: &Bytes): Bool {
+  val p = this.regs[P_POS]
+  lx.kind[p] == K_IDENT && lx.symIs(lx.sym[p], t)
+}
+partial fun Fe.expect(&mut this, lx: &Lx, k: U8, what: &Bytes) {
+  if (this.pk(lx) == k) { this.bump() } else {
+    var m = Bytes()
+    m.append(b"expected ")
+    m.append(what)
+    this.err(lx, m)
+  }
+}
+partial fun Fe.ident(&mut this, lx: &Lx): U32 {
+  val p = this.regs[P_POS]
+  if (lx.kind[p] != K_IDENT) {
+    this.err(lx, b"expected an identifier")
+    return NONE
+  }
+  this.bump()
+  lx.sym[p]
+}
+
+// two adjacent `>` tokens (a shift)
+partial fun Fe.isShr(&this, lx: &Lx): Bool {
+  val p = this.regs[P_POS]
+  lx.kind[p] == K_GT && lx.kind[p + 1u64] == K_GT && lx.end[p] == lx.start[p + 1u64]
+}
+
+// ---- types ----
+partial fun Fe.parseType(&mut this, lx: &Lx): U32 {
+  var t = this.parseType1(lx)
+  while (this.pk(lx) == K_QUEST && this.regs[P_NERR] == 0u64) {
+    this.bump()
+    if (this.regs[P_UNB] == 0u64) { t = this.optOf(lx, t) }
+  }
+  t
+}
+// a user type (or a type parameter); NONE when s names none
+partial fun Fe.userType(&mut this, lx: &Lx, s: U32): U32 {
+  val e = this.envFind(if (lx.symIs(s, b"This") || lx.symIs(s, b"Self")) THIS_TY else s)
+  if (e != ST_UNBOUND) { return e }
+  for (i in this.regs[P_TB] until this.envSym.len) {
+    if (this.envSym[i] == s) {
+      this.regs[P_UNB] = 1u64
+      return ST_UNIT
+    }
+  }
+  val d = this.findDecl(s)
+  if (d == NF) {
+    for (i in 0u64 until this.alSym.len) {
+      if (this.alSym[i] == s) {
+        val save = this.regs[P_POS]
+        this.regs[P_POS] = this.alTok[i].toU64()
+        val t = this.parseType(lx)
+        this.regs[P_POS] = save
+        return t
+      }
+    }
+    if ((lx.symIs(s, b"Task") || lx.symIs(s, b"Locked") || lx.symIs(s, b"ActorRef")) && this.pk(lx) == K_LT) {
+      // a task has run when its handle exists: the handle is the result
+      this.bump()
+      val it = this.parseType(lx)
+      this.expect(lx, K_GT, b"`>`")
+      return it
+    }
+    return NONE
+  }
+  var ct = Buf<U32>()
+  if (this.pk(lx) == K_LT) {
+    this.bump()
+    while (this.pk(lx) != K_GT && this.regs[P_NERR] == 0u64) {
+      this.skipNl(lx)
+      if (this.pk(lx) == K_INT) {
+        val c = this.constExpr(lx)
+        ct.push(this.mkType(SK_NUM, NONE, NONE, c))
+      } else { ct.push(this.parseType(lx)) }
+      if (this.pk(lx) == K_COMMA) { this.bump() }
+    }
+    this.expect(lx, K_GT, b"`>`")
+  }
+  if (this.regs[P_UNB] != 0u64) { return ST_UNIT }
+  this.mkInst(lx, d, ct)
+}
+partial fun Fe.parseType1(&mut this, lx: &Lx): U32 {
+  if (this.pk(lx) == K_LP) {
+    this.bump()
+    val a = this.parseType(lx)
+    if (this.pk(lx) == K_RP) {
+      this.bump()
+      return a
+    }
+    var el = Buf<U32>()
+    el.push(a)
+    while (this.pk(lx) == K_COMMA && this.regs[P_NERR] == 0u64) {
+      this.bump()
+      this.skipNl(lx)
+      val b = this.parseType(lx)
+      el.push(b)
+      this.skipNl(lx)
+    }
+    this.expect(lx, K_RP, b"`)`")
+    return this.mkTuple(el)
+  }
+  val s = this.ident(lx)
+  if (s == NONE) { return ST_UNIT }
+  if (lx.symIs(s, b"Secret") && this.pk(lx) == K_LT && this.findDecl(s) == NF) {
+    // secret data has the layout of its public type
+    this.bump()
+    val it = this.parseType(lx)
+    this.expect(lx, K_GT, b"`>`")
+    return it
+  }
+  val ut = this.userType(lx, s)
+  if (ut != NONE) { return ut }
+  val n = lx.symText(s)
+  if (bytesEq(n, b"Unit")) { return ST_UNIT }
+  if (bytesEq(n, b"Bool")) { return ST_BOOL }
+  if (bytesEq(n, b"U8")) { return ST_U8 }
+  if (bytesEq(n, b"U16")) { return ST_U16 }
+  if (bytesEq(n, b"U32")) { return ST_U32 }
+  if (bytesEq(n, b"U64")) { return ST_U64 }
+  if (bytesEq(n, b"I8")) { return ST_I8 }
+  if (bytesEq(n, b"I16")) { return ST_I16 }
+  if (bytesEq(n, b"I32")) { return ST_I32 }
+  if (bytesEq(n, b"I64")) { return ST_I64 }
+  if (bytesEq(n, b"U128")) { return ST_U128 }
+  if (bytesEq(n, b"I128")) { return ST_I128 }
+  if (bytesEq(n, b"F32")) { return ST_F32 }
+  if (bytesEq(n, b"F64")) { return ST_F64 }
+  if (bytesEq(n, b"Io")) { return ST_IO }
+  if (bytesEq(n, b"Out")) { return ST_OUT }
+  if (bytesEq(n, b"Bytes")) { return ST_BYTES }
+  if (bytesEq(n, b"String")) { return ST_STR }
+  if (bytesEq(n, b"Buf") || bytesEq(n, b"Slice")) {
+    this.expect(lx, K_LT, b"`<`")
+    val e = this.parseType(lx)
+    this.expect(lx, K_GT, b"`>`")
+    return this.mkType(if (bytesEq(n, b"Buf")) SK_BUF else SK_SLICE, e, NONE, 0u64)
+  }
+  if (bytesEq(n, b"Array")) {
+    this.expect(lx, K_LT, b"`<`")
+    val e = this.parseType(lx)
+    this.expect(lx, K_COMMA, b"`,`")
+    this.regs[P_NOSHR] = 1u64
+    val cnt = this.constExpr(lx)
+    this.regs[P_NOSHR] = 0u64
+    this.expect(lx, K_GT, b"`>`")
+    return this.mkType(SK_ARRAY, e, NONE, cnt)
+  }
+  var m = Bytes()
+  m.append(b"unsupported type: ")
+  m.append(n)
+  this.err(lx, m)
+  ST_UNIT
+}
+
+// ---- constants: a small evaluator for `const` initializers and array lengths ----
+partial fun Fe.findConst(&this, s: U32): U64 {
+  for (i in 0u64 until this.cSym.len) {
+    if (this.cSym[i] == s) { return i }
+  }
+  0xFFFFFFFFFFFFFFFFu64
+}
+
+partial fun Fe.constPrim(&mut this, lx: &Lx): U64 {
+  val k = this.pk(lx)
+  val p = this.regs[P_POS]
+  if (k == K_INT) {
+    this.bump()
+    return lx.val0[p]
+  }
+  if (k == K_LP) {
+    this.bump()
+    val v = this.constOr(lx)
+    this.expect(lx, K_RP, b"`)`")
+    return v
+  }
+  if (k == K_MINUS) {
+    this.bump()
+    return 0u64 -% this.constPrim(lx)
+  }
+  if (k == K_TILDE) {
+    this.bump()
+    return ~this.constPrim(lx)
+  }
+  if (k == K_IDENT && (lx.symIs(lx.sym[p], b"true") || lx.symIs(lx.sym[p], b"false"))) {
+    this.bump()
+    return if (lx.symIs(lx.sym[p], b"true")) 1u64 else 0u64
+  }
+  if (k == K_IDENT) {
+    this.bump()
+    val ev = this.envFind(lx.sym[p])
+    if (ev < ST_INFER && this.kd(ev) == SK_NUM) { return this.stN[ev.toU64()] }
+    for (i in this.regs[P_TB] until this.envSym.len) {
+      if (this.envSym[i] == lx.sym[p]) {
+        this.regs[P_UNB] = 1u64
+        return 1u64
+      }
+    }
+    val ci = this.findConst(lx.sym[p])
+    if (ci != 0xFFFFFFFFFFFFFFFFu64) {
+      if (this.cDone[ci] == 0u8) { this.evalConst(lx, ci) }
+      if (this.cDone[ci] == 3u8) { this.err(lx, b"unsupported constant expression") }
+      return this.cVal[ci]
+    }
+  }
+  this.err(lx, b"unsupported constant expression")
+  0u64
+}
+partial fun Fe.constMul(&mut this, lx: &Lx): U64 {
+  var v = this.constPrim(lx)
+  while (this.pk(lx) == K_STAR || this.pk(lx) == K_STARW || this.pk(lx) == K_SLASH || this.pk(lx) == K_PERCENT) {
+    val k = this.pk(lx)
+    this.bump()
+    val r = this.constPrim(lx)
+    if (k == K_STAR || k == K_STARW) { v = v *% r }
+    else if (r == 0u64) { this.err(lx, b"constant division by zero") }
+    else if (k == K_SLASH) { v = v / r } else { v = v % r }
+  }
+  v
+}
+partial fun Fe.constAdd(&mut this, lx: &Lx): U64 {
+  var v = this.constMul(lx)
+  while (this.pk(lx) == K_PLUS || this.pk(lx) == K_MINUS || this.pk(lx) == K_PLUSW || this.pk(lx) == K_MINUSW) {
+    val k = this.pk(lx)
+    this.bump()
+    val r = this.constMul(lx)
+    if (k == K_PLUS || k == K_PLUSW) { v = v +% r } else { v = v -% r }
+  }
+  v
+}
+partial fun Fe.constShift(&mut this, lx: &Lx): U64 {
+  var v = this.constAdd(lx)
+  while (this.pk(lx) == K_SHL || (this.isShr(lx) && this.regs[P_NOSHR] == 0u64)) {
+    val left = this.pk(lx) == K_SHL
+    this.bump()
+    if (!left) { this.bump() }
+    val r = this.constAdd(lx)
+    if (r >= 64u64) { v = 0u64 } else if (left) { v = v << r } else { v = v >> r }
+  }
+  v
+}
+partial fun Fe.constOr(&mut this, lx: &Lx): U64 {
+  var v = this.constShift(lx)
+  while (this.pk(lx) == K_AMP || this.pk(lx) == K_PIPE || this.pk(lx) == K_CARET) {
+    val k = this.pk(lx)
+    this.bump()
+    val r = this.constShift(lx)
+    if (k == K_AMP) { v = v & r } else if (k == K_PIPE) { v = v | r } else { v = v ^ r }
+  }
+  v
+}
+partial fun Fe.constExpr(&mut this, lx: &Lx): U64 = this.constOr(lx)
+
+// the elements of an array constant `[..]` of type t, little-endian into m.gData
+partial fun Fe.constElems(&mut this, lx: &Lx, m: &mut M, t: U32) {
+  this.skipNlOnly(lx)
+  this.expect(lx, K_LS, b"`[`")
+  val et = this.stA[t.toU64()]
+  val n = this.stN[t.toU64()]
+  var k = 0u64
+  while (this.regs[P_NERR] == 0u64 && this.pk(lx) != K_RS) {
+    this.skipNlOnly(lx)
+    if (this.kd(et) == SK_ARRAY) {
+      this.constElems(lx, m, et)
+    } else {
+      val v = this.constExpr(lx)
+      val sz = this.stSize(et)
+      // (128-bit elements: the evaluator is 64-bit; their high word is zero)
+      for (b in 0u64 until sz) { m.gData.push(if (b < 8u64) (v >> (8u64 * b)).truncU8() else 0u8) }
+    }
+    k = k + 1u64
+    this.skipNlOnly(lx)
+    if (this.pk(lx) == K_SEMI) {
+      // [v; n]: the remaining copies of the element just written
+      this.bump()
+      val rep = this.constExpr(lx)
+      val esz = this.stSize(et)
+      val start = m.gData.len - esz
+      for (r in 1u64 until rep) {
+        for (b in 0u64 until esz) { m.gData.push(m.gData[start + b]) }
+      }
+      k = rep
+      this.skipNlOnly(lx)
+    }
+    if (this.pk(lx) == K_COMMA) { this.bump() }
+    this.skipNlOnly(lx)
+  }
+  this.expect(lx, K_RS, b"`]`")
+  if (k != n) { this.err(lx, b"array constant length differs from its type") }
+}
+
+// the global holding array constant ci
+partial fun Fe.constArray(&mut this, lx: &Lx, m: &mut M, ci: U64): U64 {
+  if (this.cDone[ci] == 1u8) { return this.cVal[ci] }
+  val save = this.regs[P_POS]
+  this.regs[P_POS] = this.cTok[ci].toU64()
+  val g = m.gOff.len
+  while (m.gData.len % 16u64 != 0u64) { m.gData.push(0u8) }
+  m.gOff.push(m.gData.len)
+  val t = this.cSt[ci]
+  m.gLen.push(this.stSize(t))
+  m.gAlign.push(16u64)
+  m.gMut.push(0u8)
+  this.constElems(lx, m, t)
+  this.regs[P_POS] = save
+  this.cVal[ci] = g
+  this.cDone[ci] = 1u8
+  g
+}
+
+partial fun Fe.evalConst(&mut this, lx: &Lx, ci: U64) {
+  val save = this.regs[P_POS]
+  this.cDone[ci] = 2u8
+  this.regs[P_POS] = this.cTok[ci].toU64()
+  var v = this.constExpr(lx)
+  val t = this.cSt[ci]
+  if (this.regs[P_NERR] != 0u64 || !stIsScalar(t) || stIsFloat(t) || (this.pk(lx) != K_NL && this.pk(lx) != K_SEMI && this.pk(lx) != K_EOF)) {
+    // not a constant of this evaluator: the initializer is lowered at every use
+    this.regs[P_NERR] = 0u64
+    this.errs.clear()
+    this.cDone[ci] = 3u8
+    this.regs[P_POS] = save
+    return
+  }
+  if (stIsInt(t)) { v = v & tyMask(this.irTy(t)) }
+  this.cVal[ci] = v
+  this.cDone[ci] = 1u8
+  this.regs[P_POS] = save
+}
+
+// ---- the declaration scan ----
+partial fun isBinTok(k: U8): Bool =
+  (k >= K_EQEQ && k <= K_OROR && k != K_TILDE && k != K_BANG) || k == K_SHL || k == K_DOT || k == K_ELVIS || k == K_QDOT
+
+// skip a balanced group starting at the current `(`, `[` or `{`
+partial fun Fe.skipGroup(&mut this, lx: &Lx) {
+  var depth = 0u64
+  while (this.pk(lx) != K_EOF) {
+    val k = this.pk(lx)
+    if (k == K_LP || k == K_LB || k == K_LS) { depth = depth + 1u64 }
+    if (k == K_RP || k == K_RB || k == K_RS) {
+      depth = depth - 1u64
+      if (depth == 0u64) {
+        this.bump()
+        return
+      }
+    }
+    this.bump()
+  }
+}
+
+// skip an expression body `= e`: up to a newline at depth 0 not followed by a continuation
+partial fun Fe.skipExprBody(&mut this, lx: &Lx) {
+  var depth = 0u64
+  while (this.pk(lx) != K_EOF) {
+    val k = this.pk(lx)
+    if (k == K_LP || k == K_LB || k == K_LS) { depth = depth + 1u64 }
+    if ((k == K_RP || k == K_RB || k == K_RS) && depth > 0u64) { depth = depth - 1u64 }
+    if (k == K_NL && depth == 0u64) {
+      // continuation: the next token is a binary operator or `else`
+      var q = this.regs[P_POS]
+      while (lx.kind[q] == K_NL) { q = q + 1u64 }
+      val nk = lx.kind[q]
+      val cont = (isBinTok(nk) && nk != K_MINUS) || (nk == K_IDENT && lx.symIs(lx.sym[q], b"else"))
+      val prevOp = isBinTok(lx.kind[this.regs[P_POS] - 1u64]) || lx.kind[this.regs[P_POS] - 1u64] == K_ASSIGN || lx.kind[this.regs[P_POS] - 1u64] == K_MINUS || lx.kind[this.regs[P_POS] - 1u64] == K_PLUS
+      if (!cont && !prevOp) { return }
+    }
+    this.bump()
+  }
+}
+
+// skip a contract clause's expression: up to a newline, `{` or `=` at depth 0
+partial fun Fe.skipClause(&mut this, lx: &Lx) {
+  var depth = 0u64
+  while (this.pk(lx) != K_EOF) {
+    val k = this.pk(lx)
+    if (depth == 0u64 && (k == K_LB || k == K_ASSIGN)) { return }
+    if (depth == 0u64 && k == K_NL) {
+      // a continuation on the next line (`&& ..`) belongs to the clause
+      var q = this.regs[P_POS]
+      while (lx.kind[q] == K_NL) { q = q + 1u64 }
+      val nk = lx.kind[q]
+      if (!(isBinTok(nk) && nk != K_MINUS && nk != K_DOT)) { return }
+    }
+    if (k == K_LP || k == K_LS) { depth = depth + 1u64 }
+    if ((k == K_RP || k == K_RS) && depth > 0u64) { depth = depth - 1u64 }
+    this.bump()
+  }
+}
+
+// skip to the next top-level declaration (a token at the start of a line, at depth 0)
+partial fun Fe.skipDecl(&mut this, lx: &Lx) {
+  this.bump()
+  var depth = 0u64
+  while (this.pk(lx) != K_EOF) {
+    val p = this.regs[P_POS]
+    val k = lx.kind[p]
+    if (depth == 0u64 && lx.lineStart[p] == 1u8 && k != K_NL && k != K_RB && k != K_RP) { return }
+    if (k == K_LP || k == K_LB || k == K_LS) { depth = depth + 1u64 }
+    if ((k == K_RP || k == K_RB || k == K_RS) && depth > 0u64) { depth = depth - 1u64 }
+    this.bump()
+  }
+}
+
+// scan the top-level declarations: types, traits and impls (pass 0), constants (pass 1), functions
+// with their signatures (pass 2)
+partial fun Fe.scanDecls(&mut this, lx: &Lx, m: &mut M) {
+  this.regs[P_IMPL] = NONE.toU64()
+  this.scanPass(lx, m, 0u64)
+  this.scanPass(lx, m, 1u64)
+  this.scanPass(lx, m, 3u64)
+  this.scanPass(lx, m, 2u64)
+  if (this.regs[P_NERR] != 0u64) { return }
+  // evaluate constants
+  for (ci in 0u64 until this.cSym.len) {
+    // array constants become read-only data when first used (see constArray)
+    if (this.cDone[ci] == 0u8 && this.kd(this.cSt[ci]) != SK_ARRAY) { this.evalConst(lx, ci) }
+  }
+}
+partial fun Fe.scanPass(&mut this, lx: &Lx, m: &mut M, pass: U64) {
+  this.regs[P_POS] = 0u64
+  while (this.regs[P_NERR] == 0u64) {
+    this.skipNl(lx)
+    if (this.pk(lx) == K_EOF) { break }
+    val k = this.pk(lx)
+    if (k == K_AT) {
+      // attribute: @name or @name(...)
+      this.bump()
+      val a = this.ident(lx)
+      if (this.pk(lx) == K_LP) { this.skipGroup(lx) }
+    } else if (k == K_IDENT) {
+      if (this.isId(lx, b"package") || this.isId(lx, b"import")) {
+        this.skipDecl(lx)
+      } else if (this.isId(lx, b"export") || this.isId(lx, b"partial") || this.isId(lx, b"inline") || this.isId(lx, b"operator") ||
+                 this.isId(lx, b"private") || this.isId(lx, b"public") || this.isId(lx, b"internal") || this.isId(lx, b"pure") ||
+                 ((this.isId(lx, b"suspend") || this.isId(lx, b"kernel") || this.isId(lx, b"comptime")) && lx.kind[this.regs[P_POS] + 1u64] == K_IDENT)) {
+        val ex = this.isId(lx, b"export")
+        this.bump()
+        if (ex) { this.regs[P_HARNESS] = this.regs[P_HARNESS] | 2u64 }
+        while (this.isId(lx, b"partial") || this.isId(lx, b"inline") || this.isId(lx, b"suspend") || this.isId(lx, b"kernel")) { this.bump() }
+        if (this.isId(lx, b"fun")) { this.scanFun(lx, m, ex, pass) }
+      } else if (this.isId(lx, b"fun")) {
+        this.scanFun(lx, m, false, pass)
+      } else if (this.isId(lx, b"const")) {
+        val dp = this.regs[P_POS]
+        this.bump()
+        if (this.isId(lx, b"fun")) {
+          this.scanFun(lx, m, false, pass)
+        } else if (pass != (if (this.scalarConst(lx)) 1u64 else 3u64)) {
+          this.regs[P_POS] = dp
+          this.skipDecl(lx)
+        } else {
+          val s = this.ident(lx)
+          var t = ST_LIT
+          if (this.pk(lx) == K_COLON) {
+            this.bump()
+            // (the name is known first: a later constant may use it as a length)
+            t = this.parseType(lx)
+          }
+          this.expect(lx, K_ASSIGN, b"`=`")
+          this.cSym.push(s)
+          this.cSt.push(t)
+          this.cVal.push(0u64)
+          this.cTok.push(this.regs[P_POS].truncU32())
+          this.cDone.push(0u8)
+          this.skipExprBody(lx)
+        }
+      } else if (this.isId(lx, b"law") || this.isId(lx, b"proof") || this.isId(lx, b"theorem")) {
+        this.skipDecl(lx)
+      } else if (this.isId(lx, b"type") && lx.kind[this.regs[P_POS] + 2u64] == K_ASSIGN) {
+        if (pass == 0u64) {
+          this.alSym.push(lx.sym[this.regs[P_POS] + 1u64])
+          this.alTok.push((this.regs[P_POS] + 3u64).truncU32())
+        }
+        this.skipDecl(lx)
+      } else if ((this.isId(lx, b"value") || this.isId(lx, b"locked") || this.isId(lx, b"actor")) && lx.symIs(lx.sym[this.regs[P_POS] + 1u64], b"class")) {
+        // a locked or actor class: a record whose members have an implicit `&mut this`
+        if (!this.isId(lx, b"value")) { this.regs[P_LOCKED] = 1u64 }
+        this.bump()
+      } else if (this.isId(lx, b"data") || this.isId(lx, b"enum") || this.isId(lx, b"class") || this.isId(lx, b"trait") || this.isId(lx, b"impl")) {
+        if (pass != 0u64) { this.skipDecl(lx) }
+        else {
+          val en = this.isId(lx, b"enum")
+          val tr = this.isId(lx, b"trait")
+          val im = this.isId(lx, b"impl")
+          this.bump()
+          if (tr) { this.scanTrait(lx) } else if (im) { this.scanImpl(lx) } else { this.scanData(lx, en) }
+          this.regs[P_LOCKED] = 0u64
+        }
+      } else {
+        var mm = Bytes()
+        mm.append(b"unsupported declaration: ")
+        mm.append(lx.symText(lx.sym[this.regs[P_POS]]))
+        this.err(lx, mm)
+      }
+    } else {
+      this.err(lx, b"unexpected token at top level")
+    }
+  }
+}
+
+// is the constant at the cursor (its name) of a scalar type? (others may use it as a length)
+partial fun Fe.scalarConst(&this, lx: &Lx): Bool {
+  val p = this.regs[P_POS]
+  if (lx.kind[p + 1u64] != K_COLON) { return true }
+  if (lx.kind[p + 2u64] != K_IDENT) { return false }
+  val n = lx.symText(lx.sym[p + 2u64])
+  scalarByName(n) != NONE || bytesEq(n, b"Bool")
+}
+
+// a top-level function (the cursor is at `fun`): a generic function or an extension is a template,
+// any other gets its signature and IR function now
+partial fun Fe.scanFun(&mut this, lx: &Lx, m: &mut M, ex: Bool, pass: U64) {
+  val p = this.regs[P_POS]
+  this.bump()  // fun
+  var tpl = this.pk(lx) == K_LT || this.hasFnPar(lx)
+  if (!tpl) {
+    this.skipType(lx)
+    tpl = this.pk(lx) == K_DOT
+    this.regs[P_POS] = p + 1u64
+  }
+  if (tpl) {
+    if (pass == 0u64) {
+      this.regs[P_IMPL] = NONE.toU64()
+      this.addTemplate(lx, NF, NF, NONE)
+    }
+    this.regs[P_POS] = p
+    this.skipFun(lx)
+    return
+  }
+  if (pass != 2u64) {
+    this.regs[P_POS] = p
+    this.skipFun(lx)
+    return
+  }
+  this.scanBody(lx, m, ex, NF)
+}
+
+// has the function at the cursor (after `fun`) a function-typed parameter?
+partial fun Fe.hasFnPar(&this, lx: &Lx): Bool {
+  var p = this.regs[P_POS] + 1u64
+  if (lx.kind[p] != K_LP) { return false }
+  var d = 0u64
+  while (lx.kind[p] != K_EOF) {
+    if (lx.kind[p] == K_LP) { d = d + 1u64 }
+    if (lx.kind[p] == K_RP) {
+      d = d - 1u64
+      if (d == 0u64) { return false }
+    }
+    if (d == 1u64 && lx.kind[p] == K_COLON && this.isFnType(lx, p + 1u64)) { return true }
+    p = p + 1u64
+  }
+  false
+}
+// skip a function from `fun`: parameters, contracts and body
+partial fun Fe.skipFun(&mut this, lx: &Lx) {
+  this.bump()
+  this.skipHead(lx)
+  if (this.pk(lx) == K_ASSIGN) {
+    this.bump()
+    this.skipExprBody(lx)
+  } else if (this.pk(lx) == K_LB) { this.skipGroup(lx) }
+}
+// from a signature to the `{` or `=` of the body (contract clauses may be on their own lines)
+partial fun Fe.skipHead(&mut this, lx: &Lx) {
+  while (this.pk(lx) != K_LB && this.pk(lx) != K_ASSIGN && this.pk(lx) != K_EOF) {
+    if (this.isId(lx, b"requires") || this.isId(lx, b"ensures")) {
+      this.bump()
+      this.skipClause(lx)
+      this.skipNlOnly(lx)
+    } else if (this.pk(lx) == K_LP) { this.skipGroup(lx) } else { this.bump() }
+  }
+}
+
+// the function at the cursor (after `fun`): its signature in the current type environment; g is
+// the template it instantiates (NF: none)
+partial fun Fe.scanBody(&mut this, lx: &Lx, m: &mut M, ex: Bool, g: U64) {
+  var cs = Buf<U32>()
+  this.typeParams(lx, cs)
+  if (g != NF) {
+    val q = this.regs[P_POS]
+    this.skipType(lx)
+    if (this.pk(lx) == K_DOT) { this.bump() } else { this.regs[P_POS] = q }
+  }
+  val name = this.ident(lx)
+  val sg0 = this.sgSym.len
+  if (g != NF) { if (this.gAuto[g] == 1u32) { this.autoThis(lx) } }
+  this.scanSig(lx)
+  val nsg = this.sgSym.len - sg0
+  val p0 = this.parSym.len
+  val after = this.regs[P_POS]
+  for (k in 0u64 until nsg) {
+    if (this.sgTok[sg0 + k] != 0u32) { this.regs[P_POS] = this.sgTok[sg0 + k].toU64() }
+    val t = if (this.sgTok[sg0 + k] == 0u32) this.envFind(THIS_TY) else this.parseType(lx)
+    this.parSym.push(this.sgSym[sg0 + k])
+    this.parSt.push(t)
+    this.parMode.push(this.sgMode[sg0 + k])
+  }
+  if (this.regs[P_NERR] != 0u64) { return }
+  this.regs[P_POS] = after
+  if (this.pk(lx) == K_NL && lx.kind[after + 1u64] == K_COLON) { this.bump() }
+  var ret = ST_UNIT
+  if (this.pk(lx) == K_COLON) {
+    this.bump()
+    ret = this.parseType(lx)
+  } else if (this.pk(lx) == K_ASSIGN) {
+    ret = ST_INFER
+  }
+  // contracts: requires is checked at entry (trap: precondition failed), decreases at recursive
+  // calls; ensures is a proof obligation
+  var meas = 0u32
+  while (this.pk(lx) != K_LB && this.pk(lx) != K_ASSIGN && this.pk(lx) != K_EOF) {
+    if (this.isId(lx, b"requires") || this.isId(lx, b"ensures")) {
+      if (this.isId(lx, b"requires")) {
+        this.reqFn.push(this.fnSym.len.truncU32())
+        this.reqPos.push((this.regs[P_POS] + 1u64).truncU32())
+      }
+      this.bump()
+      this.skipClause(lx)
+      this.skipNlOnly(lx)
+    } else if (this.isId(lx, b"decreases")) {
+      this.bump()
+      if (this.pk(lx) == K_LP) { meas = this.regs[P_POS].truncU32() }
+    } else if (this.pk(lx) == K_LP) { this.skipGroup(lx) } else { this.bump() }
+  }
+  this.fnSym.push(if (g == NF) name else NONE)
+  this.fnBody.push(this.regs[P_POS].truncU32())
+  this.fnRet.push(ret)
+  this.fnPar0.push(p0.truncU32())
+  this.fnNPar.push(nsg.truncU32())
+  this.fnExport.push(if (ex) 1u8 else 0u8)
+  this.fnExprBody.push(if (this.pk(lx) == K_ASSIGN) 1u8 else 0u8)
+  this.fnHeap.push(0u8)
+  this.fnLow.push(0u8)
+  this.fnE0.push(0u32)
+  this.fnEN.push(0u32)
+  this.fnG.push(if (g == NF) NONE else g.truncU32())
+  this.fnMeas.push(meas)
+  this.fnSg0.push(sg0.truncU32())
+  // the IR function
+  var pts = Buf<U32>()
+  for (k in p0 until this.parSym.len) {
+    val t = this.parSt[k]
+    val mode = this.parMode[k]
+    if (mode == 2u8 || this.isAgg(t) || this.kd(t) == SK_CAP) { pts.push(T_I64.toU32()) }
+    else { pts.push(if (t == ST_UNIT) T_I64.toU32() else this.irTy(t).toU32()) }
+    if (mode != 2u8 && is128(t)) { pts.push(T_I64.toU32()) }
+  }
+  // an aggregate result: written through a hidden last parameter (the caller's slot)
+  if (this.memRet(ret)) { pts.push(T_I64.toU32()) }
+  var nm = lx.symText(name)
+  if (g != NF) {
+    nm.append(b"$")
+    appendU64(nm, this.fnSym.len)
+  }
+  // Source builds still need the runtime declarations and generic methods.
+  // A catalog entry already has code, so bind its declaration without lowering
+  // the body. The user-name check in lowerSource still applies.
+  var f = NONE
+  if (m.regs[R_IMPORTS] != 0u64) { f = m.findFn(nm) }
+  if (f.toU64() < m.regs[R_IMPORTS]) {
+    this.fnLow[this.fnLow.len - 1u64] = 1u8
+  } else { f = m.newFn(nm, this.retIr(ret), pts) }
+  m.fExport[f.toU64()] = if (ex) 1u8 else 0u8
+  this.fnIr.push(f)
+  if (g != NF) {
+    this.fnEnd.push(this.regs[P_POS].truncU32())
+    return
+  }
+  if (this.pk(lx) == K_ASSIGN) {
+    this.bump()
+    this.skipExprBody(lx)
+  } else {
+    this.skipGroup(lx)
+  }
+  this.fnEnd.push(this.regs[P_POS].truncU32())
+}
+// the IR type of a function's first result
+partial fun Fe.retIr(&this, ret: U32): U8 {
+  if (ret < ST_INFER && this.kd(ret) == SK_TUPLE && !this.memRet(ret)) {
+    val e0 = this.tupAt(ret, 0u64)
+    return this.irTy(e0)
+  }
+  this.irTy(ret)
+}
+
+partial fun Fe.findFn(&this, s: U32): U64 {
+  for (i in 0u64 until this.fnSym.len) {
+    if (this.fnSym[i] == s) { return i }
+  }
+  0xFFFFFFFFFFFFFFFFu64
+}
+
+// ---- scopes ----
+partial fun Fe.findLocal(&this, s: U32): U64 {
+  var i = this.lSym.len
+  while (i > this.regs[P_LB]) {
+    i = i - 1u64
+    if (this.lSym[i] == s) { return i }
+    if (this.lKind[i] == LK_BAR) { i = this.lVar[i].toU64() }
+  }
+  0xFFFFFFFFFFFFFFFFu64
+}
+
+partial fun Fe.addLocal(&mut this, m: &mut M, s: U32, t: U32, kind: U8, mu: Bool): U64 {
+  val v = m.vTy.len.truncU32()
+  m.vTy.push(if (kind == LK_VAL) this.irTy(t) else T_I64)
+  m.vFn.push(this.regs[P_FN].truncU32())
+  this.lSym.push(s)
+  this.lSt.push(t)
+  this.lKind.push(kind)
+  this.lVar.push(v)
+  this.lMut.push(if (mu) 1u8 else 0u8)
+  if (kind == LK_VAL && (t == ST_U128 || t == ST_I128)) {
+    // the high word: variable lVar + 1
+    m.vTy.push(T_I64)
+    m.vFn.push(this.regs[P_FN].truncU32())
+  }
+  this.lSym.len - 1u64
+}
+
+partial fun Fe.popLocals(&mut this, mark: U64) {
+  this.lSym.truncate(mark)
+  this.lSt.truncate(mark)
+  this.lKind.truncate(mark)
+  this.lVar.truncate(mark)
+  this.lMut.truncate(mark)
+}
+
+// a fresh IR temporary variable of IR type t
+partial fun Fe.tmpVar(&mut this, m: &mut M, t: U8): U32 {
+  val v = m.vTy.len.truncU32()
+  m.vTy.push(t)
+  m.vFn.push(this.regs[P_FN].truncU32())
+  v
+}

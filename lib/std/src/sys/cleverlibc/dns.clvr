@@ -106,31 +106,60 @@ unsafe fun statConfig(hosts: Bool): Bool {
   statAt(cwd, path, 0) == 0
 }
 
+// The first nameserver of the lines in buf[from, n), or sysFail.
+unsafe fun nameserverIn(buf: RawPtr, from: U64, n: U64): U64 {
+  var i = from
+  while (i < n) decreases (n - i) {
+    while (i < n && white(byteAt(buf, i))) decreases (n - i) { i = i +% 1 }
+    if (n -% i > 10 && wordAt(buf, i) == 0x76726573656d616e &&
+        get16(buf, i +% 8) == 0x7265 && white(byteAt(buf, i +% 10))) {
+      i = i +% 10
+      while (i < n && white(byteAt(buf, i))) decreases (n - i) { i = i +% 1 }
+      val start = i
+      while (i < n && byteAt(buf, i) > 32 && byteAt(buf, i) != 35) decreases (n - i) { i = i +% 1 }
+      val ip = literalIp(offset(buf, start), i -% start)
+      if (ip != sysFail) { return ip }
+    }
+    while (i < n && byteAt(buf, i) != 10) decreases (n - i) { i = i +% 1 }
+    i = i +% 1
+  }
+  sysFail
+}
+
+// The file is read to its end, whatever its size: whole lines are parsed and the
+// start of the last one moves to the front of the buffer. Of a line longer than
+// the buffer, only what the buffer held is read.
 unsafe partial fun parseResolvConf(): U64 {
   val path = tls(1536)
   resolverPath(path, false)
   val fd = openAt(cwd, path, 0x80000)
   if (failed(fd)) { return sysFail }
   val buf = tls(8192)
-  val n = k3(nr(63, 0), fd, addr(buf), 8192)
-  closeFd(fd)
-  if (n > 8192) { return sysFail }
-  var i = 0u64
-  while (i < n) {
-    while (i < n && white(byteAt(buf, i))) { i = i +% 1 }
-    if (n -% i > 10 && wordAt(buf, i) == 0x76726573656d616e &&
-        get16(buf, i +% 8) == 0x7265 && white(byteAt(buf, i +% 10))) {
-      i = i +% 10
-      while (i < n && white(byteAt(buf, i))) { i = i +% 1 }
-      val start = i
-      while (i < n && byteAt(buf, i) > 32 && byteAt(buf, i) != 35) { i = i +% 1 }
-      val ip = literalIp(offset(buf, start), i -% start)
-      if (ip != sysFail) { return ip }
+  var ip = sysFail
+  var kept = 0u64
+  var inLong = false
+  while (ip == sysFail) {
+    val k = k3(nr(63, 0), fd, addr(buf) +% kept, 8192 -% kept)
+    if (k != interrupted) {
+      if (k > 8192 -% kept) { break }
+      val n = kept +% k
+      var from = 0u64
+      if (inLong) {
+        while (from < n && byteAt(buf, from) != 10) { from = from +% 1 }
+        inLong = from == n
+      }
+      var end = n
+      if (k != 0) { while (end > from && byteAt(buf, end -% 1) != 10) { end = end -% 1 } }
+      if (end == from && from == 0 && n == 8192) { end = n; inLong = true }
+      ip = nameserverIn(buf, from, end)
+      if (k == 0) { break }
+      if (inLong) { end = n }
+      kept = n -% end
+      for (i in 0u64 until kept) { putByte(buf, i, byteAt(buf, end +% i)) }
     }
-    while (i < n && byteAt(buf, i) != 10) { i = i +% 1 }
-    i = i +% 1
   }
-  sysFail
+  closeFd(fd)
+  ip
 }
 
 unsafe partial fun nameserver(): U64 {
@@ -487,6 +516,19 @@ unsafe fun dnsName(pkt: RawPtr, n: U64, start: U64, dst: RawPtr): U64 {
   sysFail
 }
 
+// Are two names from dnsName the same? By their lengths, not up to the first zero
+// byte: a label may hold one, and two names that differ after it are different.
+unsafe fun sameName(a: RawPtr, b: RawPtr): Bool {
+  var n = 0u64
+  for (step in 0u64 until 128u64) {
+    val len = byteAt(a, n)
+    n = n +% len +% 1
+    if (len == 0) { return sysio_memcmp(a, b, n) == 0i32 }
+    if (n > 255) { return false }
+  }
+  false
+}
+
 // Parse answer and record the clamped TTL (1..300s) in tls(22528).
 unsafe fun dnsAnswer(q: RawPtr, qn: U64, pkt: RawPtr, n: U64): U64 {
   if (n < qn || n > 65535 || get16(pkt, 0) != get16(q, 0) ||
@@ -506,7 +548,7 @@ unsafe fun dnsAnswer(q: RawPtr, qn: U64, pkt: RawPtr, n: U64): U64 {
     val len = readBE(pkt, at +% 8)
     at = at +% 10
     if (n -% at < len) { return sysFail }
-    if (cls == 1 && sysio_memcmp(wanted, owner, sysabi_length(wanted) +% 1) == 0i32) {
+    if (cls == 1 && sameName(wanted, owner)) {
       val question = readBE(q, qn -% 4)
       if (typ == question && typ == 1 && len == 4) {
         val clamped = if (ttl < 1) 1u64 else if (ttl < minTtl) ttl else minTtl

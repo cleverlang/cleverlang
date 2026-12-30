@@ -1,0 +1,425 @@
+package cleverc
+
+// Elab.lean 921–945 and 1772–2023.
+const REDUCE_BATCH: U64 = 1024u64
+fun sliceMsg(): Bytes = b"slices are borrows: pass it to a function instead of storing it"
+fun vecMsg(): Bytes = b"Vec values live in locals; store them with .storeLe / .store"
+fun tupleUseMsg(): Bytes =
+  b"a tuple can only be destructured (`val (a, b) = ...`), returned, or be the result of a function body"
+data SliceAccess(val store: Bool,val bigEndian: Bool,val w: Width)
+fun sliceLoadStore(m: &Bytes): SliceAccess? {
+  if (coreEq(m,b"loadLe16")) { return Some(SliceAccess(false,false,Width.W16)) }
+  if (coreEq(m,b"loadBe16")) { return Some(SliceAccess(false,true,Width.W16)) }
+  if (coreEq(m,b"storeLe16")) { return Some(SliceAccess(true,false,Width.W16)) }
+  if (coreEq(m,b"storeBe16")) { return Some(SliceAccess(true,true,Width.W16)) }
+  if (coreEq(m,b"loadLe32")) { return Some(SliceAccess(false,false,Width.W32)) }
+  if (coreEq(m,b"loadBe32")) { return Some(SliceAccess(false,true,Width.W32)) }
+  if (coreEq(m,b"storeLe32")) { return Some(SliceAccess(true,false,Width.W32)) }
+  if (coreEq(m,b"storeBe32")) { return Some(SliceAccess(true,true,Width.W32)) }
+  if (coreEq(m,b"loadLe64")) { return Some(SliceAccess(false,false,Width.W64)) }
+  if (coreEq(m,b"loadBe64")) { return Some(SliceAccess(false,true,Width.W64)) }
+  if (coreEq(m,b"storeLe64")) { return Some(SliceAccess(true,false,Width.W64)) }
+  if (coreEq(m,b"storeBe64")) { return Some(SliceAccess(true,true,Width.W64)) }
+  null
+}
+fun Ty.isSliceElem(&this): Bool = when (this) {
+  is Ty.Uint -> this.w != Width.W128
+  is Ty.Sint -> this.w != Width.W128
+  is Ty.Float -> true
+  else -> false
+}
+partial fun TypePool.tyHasVec(&this,id: U64): Bool {
+  val t = this.ts[id].share()
+  when (t) {
+    is Ty.Vec -> true
+    is Ty.Array -> this.tyHasVec(t.elem)
+    is Ty.Slice -> this.tyHasVec(t.elem)
+    is Ty.Tuple -> {
+      for (i in 0u64 until t.elems.len) { if (this.tyHasVec(t.elems[i])) { return true } }
+      false
+    }
+    else -> false
+  }
+}
+partial fun TypePool.tyHasAdt(&this,id: U64): Bool {
+  val t = this.ts[id].share()
+  when (t) {
+    is Ty.Adt -> true
+    is Ty.Array -> this.tyHasAdt(t.elem)
+    is Ty.Slice -> this.tyHasAdt(t.elem)
+    is Ty.Tuple -> {
+      for (i in 0u64 until t.elems.len) { if (this.tyHasAdt(t.elems[i])) { return true } }
+      false
+    }
+    else -> false
+  }
+}
+partial fun TypePool.tyHasFn(&this,env: &Buf<DataDef>,d: U64,id: U64): Bool =
+  { var seen = Buf<Bytes>()
+    this.hasFnGo(env,seen,d,id) }
+partial fun TypePool.hasFnGo(&this,env: &Buf<DataDef>,seen: &mut Buf<Bytes>,d: U64,id: U64): Bool {
+  if (d == 0u64) { return false }
+  val t = this.ts[id].share()
+  if (t is Ty.Adt) {
+    if (t.args.len == 0u64) {
+      if (corePrefix(t.name,b"Fn<(")) { return true }
+      if (coreContains(seen,t.name)) { return false }
+      val i = findRecord(env,t.name)
+      if (i == null) { return false }
+      seen.push(t.name.share())
+      for (j in 0u64 until env[i].variants.len) {
+        for (k in 0u64 until env[i].variants[j].fields.len) {
+          if (this.hasFnGo(env,seen,15u64,env[i].variants[j].fields[k].ty)) { return true }
+        }
+      }
+      return false
+    }
+  }
+  if (t is Ty.Record) {
+    if (coreContains(seen,t.name)) { return false }
+    val i = findRecord(env,t.name)
+    if (i == null) { return false }
+    seen.push(t.name.share())
+    for (j in 0u64 until env[i].fields.len) {
+      if (this.hasFnGo(env,seen,d-1u64,env[i].fields[j].ty)) { return true }
+    }
+  }
+  if (t.isBuf()) { return false }
+  val cs = t.children()
+  for (i in 0u64 until cs.len) { if (this.hasFnGo(env,seen,d-1u64,cs[i])) { return true } }
+  false
+}
+partial fun TypePool.tyHasConc(&this,env: &Buf<DataDef>,d: U64,id: U64): Bool {
+  var seen = Buf<Bytes>()
+  this.hasConcGo(env,seen,d,id)
+}
+partial fun TypePool.hasConcGo(&this,env: &Buf<DataDef>,seen: &mut Buf<Bytes>,d: U64,id: U64): Bool {
+  if (d == 0u64) { return false }
+  val t = this.ts[id].share()
+  if (t is Ty.Record) {
+    if (corePrefix(t.name,b"Task$") || corePrefix(t.name,b"ActorRef$") || corePrefix(t.name,b"Channel$")) { return true }
+    if (coreContains(seen,t.name)) { return false }
+    seen.push(t.name.share())
+    val i = findRecord(env,t.name)
+    if (i == null) { return false }
+    for (j in 0u64 until env[i].fields.len) {
+      if (this.hasConcGo(env,seen,d-1u64,env[i].fields[j].ty)) { return true }
+    }
+  }
+  if (t.isBuf()) { return false }
+  val cs = t.children()
+  for (i in 0u64 until cs.len) { if (this.hasConcGo(env,seen,d-1u64,cs[i])) { return true } }
+  false
+}
+partial fun TypePool.tyHasEnum(&mut this,env: &Buf<DataDef>,id: U64,seen: &mut Buf<Bytes>): Bool {
+  val t = this.ts[id].share()
+  if (t is Ty.Adt) {
+    if (coreContains(seen,t.name)) { return false }
+    val d = this.genericRecord(env,id)
+    if (d == null) { return true }
+    seen.push(t.name.share())
+    for (i in 0u64 until d.fields.len) { if (this.tyHasEnum(env,d.fields[i].ty,seen)) { return true } }
+    return false
+  }
+  if (t is Ty.Record) {
+    if (coreContains(seen,t.name)) { return false }
+    val i = findRecord(env,t.name)
+    if (i == null) { return false }
+    seen.push(t.name.share())
+    for (j in 0u64 until env[i].fields.len) { if (this.tyHasEnum(env,env[i].fields[j].ty,seen)) { return true } }
+  }
+  val cs = t.children()
+  for (i in 0u64 until cs.len) { if (this.tyHasEnum(env,cs[i],seen)) { return true } }
+  false
+}
+fun Ty.hasMapInfo(&this): Bool = when (this) {
+  is Ty.Adt -> (coreEq(this.name,b"std$Map") && this.args.len == 2u64) ||
+    (coreEq(this.name,b"std$Set") && this.args.len == 1u64)
+  else -> false
+}
+partial fun TypePool.hasMapTy(&mut this,env: &Buf<DataDef>,id: U64): Bool {
+  var seen = Buf<Bytes>()
+  this.tyHasMap(env,id,seen)
+}
+partial fun TypePool.hasEnumTy(&mut this,env: &Buf<DataDef>,id: U64): Bool {
+  var seen = Buf<Bytes>()
+  this.tyHasEnum(env,id,seen)
+}
+// `seen` has the types that were looked at, on any path: looking again finds nothing new.
+partial fun TypePool.tyHasMap(&mut this,env: &Buf<DataDef>,id: U64,seen: &mut Buf<Bytes>): Bool {
+  val t = this.ts[id].share()
+  if (t.hasMapInfo()) { return true }
+  if (t is Ty.Record) {
+    if (coreContains(seen,t.name)) { return false }
+    val i = findRecord(env,t.name)
+    if (i == null) { return false }
+    seen.push(t.name.share())
+    for (j in 0u64 until env[i].fields.len) { if (this.tyHasMap(env,env[i].fields[j].ty,seen)) { return true } }
+  }
+  if (t is Ty.Adt) {
+    if (coreContains(seen,t.name)) { return false }
+    seen.push(t.name.share())
+    val d = this.genericRecord(env,id)
+    if (d != null) {
+      for (i in 0u64 until d.fields.len) { if (this.tyHasMap(env,d.fields[i].ty,seen)) { return true } }
+    } else {
+      val ed = this.enumDef(env,id)
+      if (ed != null) {
+        for (j in 0u64 until ed.variants.len) {
+          for (k in 0u64 until ed.variants[j].fields.len) {
+            if (this.tyHasMap(env,ed.variants[j].fields[k].ty,seen)) { return true }
+          }
+        }
+      }
+    }
+    for (i in 0u64 until t.args.len) { if (this.tyHasMap(env,t.args[i],seen)) { return true } }
+    return false
+  }
+  when (t) {
+    is Ty.Slice -> this.tyHasMap(env,t.elem,seen)
+    is Ty.Buf -> this.tyHasMap(env,t.elem,seen)
+    is Ty.Array -> this.tyHasMap(env,t.elem,seen)
+    is Ty.Tuple -> {
+      for (i in 0u64 until t.elems.len) { if (this.tyHasMap(env,t.elems[i],seen)) { return true } }
+      false
+    }
+    else -> false
+  }
+}
+partial fun St.capInTy(&this,sx: &SyntaxArena,pool: &TypePool,id: U64): Bytes? {
+  val t = pool.ts[id].share()
+  if (t is Ty.Record) {
+    val model = this.capModelOf(t.name)
+    if (model != null) { return Some(t.name.share()) }
+    val cap = this.holdsCap(sx,t.name)
+    if (cap != null) { return Some(t.name.share()) }
+    return null
+  }
+  when (t) {
+    is Ty.Slice -> this.capInTy(sx,pool,t.elem)
+    is Ty.Buf -> this.capInTy(sx,pool,t.elem)
+    is Ty.Array -> this.capInTy(sx,pool,t.elem)
+    is Ty.Tuple -> {
+      for (i in 0u64 until t.elems.len) {
+        val c = this.capInTy(sx,pool,t.elems[i])
+        if (c != null) { return Some(c.share()) }
+      }
+      null
+    }
+    is Ty.Adt -> {
+      for (i in 0u64 until t.args.len) {
+        val c = this.capInTy(sx,pool,t.args[i])
+        if (c != null) { return Some(c.share()) }
+      }
+      null
+    }
+    else -> null
+  }
+}
+fun Ty.isScalarComponent(&this): Bool = this.isBool() || this.isInt() || this.isFloat() || this.isVec()
+partial fun St.tupleRecTy(&mut this,pool: &mut TypePool,ts: Buf<U64>): U64 {
+  val n = tupleRecName(ts.len)
+  if (this.recordAt(n) == null) {
+    var ps = Buf<Bytes>()
+    var fs = Buf<FieldDef>()
+    for (i in 0u64 until ts.len) {
+      val v = coreCat(b"T",coreNat(i))
+      ps.push(v.share())
+      fs.push(publicField(coreCat(b"_",coreNat(i)),pool.intern(Ty.Tvar(v))))
+    }
+    this.addRecord(DataDef(n.share(),fs,false,Buf<VariantDef>(),null,ps,null,0u64))
+  }
+  pool.intern(Ty.Adt(n,ts))
+}
+partial fun TypePool.tupleComponentOk(&this,id: U64): Bool {
+  val t = this.ts[id].share()
+  if (t.isUnit() || t.isVec() || t.isTuple() || t.isSlice()) { return false }
+  val cs = t.children()
+  for (i in 0u64 until cs.len) { if (!this.tupleComponentOk(cs[i])) { return false } }
+  true
+}
+partial fun TypePool.checkTupleRecComponent(&this,p: Pos,id: U64): Bytes? {
+  if (this.ts[id].isTupleLike()) { return Some(p.errorAt(b"a tuple cannot be a component of a tuple")) }
+  if (this.tupleComponentOk(id)) { return null }
+  Some(p.errorAt(coreEnclose(b"a tuple component of type ",this.render(id),b" is not allowed: a tuple holding an array, record, enum or heap value holds no Vec, slice or Unit components")))
+}
+partial fun TypePool.roConstTy(&this,id: U64): Bool {
+  val t = this.ts[id].share()
+  when (t) {
+    is Ty.Str -> true
+    is Ty.Buf -> this.ts[t.elem].width() == Some(Width.W8)
+    is Ty.Array -> t.len > 0u64 && this.roConstTy(t.elem)
+    else -> false
+  }
+}
+partial fun CoreArena.roLitE(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  if (e is Expr.SliceOp) { return e.op.share() is SliceOp.BufLit && e.places.len == 0u64 && e.args.len == 0u64 }
+  if (e is Expr.ArrayLit) {
+    for (i in 0u64 until e.elems.len) { if (!this.roLitE(e.elems[i])) { return false } }
+    return true
+  }
+  false
+}
+partial fun CoreArena.roLitValue(&mut this,id: U64): U64 {
+  val e = this.exprs[id].share()
+  if (e is Expr.SliceOp) {
+    val op = e.op.share()
+    if (op is SliceOp.BufLit) {
+      if (this.types.ts[e.ty].share() is Ty.Str) { return pushValue(this.values,Value.Str(op.bytes.share())) }
+      val b = this.types.intern(tyU8())
+      var xs = Buf<U64>()
+      for (i in 0u64 until op.bytes.len) { xs.push(pushValue(this.values,Value.Uint(Width.W8,op.bytes[i].toU128()))) }
+      return pushValue(this.values,Value.Buf(b,xs))
+    }
+  }
+  if (e is Expr.ArrayLit) {
+    val arr = this.types.ts[e.ty].arrayInfo()
+    if (arr != null) {
+      var xs = Buf<U64>()
+      for (i in 0u64 until e.elems.len) { xs.push(this.roLitValue(e.elems[i])) }
+      return pushValue(this.values,Value.Array(arr.first,xs))
+    }
+  }
+  pushValue(this.values,Value.Unit)
+}
+partial fun SyntaxArena.roConstSyntax(&this,id: U64): Bool {
+  val t = this.types[id].share()
+  when (t) {
+    is SyntaxTypeExpr.Named -> coreEq(t.name,b"Bytes") || coreEq(t.name,b"String")
+    is SyntaxTypeExpr.Array -> this.roConstSyntax(t.elem)
+    else -> false
+  }
+}
+
+fun TyUse.hostBoundary(this): Bool = when (this) {
+  is TyUse.ParamOwn -> this.host
+  is TyUse.ParamRef -> this.host
+  is TyUse.Result -> this.host
+  else -> false
+}
+partial fun St.capTuple(&this,sx: &SyntaxArena,pool: &TypePool,t: &Ty): Bool {
+  if (t is Ty.Adt) {
+    if (!corePrefix(t.name,b"Tuple$")) { return false }
+    for (i in 0u64 until t.args.len) {
+      val x = pool.ts[t.args[i]].share()
+      if (x is Ty.Record) {
+        val model = this.capModelOf(x.name)
+        if (model == null) {
+          val c = this.holdsCap(sx,x.name)
+          if (c != null) { return false }
+        }
+      } else {
+        val c = this.capInTy(sx,pool,t.args[i])
+        if (c != null) { return false }
+      }
+    }
+    return true
+  }
+  false
+}
+partial fun St.checkTyUse(&this,sx: &SyntaxArena,pool: &mut TypePool,p: Pos,u: TyUse,id: U64): Bytes? {
+  val t = pool.ts[id].share()
+  val cap = this.capInTy(sx,pool,id)
+  val param = u is TyUse.ParamOwn || u is TyUse.ParamRef
+  val local = u is TyUse.LocalVal || u is TyUse.LocalVar
+  if (cap != null) {
+    val top = t is Ty.Record
+    val tuple = this.capTuple(sx,pool,t)
+    val msg = coreEnclose(b"capability `",cap,b"` cannot be an element of an array, a slice, a tuple or an enum (SPEC-v3 §4.4)")
+    if (param) { if (!top) { return Some(p.errorAt(msg)) } }
+    else if (u is TyUse.Field) {
+      if (!top || !this.capWorld(cap)) {
+        return Some(p.errorAt(coreEnclose(b"capability `",cap,b"` cannot be a field of a record (SPEC-v3 §4.4)")))
+      }
+    } else if (u is TyUse.Result || local) {
+      if (!top && !tuple) { return Some(p.errorAt(msg)) }
+    } else if (u is TyUse.LawParam) {
+      return Some(p.errorAt(coreEnclose(b"a law over a capability is stated over its model: use the model type instead of `",cap,b"` (SPEC-v3 §4.6)")))
+    } else { return Some(p.errorAt(coreEnclose(b"capability `",cap,b"` cannot be stored here: a capability is affine (SPEC-v3 §4.4)"))) }
+  }
+  val host = u.hostBoundary()
+  if (host) {
+    if (pool.tyHasConc(this.datas,16u64,id)) {
+      return Some(p.errorAt(coreCat(pool.render(id),b" cannot cross an export or extern boundary: tasks, actors and channels exist only inside one run of the program's scheduler (SPEC-v3 §10.1)")))
+    }
+    if (pool.tyHasFn(this.datas,16u64,id)) {
+      return Some(p.errorAt(coreEnclose(b"a stored function (",pool.render(id),b") cannot cross an export or extern boundary: its values are the lambdas and functions of this program (SPEC-v3 §3.5 P6)")))
+    }
+    if (pool.hasMapTy(this.datas,id)) {
+      return Some(p.errorAt(coreEnclose(b"not implemented yet: ",pool.render(id),b" at an export or extern boundary (SPEC-v3 §2.4)")))
+    }
+    if (t is Ty.RawPtr) {
+      return Some(p.errorAt(b"a RawPtr cannot cross an export or extern boundary (SPEC-v3 §11.4)"))
+    }
+  }
+  if (u is TyUse.ConstTy && pool.tyHasAdt(id) && pool.hasEnumTy(this.datas,id)) {
+    return Some(p.errorAt(b"not implemented yet: constants of an enum, Option or Result type"))
+  }
+  if (t.isTupleLike() && !(u is TyUse.Result)) {
+    if (param || u is TyUse.LawParam) {
+      return Some(p.errorAt(b"a tuple type is only allowed as a function result; pass the components as separate parameters"))
+    }
+    return Some(p.errorAt(b"a tuple type is only allowed as a function result; destructure with `val (a, b) = ...`"))
+  }
+  if (t is Ty.Slice) {
+    if (u is TyUse.ParamRef) { return null }
+    if (u is TyUse.ParamOwn) { return Some(p.errorAt(b"a slice parameter is a borrow: write `&Slice<T>` or `&mut Slice<T>`")) }
+    return Some(p.errorAt(sliceMsg()))
+  }
+  if (t is Ty.Tuple) {
+    if (host) {
+      for (i in 0u64 until t.elems.len) { if (pool.tyHasVec(t.elems[i])) { return Some(p.errorAt(vecMsg())) } }
+    }
+  }
+  if (t is Ty.Vec) {
+    if (!(local || (!host && (u is TyUse.ParamOwn || u is TyUse.Result)))) { return Some(p.errorAt(vecMsg())) }
+  }
+  if (t is Ty.Array) {
+    if (pool.tyHasVec(t.elem) && !(u is TyUse.LocalVar && pool.ts[t.elem].isVec())) { return Some(p.errorAt(vecMsg())) }
+  }
+  if (t is Ty.Buf) {
+    if (u is TyUse.ConstTy && pool.ts[t.elem].width() != Some(Width.W8)) {
+      return Some(p.errorAt(coreEnclose(b"not implemented yet: constants of ",pool.render(id),b" (only `Bytes`, `String` and fixed arrays of those are heap constants)")))
+    }
+  }
+  null
+}
+fun Ty.intTyName(&this): Bytes? = when (this) {
+  is Ty.Uint -> Some(this.w.typeName())
+  is Ty.Sint -> Some(this.w.sTypeName())
+  else -> null
+}
+partial fun TypePool.mismatchHelp(&this,expected: U64,actual: U64): Bytes? {
+  val e = this.ts[expected].intType()
+  val t = this.ts[actual].intType()
+  if (t == null) { return null }
+  if (e != null) {
+    val en = this.render(expected)
+    if ((e.signed || !t.signed) && t.w.lt(e.w)) {
+      return Some(coreEnclose(coreEnclose(coreEnclose(b"convert it with `.to",en,b"()` (every "),this.render(actual),b" fits in "),en,b")"))
+    }
+    return Some(coreEnclose(coreEnclose(b"convert it with `.checked",en,b"()` (traps when the value does not fit) or `.trunc"),en,b"()` (keeps the low bits)"))
+  }
+  if (this.ts[expected].isBool()) Some(b"compare it, e.g. `x != 0`") else null
+}
+fun withHelp(msg: Bytes,h: Bytes?): Bytes {
+  if (h != null) { return coreEnclose(msg,b"\n  help: ",h) }
+  msg
+}
+partial fun TypePool.expectTy(&this,p: Pos,exp: U64?,t: U64): Bytes? {
+  if (exp != null) {
+    if (exp != t) {
+      val msg = coreCat(coreEnclose(b"type mismatch: expected ",this.render(exp),b", found "),this.render(t))
+      return Some(p.errorAt(withHelp(msg,this.mismatchHelp(exp,t))))
+    }
+  }
+  null
+}
+fun St.checkNoConsensus(&this,p: Pos,what: &Bytes): Bytes? {
+  if (this.consensus) {
+    return Some(p.errorAt(coreCat(what,b": floats are not allowed in consensus code (`@consensus`, SPEC-v3 §5.7)")))
+  }
+  null
+}
+fun floatFmt(w: Width): Width = if (w == Width.W32) Width.W32 else Width.W64

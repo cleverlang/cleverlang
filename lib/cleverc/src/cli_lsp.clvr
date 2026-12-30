@@ -1,0 +1,1602 @@
+package cleverc
+
+import self.pkg.*
+import self.syntax.{Token,Tok,Pos,Keyword,keywordAll,keywordOf,isIdentChar,isIdentStart,natOf,strJoin,strMember,trimAscii,
+  tokenize,headerCut,stripModifiersFrom,parser,parseScript,syntaxArena,newFunDecl,Parsed,Decl,FunDecl,FieldDecl,
+  Located,Param,BorrowKind,FunBody,Expr,TypeExpr,StringPair,diagForDisplay}
+import self.core.{IndexEntry,ElabOutput,ElabContext,ProgramHooks,Platform,Func,DeclExtra,ScriptInfo,ScriptLoop,PosName,Pos as CorePos,
+  elabStart,syntaxArena as coreSyntax}
+import self.core_passes.{MpProgram,mpPlatformOfCross}
+import self.flow.{MfStats,nativeVersion}
+import self.wire.{PassFacts,PreludeStore,WireSource,wireParse,wirePreludes,wireSurface,wireSource,wirePasses}
+import std.json.*
+import std.strings.*
+
+// `cleverc lsp`: a Language Server Protocol server over standard input and output (JSON-RPC 2.0 with
+// Content-Length framing), the port of Clever/Lsp/Server.lean. Documents are synchronised in full.
+//
+// An edit runs the front end of `cleverc check`, on several threads, and publishes its errors or
+// warnings. The position index (core/index.clvr), which elaborates on one thread, is made when a request
+// first needs it, and only for the functions of the document itself.
+//
+// LSP lines count from 0 and characters are UTF-16 code units; positions here count lines and code points
+// from 1. In the source of a package build the document comes first, so its lines are its own.
+//
+// Fs sees nothing above its directory (CLEVER_ROOT, else the working directory), and only relative paths:
+// a file:// URI below it becomes one. A document elsewhere is checked from the editor's text alone.
+
+// ---- framing ----
+data LspInput(val buf: Bytes,val at: U64,val chunk: Bytes)
+enum LspMessage { Message(val j: JsonValue), Malformed(val why: String), Eof }
+
+// More input behind what is there: false at its end.
+partial fun LspInput.more(&mut this,inp: &mut In): Bool {
+  if (this.at != 0) {
+    val rest = lspBytes(this.buf,this.at,this.buf.len)
+    this.buf = rest
+    this.at = 0
+  }
+  val n = inp.readSome(this.chunk)
+  if (n == 0) { return false }
+  val got = this.chunk.share()
+  this.buf.append(got.sub(0,n))
+  true
+}
+partial fun lspBytes(b: &Bytes,from: U64,to: U64): Bytes {
+  var o = Bytes.withCapacity(to-from)
+  o.append(b.sub(from,to-from))
+  o
+}
+// The next header line without its line break, or null at the end of the input.
+partial fun LspInput.line(&mut this,inp: &mut In): Bytes? {
+  var k = 0u64
+  while (true) {
+    while (this.at+k < this.buf.len) {
+      if (this.buf[this.at+k] == 10u8) {
+        var end = this.at+k
+        while (end > this.at && this.buf[end-1] == 13u8) { end -= 1 }
+        val l = lspBytes(this.buf,this.at,end)
+        this.at += k+1
+        return Some(l)
+      }
+      k += 1
+    }
+    if (!this.more(inp)) { return null }
+  }
+  null
+}
+// Anything but the end of the input leaves the session readable.
+partial fun LspInput.next(&mut this,inp: &mut In): LspMessage {
+  var len: U64? = null
+  var lines = 0u64
+  var bad = "a header without Content-Length"
+  while (true) {
+    val l = this.line(inp) ?: return LspMessage.Eof
+    if (l.len == 0) { if (lines == 0) { continue } else { break } }
+    lines += 1
+    val s = String.fromUtf8(l)
+    if (s == null) { bad = "a header line is not UTF-8"; continue }
+    val colon = s.find(":")
+    if (colon == null) { continue }
+    if (trimAscii(s.slice(0,colon)!!).toLowerAscii() != "content-length") { continue }
+    val v = trimAscii(s.slice(colon+1,s.len)!!)
+    val n = natOf(v)
+    if (n == null) { bad = "Content-Length is not a number: $v" } else { len = Some(n) }
+  }
+  val n = len ?: return LspMessage.Malformed(bad)
+  while (this.buf.len-this.at < n) { if (!this.more(inp)) { return LspMessage.Eof } }
+  val body = lspBytes(this.buf,this.at,this.at+n)
+  this.at += n
+  if (!body.isUtf8()) { return LspMessage.Malformed("the body is not UTF-8") }
+  val j = parseJsonBytes(body)
+  if (j is Err) { return LspMessage.Malformed("the body is not JSON (at byte ${j.error.at})") }
+  LspMessage.Message(j!!)
+}
+// Is a whole message in the buffer already, and does it replace the text of `uri`? It stays there.
+partial fun LspInput.supersedes(&this,uri: &String): Bool {
+  var at = this.at
+  var n = 0u64
+  while (true) {
+    var end = at
+    while (end < this.buf.len && this.buf[end] != 10u8) { end += 1 }
+    if (end == this.buf.len) { return false }
+    val l = trimAscii(String.fromUtf8(lspBytes(this.buf,at,end)) ?: return false)
+    at = end+1
+    if (l == "") { break }
+    if (l.toLowerAscii().startsWith("content-length:")) { n = natOf(trimAscii(l.slice(15,l.len)!!)) ?: return false }
+  }
+  if (n == 0 || this.buf.len-at < n) { return false }
+  val r = parseJsonBytes(lspBytes(this.buf,at,at+n))
+  if (r is Err) { return false }
+  val j = r!!
+  lspStr(j,"method") == "textDocument/didChange" && lspUri(j) == uri && lspChange(j) != null
+}
+partial fun lspSend(out: &mut Out,body: &String) {
+  var b = "Content-Length: ${body.len}\r\n\r\n".utf8
+  b.append(body.utf8)
+  out.write(b)
+  val flushed = out.error()
+}
+
+// ---- JSON ----
+partial fun lspQuote(s: &String): String = jsonStr(s.share()).stringify()
+partial fun lspList(xs: &Buf<String>): String {
+  val all = strJoin(xs,",")
+  "[$all]"
+}
+partial fun lspCommas(xs: &Buf<String>): String = strJoin(xs,", ")
+partial fun lspNames(xs: &String): String {
+  val ws = xs.split(" ")
+  var out = Buf<String>()
+  for (i in 0u64 until ws.size()) { out.push(lspQuote(ws.at(i))) }
+  lspList(out)
+}
+// a value by its keys, one after the other: "a.b"
+partial fun lspGet(j: &JsonValue,path: &String): JsonValue? {
+  var v = j.share()
+  val ks = path.split(".")
+  for (i in 0u64 until ks.size()) { v = v.get(ks.at(i)) ?: return null }
+  Some(v)
+}
+partial fun lspStr(j: &JsonValue,path: &String): String {
+  val v = lspGet(j,path) ?: return ""
+  v.asStr() ?: ""
+}
+partial fun lspNat(j: &JsonValue,path: &String): U64 {
+  val v = lspGet(j,path) ?: return 0
+  if (v.kind() != JsonKind.Num) { return 0 }
+  natOf(v.stringify()) ?: 0u64
+}
+partial fun lspUri(j: &JsonValue): String = lspStr(j,"params.textDocument.uri")
+// the text of the last change: with full synchronisation, the document
+partial fun lspChange(j: &JsonValue): String? {
+  val cs = lspGet(j,"params.contentChanges") ?: return null
+  if (cs.kind() != JsonKind.Arr || cs.size() == 0) { return null }
+  val c = cs.at(cs.size()-1) ?: return null
+  val t = c.get("text") ?: return null
+  t.asStr()
+}
+partial fun lspRespond(out: &mut Out,id: &String,result: &String) { lspSend(out,"{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+partial fun lspFail(out: &mut Out,id: &String,code: &String,msg: &String) {
+  lspSend(out,"{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${lspQuote(msg)}}}")
+}
+partial fun lspPublish(out: &mut Out,uri: &String,diags: &String) {
+  lspSend(out,"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":${lspQuote(uri)},\"diagnostics\":$diags}}")
+}
+partial fun lspCapabilities(): String {
+  val kinds = lspNames("namespace type struct enum interface typeParameter parameter variable property enumMember function method law")
+  val mods = lspNames("declaration readonly mutable defaultLibrary")
+  "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":$kinds,\"tokenModifiers\":$mods},\"full\":true},\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true}},\"serverInfo\":{\"name\":\"clever\",\"version\":\"${nativeVersion()}\"}}"
+}
+
+// ---- URIs and paths ----
+partial fun lspHex(c: U8): U64 =
+  if (c >= 48 && c <= 57) (c-48).toU64() else if (c >= 97 && c <= 102) (c-87).toU64() else if (c >= 65 && c <= 70) (c-55).toU64() else 16
+partial fun lspPathOf(uri: &String): String {
+  val s = if (uri.startsWith("file://localhost/")) uri.slice(16,uri.len)!! else if (uri.startsWith("file://")) uri.slice(7,uri.len)!! else uri.share()
+  val b = s.utf8
+  var o = Bytes()
+  var i = 0u64
+  while (i < b.len) {
+    if (b[i] == 37u8 && i+2 < b.len) {
+      val hi = lspHex(b[i+1])
+      val lo = lspHex(b[i+2])
+      if (hi < 16 && lo < 16) { o.push((hi*16+lo).truncU8()); i += 3; continue }
+    }
+    o.push(b[i])
+    i += 1
+  }
+  String.fromUtf8(o) ?: s
+}
+partial fun lspUriOf(path: &String): String {
+  val b = path.utf8
+  val hex = b"0123456789ABCDEF"
+  var o = Bytes()
+  o.append(b"file://")
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 47 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126) { o.push(c) }
+    else { o.push(37u8); o.push(hex[(c >> 4).toU64()]); o.push(hex[(c & 15).toU64()]) }
+  }
+  String(o)
+}
+// base: the directory of Fs as this document's URI spells it; rel: the path below it, or the whole one
+data LspPlace(val path: String,val base: String,val rel: String,val inside: Bool)
+partial fun lspBelow(base: &String,path: &String): String? {
+  if (base == "/") { return path.slice(1,path.len) }
+  if (path.startsWith("$base/")) path.slice(base.len+1,path.len) else null
+}
+partial fun lspPlace(roots: &Buf<String>,path: String): LspPlace {
+  if (path.startsWith("/")) {
+    val p = display(path)
+    for (i in 0u64 until roots.len) {
+      val rel = lspBelow(roots[i],p)
+      if (rel != null) { return LspPlace(path.share(),roots[i].share(),rel.share(),true) }
+    }
+  }
+  LspPlace(path.share(),"",path.share(),false)
+}
+// How the directory of Fs may be spelled. The environment's PWD may be that of another process, so pwd
+// says it, with the links that were followed to it and without.
+partial fun lspRoots(p: &mut Proc,args: &Args): Buf<String> {
+  var found = Buf<String>()
+  val set = envString(args,"CLEVER_ROOT") ?: ""
+  if (set.startsWith("/")) { found.push(display(set)) }
+  var how = Buf<Bytes>()
+  how.push(b"-L")
+  how.push(b"-P")
+  for (i in 0u64 until how.len) {
+    var a = Buf<Bytes>()
+    a.push(how[i].share())
+    val r = p.runIn(b"/bin/pwd",a,if (set.startsWith("/")) set.utf8 else b"",procForever)
+    if (r != null && r.status == 0) {
+      val s = String.fromUtf8(r.out.share()) ?: ""
+      val dir = if (s.endsWith("\n")) s.slice(0,s.len-1)!! else s
+      if (dir.startsWith("/")) { found.push(joinPath(dir,if (set.startsWith("/") || set == "") "." else set.share())) }
+    }
+  }
+  var out = Buf<String>()
+  for (i in 0u64 until found.len) {
+    if (!strMember(out,found[i])) { out.push(found[i].share()) }
+    // the links /tmp, /var and /etc of macOS
+    if (found[i].startsWith("/private/")) { val s = found[i].slice(8,found[i].len)!!; if (!strMember(out,s)) { out.push(s) } }
+  }
+  out
+}
+
+// ---- positions and tokens ----
+partial fun lspUtf16(line: &String,col: U64): U64 {
+  var n = 0u64
+  var k = 1u64
+  for (c in line.codepoints()) {
+    if (k >= col) { break }
+    n += if (c > 0xffffu32) 2u64 else 1u64
+    k += 1
+  }
+  n
+}
+partial fun lspColumn(line: &String,ch: U64): U64 {
+  var u = 0u64
+  var col = 1u64
+  for (c in line.codepoints()) {
+    if (u >= ch) { break }
+    u += if (c > 0xffffu32) 2u64 else 1u64
+    col += 1
+  }
+  col
+}
+partial fun lspLine(ls: &Buf<String>,n: U64): String = if (n >= 1 && n <= ls.len) ls[n-1].share() else ""
+partial fun lspPos(ls: &Buf<String>,p: Pos): String = "{\"line\":${if (p.line == 0) 0u64 else p.line-1},\"character\":${lspUtf16(lspLine(ls,p.line),p.col)}}"
+partial fun lspRange(ls: &Buf<String>,a: Pos,b: Pos): String = "{\"start\":${lspPos(ls,a)},\"end\":${lspPos(ls,b)}}"
+partial fun lspTokRange(d: &LspDoc,k: U64): String = lspRange(d.lines,d.toks[k].pos,d.toks[k].stop)
+
+// the identifier at token k, or ""
+partial fun lspIdent(ts: &Buf<Token>,k: U64): String {
+  if (k >= ts.len) { return "" }
+  val t = ts[k].tok.share()
+  if (t is Tok.Ident) t.name.share() else ""
+}
+partial fun lspTok(ts: &Buf<Token>,k: U64): Tok = ts[k].tok.share()
+partial fun lspDot(ts: &Buf<Token>,k: U64): Bool = k < ts.len && (lspTok(ts,k) is Tok.Dot || lspTok(ts,k) is Tok.QuestionDot)
+partial fun lspFirstAt(ts: &Buf<Token>,p: Pos): U64 {
+  var lo = 0u64
+  var hi = ts.len
+  while (lo < hi) {
+    val mid = (lo+hi)/2
+    if (ts[mid].pos.lt(p)) { lo = mid+1 } else { hi = mid }
+  }
+  lo
+}
+// The token that covers p; an identifier also does at its end.
+partial fun lspTokenAt(ts: &Buf<Token>,p: Pos): U64? {
+  var k = lspFirstAt(ts,Pos(p.line,p.col+1))
+  while (k > 0) {
+    k -= 1
+    if (lspTok(ts,k) is Tok.Newline || lspTok(ts,k) is Tok.Eof) { continue }
+    if (p.lt(ts[k].stop) || (p == ts[k].stop && lspTok(ts,k) is Tok.Ident)) { return Some(k) }
+    if (ts[k].stop.lt(p)) { return null }
+  }
+  null
+}
+// The token that names n in the declaration or binding at p: the first such identifier from p on, in its line.
+partial fun lspNameAfter(ts: &Buf<Token>,p: Pos,n: &String): U64? {
+  if (p.line == 0) { return null }
+  val from = lspFirstAt(ts,p)
+  for (k in from until natLess(ts.len,from+64)) {
+    if (ts[k].pos.line != p.line) { return null }
+    if (lspIdent(ts,k) == n) { return Some(k) }
+  }
+  null
+}
+fun natLess(a: U64,b: U64): U64 = if (a < b) a else b
+// `X.get`, `Point$sum`, `mlib::/net::fetch`: the last part
+partial fun lspShort(n: &String): String {
+  var s = lspGlobal(n)
+  val d = s.rfind("\$")
+  if (d != null) { s = s.slice(d+1,s.len)!! }
+  val p = s.rfind(".")
+  if (p != null) { s = s.slice(p+1,s.len)!! }
+  s
+}
+// without the package and the module
+partial fun lspGlobal(n: &String): String {
+  val c = n.rfind("::") ?: return n.share()
+  n.slice(c+2,n.len)!!
+}
+// The same for each name in a rendered type.
+partial fun lspPlain(t: &Bytes): String {
+  var o = Bytes()
+  var i = 0u64
+  while (i < t.len) {
+    if (t[i] == 58u8 && i+1 < t.len && t[i+1] == 58u8) {
+      while (o.len != 0 && (isIdentChar(o[o.len-1].toU32()) || o[o.len-1] == 47u8 || o[o.len-1] == 46u8 || o[o.len-1] == 45u8)) { o.truncate(o.len-1) }
+      i += 2
+    } else { o.push(t[i]); i += 1 }
+  }
+  String(o)
+}
+
+// ---- documents ----
+// One fact of the position index. at: 0:0 for none. what: "", local, const, fun, share, .. or decl, for the
+// binding of a local; or type, for a declared type (def alone, wherever it is)
+data LspEntry(val pos: Pos,val ty: String,val def: Pos,val what: String,val name: String,val kind: String)
+// A text that compiled. Completion and signature help use it while the current text does not.
+// whole: what the compiler parsed, preludes included, for the index.
+data LspView(val full: String,val whole: Parsed?,val lines: Buf<String>,val toks: Buf<Token>,val ast: Parsed,val core: ElabOutput,val indexed: Bool,val index: Buf<LspEntry>)
+// ok: `good` is of this text. full: what the compiler saw.
+data LspDoc(val uri: String,val place: LspPlace,val text: String,val lines: Buf<String>,val toks: Buf<Token>,val ast: Parsed?,
+  val ok: Bool,val diags: String,val good: LspView?)
+// tool: the absolute directory of the toolchain, which Fs may have as `.toolchain` (cli_frontdoor.clvr)
+data LspServer(val roots: Buf<String>,val tool: String,val opts: MirrorOptions,val load: LoadOptions,val docs: Buf<LspDoc>,val down: Bool)
+
+partial fun LspServer.find(&this,uri: &String): U64? {
+  for (i in 0u64 until this.docs.len) { if (this.docs[i].uri == uri) { return Some(i) } }
+  null
+}
+// The document's own declarations, with the names they have in it.
+partial fun lspParse(text: &String,ts: &Buf<Token>,script: Bool): Parsed? {
+  if (script) {
+    val r = parseScript(text)
+    if (r is Err) { return null }
+    return Some(r!!)
+  }
+  val h = headerCut(ts)
+  if (h is Err) { return null }
+  val cut = h!!
+  val body = stripModifiersFrom(ts,cut.next)
+  if (body is Err) { return null }
+  val rest = body!!
+  var state = parser(rest.toks.share(),syntaxArena())
+  val r = state.program(false)
+  if (r is Err) { return null }
+  Some(r!!)
+}
+// What the compiler sees: the text, or the build of its package with the open documents in place of their files.
+partial fun LspServer.source(&this,fs: &mut Fs,place: &LspPlace,text: &String): Result<String,String> {
+  if (!place.inside) {
+    val h = headerResult(text)
+    if (h is Ok) {
+      if (h.value.pkg.share() != null || h.value.imports.len != 0) {
+        val root = if (this.roots.len == 0) "its working directory" else this.roots[0].share()
+        return Err("${place.path}: packages and imports need a file below the server's directory ($root); start `cleverc lsp` in the workspace, or set CLEVER_ROOT")
+      }
+    }
+  }
+  var memo = loadMemo()
+  for (i in 0u64 until this.docs.len) {
+    val d = this.docs[i].share()
+    if (d.place.inside && d.place.rel != place.rel) { memo.texts.keep(realPath(fs,d.place.rel),d.text.share(),true) }
+  }
+  val src = loadSourceWith(fs,place.rel,text,this.load,memo)
+  // after an error its directory is still open
+  memo.texts.close(fs)
+  src
+}
+// A server leaves nothing in the workspace of a user who did not ask for it with --cache.
+partial fun lspStore(o: &MirrorOptions,c: &mut Clock): PreludeStore =
+  if (o.cache == "" && o.root != "") PreludeStore("","") else o.store(c)
+suspend fun LspServer.check(&this,fs: &mut Fs,c: &mut Clock,full: &String,whole: &mut Buf<Parsed>): Result<ElabOutput,String> {
+  var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
+  var facts = PassFacts(false)
+  val input = wireParse(full,this.opts.jobs,Buf<String>())?
+  val p = wirePreludes(fs,this.opts.root,full,input,lspStore(this.opts,c))?
+  whole.push(p.share())
+  val core = mirrorCheck(p,this.opts,c,t,facts)?
+  mirrorProfile(fs,core,this.opts,c,t)?
+  Ok(core)
+}
+suspend fun LspServer.analyze(&this,fs: &mut Fs,c: &mut Clock,uri: String,text: String): LspDoc {
+  val place = lspPlace(this.roots,lspPathOf(uri))
+  val lines = splitStrings(text,"\n")
+  val script = place.path.endsWith(".clvs")
+  val lexed = tokenize(text)
+  val toks = if (lexed is Ok) lexed.value.share() else Buf<Token>()
+  val ast = if (lexed is Ok) lspParse(text,toks,script) else null
+  var good: LspView? = null
+  val k = this.find(uri)
+  if (k != null) { good = this.docs[k].good.share() }
+  var ok = false
+  var diags = ""
+  var index = Buf<LspEntry>()
+  var full = text.share()
+  var whole = Buf<Parsed>()
+  var core: Result<ElabOutput,String> = Err("")
+  if (script) { core = lspScript(fs,c,this,text,index) }
+  else {
+    val src = this.source(fs,place,text)
+    if (src is Err) { core = Err(src.error.share()) }
+    else { full = src!!; core = this.check(fs,c,full,whole) }
+  }
+  val result = core
+  if (result is Err) {
+    val e = relocate(full,result.error)
+    val ms = diagForDisplay(e)
+    var out = Buf<String>()
+    for (i in 0u64 until ms.len) { out.push(lspDiagnostic(lines,toks,ms[i],1)) }
+    if (ms.len == 0) { out.push(lspDiagnostic(lines,toks,e,1)) }
+    diags = lspList(out)
+  } else {
+    val done = result!!
+    val ws = done.program.warnings.share()
+    var seen = Buf<String>()
+    var out = Buf<String>()
+    for (i in 0u64 until ws.len) {
+      val w = String(ws[i].share())
+      val at = lspSplitError(w)
+      if (at.pos.line == 0 || at.pos.line > lines.len || strMember(seen,w)) { continue }
+      seen.push(w.share())
+      val msg = if (at.msg.startsWith("warning: ")) at.msg.slice(9,at.msg.len)!! else at.msg.share()
+      out.push(lspDiagnostic(lines,toks,at.pos.errorAt(msg),2))
+    }
+    diags = lspList(out)
+    if (ast != null) { ok = true; good = Some(LspView(full,if (whole.len == 0) null else Some(whole[0].share()),lines.share(),toks.share(),ast.share(),done,script,index)) }
+  }
+  LspDoc(uri,place,text,lines,toks,ast,ok,diags,good)
+}
+data LspError(val pos: Pos,val msg: String)
+// "L:C: msg"
+partial fun lspSplitError(e: &String): LspError {
+  val none = LspError(Pos(0,0),e.share())
+  val a = e.find(":") ?: return none
+  val b = e.findFrom(":",a+1) ?: return none
+  val l = natOf(e.slice(0,a)!!) ?: return none
+  val c = natOf(e.slice(a+1,b)!!) ?: return none
+  LspError(Pos(l,c),trimAscii(e.slice(b+1,e.len)!!))
+}
+// On the token at its position; an error of another file names it, and stands at the start.
+partial fun lspDiagnostic(ls: &Buf<String>,ts: &Buf<Token>,e: &String,severity: U64): String {
+  val x = lspSplitError(e)
+  var a = Pos(1,1)
+  var b = Pos(1,1)
+  var msg = x.msg.share()
+  if (x.pos.line > ls.len) { msg = "in an imported file, line ${x.pos.line}: ${x.msg}" }
+  else if (x.pos.line != 0) {
+    a = x.pos
+    b = Pos(a.line,a.col+1)
+    val k = lspFirstAt(ts,a)
+    if (k < ts.len && ts[k].pos == a && ts[k].stop.line == a.line && a.lt(ts[k].stop)) { b = ts[k].stop }
+  }
+  "{\"range\":${lspRange(ls,a,b)},\"severity\":$severity,\"source\":\"clever\",\"message\":${lspQuote(msg)}}"
+}
+
+// ---- the position index ----
+partial fun lspCorePos(p: CorePos): Pos = Pos(p.line,p.col)
+partial fun LspServer.context(&this,p: Parsed,script: ScriptInfo?,hooks: &mut Buf<ProgramHooks>): Result<ElabContext,String> {
+  val target = mpPlatformOfCross(this.opts.target) ?: return Err("invalid platform")
+  var parsed = p
+  val h = wireSurface(parsed)?
+  var sx = coreSyntax()
+  val ast = wireSource(parsed,sx)?
+  hooks.push(h.share())
+  Ok(elabStart(sx,ast,true,script,Platform(target.os.utf8,target.arch.utf8),h))
+}
+// Preludes have lines of their own, so an entry of one could pass for an entry of the document: what
+// declares nothing in its tokens is not elaborated. The entries leave the elaborator, which copies those
+// that it has when it records one: so after each function.
+partial fun lspEntries(ctx: &mut ElabContext,out: &mut Buf<LspEntry>) {
+  val es = ctx.s.index.share()
+  if (es == null) { return }
+  ctx.s.index = Some(Buf<IndexEntry>())
+  for (i in 0u64 until es.len) {
+    val e = es[i].share()
+    val ty = e.ty.share()
+    val def = e.defPos
+    out.push(LspEntry(lspCorePos(e.pos),if (ty == null) "" else lspPlain(ty),if (def == null) Pos(0,0) else lspCorePos(def),
+      String(e.what.share()),String(e.name.share()),String(e.kind.share())))
+  }
+}
+partial fun LspServer.indexOf(&this,v: &LspView): Result<Buf<LspEntry>,String> {
+  val p = v.whole.share() ?: return Err("")
+  var hs = Buf<ProgramHooks>()
+  var ctx = this.context(p,null,hs)?
+  val h = hs[0].share()
+  val tables = ctx.elabTables(h)
+  if (tables is Err) { return Err(String(tables.error.share())) }
+  var errs = Buf<Bytes>()
+  var work = Buf<U64>()
+  val ds = ctx.s.decls.share()
+  var out = Buf<LspEntry>()
+  for (i in 0u64 until ds.len) {
+    val p = lspCorePos(ds[i].pos)
+    val name = String(ds[i].name.share())
+    val x = ds[i].extra.share()
+    val own = p.line <= v.lines.len && lspNameAfter(v.toks,p,lspShort(name)) != null
+    if (x is DeclExtra.Func) { if (own) { work.push(i) } }
+    else if (x is DeclExtra.Law) { if (own) { val done = ctx.elabLaw(h.resolve,x.d) } }
+    else if (own || p.line > v.lines.len) { out.push(LspEntry(Pos(0,0),"",p,"type",name,"")) }
+  }
+  lspEntries(ctx,out)
+  for (j in 0u64 until work.len) {
+    var one = Buf<U64>()
+    one.push(work[j])
+    ctx.elabFuncsHere(h,one,errs)
+    lspEntries(ctx,out)
+  }
+  Ok(out)
+}
+// Document k with the index of its last text that compiled.
+partial fun LspServer.need(&mut this,k: U64) {
+  val g = this.docs[k].good.share()
+  if (g == null) { return }
+  if (g.indexed) { return }
+  val ix = this.indexOf(g)
+  var v = g.share()
+  v.indexed = true
+  v.whole = null
+  if (ix is Ok) { v.index = ix.value.share() }
+  this.docs[k].good = Some(v)
+}
+
+// ---- scripts (SPEC-v3 §7.1) ----
+// Identifier uses and the extents of loops.
+partial fun lspScriptInfo(ts: &Buf<Token>): ScriptInfo {
+  var uses = Buf<PosName>()
+  var loops = Buf<ScriptLoop>()
+  for (k in 0u64 until ts.len) {
+    val t = ts[k].tok.share()
+    val at = CorePos(ts[k].pos.line,ts[k].pos.col)
+    if (t is Tok.Ident) { uses.push(PosName(at,t.name.utf8)) }
+    if (t !is Tok.Kw) { continue }
+    if (t.k != Keyword.For && t.k != Keyword.While) { continue }
+    // the header, then a block or the rest of the line
+    var j = k+1
+    var depth = 0u64
+    var started = false
+    var stop = ts[ts.len-1].pos
+    while (j < ts.len) {
+      val u = ts[j].tok.share()
+      if (u is Tok.Lparen || u is Tok.Lbracket) { depth += 1 }
+      if ((u is Tok.Rparen || u is Tok.Rbracket) && depth > 0) { depth -= 1 }
+      if (u is Tok.Lbrace) { depth += 1; started = true }
+      if (u is Tok.Rbrace) {
+        if (depth > 0) { depth -= 1 }
+        if (started && depth == 0) { stop = ts[j].stop; break }
+      }
+      if ((u is Tok.Newline || u is Tok.Eof) && depth == 0 && !started && j > k+1 && lspTok(ts,j-1) !is Tok.Rparen) { stop = ts[j].pos; break }
+      j += 1
+    }
+    loops.push(ScriptLoop(at,CorePos(stop.line,stop.col)))
+  }
+  ScriptInfo(uses,loops)
+}
+// The top-level statements form main, which has `io` when they name it.
+suspend fun lspScript(fs: &mut Fs,c: &mut Clock,s: &LspServer,text: &String,index: &mut Buf<LspEntry>): Result<ElabOutput,String> {
+  var ts = tokenize(text)?
+  val info = lspScriptInfo(ts)
+  var p = parseScript(text)?
+  if (p.stmts.len != 0) {
+    for (i in 0u64 until p.program.decls.len) {
+      val d = p.arena.decls[p.program.decls[i]].share()
+      if (d.name() == "main") { return Err(d.pos().errorAt("a script with top-level statements has an implicit `main`; rename this declaration")) }
+    }
+    val at = p.arena.stmts[p.stmts[0]].pos()
+    var usesIo = false
+    for (k in 0u64 until ts.len) { if (lspIdent(ts,k) == "io") { usesIo = true; break } }
+    var ps = Buf<Param>()
+    if (usesIo) {
+      val ty = p.arena.addTypeExpr(TypeExpr.Named(at,"Io"))
+      ps.push(Param(at,"io",BorrowKind.Own,ty,null))
+      ts.push(Token(Tok.Ident("Io"),at,at))
+    }
+    val stmts = p.stmts.share()
+    val body = p.arena.addExpr(Expr.Block(at,stmts))
+    val id = p.arena.addDecl(Decl.Func(newFunDecl(at,"main",ps,null,FunBody.Expr(body))))
+    p.program.decls.push(id)
+    p.stmts = Buf<U64>()
+  }
+  val input = WireSource(p,ts,s.opts.jobs)
+  val whole = wirePreludes(fs,s.opts.root,text,input,lspStore(s.opts,c))?
+  var hs = Buf<ProgramHooks>()
+  var ctx = s.context(whole,Some(info),hs)?
+  val h = hs[0].share()
+  val tables = ctx.elabTables(h)
+  if (tables is Err) { return Err(String(tables.error.share())) }
+  var errs = tables!!
+  val work = ctx.funcDecls()
+  for (j in 0u64 until work.len) {
+    var one = Buf<U64>()
+    one.push(work[j])
+    ctx.elabFuncsHere(h,one,errs)
+    lspEntries(ctx,index)
+  }
+  val raw = ctx.elabFinish(h,errs)
+  if (raw is Err) { return Err(String(raw.error.share())) }
+  lspEntries(ctx,index)
+  var facts = PassFacts(false)
+  var late = Buf<MpProgram>()
+  wirePasses(raw!!,false,s.opts.jobs,facts,late)
+}
+
+// ---- hover ----
+partial fun lspMode(v: &LspView,f: &Func,i: U64): String {
+  val q = f.params[i].share()
+  "${String(q.name.share())}: ${String(q.mode.render())}${lspType(v,q.ty)}"
+}
+partial fun lspType(v: &LspView,ty: U64): String = lspPlain(v.core.arena.types.render(ty))
+data LspSig(val name: String,val params: Buf<String>,val ret: String)
+partial fun lspSignature(v: &LspView,f: &Func,dropThis: Bool): LspSig {
+  var ps = Buf<String>()
+  for (i in 0u64 until f.params.len) {
+    if (!dropThis || String(f.params[i].name.share()) != "this") { ps.push(lspMode(v,f,i)) }
+  }
+  LspSig(lspShort(String(f.name.share())),ps,lspType(v,f.ret))
+}
+partial fun LspSig.detail(&this): String = "(${lspCommas(this.params)}): ${this.ret}"
+partial fun lspFunc(v: &LspView,n: &String): U64? {
+  for (i in 0u64 until v.core.program.funcs.len) { if (String(v.core.program.funcs[i].name.share()) == n) { return Some(i) } }
+  null
+}
+partial fun lspConst(v: &LspView,n: &String): String? {
+  for (i in 0u64 until v.core.program.consts.len) {
+    if (String(v.core.program.consts[i].name.share()) == n) { return Some(lspType(v,v.core.program.consts[i].ty)) }
+  }
+  null
+}
+partial fun lspData(v: &LspView,n: &String): U64? {
+  for (i in 0u64 until v.core.program.datas.len) { if (lspGlobal(String(v.core.program.datas[i].name.share())) == n) { return Some(i) } }
+  null
+}
+partial fun lspFields(v: &LspView,i: U64): Buf<String> {
+  var out = Buf<String>()
+  val fs = v.core.program.datas[i].fields.share()
+  for (j in 0u64 until fs.len) { out.push("${String(fs[j].name.share())}: ${lspType(v,fs[j].ty)}") }
+  out
+}
+// the lines of the contract clauses below the header at line n
+partial fun lspContracts(ls: &Buf<String>,n: U64): Buf<String> {
+  var out = Buf<String>()
+  var i = n
+  while (i < ls.len) {
+    val t = trimAscii(ls[i])
+    if (t.startsWith("requires") || t.startsWith("ensures") || t.startsWith("decreases")) { out.push(t) }
+    else if (!t.startsWith("proof by") && !(out.len > 0 && t != "" && ls[i].startsWith("    "))) { break }
+    i += 1
+  }
+  out
+}
+data LspProof(val name: String,val status: String,val function: String)
+// F.proofs.json beside the file: null without one
+partial fun lspProofs(fs: &mut Fs,place: &LspPlace): Buf<LspProof>? {
+  if (!place.inside) { return null }
+  val dot = place.rel.rfind(".") ?: return null
+  val text = readText(fs,"${place.rel.slice(0,dot)!!}.proofs.json")
+  if (text is Err) { return null }
+  var out = Buf<LspProof>()
+  val json = text!!
+  val j = parseJson(json)
+  if (j is Err) { return Some(out) }
+  val top = j!!
+  val laws = top.get("laws") ?: return Some(out)
+  for (i in 0u64 until laws.size()) {
+    val l = laws.at(i) ?: break
+    out.push(LspProof(lspStr(l,"name"),lspStr(l,"status"),lspStr(l,"function")))
+  }
+  Some(out)
+}
+partial fun lspFunHover(fs: &mut Fs,d: &LspDoc,v: &LspView,name: &String): String? {
+  val k = lspFunc(v,name) ?: return null
+  val f = v.core.program.funcs[k].share()
+  val kw = if (f.isPartial) "partial fun" else if (f.isExtern) "extern fun" else if (f.isExport) "export fun" else "fun"
+  val short = lspShort(name)
+  val own = f.pos.line <= d.lines.len && lspNameAfter(d.toks,lspCorePos(f.pos),short) != null
+  var out = Buf<String>()
+  out.push("```clever")
+  out.push("$kw ${lspGlobal(name)}${lspSignature(v,f,false).detail()}")
+  if (own) { val cs = lspContracts(d.lines,f.pos.line); for (i in 0u64 until cs.len) { out.push(cs[i].share()) } }
+  out.push("```")
+  var es = Buf<String>()
+  if (f.eff.isPartial) { es.push("partial") }
+  if (f.eff.isSuspend) { es.push("suspend") }
+  if (f.eff.abort) { es.push("abort") }
+  out.push("effects: `{${lspCommas(es)}}`")
+  val proofs = lspProofs(fs,d.place)
+  var laws = Buf<String>()
+  val ls = v.core.program.laws.share()
+  for (i in 0u64 until ls.len) {
+    // laws of other files are not in the document's lines
+    if (!lspLine(d.lines,ls[i].pos.line).contains("$short(")) { continue }
+    val n = String(ls[i].name.share())
+    if (lspNameAfter(d.toks,lspCorePos(ls[i].pos),lspShort(n)) == null) { continue }
+    var status = "no manifest (run `clever prove`)"
+    if (proofs != null) {
+      status = "not in the manifest"
+      for (j in 0u64 until proofs.len) { if (proofs[j].name == n) { status = proofs[j].status.share(); break } }
+    }
+    laws.push("- law `$n`: $status")
+  }
+  if (proofs != null) { for (j in 0u64 until proofs.len) { if (proofs[j].function == name) { laws.push("- `${proofs[j].name}`: ${proofs[j].status}") } } }
+  if (laws.len != 0) { out.push("laws:"); for (i in 0u64 until laws.len) { out.push(laws[i].share()) } }
+  Some(strJoin(out,"\n"))
+}
+partial fun lspDataHover(v: &LspView,n: &String): String? {
+  val i = lspData(v,n) ?: return null
+  val x = v.core.program.datas[i].share()
+  if (!x.isEnum) { return Some("data $n(${lspCommas(lspFields(v,i))})") }
+  var vs = Buf<String>()
+  for (j in 0u64 until x.variants.len) {
+    val fs = x.variants[j].fields.share()
+    var ps = Buf<String>()
+    for (m in 0u64 until fs.len) { ps.push("${String(fs[m].name.share())}: ${lspType(v,fs[m].ty)}") }
+    val name = String(x.variants[j].name.share())
+    vs.push(if (ps.len == 0) name else "$name(${lspCommas(ps)})")
+  }
+  Some("enum $n { ${lspCommas(vs)} }")
+}
+partial fun lspCode(s: &String): String = "```clever\n$s\n```"
+partial fun lspHoverText(fs: &mut Fs,d: &LspDoc,v: &LspView,k: U64): String? {
+  val at = d.toks[k].pos
+  val word = lspIdent(d.toks,k)
+  var name = v.index.len
+  var ty = ""
+  var bound = v.index.len
+  // the last recorded first
+  for (j in 0u64 until v.index.len) {
+    val i = v.index.len-1-j
+    if (v.index[i].what == "decl") { continue }
+    if (v.index[i].pos != at) { continue }
+    if (name == v.index.len && v.index[i].what != "") { name = i }
+    if (ty == "") { ty = v.index[i].ty.share() }
+  }
+  if (name == v.index.len) { name = lspMemberUse(d,v,k) }
+  if (name != v.index.len) {
+    val e = v.index[name].share()
+    if (e.what == "fun") { return lspFunHover(fs,d,v,e.name) }
+    val shown = if (ty == "") "?" else ty.share()
+    val kw = if (e.what == "const") "const" else "val"
+    return Some(lspCode("$kw ${lspGlobal(e.name)}: $shown"))
+  }
+  if (word != "") {
+    for (i in 0u64 until v.index.len) {
+      if (v.index[i].what != "decl" || v.index[i].name != word || v.index[i].pos.line != at.line) { continue }
+      if (lspNameAfter(d.toks,v.index[i].pos,word) == k) { bound = i; break }
+    }
+  }
+  if (bound != v.index.len) {
+    val e = v.index[bound].share()
+    val decl = if (e.kind == "var") "var $word: " else if (e.kind == "param.mut") "$word: &mut " else if (e.kind == "param") "$word: " else "val $word: "
+    return Some(lspCode("$decl${e.ty}"))
+  }
+  if (word != "" && k > 0) {
+    val before = d.toks[k-1].tok.share()
+    if (before is Tok.Kw) {
+      if (lspFunc(v,word) != null) { return lspFunHover(fs,d,v,word) }
+      val c = lspConst(v,word)
+      if (c != null) { val t = c.share(); return Some(lspCode("const $word: $t")) }
+    }
+    // the name of a method: `fun T.f`
+    if (lspDot(d.toks,k-1) && k > 2 && lspTok(d.toks,k-3) is Tok.Kw) {
+      val m = "${lspIdent(d.toks,k-2)}\$$word"
+      if (lspFunc(v,m) != null) { return lspFunHover(fs,d,v,m) }
+    }
+  }
+  if (word != "" && !lspDot(d.toks,if (k == 0) d.toks.len else k-1)) {
+    val t = lspDataHover(v,word)
+    if (t != null) { return Some(lspCode(t)) }
+  }
+  if (ty == "") null else Some(lspCode(ty))
+}
+partial fun lspHover(fs: &mut Fs,d: &LspDoc,p: Pos): String {
+  val v = d.good.share()
+  if (!d.ok || v == null) { return "null" }
+  val k = lspTokenAt(d.toks,p) ?: return "null"
+  val s = lspHoverText(fs,d,v,k) ?: return "null"
+  "{\"contents\":{\"kind\":\"markdown\",\"value\":${lspQuote(s)}},\"range\":${lspTokRange(d,k)}}"
+}
+
+// ---- definition and symbols ----
+// A path of Fs as the client sees it.
+partial fun LspServer.shown(&this,d: &LspDoc,path: &String): String {
+  if (!path.startsWith(".toolchain/")) { return joinPath(d.place.base,path) }
+  val p = joinPath(this.tool,path.slice(11,path.len)!!)
+  val at = lspPlace(this.roots,p.share())
+  if (at.inside && d.place.inside) joinPath(d.place.base,at.rel) else p
+}
+partial fun LspServer.definition(&this,d: &LspDoc,p: Pos): String {
+  val v = d.good.share()
+  if (!d.ok || v == null) { return "null" }
+  val k = lspTokenAt(d.toks,p) ?: return "null"
+  val at = d.toks[k].pos
+  var def = Pos(0,0)
+  var name = ""
+  for (j in 0u64 until v.index.len) {
+    val i = v.index.len-1-j
+    if (v.index[i].what == "decl" || v.index[i].pos != at) { continue }
+    if (v.index[i].def.line != 0) { def = v.index[i].def; if (v.index[i].what == "fun") { name = lspShort(v.index[i].name) }; break }
+  }
+  if (def.line == 0) {
+    val i = lspMemberUse(d,v,k)
+    if (i != v.index.len) { def = v.index[i].def; name = lspShort(v.index[i].name) }
+  }
+  val word = lspIdent(d.toks,k)
+  if (def.line == 0 && word != "" && !lspDot(d.toks,if (k == 0) d.toks.len else k-1)) {
+    // a type: of this file first
+    for (i in 0u64 until v.index.len) {
+      if (v.index[i].what != "type") { continue }
+      if (lspGlobal(v.index[i].name) != word) { continue }
+      if (def.line == 0 || v.index[i].def.line <= d.lines.len) { def = v.index[i].def }
+    }
+  }
+  if (def.line == 0) { return "null" }
+  if (def.line <= d.lines.len) {
+    // a function of a prelude has no file that Fs could name
+    if (name != "" && lspNameAfter(d.toks,def,name) == null) { return "null" }
+    return "{\"uri\":${lspQuote(lspUriOf(d.place.path))},\"range\":${lspRange(d.lines,def,def)}}"
+  }
+  val segs = segments(v.full).segs.share()
+  for (j in 0u64 until segs.len) {
+    val s = segs[segs.len-1-j].share()
+    if (s.isEntry || s.start > def.line) { continue }
+    val q = Pos(def.line-s.start+1,def.col)
+    val path = this.shown(d,s.path)
+    val ls = splitStrings(s.text,"\n")
+    return "{\"uri\":${lspQuote(lspUriOf(path))},\"range\":${lspRange(ls,q,q)}}"
+  }
+  "null"
+}
+partial fun lspSymbolKind(d: &Decl): U64 = when (d) {
+  is Decl.Func -> 12
+  is Decl.Const -> 14
+  is Decl.Data -> 23
+  is Decl.Enum -> 10
+  is Decl.Law -> 11
+  is Decl.Module -> 2
+  is Decl.Trait -> 11
+  is Decl.Impl -> 5
+  else -> 13
+}
+partial fun lspSymbols(d: &LspDoc): String {
+  val ast = d.ast.share()
+  if (ast == null) { return "[]" }
+  var out = Buf<String>()
+  for (i in 0u64 until ast.program.decls.len) {
+    val x = ast.arena.decls[ast.program.decls[i]].share()
+    val p = x.pos()
+    if (p.line == 0 || p.line > d.lines.len) { continue }
+    val name = x.name()
+    val tok = lspNameAfter(d.toks,p,lspShort(name))
+    val sel = if (tok == null) lspRange(d.lines,p,p) else lspTokRange(d,tok)
+    val end = Pos(p.line,lspLine(d.lines,p.line).len+1)
+    val shown = name.replace("\$",".")
+    out.push("{\"name\":${lspQuote(shown)},\"kind\":${lspSymbolKind(x)},\"range\":${lspRange(d.lines,p,end)},\"selectionRange\":$sel}")
+  }
+  lspList(out)
+}
+
+// ---- the classes of identifiers ----
+const SEM_NAMESPACE: U64 = 0
+const SEM_TYPE: U64 = 1
+const SEM_STRUCT: U64 = 2
+const SEM_ENUM: U64 = 3
+const SEM_INTERFACE: U64 = 4
+const SEM_TPARAM: U64 = 5
+const SEM_PARAM: U64 = 6
+const SEM_VAR: U64 = 7
+const SEM_PROPERTY: U64 = 8
+const SEM_MEMBER: U64 = 9
+const SEM_FUN: U64 = 10
+const SEM_METHOD: U64 = 11
+const SEM_LAW: U64 = 12
+const SEM_DECLARATION: U64 = 1
+const SEM_READONLY: U64 = 2
+const SEM_MUTABLE: U64 = 4
+const SEM_LIBRARY: U64 = 8
+// Token tok names what is declared at def as `name`.
+data LspRef(val tok: U64,val def: Pos,val name: String,val kind: U64,val mods: U64)
+partial fun lspTypeLike(k: U64): Bool = k <= SEM_INTERFACE || k == SEM_LAW
+partial fun lspLocalRef(tok: U64,def: Pos,name: String,kind: &String,mods: U64): LspRef =
+  if (kind == "param") LspRef(tok,def,name,SEM_PARAM,mods)
+  else if (kind == "param.mut") LspRef(tok,def,name,SEM_PARAM,mods|SEM_MUTABLE)
+  else if (kind == "var") LspRef(tok,def,name,SEM_VAR,mods|SEM_MUTABLE)
+  else LspRef(tok,def,name,SEM_VAR,mods|SEM_READONLY)
+partial fun lspBuiltins(): Buf<String> =
+  splitStrings("U8 U16 U32 U64 U128 I8 I16 I32 I64 I128 Bool Unit F32 F64 FastF32 Array Vec Slice Buf Bytes String Map Set Option Result Secret Io"," ")
+// Every declaration of the document, those of modules included.
+partial fun lspDecls(ast: &Parsed): Buf<Decl> {
+  var out = Buf<Decl>()
+  for (i in 0u64 until ast.program.decls.len) {
+    val d = ast.arena.decls[ast.program.decls[i]].share()
+    out.push(d.share())
+    if (d is Decl.Module) { for (j in 0u64 until d.decls.len) { out.push(ast.arena.decls[d.decls[j]].share()) } }
+  }
+  out
+}
+data LspRefs(val toks: Buf<Token>,val out: Buf<LspRef>)
+partial fun LspRefs.add(&mut this,p: Pos,n: &String,kind: U64,mods: U64) {
+  val k = lspNameAfter(this.toks,p,n)
+  if (k != null) { this.out.push(LspRef(k,p,n.share(),kind,mods|SEM_DECLARATION)) }
+}
+partial fun LspRefs.fields(&mut this,fs: &Buf<FieldDecl>) {
+  for (i in 0u64 until fs.len) { this.add(fs[i].pos,fs[i].name,SEM_PROPERTY,if (fs[i].mutable) SEM_MUTABLE else SEM_READONLY) }
+}
+partial fun LspRefs.params(&mut this,ps: &Buf<Param>,kind: U64,mods: U64) {
+  for (i in 0u64 until ps.len) { this.add(ps[i].pos,ps[i].name,kind,if (ps[i].mode == BorrowKind.RefMut) SEM_MUTABLE else mods) }
+}
+partial fun LspRefs.types(&mut this,ts: &Buf<Located>) { for (i in 0u64 until ts.len) { this.add(ts[i].pos,ts[i].name,SEM_TPARAM,0) } }
+partial fun LspRefs.funs(&mut this,fs: &Buf<FunDecl>) {
+  for (i in 0u64 until fs.len) {
+    val f = fs[i].share()
+    this.add(f.pos,lspShort(f.name),if (f.name.contains("\$")) SEM_METHOD else SEM_FUN,0)
+    this.params(f.params,SEM_PARAM,0)
+    this.types(f.tparams)
+  }
+}
+// The names that declarations have, by the token.
+partial fun lspDeclRefs(ts: &Buf<Token>,ast: &Parsed): Buf<LspRef> {
+  var o = LspRefs(ts.share(),Buf<LspRef>())
+  val ds = lspDecls(ast)
+  for (i in 0u64 until ds.len) {
+    val x = ds[i].share()
+    when (x) {
+      is Decl.Func -> { var one = Buf<FunDecl>(); one.push(x.d.share()); o.funs(one) }
+      is Decl.Law -> { o.add(x.d.pos,x.d.name,SEM_LAW,0); o.params(x.d.params,SEM_PARAM,0) }
+      is Decl.Const -> o.add(x.d.pos,x.d.name,SEM_VAR,SEM_READONLY)
+      is Decl.Data -> {
+        o.add(x.d.pos,x.d.name,SEM_STRUCT,0)
+        o.fields(x.d.fields)
+        o.types(x.d.tparams)
+        o.funs(x.d.capMembers)
+        o.funs(x.d.actorMembers)
+      }
+      is Decl.Enum -> {
+        o.add(x.d.pos,x.d.name,SEM_ENUM,0)
+        for (j in 0u64 until x.d.variants.len) {
+          o.add(x.d.variants[j].pos,x.d.variants[j].name,SEM_MEMBER,0)
+          o.fields(x.d.variants[j].fields)
+        }
+        o.types(x.d.tparams)
+      }
+      is Decl.Trait -> {
+        o.add(x.d.pos,x.d.name,SEM_INTERFACE,0)
+        o.funs(x.d.methods)
+        for (j in 0u64 until x.d.laws.len) { o.add(x.d.laws[j].pos,x.d.laws[j].name,SEM_LAW,0) }
+      }
+      is Decl.Impl -> o.funs(x.d.methods)
+      is Decl.Module -> { o.add(x.pos,x.name,SEM_NAMESPACE,0); o.params(x.params,SEM_VAR,SEM_READONLY) }
+      is Decl.Inst -> o.add(x.d.pos,x.d.name,SEM_NAMESPACE,0)
+      is Decl.TypeAlias -> o.add(x.pos,x.name,SEM_TYPE,0)
+      else -> {}
+    }
+  }
+  o.out.share()
+}
+// The token of a use: the one at its position when it spells the name; for a call recorded at its receiver
+// (`p.sum()`, `X.get(..)`) the `.name` after it on the line.
+partial fun lspUseToken(ts: &Buf<Token>,e: &LspEntry): U64? {
+  val i = lspFirstAt(ts,e.pos)
+  if (i >= ts.len) { return null }
+  if (ts[i].pos != e.pos) { return null }
+  val short = lspShort(e.name)
+  val here = lspIdent(ts,i)
+  if (here != "" && (here == e.name || (here == short && !(e.what == "fun" && lspGlobal(e.name).contains("."))))) { return Some(i) }
+  if (e.what != "fun") { return null }
+  var j = i+1
+  while (j+1 < ts.len && ts[j].pos.line == e.pos.line) {
+    if (lspTok(ts,j) is Tok.Dot && lspIdent(ts,j+1) == short) { return Some(j+1) }
+    j += 1
+  }
+  null
+}
+// The entry of the method or member function that token k, after a dot, calls: v.index.len without one.
+partial fun lspMemberUse(d: &LspDoc,v: &LspView,k: U64): U64 {
+  val word = lspIdent(d.toks,k)
+  if (word != "" && k > 0 && lspDot(d.toks,k-1)) {
+    for (i in 0u64 until v.index.len) {
+      if (v.index[i].what != "fun" || v.index[i].pos.line != d.toks[k].pos.line) { continue }
+      if (lspShort(v.index[i].name) != word) { continue }
+      if (lspUseToken(d.toks,v.index[i]) == k) { return i }
+    }
+  }
+  v.index.len
+}
+// The identifiers that the index resolves, each token once; bindings first.
+partial fun lspResolved(d: &LspDoc): Buf<LspRef> {
+  var out = Buf<LspRef>()
+  val v = d.good.share()
+  if (!d.ok || v == null) { return out }
+  var seen = Buf<U8>.zeros(d.toks.len)
+  for (i in 0u64 until v.index.len) {
+    if (v.index[i].what != "decl") { continue }
+    val e = v.index[i].share()
+    val k = lspNameAfter(d.toks,e.pos,e.name)
+    if (k == null) { continue }
+    if (seen[k] != 0) { continue }
+    seen[k] = 1
+    val n = e.name.share()
+    out.push(lspLocalRef(k,e.pos,n,e.kind,SEM_DECLARATION))
+  }
+  for (i in 0u64 until v.index.len) {
+    val e = v.index[i].share()
+    if (e.def.line == 0 || (e.what != "local" && e.what != "const" && e.what != "fun")) { continue }
+    val k = lspUseToken(d.toks,e)
+    if (k == null) { continue }
+    if (seen[k] != 0) { continue }
+    seen[k] = 1
+    val n = lspShort(e.name)
+    if (e.what == "local") { out.push(lspLocalRef(k,e.def,n,e.kind,0)) }
+    else if (e.what == "const") { out.push(LspRef(k,e.def,n,SEM_VAR,SEM_READONLY)) }
+    else { out.push(LspRef(k,e.def,n,if (e.name.contains("\$")) SEM_METHOD else SEM_FUN,0)) }
+  }
+  out
+}
+data LspClasses(val kinds: Buf<U64>,val mods: Buf<U64>)
+partial fun LspClasses.put(&mut this,k: U64,kind: U64,mods: U64) {
+  if (this.kinds[k] == 0) { this.kinds[k] = kind+1; this.mods[k] = mods }
+}
+partial fun lspSemanticTokens(d: &LspDoc): String {
+  val n = d.toks.len
+  var cls = LspClasses(Buf<U64>.zeros(n),Buf<U64>.zeros(n))
+  var recent = d.ast.share()
+  val g = d.good.share()
+  if (recent == null && g != null) { recent = Some(g.ast.share()) }
+  val ast = recent
+  var ds = Buf<Decl>()
+  if (ast != null) {
+    val rs = lspDeclRefs(d.toks,ast)
+    for (i in 0u64 until rs.len) { cls.put(rs[i].tok,rs[i].kind,rs[i].mods) }
+    ds = lspDecls(ast)
+  }
+  val rs = lspResolved(d)
+  for (i in 0u64 until rs.len) { cls.put(rs[i].tok,rs[i].kind,rs[i].mods) }
+  val builtins = lspBuiltins()
+  for (k in 0u64 until n) {
+    val w = lspIdent(d.toks,k)
+    if (w == "" || cls.kinds[k] != 0) { continue }
+    if (k == 0 || !lspDot(d.toks,k-1)) {
+      for (i in 0u64 until ds.len) {
+        val x = ds[i].share()
+        val kind = if (x is Decl.Data) SEM_STRUCT else if (x is Decl.Enum) SEM_ENUM else if (x is Decl.Trait) SEM_INTERFACE
+          else if (x is Decl.TypeAlias) SEM_TYPE else if (x is Decl.Module || x is Decl.Inst) SEM_NAMESPACE else SEM_LAW
+        if (kind != SEM_LAW && x.name() == w) { cls.put(k,kind,0) }
+      }
+      if (strMember(builtins,w)) { cls.put(k,SEM_TYPE,SEM_LIBRARY) }
+      continue
+    }
+    // `E.V`
+    val owner = if (k >= 2) lspIdent(d.toks,k-2) else ""
+    for (i in 0u64 until ds.len) {
+      val x = ds[i].share()
+      if (x !is Decl.Enum || owner == "") { continue }
+      if (x.d.name != owner) { continue }
+      for (j in 0u64 until x.d.variants.len) { if (x.d.variants[j].name == w) { cls.put(k,SEM_MEMBER,0) } }
+    }
+    val call = k+1 < n && (lspTok(d.toks,k+1) is Tok.Lparen || lspTok(d.toks,k+1) is Tok.Lbrace)
+    cls.put(k,if (call) SEM_METHOD else SEM_PROPERTY,0)
+  }
+  var nums = Buf<String>()
+  var line = 1u64
+  var ch = 0u64
+  for (k in 0u64 until n) {
+    if (cls.kinds[k] == 0) { continue }
+    val t = d.toks[k].share()
+    if (t.pos.line > d.lines.len || t.stop.line != t.pos.line) { continue }
+    val text = lspLine(d.lines,t.pos.line)
+    val at = lspUtf16(text,t.pos.col)
+    val len = lspUtf16(text,t.stop.col)-at
+    nums.push("${t.pos.line-line},${if (t.pos.line == line) at-ch else at},$len,${cls.kinds[k]-1},${cls.mods[k]}")
+    line = t.pos.line
+    ch = at
+  }
+  "{\"data\":${lspList(nums)}}"
+}
+
+// ---- completion and signature help ----
+partial fun lspContextual(): Buf<String> =
+  splitStrings("partial inline pure kernel comptime macro operator suspend module instance trait impl type actor value cap class models requires ensures decreases par reduce lanes scope spawn proof by this it result package import private internal transparent"," ")
+// the text before the cursor on its line
+partial fun lspBefore(d: &LspDoc,p: Pos): Bytes {
+  var o = Bytes()
+  var k = 1u64
+  var sb = stringBuilder()
+  val line = lspLine(d.lines,p.line)
+  for (c in line.codepoints()) {
+    if (k >= p.col) { break }
+    sb.addChar(c)
+    k += 1
+  }
+  o.append(sb.build().utf8)
+  o
+}
+partial fun lspWordStart(b: &Bytes,end: U64): U64 {
+  var i = end
+  while (i > 0 && isIdentChar(b[i-1].toU32())) { i -= 1 }
+  i
+}
+partial fun lspText(b: &Bytes,from: U64,to: U64): String = String(lspBytes(b,from,to))
+data LspHeader(val name: String,val line: U64)
+// The declaration around a line of the current text, which may not parse: the closest `fun` or `law` at or
+// above it. `fun T.f` is T$f.
+partial fun lspEnclosing(ls: &Buf<String>,line: U64): LspHeader? {
+  var k = natLess(line,ls.len)
+  while (k > 0) {
+    val ws = trimAscii(ls[k-1]).split(" ")
+    if (ws.size() != 0 && !ws.at(0).startsWith("//")) {
+      for (j in 0u64 until ws.size()) {
+        if (ws.at(j) != "fun" && ws.at(j) != "law") { continue }
+        var i = j+1
+        while (i < ws.size() && ws.at(i) == "") { i += 1 }
+        if (i >= ws.size()) { break }
+        val b = ws.at(i).utf8
+        var end = 0u64
+        while (end < b.len && (isIdentChar(b[end].toU32()) || b[end] == 46u8)) { end += 1 }
+        if (end != 0) { return Some(LspHeader(lspText(b,0,end).replace(".","\$"),k)) }
+        break
+      }
+    }
+    k -= 1
+  }
+  null
+}
+data LspLocal(val name: String,val kind: String,val ty: String)
+// The locals bound above p in the declaration around it, as the last text that compiled has them.
+partial fun lspLocals(d: &LspDoc,v: &LspView,p: Pos): Buf<LspLocal> {
+  var out = Buf<LspLocal>()
+  val h = lspEnclosing(d.lines,p.line)
+  var start = 0u64
+  var stop = v.lines.len+1
+  val ds = lspDecls(v.ast)
+  if (h != null) {
+    for (i in 0u64 until ds.len) {
+      val x = ds[i].share()
+      if ((x is Decl.Func && (x.d.name == h.name || lspShort(x.d.name) == h.name)) || (x is Decl.Law && x.d.name == h.name)) { start = x.pos().line; break }
+    }
+    for (i in 0u64 until ds.len) { val l = ds[i].pos().line; if (l > start && l < stop) { stop = l } }
+  }
+  if (h == null || start == 0) { return out }
+  val cursor = start+(p.line-h.line)
+  for (i in 0u64 until v.index.len) {
+    if (v.index[i].what != "decl") { continue }
+    val e = v.index[i].share()
+    if (e.pos.line < start || e.pos.line >= stop || e.pos.line > cursor) { continue }
+    var have = false
+    for (j in 0u64 until out.len) { if (out[j].name == e.name) { have = true; break } }
+    if (!have) { out.push(LspLocal(e.name.share(),e.kind.share(),e.ty.share())) }
+  }
+  out
+}
+// `&mut Map<U16, U64>` without the borrow
+partial fun lspBare(ty: &String): String =
+  if (ty.startsWith("&mut ")) ty.slice(5,ty.len)!! else if (ty.startsWith("&")) ty.slice(1,ty.len)!! else ty.share()
+partial fun lspHead(ty: &String): String {
+  val b = ty.utf8
+  var end = 0u64
+  while (end < b.len && (isIdentChar(b[end].toU32()) || b[end] == 36u8)) { end += 1 }
+  lspText(b,0,end)
+}
+partial fun lspTypeOf(d: &LspDoc,v: &LspView,p: Pos,r: &String): String {
+  if (r == "this") {
+    val h = lspEnclosing(d.lines,p.line) ?: return ""
+    val i = h.name.find("\$") ?: return ""
+    return h.name.slice(0,i)!!
+  }
+  val ls = lspLocals(d,v,p)
+  for (j in 0u64 until ls.len) { if (ls[ls.len-1-j].name == r) { return ls[ls.len-1-j].ty.share() } }
+  lspConst(v,r) ?: ""
+}
+partial fun lspItem(label: &String,kind: U64,detail: &String): String =
+  if (detail == "") "{\"label\":${lspQuote(label)},\"kind\":$kind}" else "{\"label\":${lspQuote(label)},\"kind\":$kind,\"detail\":${lspQuote(detail)}}"
+partial fun lspFits(a: &String,b: &String): Bool {
+  val sa = a.startsWith("I")
+  val sb = b.startsWith("I")
+  val wa = natOf(a.slice(1,a.len)!!) ?: 0u64
+  val wb = natOf(b.slice(1,b.len)!!) ?: 0u64
+  if (sa == sb) wa <= wb else !sa && wa < wb
+}
+// the conversions of an integer or a Bool
+partial fun lspScalar(t: &String,out: &mut Buf<String>) {
+  val ints = splitStrings("U8 U16 U32 U64 U128 I8 I16 I32 I64 I128"," ")
+  if (strMember(ints,t)) {
+    for (i in 0u64 until ints.len) {
+      val u = ints[i].share()
+      if (lspFits(t,u)) { out.push(lspItem("to$u",2,"(): $u, exact (every $t fits in $u)")) }
+      out.push(lspItem("checked$u",2,"(): $u, traps when the value does not fit"))
+      out.push(lspItem("trunc$u",2,"(): $u, keeps the low bits"))
+    }
+  } else if (t == "Bool") {
+    for (i in 0u64 until 5) { out.push(lspItem("to${ints[i]}",2,"(): ${ints[i]}, 1 for true, 0 for false")) }
+  }
+}
+// After `r.`: the functions and constants of an instance, the variants of an enum, or the fields and
+// methods of r's type.
+partial fun lspMembers(d: &LspDoc,v: &LspView,p: Pos,r: &String): Buf<String> {
+  var out = Buf<String>()
+  val prog = v.core.program.share()
+  val ds = lspDecls(v.ast)
+  for (i in 0u64 until ds.len) {
+    val x = ds[i].share()
+    if (x !is Decl.Inst) { continue }
+    if (x.d.name != r) { continue }
+    for (j in 0u64 until prog.funcs.len) {
+      if (String(prog.funcs[j].name.share()).startsWith("$r.")) { val s = lspSignature(v,prog.funcs[j],false); out.push(lspItem(s.name,3,s.detail())) }
+    }
+    for (j in 0u64 until prog.consts.len) {
+      val n = String(prog.consts[j].name.share())
+      if (n.startsWith("$r.")) { out.push(lspItem(lspShort(n),21,lspType(v,prog.consts[j].ty))) }
+    }
+    return out
+  }
+  val e = lspData(v,r)
+  if (e != null) {
+    if (prog.datas[e].isEnum) {
+      for (j in 0u64 until prog.datas[e].variants.len) { out.push(lspItem(String(prog.datas[e].variants[j].name.share()),20,r)) }
+      return out
+    }
+  }
+  val ty = lspBare(lspTypeOf(d,v,p,r))
+  if (ty == "") { return out }
+  val head = lspHead(ty)
+  lspScalar(head,out)
+  val k = lspData(v,head)
+  if (k != null) {
+    val fs = prog.datas[k].fields.share()
+    for (j in 0u64 until fs.len) { out.push(lspItem(String(fs[j].name.share()),5,lspType(v,fs[j].ty))) }
+  }
+  // the generated functions of a built-in generic type: Map<U16, U64> has clvMap_U16_U64_get
+  val flat = ty.replace("<","_").replace(">","").replace(", ","_").replace(" ","")
+  val made = "clv${flat}_"
+  for (j in 0u64 until prog.funcs.len) {
+    val n = lspGlobal(String(prog.funcs[j].name.share()))
+    if (n.startsWith("$head\$")) { val s = lspSignature(v,prog.funcs[j],true); out.push(lspItem(s.name,2,s.detail())) }
+    else if (n.startsWith(made)) { val s = lspSignature(v,prog.funcs[j],true); out.push(lspItem(n.slice(made.len,n.len)!!,2,s.detail())) }
+  }
+  out
+}
+partial fun lspCompletion(d: &LspDoc,p: Pos): String {
+  val pre = lspBefore(d,p)
+  val word = lspWordStart(pre,pre.len)
+  val dot = word > 0 && pre[word-1] == 46u8
+  var out = Buf<String>()
+  val v = d.good.share()
+  if (dot) {
+    if (v == null) { return "[]" }
+    var end = word-1
+    if (end > 0 && pre[end-1] == 63u8) { end -= 1 }
+    val r = lspText(pre,lspWordStart(pre,end),end)
+    return if (r == "") "[]" else lspList(lspMembers(d,v,p,r))
+  }
+  if (v != null) {
+    var seen = Buf<String>()
+    val ls = lspLocals(d,v,p)
+    for (i in 0u64 until ls.len) {
+      val kw = if (ls[i].kind == "var") "var" else if (ls[i].kind.startsWith("param")) "param" else "val"
+      val n = ls[i].name.share()
+      out.push(lspItem(n,6,"$kw $n: ${ls[i].ty}"))
+      seen.push(n)
+    }
+    val ds = lspDecls(v.ast)
+    for (i in 0u64 until ds.len) {
+      val x = ds[i].share()
+      val n = x.name()
+      if (strMember(seen,n) || n.contains("\$") || n.contains("@") || n.startsWith("impl") && x is Decl.Impl) { continue }
+      var kind = 0u64
+      var detail = ""
+      when (x) {
+        is Decl.Func -> { kind = 3; val f = lspFunc(v,n); if (f != null) { detail = lspSignature(v,v.core.program.funcs[f],false).detail() } }
+        is Decl.Const -> { kind = 21; detail = lspConst(v,n) ?: "" }
+        is Decl.Data -> { kind = 22 }
+        is Decl.Enum -> { kind = 13 }
+        is Decl.Trait -> { kind = 8 }
+        is Decl.Module -> { kind = 9 }
+        is Decl.Inst -> { kind = 9 }
+        is Decl.TypeAlias -> { kind = 7 }
+        else -> {}
+      }
+      if (kind != 0) { out.push(lspItem(n,kind,detail)); seen.push(n) }
+    }
+  }
+  val types = lspBuiltins()
+  for (i in 0u64 until types.len) { out.push(lspItem(types[i],7,"built-in type")) }
+  val ks = keywordAll()
+  for (i in 0u64 until ks.len) { out.push(lspItem(ks[i].text(),14,"")) }
+  val cs = lspContextual()
+  for (i in 0u64 until cs.len) { out.push(lspItem(cs[i],14,"")) }
+  lspList(out)
+}
+data LspCall(val recv: String,val name: String,val commas: U64)
+// The call around the cursor, found backwards over nested brackets, and the commas before the cursor in it.
+partial fun lspCall(d: &LspDoc,p: Pos): LspCall? {
+  var b = Bytes()
+  val from = if (p.line > 200) p.line-200 else 1u64
+  for (k in from until p.line) { b.append(lspLine(d.lines,k).utf8); b.push(10u8) }
+  b.append(lspBefore(d,p))
+  var i = b.len
+  var depth = 0u64
+  var commas = 0u64
+  var steps = 0u64
+  while (i > 0 && steps < 4000) {
+    i -= 1
+    steps += 1
+    val c = b[i]
+    if (c == 41 || c == 93 || c == 125) { depth += 1 }
+    else if (c == 91 || c == 123) { if (depth == 0) { return null }; depth -= 1 }
+    else if (c == 40 && depth > 0) { depth -= 1 }
+    else if (c == 40) {
+      var end = i
+      while (end > 0 && b[end-1] == 32u8) { end -= 1 }
+      val at = lspWordStart(b,end)
+      if (at == end) { return null }
+      val recv = if (at > 0 && b[at-1] == 46u8) lspText(b,lspWordStart(b,at-1),at-1) else ""
+      return Some(LspCall(recv,lspText(b,at,end),commas))
+    }
+    else if (c == 44 && depth == 0) { commas += 1 }
+  }
+  null
+}
+partial fun lspCallee(d: &LspDoc,v: &LspView,p: Pos,c: &LspCall): LspSig? {
+  val fs = v.core.program.funcs.share()
+  if (c.recv != "") {
+    val f = lspFunc(v,"${c.recv}.${c.name}")
+    if (f != null) { return Some(lspSignature(v,fs[f],false)) }
+    val head = lspHead(lspBare(lspTypeOf(d,v,p,c.recv)))
+    var only = 0u64
+    var last = 0u64
+    for (i in 0u64 until fs.len) {
+      val n = lspGlobal(String(fs[i].name.share()))
+      if (n == "$head\$${c.name}") { return Some(lspSignature(v,fs[i],true)) }
+      if (n.endsWith("\$${c.name}")) { only += 1; last = i }
+    }
+    return if (only == 1) Some(lspSignature(v,fs[last],true)) else null
+  }
+  val f = lspFunc(v,c.name)
+  if (f != null) { return Some(lspSignature(v,fs[f],false)) }
+  // an imported one: what the index calls the use
+  for (i in 0u64 until v.index.len) {
+    if (v.index[i].what != "fun") { continue }
+    if (lspGlobal(v.index[i].name) == c.name) { val g = lspFunc(v,v.index[i].name); if (g != null) { return Some(lspSignature(v,fs[g],false)) } }
+  }
+  val k = lspData(v,c.name) ?: return null
+  if (v.core.program.datas[k].isEnum) null else Some(LspSig(c.name.share(),lspFields(v,k),c.name.share()))
+}
+partial fun lspSignatureHelp(d: &LspDoc,p: Pos): String {
+  val v = d.good.share()
+  if (v == null) { return "null" }
+  val c = lspCall(d,p) ?: return "null"
+  val s = lspCallee(d,v,p,c) ?: return "null"
+  // names and types are ASCII, so bytes are UTF-16 units
+  var label = "${s.name}("
+  var offs = Buf<String>()
+  for (i in 0u64 until s.params.len) {
+    if (i > 0) { label = "$label, " }
+    val at = label.len
+    label = "$label${s.params[i]}"
+    offs.push("{\"label\":[$at,${label.len}]}")
+  }
+  label = "$label): ${s.ret}"
+  val active = if (s.params.len == 0) 0u64 else natLess(c.commas,s.params.len-1)
+  "{\"signatures\":[{\"label\":${lspQuote(label)},\"parameters\":${lspList(offs)},\"activeParameter\":$active}],\"activeSignature\":0,\"activeParameter\":$active}"
+}
+
+// ---- references and rename, within the document ----
+data LspUses(val decl: U64?,val toks: Buf<U64>)
+partial fun lspRefAt(rs: &Buf<LspRef>,k: U64): U64? {
+  for (i in 0u64 until rs.len) { if (rs[i].tok == k) { return Some(i) } }
+  null
+}
+// What the identifier at p names: locals, parameters, constants and functions as the index resolves them;
+// types, enums, traits, modules, instances and laws of this file by spelling. Null for anything else.
+partial fun lspOccurrences(d: &LspDoc,p: Pos): LspUses? {
+  val at = lspTokenAt(d.toks,p) ?: return null
+  val word = lspIdent(d.toks,at)
+  if (word == "") { return null }
+  val ast = d.ast.share()
+  val decls = if (ast == null) Buf<LspRef>() else lspDeclRefs(d.toks,ast)
+  val res = lspResolved(d)
+  var all = decls.share()
+  all.append(res)
+  var r = lspRefAt(all,at)
+  if (r == null && !(at > 0 && lspDot(d.toks,at-1))) {
+    for (i in 0u64 until decls.len) { if (decls[i].name == word && lspTypeLike(decls[i].kind)) { r = Some(i); break } }
+  }
+  val it = all[r ?: return null].share()
+  if (it.kind == SEM_MEMBER || it.kind == SEM_PROPERTY || it.kind == SEM_TPARAM) { return null }
+  var used = Buf<U8>.zeros(d.toks.len)
+  var decl: U64? = null
+  if (lspTypeLike(it.kind)) {
+    decl = Some(it.tok)
+    for (k in 0u64 until d.toks.len) { if (lspIdent(d.toks,k) == word && !(k > 0 && lspDot(d.toks,k-1))) { used[k] = 1 } }
+    // not what is a local or a function of that name
+    for (i in 0u64 until res.len) { used[res[i].tok] = 0 }
+  } else {
+    for (i in 0u64 until all.len) {
+      if (all[i].def != it.def || all[i].name != it.name) { continue }
+      used[all[i].tok] = 1
+      if (decl == null && (all[i].mods & SEM_DECLARATION) != 0) { decl = Some(all[i].tok) }
+    }
+  }
+  var toks = Buf<U64>()
+  for (k in 0u64 until used.len) { if (used[k] != 0) { toks.push(k) } }
+  Some(LspUses(decl,toks))
+}
+partial fun lspReferences(d: &LspDoc,p: Pos,includeDecl: Bool): String {
+  val u = lspOccurrences(d,p) ?: return "null"
+  val uri = lspQuote(lspUriOf(d.place.path))
+  var out = Buf<String>()
+  for (i in 0u64 until u.toks.len) {
+    if (includeDecl || u.decl != Some(u.toks[i])) { out.push("{\"uri\":$uri,\"range\":${lspTokRange(d,u.toks[i])}}") }
+  }
+  lspList(out)
+}
+partial fun lspRenameTargets(d: &LspDoc,p: Pos): Result<LspUses,String> {
+  val v = d.good.share()
+  if (!d.ok || v == null) { return Err("the file does not compile; rename needs the position index of a compiling file") }
+  val u = lspOccurrences(d,p) ?: return Err("rename works on locals, parameters, constants, functions, types, enums, traits, modules, instances and laws of this file")
+  val k = u.decl ?: return Err("the declaration is not in this file")
+  if (isCombined(v.full)) {
+    val ds = lspDecls(v.ast)
+    val n = lspIdent(d.toks,k)
+    for (i in 0u64 until ds.len) {
+      if (lspShort(ds[i].name()) == n) { return Err("this name is declared at top level of a package file; renaming it here would miss the build's other files") }
+    }
+  }
+  Ok(u)
+}
+partial fun lspPrepareRename(d: &LspDoc,p: Pos): Result<String,String> {
+  val k = lspTokenAt(d.toks,p) ?: return Err("not an identifier")
+  val n = lspIdent(d.toks,k)
+  if (n == "") { return Err("not an identifier") }
+  lspRenameTargets(d,p)?
+  Ok("{\"range\":${lspTokRange(d,k)},\"placeholder\":${lspQuote(n)}}")
+}
+partial fun lspValidName(n: &String): Bool {
+  val b = n.utf8
+  if (b.len == 0) { return false }
+  for (i in 0u64 until b.len) { if (!isIdentChar(b[i].toU32())) { return false } }
+  isIdentStart(b[0].toU32()) && keywordOf(n) == null
+}
+partial fun lspRename(d: &LspDoc,p: Pos,name: &String): Result<String,String> {
+  if (!lspValidName(name)) { return Err("`$name` is not an identifier") }
+  val u = lspRenameTargets(d,p)?
+  val old = lspIdent(d.toks,u.toks[0])
+  val v = d.good.share()
+  if (name != old && v != null) {
+    val ds = lspDecls(v.ast)
+    for (i in 0u64 until ds.len) { if (ds[i].name() == name) { return Err("`$name` is already declared at top level") } }
+    // no capture: `name` is not bound in a declaration where the old one occurs
+    var here = Buf<U64>()
+    for (i in 0u64 until u.toks.len) { here.push(lspDeclLine(ds,d.toks[u.toks[i]].pos.line)) }
+    for (i in 0u64 until v.index.len) {
+      if (v.index[i].what != "decl" || v.index[i].name != name) { continue }
+      val l = lspDeclLine(ds,v.index[i].pos.line)
+      for (j in 0u64 until here.len) { if (here[j] == l) { return Err("`$name` is already bound in a declaration where `$old` occurs") } }
+    }
+  }
+  var out = Buf<String>()
+  for (i in 0u64 until u.toks.len) { out.push("{\"range\":${lspTokRange(d,u.toks[i])},\"newText\":${lspQuote(name)}}") }
+  Ok("{\"changes\":{${lspQuote(lspUriOf(d.place.path))}:${lspList(out)}}}")
+}
+partial fun lspDeclLine(ds: &Buf<Decl>,line: U64): U64 {
+  var best = 0u64
+  for (i in 0u64 until ds.len) { val l = ds[i].pos().line; if (l <= line && l > best) { best = l } }
+  best
+}
+
+// ---- the loop ----
+partial fun lspUsage(): String = "usage: cleverc lsp [--stdio] [--toolchain DIR] [--cache DIR] [--jobs N]"
+partial fun lspServer(proc: Proc,args: &Args): Result<LspServer,String> {
+  var opts = MirrorOptions("",hostPlatform(),false,false)
+  var p = proc
+  val roots = lspRoots(p,args)
+  var given = ""
+  var i = 1u64
+  while (i < args.len()) {
+    val flag = String(args.bytes(i))
+    i += 1
+    if (flag == "--stdio") { continue }
+    if (flag != "--toolchain" && flag != "--cache" && flag != "--jobs") { return Err("unknown option $flag\n${lspUsage()}") }
+    if (i == args.len()) { return Err("missing value for $flag") }
+    val v = String(args.bytes(i))
+    i += 1
+    if (flag == "--jobs") {
+      opts.jobs = parseCgu(v)
+      if (opts.jobs == 0) { return Err("expected --jobs N with N >= 1") }
+      continue
+    }
+    if (flag == "--toolchain") { given = v; continue }
+    val dir = if (strMember(roots,v)) "." else lspPlace(roots,v).rel.share()
+    if (dir.startsWith("/")) { return Err("--cache: $dir is not below the server's directory") }
+    opts.cache = dir
+  }
+  val found = if (given == "") findToolchainRoot(args,p) else given.share()
+  val tool = if (found.startsWith("/") || roots.len == 0) found else joinPath(roots[0],found)
+  // the mount is for a toolchain elsewhere: this one Fs has already
+  val at = lspPlace(roots,tool.share())
+  val root = if (strMember(roots,tool)) "" else if (at.inside) at.rel.share() else nativeRoot(args,p,given)
+  opts.root = if (root == "." || root == "") "" else if (root.endsWith("/")) root else "$root/"
+  val load = loadOptionsFromArgs(args,Some("${opts.root}lib/std"),false,Buf<StringPair>())
+  Ok(LspServer(roots,tool,opts,load,Buf<LspDoc>(),false))
+}
+suspend fun LspServer.open(&mut this,fs: &mut Fs,c: &mut Clock,out: &mut Out,uri: String,text: String) {
+  val d = this.analyze(fs,c,uri.share(),text)
+  lspPublish(out,uri,d.diags)
+  val k = this.find(uri)
+  if (k == null) { this.docs.push(d) } else { this.docs[k] = d }
+}
+partial fun LspServer.request(&mut this,fs: &mut Fs,out: &mut Out,id: &String,meth: &String,j: &JsonValue): Bool {
+  val known = splitStrings("hover definition documentSymbol semanticTokens/full completion signatureHelp references prepareRename rename"," ")
+  if (!meth.startsWith("textDocument/")) { return false }
+  val what = meth.slice(13,meth.len)!!
+  if (!strMember(known,what)) { return false }
+  val k = this.find(lspUri(j))
+  if (k == null) { lspRespond(out,id,"null"); return true }
+  if (what != "documentSymbol") { this.need(k) }
+  val d = this.docs[k].share()
+  val line = lspNat(j,"params.position.line")+1
+  val p = Pos(line,lspColumn(lspLine(d.lines,line),lspNat(j,"params.position.character")))
+  if (what == "prepareRename" || what == "rename") {
+    val r = if (what == "rename") lspRename(d,p,lspStr(j,"params.newName")) else lspPrepareRename(d,p)
+    if (r is Err) { lspFail(out,id,"-32803",r.error) } else { lspRespond(out,id,r!!) }
+    return true
+  }
+  var incl = true
+  val f = lspGet(j,"params.context.includeDeclaration")
+  if (f != null) { incl = f.asBool() ?: true }
+  val r = if (what == "hover") lspHover(fs,d,p)
+    else if (what == "definition") this.definition(d,p)
+    else if (what == "documentSymbol") lspSymbols(d)
+    else if (what == "semanticTokens/full") lspSemanticTokens(d)
+    else if (what == "completion") lspCompletion(d,p)
+    else if (what == "signatureHelp") lspSignatureHelp(d,p)
+    else lspReferences(d,p,incl)
+  lspRespond(out,id,r)
+  true
+}
+// The exit status: 0 after `shutdown`, else 1.
+suspend fun lspCommand(fs: &mut Fs,proc: Proc,c: &mut Clock,inp: &mut In,out: &mut Out,err: &mut Out,args: &Args): U8 {
+  val made = lspServer(proc,args)
+  if (made is Err) { err.println(made.error.utf8); return 1 }
+  var s = made!!
+  var input = LspInput(Bytes(),0,Bytes.zeros(65536))
+  while (true) {
+    val m = input.next(inp)
+    if (m is LspMessage.Eof) { break }
+    if (m is LspMessage.Malformed) { lspFail(out,"null","-32700","parse error: ${m.why}") }
+    if (m !is LspMessage.Message) { continue }
+    val j = m.j.share()
+    val meth = lspStr(j,"method")
+    val idv = j.get("id")
+    val id = if (idv == null) "" else idv.stringify()
+    val uri = lspUri(j)
+    if (meth == "exit") { break }
+    if (meth == "initialize") { if (id != "") { lspRespond(out,id,lspCapabilities()) } }
+    else if (meth == "shutdown") { s.down = true; if (id != "") { lspRespond(out,id,"null") } }
+    else if (meth == "textDocument/didOpen") { s.open(fs,c,out,uri,lspStr(j,"params.textDocument.text")) }
+    else if (meth == "textDocument/didChange") {
+      val text = lspChange(j)
+      // while typing is ahead of the checks, only its last text counts
+      if (text != null && !input.supersedes(uri)) { s.open(fs,c,out,uri,text) }
+    }
+    else if (meth == "textDocument/didSave") {
+      // the files of its package may have changed with it
+      val k = s.find(uri)
+      if (k != null) { val text = s.docs[k].text.share(); s.open(fs,c,out,uri,text) }
+    }
+    else if (meth == "textDocument/didClose") {
+      val k = s.find(uri)
+      if (k != null) { val last = s.docs.pop()!!; if (k < s.docs.len) { s.docs[k] = last } }
+      lspPublish(out,uri,"[]")
+    }
+    else if (id != "" && meth != "") {
+      if (!s.request(fs,out,id,meth,j)) { lspFail(out,id,"-32601","method not supported: $meth") }
+    }
+  }
+  if (s.down) 0 else 1
+}

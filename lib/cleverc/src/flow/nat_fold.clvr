@@ -1,0 +1,383 @@
+package cleverc
+
+import nat.{incrDigest,FF_SECRET}
+
+// Functions with the same code: `Buf<A>.push` and `Buf<B>.push` after lowering. Only the first of
+// them is built, and its callers and those of the others call it, so the rest costs nothing after
+// this. lib/nat folds again what is the same only later (lib/nat/src/icf.clvr).
+//
+// The digest of a function is over its lowered Flow with local variables, labels and trap sites
+// numbered in the order they appear: no names and no positions. It has everything that a later
+// stage reads: signature, types, attributes, borrow facts, hints, trap reasons and which traps
+// share a site, contents of data segments. Calls of functions of the module are left out of the
+// digest and compared by class: natFoldClasses finds the coarsest partition in which functions of
+// a class have equal digests and call the same classes in the same order.
+//
+// Secrets: whether anything in a function is secret (FModule.secretFns) and which of its parameters
+// are is a part of the digest. So a function of a Secret<U64> is never one with a function of a
+// U64, and neither are their callers. lib/nat gets the same facts in the flags of the function
+// (natSecretFlags), which it compares before it folds.
+
+// 1 for each function of m with something secret
+partial fun natSecrets(m: &FModule): Bytes {
+  var ns = flowIndex(m.secretFns.len)
+  for (k in 0u64 until m.secretFns.len) { ns.add(m.secretFns[k]) }
+  var out = Bytes.zeros(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) {
+    if (m.funcs[j].secretParams.len != 0 || ns.find(m.funcs[j].name) != 0 || ns.find(natStem(m.funcs[j].name)) != 0) { out[j] = 1 }
+  }
+  out
+}
+// secretFns names the source function; its versions have a suffix behind $ (mfSecretFunc)
+partial fun natStem(name: &Bytes): Bytes {
+  var head = Bytes()
+  for (k in 0u64 until name.len) { if (name[k] == 36) { break }; head.push(name[k]) }
+  head
+}
+// FF_SECRET, and above it a bit for each secret parameter; those from the 23rd on share the last
+partial fun natSecretFlags(f: &FFunc,secret: Bool): U64 {
+  if (!secret) { return 0 }
+  var flags = FF_SECRET
+  for (k in 0u64 until f.params.len) {
+    if (mfHas(f.secretParams,f.params[k])) { flags = flags | (FF_SECRET << (1+mfMin64(k,22)).truncU32()) }
+  }
+  flags
+}
+// The entry, exports, and a function that natFacts knows by name stay themselves.
+partial fun natFoldable(f: &FFunc): Bool =
+  !natIsHook(f.name) && !f.exportName.present && !feq(f.name,b"clever_main") && !feq(f.name,b"clv$buf$reserve")
+
+// ---- the digest ----
+// ids: 1 + the number of each local; at: 1 + its place in the list of locals
+data NatCanon(val w: Buf<U32>,val ids: Buf<U32>,val at: Buf<U32>,val count: U32,val labels: Buf<Bytes>,val marks: Buf<U32>,val blocks: U32,
+  val site: U64,val calls: Buf<U64>,val hosts: Buf<U64>)
+partial fun NatCanon.num(&mut this,x: U64) {
+  if (x < 4294967295) { this.w.push(x.truncU32()) } else { this.w.push(4294967295); nk64(this.w,x) }
+}
+partial fun NatCanon.big(&mut this,x: U128) { this.num(x.truncU64()); this.num((x >> 64).truncU64()) }
+partial fun NatCanon.ty(&mut this,t: FTy) { this.num(t.w); this.num(t.lanes) }
+// the first time also what the local is
+partial fun NatCanon.id(&mut this,f: &FFunc,d: U64) {
+  if (d >= this.ids.len) { this.num(4294967294); this.num(d); return }
+  if (this.ids[d] != 0) { this.w.push(this.ids[d]); return }
+  this.count += 1
+  this.ids[d] = this.count
+  this.w.push(0)
+  if (this.at[d] == 0) { this.w.push(4294967294); return }
+  val k = this.at[d].toU64()-1
+  this.ty(f.locals[k].t)
+  this.w.push((if (f.locals[k].mutable) 1u32 else 0u32) | (f.locals[k].hint.toU32() << 1))
+}
+partial fun NatCanon.op(&mut this,f: &FFunc,x: FOp) {
+  this.num(x.w)
+  if (x.w == 0) { this.id(f,x.v.truncU64()) }
+  else if (x.w != 255) { this.num(x.v.truncU64()); if (x.w > 64) { this.num((x.v >> 64).truncU64()) } }
+}
+partial fun NatCanon.idsOf(&mut this,f: &FFunc,xs: &Buf<U64>) {
+  this.num(xs.len)
+  for (k in 0u64 until xs.len) { this.id(f,xs[k]) }
+}
+partial fun NatCanon.ops(&mut this,f: &FFunc,xs: &Buf<FOp>) {
+  this.num(xs.len)
+  for (k in 0u64 until xs.len) { this.op(f,xs[k]) }
+}
+partial fun NatCanon.addr(&mut this,f: &FFunc,a: &FAddr) { this.op(f,a.base); this.op(f,a.index); this.num(a.scale); this.num(a.offset) }
+partial fun NatCanon.text(&mut this,b: &Bytes) { nkText(this.w,b) }
+partial fun NatCanon.scope(&mut this,bs: &Buf<Buf<FI>>,f: &FFunc,names: &FlowIndex,datas: &FlowIndex,digests: &Buf<U32>,label: &Bytes,id: U64) {
+  this.blocks += 1
+  this.labels.push(lcopy(label))
+  this.marks.push(this.blocks)
+  this.body(bs,f,names,datas,digests,id)
+  this.labels.truncate(this.labels.len-1)
+  this.marks.truncate(this.marks.len-1)
+}
+partial fun NatCanon.label(&mut this,n: &Bytes) {
+  var k = this.labels.len
+  while (k > 0) {
+    k -= 1
+    if (feq(this.labels[k],n)) { this.w.push(this.marks[k]); return }
+  }
+  this.w.push(0)
+  this.text(n)
+}
+// a call of a function of the module, or the name of something else; calls: as NatScan.calls. Those
+// of host functions come after the others, as in a record of an incremental build.
+partial fun NatCanon.call(&mut this,names: &FlowIndex,n: &Bytes) {
+  val z = names.find(n)
+  if (z != 0) { this.w.push(1); this.calls.push(2*(z-1)) } else { this.w.push(0); this.text(n) }
+}
+partial fun NatCanon.body(&mut this,bs: &Buf<Buf<FI>>,f: &FFunc,names: &FlowIndex,datas: &FlowIndex,digests: &Buf<U32>,id: U64) {
+  this.num(bs[id].len)
+  for (k in 0u64 until bs[id].len) { this.inst(bs,f,names,datas,digests,bs[id][k]) }
+}
+partial fun NatCanon.inst(&mut this,bs: &Buf<Buf<FI>>,f: &FFunc,names: &FlowIndex,datas: &FlowIndex,digests: &Buf<U32>,i: &FI) {
+  when (i) {
+    is FI.Bin -> { this.w.push(0); this.w.push(i.op.toU32()); this.num(i.w); this.op(f,i.a); this.op(f,i.b); this.id(f,i.d) }
+    is FI.Not -> { this.w.push(1); this.num(i.w); this.op(f,i.a); this.id(f,i.d) }
+    is FI.Zext -> { this.w.push(2); this.num(i.w); this.num(i.to); this.op(f,i.a); this.id(f,i.d) }
+    is FI.Trunc -> { this.w.push(3); this.num(i.w); this.num(i.to); this.op(f,i.a); this.id(f,i.d) }
+    is FI.Sext -> { this.w.push(4); this.num(i.w); this.num(i.to); this.op(f,i.a); this.id(f,i.d) }
+    is FI.Select -> { this.w.push(5); this.ty(i.t); this.op(f,i.cond); this.op(f,i.a); this.op(f,i.b); this.id(f,i.d) }
+    is FI.Mov -> { this.w.push(6); this.op(f,i.a); this.id(f,i.d) }
+    is FI.Alloca -> { this.w.push(7); this.num(i.size); this.num(i.align); this.id(f,i.d) }
+    is FI.DataAddr -> {
+      this.w.push(8)
+      val z = datas.find(i.name)
+      if (z == 0) { this.w.push(0); this.text(i.name) }
+      else { this.w.push(1); for (q in 0u64 until 4u64) { this.w.push(digests[4*(z-1)+q]) } }
+      this.id(f,i.d)
+    }
+    is FI.Addr -> { this.w.push(9); this.addr(f,i.addr); this.id(f,i.d) }
+    is FI.Load -> { this.w.push(10); this.num(i.w); this.addr(f,i.addr); this.id(f,i.d) }
+    is FI.Store -> { this.w.push(11); this.num(i.w); this.addr(f,i.addr); this.op(f,i.v) }
+    is FI.Memcpy -> { this.w.push(12); this.addr(f,i.dst); this.addr(f,i.src); this.num(i.size) }
+    is FI.Memset -> { this.w.push(13); this.addr(f,i.dst); this.num(i.byte); this.num(i.size) }
+    is FI.Prim -> { this.w.push(14); this.text(i.prim); this.ops(f,i.args); this.idsOf(f,i.ds) }
+    is FI.Vload -> { this.w.push(15); this.num(i.w); this.num(i.n); this.addr(f,i.addr); this.id(f,i.d) }
+    is FI.Vstore -> { this.w.push(16); this.num(i.w); this.num(i.n); this.addr(f,i.addr); this.op(f,i.v) }
+    is FI.Assume -> { this.w.push(17); this.op(f,i.cond); this.text(i.origin) }
+    is FI.Par -> { this.w.push(18); this.call(names,i.name); this.op(f,i.ctx); this.op(f,i.count) }
+    is FI.CopyBytes -> { this.w.push(19); this.addr(f,i.dst); this.addr(f,i.src); this.op(f,i.size) }
+    is FI.FillBytes -> { this.w.push(20); this.addr(f,i.dst); this.op(f,i.byte); this.op(f,i.size) }
+    is FI.Direct -> { this.w.push(21); this.call(names,i.name); this.ops(f,i.args); this.idsOf(f,i.ds) }
+    is FI.Extern -> {
+      this.w.push(22); this.text(i.name)
+      val z = names.find(i.name)
+      if (z != 0) { this.hosts.push(2*(z-1)+1) }
+      this.ops(f,i.args); this.idsOf(f,i.ds) }
+    is FI.Trap -> {
+      if (this.site == 0) { this.site = i.site+1 }
+      this.w.push(23); this.w.push(i.reason.toU32()); this.num(i.site+1 -% this.site)
+    }
+    is FI.Block -> { this.w.push(24); this.scope(bs,f,names,datas,digests,i.label,i.body) }
+    is FI.Loop -> { this.w.push(25); this.scope(bs,f,names,datas,digests,i.label,i.body) }
+    is FI.Ite -> { this.w.push(26); this.op(f,i.cond); this.body(bs,f,names,datas,digests,i.yes); this.body(bs,f,names,datas,digests,i.no) }
+    is FI.Br -> { this.w.push(27); this.label(i.label) }
+    is FI.BrIf -> { this.w.push(28); this.op(f,i.cond); this.label(i.label) }
+    is FI.Ret -> { this.w.push(29); this.ops(f,i.args) }
+    is FI.Halloc -> { this.w.push(30); this.op(f,i.size); this.num(i.align); this.id(f,i.d) }
+    is FI.Hfree -> { this.w.push(31); this.op(f,i.p) }
+    is FI.Hrealloc -> { this.w.push(32); this.op(f,i.p); this.op(f,i.size); this.id(f,i.d) }
+    is FI.ArenaEnter -> { this.w.push(33); this.id(f,i.d) }
+    is FI.ArenaExit -> { this.w.push(34); this.op(f,i.a) }
+    is FI.Switch -> {
+      this.w.push(35); this.op(f,i.cond); this.num(i.w); this.num(i.arms.len)
+      for (a in 0u64 until i.arms.len) {
+        this.num(i.arms[a].keys.len)
+        for (q in 0u64 until i.arms[a].keys.len) { this.big(i.arms[a].keys[q]) }
+        this.body(bs,f,names,datas,digests,i.arms[a].body)
+      }
+      this.body(bs,f,names,datas,digests,i.fallback)
+    }
+  }
+}
+fun natBit(x: Bool,k: U32): U32 = if (x) 1u32 << k else 0u32
+// head: f as the module has it; the serial form is without the secret parameters
+partial fun NatCanon.func(&mut this,bs: &Buf<Buf<FI>>,f: &FFunc,head: &FFunc,secret: Bool,names: &FlowIndex,datas: &FlowIndex,digests: &Buf<U32>) {
+  val n = mfNext(f)
+  this.w.clear(); this.calls.clear(); this.hosts.clear()
+  this.ids.clear(); this.at.clear()
+  for (k in 0u64 until n) { this.ids.push(0); this.at.push(0) }
+  for (k in 0u64 until f.locals.len) { this.at[f.locals[k].id] = k.truncU32()+1 }
+  this.count = 0; this.blocks = 0; this.site = 0
+  this.w.push(natBit(secret,0) | natBit(f.sret,1) | natBit(f.inlineHint,2) | natBit(f.noinlineHint,3) | natBit(f.cold,4) |
+    natBit(f.alwaysInline,5) | natBit(f.musttail,6) | natBit(f.preserveNone,7) | natBit(f.hw.present,8))
+  if (f.hw.present) { this.text(f.hw.text) }
+  this.num(f.params.len)
+  for (k in 0u64 until f.params.len) {
+    val p = f.params[k]
+    this.id(f,p)
+    this.w.push(natBit(mfHas(head.secretParams,p),0) | natBit(mfHas(f.readOnly,p),1) | natBit(mfHas(f.aliased,p),2))
+  }
+  this.num(head.secretParams.len); this.num(f.readOnly.len); this.num(f.aliased.len)
+  this.num(f.results.len)
+  for (k in 0u64 until f.results.len) { this.ty(f.results[k]) }
+  this.body(bs,f,names,datas,digests,f.body)
+  for (k in 0u64 until this.hosts.len) { this.calls.push(this.hosts[k]) }
+  this.num(f.extents.len)
+  for (k in 0u64 until f.extents.len) { this.id(f,f.extents[k].id); this.op(f,f.extents[k].length); this.num(f.extents[k].stride) }
+  this.num(f.loadBounds.len)
+  for (k in 0u64 until f.loadBounds.len) { this.id(f,f.loadBounds[k].id); this.big(f.loadBounds[k].hi) }
+}
+
+// ---- digests on several threads ----
+// Of the functions with 1 in todo. Records: function, digest (4 words), number of calls, calls.
+partial fun natFoldWork(m: &FModule,names: &FlowIndex,datas: &FlowIndex,digests: &Buf<U32>,secret: &Bytes,todo: &Buf<U32>,next: &Atomic<U64>): Buf<U32> {
+  var out = Buf<U32>()
+  var c = NatCanon(Buf<U32>(),Buf<U32>(),Buf<U32>(),0,Buf<Bytes>(),Buf<U32>(),0,0,Buf<U64>(),Buf<U64>())
+  while (true) {
+    val lo = next.fetchAdd(16)
+    if (lo >= todo.len) { return out }
+    for (t in lo until mfMin64(lo+16,todo.len)) {
+      val j = todo[t].toU64()
+      if (m.funcs[j].packed == 0) { c.func(m.bodies,m.funcs[j],m.funcs[j],secret[j] != 0,names,datas,digests) }
+      else {
+        val own = natOwn(m,j)
+        // a damaged one stays itself, and the build reports it
+        if (own.funcs.len == 0) { continue }
+        c.func(own.bodies,own.funcs[0],m.funcs[j],secret[j] != 0,names,datas,digests)
+      }
+      out.push(todo[t])
+      incrDigest(c.w,0,out)
+      out.push(c.calls.len.truncU32())
+      for (k in 0u64 until c.calls.len) { out.push(c.calls[k].truncU32()) }
+    }
+  }
+  out
+}
+// on: by function, 1 if it has a digest, in key. scan: the calls of all functions
+data NatFolds(val on: Bytes,val key: Buf<U32>,val scan: Buf<NatScan>)
+partial fun natFolds(n: U64,scan: Buf<NatScan>): NatFolds = NatFolds(Bytes.zeros(n),Buf<U32>.zeros(4*n),scan)
+suspend fun NatFolds.run(&mut this,m: &FModule,names: &FlowIndex,todo: &Buf<U32>,weight: U64,jobs: U64) {
+  if (todo.len == 0) { return }
+  val digests = natDataDigests(m.datas)
+  var datas = flowIndex(m.datas.len)
+  for (j in 0u64 until m.datas.len) { datas.add(m.datas[j].name) }
+  val secret = natSecrets(m)
+  val next = Atomic<U64>(0u64)
+  val width = natWidth(jobs,weight,todo.len/16+1)
+  var parts = Buf<Buf<U32>>()
+  if (width <= 1) { parts.push(natFoldWork(m,names,datas,digests,secret,todo,next)) }
+  else {
+    scope {
+      val done = Channel<Buf<U32>>(width)
+      for (w in 0u64 until width) {
+        spawn {
+          val r = natFoldWork(m,names,datas,digests,secret,todo,next)
+          done.send(r)
+        }
+      }
+      for (w in 0u64 until width) {
+        val r = done.receive()
+        parts.push(r)
+      }
+    }
+  }
+  for (p in 0u64 until parts.len) {
+    var at = 0u64
+    while (at < parts[p].len) {
+      val j = parts[p][at].toU64()
+      this.on[j] = 1
+      for (k in 0u64 until 4u64) { this.key[4*j+k] = parts[p][at+1+k] }
+      val n = parts[p][at+5].toU64()
+      var cs = Buf<U64>()
+      for (k in 0u64 until n) { cs.push(parts[p][at+6+k].toU64()) }
+      this.scan[j].calls = cs
+      at += 6+n
+    }
+  }
+}
+
+// ---- classes ----
+// 1 for each function that function `entry` reaches when rep stands for its functions
+partial fun natReached(scan: &Buf<NatScan>,rep: &Buf<U64>,entry: U64): Buf<U64> {
+  var place = Buf<U64>.zeros(scan.len)
+  var todo = mfOne(entry)
+  while (todo.len != 0) {
+    val j = todo.pop()!!
+    if (place[j] == 0) {
+      place[j] = 1
+      for (k in 0u64 until scan[j].calls.len) {
+        val r = rep[scan[j].calls[k]/2]
+        if (place[r] == 0) { todo.push(r) }
+      }
+    }
+  }
+  place
+}
+partial fun NatFolds.same(&this,rep: &Buf<U64>,a: U64,b: U64): Bool {
+  if (rep[a] != rep[b] || this.scan[a].calls.len != this.scan[b].calls.len) { return false }
+  for (k in 0u64 until this.scan[a].calls.len) {
+    val x = this.scan[a].calls[k]
+    val y = this.scan[b].calls[k]
+    if (x%2 != y%2 || rep[x/2] != rep[y/2]) { return false }
+  }
+  true
+}
+// By function, the first of its class. The first partition is by digest; a class splits while two of
+// its functions call different classes. So functions that call each other in the same way fold too.
+// Only what the entry reaches takes part: a snapshot (slice.clvr) may lack the rest.
+partial fun NatFolds.classes(&this,m: &FModule,names: &FlowIndex): Buf<U64> {
+  val n = this.on.len
+  var rep = Buf<U64>.withCapacity(n)
+  for (j in 0u64 until n) { rep.push(j) }
+  val entry = names.find(b"clever_main")
+  if (entry == 0) { return rep }
+  val live = natReached(this.scan,rep,entry-1)
+  var size = 16u64
+  while (size < 2*n) { size = size*2 }
+  var tab = Buf<U32>.zeros(size)
+  var used = Buf<U64>()
+  var many = Bytes.zeros(n)
+  for (j in 0u64 until n) {
+    if (this.on[j] == 0 || live[j] == 0 || !natFoldable(m.funcs[j])) { continue }
+    var p = this.key[4*j].toU64() & (size-1)
+    while (tab[p] != 0) {
+      val g = tab[p].toU64()-1
+      if (this.key[4*g] == this.key[4*j] && this.key[4*g+1] == this.key[4*j+1] && this.key[4*g+2] == this.key[4*j+2] && this.key[4*g+3] == this.key[4*j+3]) {
+        rep[j] = g; many[j] = 1; many[g] = 1
+        break
+      }
+      p = (p+1) & (size-1)
+    }
+    if (tab[p] == 0) { tab[p] = j.truncU32()+1; used.push(p) }
+  }
+  var some = Buf<U64>()
+  for (j in 0u64 until n) { if (many[j] != 0) { some.push(j) } }
+  var again = some.len != 0
+  while (again) {
+    again = false
+    for (k in 0u64 until used.len) { tab[used[k]] = 0 }
+    used.clear()
+    var now = Buf<U64>.withCapacity(some.len)
+    for (s in 0u64 until some.len) {
+      val j = some[s]
+      var h = 14695981039346656037u64 ^ rep[j]
+      for (k in 0u64 until this.scan[j].calls.len) { h = (h *% 1099511628211) ^ rep[this.scan[j].calls[k]/2] }
+      h = h *% 11400714819323198485
+      var p = (h >> 32) & (size-1)
+      var first = j
+      while (tab[p] != 0) {
+        val g = tab[p].toU64()-1
+        if (this.same(rep,g,j)) { first = g; break }
+        p = (p+1) & (size-1)
+      }
+      if (tab[p] == 0) { tab[p] = j.truncU32()+1; used.push(p) }
+      now.push(first)
+    }
+    for (s in 0u64 until some.len) { if (rep[some[s]] != now[s]) { rep[some[s]] = now[s]; again = true } }
+  }
+  rep
+}
+fun natFolded(rep: &Buf<U64>): U64 {
+  var n = 0u64
+  for (j in 0u64 until rep.len) { if (rep[j] != j) { n += 1 } }
+  n
+}
+// The classes in a clean build. Most functions already differ from all others in what the scan
+// counted, and need no digest.
+suspend fun natFoldScan(m: &FModule,names: &FlowIndex,scan: Buf<NatScan>,jobs: U64): Buf<U64> {
+  val n = m.funcs.len
+  var size = 16u64
+  while (size < 4*n) { size = size*2 }
+  var count = Buf<U32>.zeros(size)
+  var slot = Buf<U64>.withCapacity(n)
+  for (j in 0u64 until n) {
+    // only what the digest has too: an incremental build has no scan, and folds the same
+    var h = scan[j].weight
+    h = h *% 1000003 +% scan[j].calls.len
+    h = h *% 1000003 +% m.funcs[j].params.len
+    h = h *% 1000003 +% m.funcs[j].results.len
+    val p = ((h *% 11400714819323198485) >> 32) & (size-1)
+    slot.push(p)
+    if (natFoldable(m.funcs[j])) { count[p] = count[p]+1 }
+  }
+  var todo = Buf<U32>()
+  var weight = 0u64
+  for (j in 0u64 until n) {
+    if (count[slot[j]] > 1 && natFoldable(m.funcs[j])) { todo.push(j.truncU32()); weight += scan[j].weight }
+  }
+  var x = natFolds(n,scan)
+  x.run(m,names,todo,weight,jobs)
+  x.classes(m,names)
+}

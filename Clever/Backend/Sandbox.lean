@@ -23,9 +23,11 @@ process prints why and exits with status 70.
   descriptor the runtime opens before `sandbox_init` (as Landlock is given a descriptor), so a
   root reached through a symlink (`/tmp`, `$TMPDIR`) works; with
   `Net`, `network*` and what name resolution reads. Nothing else: no other file, no
-  `process-fork` or `process-exec` (Clever has no capability that starts a process), no
+  `process-fork` or `process-exec` (so `Proc` starts nothing under `--sandbox`), no
   `network*` without `Net`. Measured on macOS 27.3 (tests/sandbox/run.sh): `open` outside the
-  root, `bind`, `connect` and `sendto` without `Net`, and `fork` fail with `EPERM`. Seatbelt
+  root, `bind`, `connect` and `sendto` without `Net`, and `fork` fail with `EPERM`. Unix domain
+  sockets are files: `Net` does not include them, and a build that reaches `Net.connectUnix` or
+  `Net.listenUnix` (which take an `Fs`) gets those beneath the `Fs` root only. Seatbelt
   does not mediate `socket()` itself for `AF_INET`: the call returns a descriptor that cannot
   be bound, connected or sent from.
 * **Linux** (`__linux__`): Landlock (every file access right of the running ABI handled; with
@@ -34,6 +36,8 @@ process prints why and exits with status 70.
   seccomp-bpf filter: `execve`/`execveat`, `fork`/`vfork` and a `clone` without
   `CLONE_THREAD` fail with `EPERM` (`clone3` with `ENOSYS`, so the C library falls back to
   `clone` for threads), and without `Net` `socket` of anything but `AF_UNIX` fails with `EPERM`.
+  Landlock does not mediate `connect` to a Unix domain socket, so beneath the root is the
+  runtime's rule there, not the kernel's (binding one makes a file, which Landlock confines).
   Landlock unavailable (a kernel before 5.13, or disabled) is a failure, not a warning.
 * elsewhere: the build runs only to say that there is no kernel sandbox, and exits 70.
 
@@ -47,7 +51,9 @@ up, and one rule serves both kernels): the executable exits 70 then, as it does 
 `CLEVER_ROOT=/`. A root inside a `read` path (`read = ["/"]`) is fine: the root stays
 writable, the rest read-only. Like `connect` and `listen`, the key belongs to the program's
 `@sandbox`, which always installs the sandbox; a key left out allows nothing (no TCP with
-`@sandbox(read = [..])` alone).
+`@sandbox(read = [..])` alone). No key grants Unix domain sockets, so under any `@sandbox` they
+are denied: by Seatbelt, and on Linux by the seccomp filter (`socket(AF_UNIX)`: `EPERM`;
+`socketpair`, which reaches nothing outside the process, still works).
 
 `Clock`, `Rng` (`arc4random_buf` / `getentropy`, no file), `In`, `Out` (the inherited standard
 descriptors) and the arguments and environment need no permission and get none.
@@ -61,33 +67,63 @@ open Clever.Flow
 structure Caps where
   fs : Bool := false
   net : Bool := false
+  /-- Unix domain sockets beneath the `Fs` root; `fs` and `net` are set too. -/
+  unixSockets : Bool := false
   rng : Bool := false
   inp : Bool := false
   clock : Bool := false
   jit : Bool := false
+  nativeAddon : Bool := false
+  threads : Bool := false
   deriving Repr, BEq, Inhabited
 
 def Caps.names (c : Caps) : List String :=
   (if c.fs then ["Fs"] else []) ++ (if c.net then ["Net"] else []) ++
   (if c.rng then ["Rng"] else []) ++ (if c.inp then ["In"] else []) ++
-  (if c.clock then ["Clock"] else []) ++ (if c.jit then ["Jit"] else []) ++ ["Out"]
+  (if c.clock then ["Clock"] else []) ++ (if c.jit then ["Jit"] else []) ++
+  (if c.nativeAddon then ["NativeAddon"] else []) ++ (if c.threads then ["Threads"] else []) ++ ["Out"]
+
+/-- The operations of `Net` that name a file, through the `Fs` they are given. -/
+def namesUnixSocket (n : String) : Bool :=
+  n == "clever_net_connect_unix" || n == "clever_net_listen_unix"
+
+/-- `c` with the class of the host symbol `n`. -/
+private def Caps.add (c : Caps) (n : String) : Caps :=
+  if !n.startsWith "clever_" then c
+  else if n.startsWith "clever_fs_" then { c with fs := true }
+  else if namesUnixSocket n then { c with fs := true, net := true, unixSockets := true }
+  else if n.startsWith "clever_net_" then { c with net := true }
+  else if n.startsWith "clever_io_random" then { c with rng := true }
+  else if n.startsWith "clever_io_read" then { c with inp := true }
+  else if n.startsWith "clever_io_clock" || n.startsWith "clever_io_wall" then { c with clock := true }
+  else if n.startsWith "clever_jit_" then { c with jit := true }
+  else if n.startsWith "clever_addon_" then { c with nativeAddon := true }
+  else if n.startsWith "clever_domain_" then { c with threads := true }
+  else c
+
+private def Caps.join (a b : Caps) : Caps :=
+  { fs := a.fs || b.fs, net := a.net || b.net, unixSockets := a.unixSockets || b.unixSockets
+    rng := a.rng || b.rng, inp := a.inp || b.inp, clock := a.clock || b.clock, jit := a.jit || b.jit
+    nativeAddon := a.nativeAddon || b.nativeAddon, threads := a.threads || b.threads }
+
+/-- `capsOf` of a module without unreachable functions (`dropUnreachable`). -/
+def capsOfLive (live : Module) : Caps :=
+  (Par.parMap (fun f => (Backend.C.flatInsts f.body).foldl (fun c i => match i with
+    | .call .extern _ n _ => c.add n
+    | _ => c) ({} : Caps)) live.funcs.toArray (minChunk := 64)).foldl Caps.join {}
 
 /-- The host symbols a call reaches in the build (the extern calls of every function that
 remains after `dropUnreachable`), grouped into capability classes. -/
-def capsOf (m : Module) : Caps := Id.run do
-  let live := Backend.C.dropUnreachable m
-  let names := (Backend.C.flatInsts (live.funcs.flatMap (·.body))).filterMap fun
-    | .call .extern _ n _ => some n
-    | _ => none
-  let mut c : Caps := {}
-  for n in names do
-    if n.startsWith "clever_fs_" then c := { c with fs := true }
-    else if n.startsWith "clever_net_" then c := { c with net := true }
-    else if n.startsWith "clever_io_random" then c := { c with rng := true }
-    else if n.startsWith "clever_io_read" then c := { c with inp := true }
-    else if n.startsWith "clever_io_clock" || n.startsWith "clever_io_wall" then c := { c with clock := true }
-    else if n.startsWith "clever_jit_" then c := { c with jit := true }
-  return c
+def capsOf (m : Module) : Caps := capsOfLive (Backend.C.dropUnreachable m)
+
+/-- Reject even an unused grant at the entry point. A native library is not
+constrained by the checked host ABI or by the sandbox's syscall policy. -/
+def check (core : Core.Program) (c : Caps) : Except String Unit := do
+  if c.threads || (core.findFunc? "clever_main").any (·.params.any (·.ty == .record "ThreadsAt")) then
+    throw "--sandbox: capability Threads is forbidden (native domain threads)"
+  if c.nativeAddon || (core.findFunc? "clever_main").any
+      (fun f => f.params.any (·.ty == .record "NativeAddonAt")) then
+    throw "--sandbox: capability NativeAddon is forbidden (unrestricted native code)"
 
 /-- Check authority before dead code elimination. World substitution has already
 replaced the Jit parameter by its model, even if the program never uses it. -/
@@ -105,14 +141,26 @@ def seatbeltProfile (c : Caps) (net : Option Core.NetPolicy := none) : String :=
   "(allow sysctl-read (sysctl-name \"hw.optional.arm.FEAT_DIT\"))\n" ++
   "(deny dynamic-code-generation)\n" ++
   String.join ((readPaths net).map fun p => readRule p ++ "\n") ++
-  (if c.fs then "(allow file-read* file-write* (subpath \"ROOT\"))\n" else "") ++
-  (if c.net then (netRulesFor net).replace ")(" ")\n(" ++ "\n" else "")
+  -- one place for ROOT: `seatbeltParts` splits the profile there
+  (if unixRoot c net then rootRules "ROOT" ++ "\n"
+   else if c.fs then "(allow file-read* file-write* (subpath \"ROOT\"))\n" else "") ++
+  (if c.net then (netRulesFor net).replace ")(" ")\n(" ++ "\n" else "") ++
+  (if unixRoot c net then unixRules ++ "\n" else "")
 where
   /-- `@sandbox(read = [..])`: reading beneath `p`, no `file-write*` (the executable adds the
   real path too when `p` is reached through a symlink, as `/etc` is on macOS). -/
   readRule (p : String) : String := s!"(allow file-read* (subpath \"{p}\"))"
-  /-- `Net` with no `@sandbox`: all of the network. -/
-  netRules : String := "(allow network*)(allow system-socket)" ++ dnsRules
+  /-- Does the profile allow Unix domain sockets beneath the root? Not under an `@sandbox`. -/
+  unixRoot (c : Caps) (net : Option Core.NetPolicy) : Bool := c.unixSockets && net.isNone
+  /-- The root by a name, for the two rules that need it. -/
+  rootRules (root : String) : String :=
+    s!"(define clv-root \"{root}\")(allow file-read* file-write* (subpath clv-root))"
+  /-- After `netRules`, which denies them (the last rule that matches decides). -/
+  unixRules : String :=
+    "(allow network* (remote unix-socket (subpath clv-root)) (local unix-socket (subpath clv-root)))"
+  /-- `Net` with no `@sandbox`: all of the network, but no socket of the file system. -/
+  netRules : String := "(allow network*)(allow system-socket)" ++
+    "(deny network* (remote unix-socket) (local unix-socket))" ++ dnsRules
   /-- `Net` with `@sandbox(connect = [..], listen = [..])`: TCP to and on those ports only. -/
   netRulesFor : Option Core.NetPolicy → String
     | none => netRules
@@ -145,6 +193,9 @@ def seatbeltParts (c : Caps) : String × String :=
   a.endsWith "(allow file-read* file-write* (subpath \"" && b.startsWith "\"))(allow network*)" &&
     a.utf8ByteSize + b.utf8ByteSize + 1024 < 16384
 
+#guard let (a, b) := seatbeltParts { fs := true, net := true, unixSockets := true }
+  a.endsWith "(define clv-root \"" && b.startsWith "\")(allow file-read*" && b.endsWith "(subpath clv-root)))"
+
 /-- A C string literal of `s` (the profile rules contain only `"` and printable ASCII). -/
 def cStr (s : String) : String := "\"" ++ (s.replace "\\" "\\\\").replace "\"" "\\\"" ++ "\""
 
@@ -168,6 +219,7 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   s!"#define CLV_SB_FS {if c.fs then 1 else 0}",
   s!"#define CLV_SB_NET {if c.net then 1 else 0}",
   s!"#define CLV_SB_PORTS {if c.net && net.isSome then 1 else 0}",
+  s!"#define CLV_SB_UNIX {if seatbeltProfile.unixRoot c net then 1 else 0}",
   s!"#define CLV_SB_READ {if (readPaths net).isEmpty then 0 else 1}",
   "#if CLV_SB_READ",
   s!"static const char *const clv_sb_read_paths[] = \{{strList (readPaths net)}};",
@@ -253,9 +305,9 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "    char real[PATH_MAX];",
   "    if (!realpath(r, real)) clv_sandbox_fail(\"cannot resolve the Fs root\", r);",
   "    if (strchr(real, '\"') || strchr(real, '\\\\')) clv_sandbox_fail(\"the Fs root's path has a quote or a backslash\", real);",
-  "    clv_sb_add(\"(allow file-read* file-write* (subpath \\\"\");",
+  "    clv_sb_add(CLV_SB_UNIX ? \"(define clv-root \\\"\" : \"(allow file-read* file-write* (subpath \\\"\");",
   "    clv_sb_add(real);",
-  "    clv_sb_add(\"\\\"))\");",
+  "    clv_sb_add(CLV_SB_UNIX ? \"\\\")(allow file-read* file-write* (subpath clv-root))\" : \"\\\"))\");",
   "    /* the runtime's root descriptor is opened now, by the path as given: under (deny default)",
   "       a root reached through a symlink (/tmp, $TMPDIR) cannot be resolved any more, and every",
   "       Fs operation would fail. Later operations are openat() beneath this descriptor. */",
@@ -264,6 +316,7 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "#endif",
   "#if CLV_SB_NET",
   s!"  clv_sb_add({cStr (seatbeltProfile.netRulesFor net)});",
+  s!"  if (CLV_SB_UNIX) clv_sb_add({cStr seatbeltProfile.unixRules});",
   "#endif",
   "  char *err = 0;",
   "  if (sandbox_init(clv_sb_prof, 0, &err) != 0) clv_sandbox_fail(\"sandbox_init failed\", err ? err : \"no reason given\");",
@@ -386,6 +439,14 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "    { CLV_JSET_K, 1, 0, 0x00010000u /* CLONE_THREAD */ },",
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
+  "#if CLV_SB_PORTS",
+  "    /* no key of @sandbox grants Unix domain sockets, and Landlock does not mediate them */",
+  "    { CLV_JEQ_K, 0, 4, SYS_socket },",
+  "    { CLV_LD_W_ABS, 0, 0, 16 },                                  /* args[0] (domain) */",
+  "    { CLV_JEQ_K, 0, 1, 1 /* AF_UNIX */ },",
+  "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
+  "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
+  "#endif",
   "#if !CLV_SB_NET",
   "    { CLV_JEQ_K, 0, 4, SYS_socket },",
   "    { CLV_LD_W_ABS, 0, 0, 16 },                                  /* args[0] (domain) */",
@@ -435,7 +496,7 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
 def describe (c : Caps) (net : Option Core.NetPolicy := none) : String :=
   s!"capabilities this build can exercise (host calls reachable from main): {", ".intercalate c.names}\n" ++
   (match net with
-   | some p => s!"@sandbox: TCP connect to ports {p.connect}, bind and accept on ports {p.listen}, read-only paths {p.read}\n"
+   | some p => s!"@sandbox: TCP connect to ports {p.connect}, bind and accept on ports {p.listen}, read-only paths {p.read}; no Unix domain sockets\n"
    | none => "") ++
   "macOS Seatbelt profile (ROOT = realpath($CLEVER_ROOT), default `.`):\n" ++ seatbeltProfile c net ++
   "Linux: Landlock handles every file right of the running ABI" ++
@@ -445,8 +506,9 @@ def describe (c : Caps) (net : Option Core.NetPolicy := none) : String :=
    | ps => s!"; READ_FILE and READ_DIR only beneath {ps} (a path inside $CLEVER_ROOT: exit 70)") ++
   (if c.net then
      (match net with
-      | some p => s!"; resolver files readable; TCP connect only to {p.connect}, bind only on {p.listen} (Landlock ABI >= 4, else exit 70); UDP not restricted"
-      | none => "; resolver files readable; TCP not restricted")
+      | some p => s!"; resolver files readable; TCP connect only to {p.connect}, bind only on {p.listen} (Landlock ABI >= 4, else exit 70); UDP not restricted; socket(AF_UNIX) -> EPERM"
+      | none => "; resolver files readable; TCP not restricted" ++
+          (if c.unixSockets then "; Unix domain sockets: bound only beneath $CLEVER_ROOT, connect not restricted by the kernel" else ""))
    else "; TCP bind/connect denied (ABI >= 4)") ++
   "; no_new_privs; seccomp: execve, execveat, fork, vfork, clone without CLONE_THREAD -> EPERM, clone3 -> ENOSYS" ++
   (if c.net then "" else ", socket(non-AF_UNIX) -> EPERM") ++

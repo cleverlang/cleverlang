@@ -33,6 +33,52 @@ unsafe fun heapWorkers(): U64 {
 unsafe fun workerRecord(id: U64): RawPtr = offset(sysabi_cache(), id *% 256 +% 64)
 unsafe fun localRecord(): RawPtr = workerRecord(if (sharedHeap) wordAt(tls(8), 0) else 0u64)
 
+// A domain worker (domains.clvr) has a heap of its own. Its table in TLS holds
+// the charged bytes and, 32 bytes apart, slab classes {-, free, carve, end}.
+// It uses no worker record: its number is a domain's, not a team member's.
+// Every mapping is on the ledger its descriptor heads, so the join can return
+// all of them. Without domains `withDomains` is false and none of this remains.
+unsafe fun privateHeap(): Bool = withDomains && wordAt(tls(tlsDomain), 0) != 0
+unsafe fun privateList(k: U64): RawPtr = tls(tlsDomainHeap +% k *% 32)
+fun mappingSize(n: U64): U64 = if (n > largeMaxBytes) n else 1u64 << classOf(n)
+unsafe fun heapExhausted() {
+@domains   if (privateHeap()) { sysio_domainFail(11, 0) }
+  outOfMemory()
+}
+// {next, address of the link to this one, extent}, then the mapping itself.
+unsafe fun ledgerMap(n: U64): U64 {
+  val owner = getPtr(tls(tlsDomain), 0)
+  val base = mapTry(n +% 32)
+  if (failed(base)) { heapExhausted() }
+  val head = wordAt(owner, 88)
+  putWord(ptr(base), 0, head)
+  putWord(ptr(base), 8, addr(owner) +% 88)
+  putWord(ptr(base), 16, n +% 32)
+  if (head != 0) { putWord(ptr(head), 8, base) }
+  putWord(owner, 88, base)
+  base +% 32
+}
+unsafe fun ledgerUnmap(p: RawPtr, n: U64) {
+  val base = ptr(addr(p) -% 32)
+  val next = wordAt(base, 0)
+  val link = wordAt(base, 8)
+  putWord(ptr(link), 0, next)
+  if (next != 0) { putWord(ptr(next), 8, link) }
+  unmap(base, n +% 32)
+}
+unsafe fun privateSlab(k: U64): U64 {
+  val list = privateList(k)
+  val p = wordAt(list, 8)
+  if (p != 0) { putWord(list, 8, wordAt(ptr(p), 0)); return p }
+  var at = wordAt(list, 16)
+  if (at == wordAt(list, 24)) {
+    at = ledgerMap(65536)
+    putWord(list, 24, at +% 65536)
+  }
+  putWord(list, 16, at +% (1u64 << k))
+  at | 1
+}
+
 // Accounting. The global word counts live bytes plus every worker's credit,
 // bytes it has reserved but not used. It never exceeds the limit, so neither
 // do the live bytes. Most operations touch the worker's own line only. The
@@ -41,6 +87,12 @@ const creditBatch: U64 = 32768
 const creditMax: U64 = 65536
 
 unsafe partial fun charge(n: U64) {
+  if (privateHeap()) {
+    val used = wordAt(tls(tlsDomainHeap), 0)
+    if (n > heapLimit -% used) { heapExhausted() }
+    putWord(tls(tlsDomainHeap), 0, used +% n)
+    return
+  }
   if (!sharedHeap) {
     val used = wordAt(sysabi_heap(), 0)
     if (n > heapLimit -% used) { outOfMemory() }
@@ -104,6 +156,7 @@ unsafe partial fun chargeExact(n: U64) {
 }
 
 unsafe partial fun refund(n: U64) {
+  if (privateHeap()) { advance(tls(tlsDomainHeap), 0, 0u64 -% n); return }
   if (!sharedHeap) { putWord(sysabi_heap(), 0, wordAt(sysabi_heap(), 0) -% n); return }
   val total = sysabi_heap()
   if (sysabi_load(heapWord(256), relaxed) != 0) { sysabi_fetchAdd(
@@ -185,6 +238,7 @@ unsafe partial fun takeBatch(m: RawPtr, k: U64): U64 {
 
 // A block of class k. Bit 0: nothing has used it since the kernel cleared it.
 unsafe partial fun takeSlab(k: U64): U64 {
+  if (privateHeap()) { return privateSlab(k) }
   if (!sharedHeap) {
     val list = classList(k)
     val p = wordAt(list, 8)
@@ -221,6 +275,11 @@ unsafe partial fun takeSlab(k: U64): U64 {
 }
 
 unsafe partial fun putSlab(p: RawPtr, k: U64) {
+  if (privateHeap()) {
+    putWord(p, 0, wordAt(privateList(k), 8))
+    putWord(privateList(k), 8, addr(p))
+    return
+  }
   if (!sharedHeap) {
     val list = classList(k)
     putWord(p, 0, wordAt(list, 8))
@@ -313,6 +372,7 @@ unsafe partial fun flushMappings() {
 
 // n bytes, rounded up to the class when it has one. Bit 0: fresh pages.
 unsafe partial fun takeMapping(n: U64): U64 {
+  if (privateHeap()) { return ledgerMap(mappingSize(n)) | 1 }
   if (n > largeMaxBytes) { return mapHeap(n) | 1 }
   val k = classOf(n)
   if (slotted(k)) {
@@ -340,6 +400,7 @@ unsafe partial fun takeMapping(n: U64): U64 {
 }
 
 unsafe partial fun putMapping(p: RawPtr, n: U64) {
+  if (privateHeap()) { ledgerUnmap(p, mappingSize(n)); return }
   if (n > largeMaxBytes) { unmap(p, n); return }
   val k = classOf(n)
   val size = 1u64 << k
@@ -380,11 +441,13 @@ fun spareMax(): U64 = smaller(chunkMax, cacheLimit() / 16)
 // The largest chunk of the last outermost arena serves the next one whole:
 // a repeated request needs one chunk and no system call.
 unsafe partial fun takeSpare(): U64 {
+  if (privateHeap()) { return 0 }
   val s = workerSlot(localRecord(), arenaSlot)
   val v = sysabi_load(s, relaxed)
   if (v > 63 && swapWord(s, v, v & 63)) v & ~63u64 else 0u64
 }
 unsafe partial fun putSpare(c: RawPtr, k: U64): Bool {
+  if (privateHeap()) { return false }
   val s = workerSlot(localRecord(), arenaSlot)
   val v = sysabi_load(s, relaxed)
   if (v > 63) { return false }
@@ -512,7 +575,7 @@ unsafe partial fun arenaBlock(a: RawPtr, n: U64, cost: U64, zero: Bool): RawPtr 
 }
 
 unsafe partial fun allocBlock(n: U64, owner: U64, zero: Bool): RawPtr {
-  if (n > sysMax) { outOfMemory() }
+  if (n > sysMax) { heapExhausted() }
   val cost = blockCost(n)
   charge(cost)
   if (owner != 0) { return arenaBlock(ptr(owner), n, cost, zero) }
@@ -549,7 +612,7 @@ unsafe partial fun sysio_free(p: RawPtr) {
 // refunded, so its last block can grow into the rest of the chunk.
 unsafe partial fun sysio_resize(p: RawPtr, n: U64): RawPtr {
   if (!sysabi_present(p)) { return allocBlock(n, wordAt(tls(16), 0), false) }
-  if (n > sysMax) { outOfMemory() }
+  if (n > sysMax) { heapExhausted() }
   val base = ptr(addr(p) -% 16)
   val old = wordAt(base, 0)
   val owner = wordAt(base, 8)

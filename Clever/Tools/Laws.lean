@@ -1,6 +1,7 @@
 import Clever.Tools.Test
 import Clever.Kernel.FromCore
 import Clever.Proof.Tactic.BV
+import Clever.Proof.Tactic.Shrink
 
 /-!
 # Clever.Tools.Laws — law-quality tools: `clever laws` (SPEC-v3 §7.7)
@@ -256,6 +257,7 @@ def Vac.line (v : Vac) : String :=
   | none =>
     let stats := s!"guard true on {v.gTrue}, false on {v.gFalse}" ++
       (if v.traps > 0 then s!", trapped on {v.traps}" else "") ++ s!" of {v.inputs} inputs"
+    if v.traps > 0 then s!"law {v.name}: the guard trapped ({stats})" else
     if v.gFalse == 0 then s!"VACUOUS law {v.name}: the guard is never false ({stats}); the conclusion was never checked"
     else if v.gTrue == 0 then s!"law {v.name}: the guard is never true ({stats}); it excludes nothing"
     else s!"ok law {v.name}: {stats}"
@@ -277,12 +279,13 @@ open Clever.Kernel
 
 def bvTimeout (args : List String) : Nat := natOpt args "--bv-timeout" 10
 
-/-- `a = 3, b = true`. -/
-def inputsText (params : List (String × Kernel.Ty)) (vals : List ((w : Nat) × BitVec w)) : String :=
-  ", ".intercalate ((params.zip vals).map fun ((n, t), ⟨_, x⟩) =>
-    match t with
-    | .bool => s!"{n} = {if x.toNat == 1 then "true" else "false"}"
-    | .bv _ => s!"{n} = {x.toNat}")
+/-- `a = 3, b = true, s = State(route = 1, saving = false)`: the parameters whose scalars, in
+order, are `vals`. -/
+def inputsText (params : List (String × FromCore.Shape)) (vals : List ((w : Nat) × BitVec w)) : String :=
+  let (out, _) := params.foldl (fun ((out, ns) : List String × List Nat) (x, sh) =>
+    let (v, ns) := sh.render ns
+    (out ++ [s!"{x} = {v}"], ns)) ([], vals.map fun ⟨_, x⟩ => x.toNat)
+  ", ".intercalate out
 
 def widthsOf (params : List (String × Kernel.Ty)) : List Nat :=
   params.map fun (_, t) => match t with | .bool => 1 | .bv w => w
@@ -290,9 +293,11 @@ def widthsOf (params : List (String × Kernel.Ty)) : List Nat :=
 /-- `--vacuity`, decided by the solver for the laws in the kernel fragment: is the guard
 false for some input (the conclusion is reachable), and true for some input? A guard that
 cannot be false is reported vacuous with a refutation the Clever kernel checked. -/
-def vacuityBV (p : Core.Program) (timeout : Nat) : IO (List String × Bool) := do
+def vacuityBV (p : Core.Program) (timeout : Nat) :
+    IO (List String × Bool × Std.HashSet String) := do
   let mut out := []
-  let mut vacuous := false
+  let mut failed := false
+  let mut reachable := {}
   for l in p.laws do
     match orChain l.claim with
     | ds@(_ :: _ :: _) =>
@@ -304,25 +309,52 @@ def vacuityBV (p : Core.Program) (timeout : Nat) : IO (List String × Bool) := d
         let ws := widthsOf kl.params
         match ← Proof.Tactic.searchCex kl.claim ws timeout with
         | .none cert =>
-          let checked := (checkLaw [] kl.claim (.bv kl.claim cert)).isOk
-          vacuous := true
-          out := out ++ [s!"bv VACUOUS law {l.name}: the guard is true on every input (the solver's refutation {if checked then "checked by the Clever kernel" else "NOT accepted by the kernel"})"]
+          if (checkLaw [] kl.claim (.bv kl.claim cert)).isOk then
+            failed := true
+            out := out ++ [s!"bv VACUOUS law {l.name}: the guard is true on every input (the solver's refutation checked by the Clever kernel)"]
+          else
+            out := out ++ [s!"bv law {l.name}: not decided (refutation NOT accepted by the kernel)"]
         | .found vals =>
-          let fTxt := inputsText kl.params vals
-          match ← Proof.Tactic.searchCex (.bnot kl.claim) ws timeout with
-          | .none _ => out := out ++ [s!"bv law {l.name}: the guard is never true (it excludes nothing); false at {fTxt}"]
-          | .found tv => out := out ++ [s!"bv ok law {l.name}: the guard is false at {fTxt}, true at {inputsText kl.params tv}"]
+          -- `searchCex` refutes *successful* evaluation to true. A trap
+          -- refutes both G and !G, but witnesses neither boolean value.
+          let showInputs := fun vs => if kl.params.isEmpty then "no inputs" else inputsText kl.shapes vs
+          let fTxt := showInputs vals
+          if den (Proof.Tactic.envOf vals) kl.claim == none then
+            failed := true
+            out := out ++ [s!"bv law {l.name}: the guard traps at {fTxt}"]
+            continue
+          reachable := reachable.insert l.name
+          -- is the guard true somewhere? With a value class, somewhere its invariant holds: the
+          -- claim to refute is `!inv || !G`, where `!(!inv || G)` would accept no other value
+          let some neg := (if (CoreSem.paramInvariants p l.params).isEmpty then some (Tm.bnot kl.claim)
+              else (FromCore.law p { l with claim := .unary .bool .not g }).toOption.map (·.claim))
+            | out := out ++ [s!"bv ok law {l.name}: the guard is false at {fTxt}"]
+              continue
+          match ← Proof.Tactic.searchCex neg ws timeout with
+          | .none cert =>
+            if (checkLaw [] neg (.bv neg cert)).isOk then
+              out := out ++ [s!"bv law {l.name}: the guard is never true (it excludes nothing); false at {fTxt}"]
+            else
+              out := out ++ [s!"bv law {l.name}: the guard is false at {fTxt} (refutation NOT accepted by the kernel)"]
+          | .found tv =>
+            if den (Proof.Tactic.envOf tv) neg == none then
+              failed := true
+              out := out ++ [s!"bv law {l.name}: the guard is false at {fTxt}, traps at {showInputs tv}"]
+            else
+              out := out ++ [s!"bv ok law {l.name}: the guard is false at {fTxt}, true at {showInputs tv}"]
           | .timeout => out := out ++ [s!"bv ok law {l.name}: the guard is false at {fTxt}"]
           | .error m => out := out ++ [s!"bv ok law {l.name}: the guard is false at {fTxt} ({m})"]
         | .timeout => out := out ++ [s!"bv law {l.name}: no answer in {timeout} s"]
         | .error m => out := out ++ [s!"bv law {l.name}: not decided ({m})"]
     | _ => pure ()
-  return (out, vacuous)
+  return (out, failed, reachable)
 
 /-- `--cex`, decided by the solver for the laws in the kernel fragment: inputs for which the
 claim is false or traps (checked by evaluating the claim there), or a refutation the Clever
-kernel checked (no counterexample exists). -/
-def cexBV (p : Core.Program) (timeout : Nat) : IO (List String × Bool) := do
+kernel checked (no counterexample exists). A counterexample is shrunk
+(`Clever/Proof/Tactic/Shrink.lean`) within `shrinkMs` (0: not at all); the shrunk inputs are
+checked by evaluation too, and the solver's are shown beside them when they differ. -/
+def cexBV (p : Core.Program) (timeout : Nat) (shrinkMs : Nat := 2000) : IO (List String × Bool) := do
   let mut out := []
   let mut found := false
   let items : List (String × Except String FromCore.KLaw) :=
@@ -335,11 +367,16 @@ def cexBV (p : Core.Program) (timeout : Nat) : IO (List String × Bool) := do
     | .error m => out := out ++ [s!"bv law {n}: not decided ({m})"]
     | .ok kl =>
       match ← Proof.Tactic.searchCex kl.claim (widthsOf kl.params) timeout with
-      | .found vals =>
+      | .found vals0 =>
         found := true
+        let vals ← if shrinkMs == 0 then pure vals0 else
+          (·.vals) <$> Proof.Tactic.shrink kl.claim vals0 shrinkMs
         let traps := den (Proof.Tactic.envOf vals) kl.claim == none
+        let orig := inputsText kl.shapes vals0
+        let now := inputsText kl.shapes vals
         out := out ++ [s!"bv FAIL law {n}: the claim {if traps then "traps" else "is false"} at " ++
-          (if kl.params.isEmpty then "no inputs" else inputsText kl.params vals)]
+          (if kl.params.isEmpty then "no inputs" else now) ++
+          (if now != orig then s!" (shrunk from {orig})" else "")]
       | .none cert =>
         let checked := (checkLaw [] kl.claim (.bv kl.claim cert)).isOk
         out := out ++ [s!"bv ok law {n}: no counterexample (the solver's refutation {if checked then "checked by the Clever kernel" else "NOT accepted by the kernel"})"]
@@ -348,7 +385,7 @@ def cexBV (p : Core.Program) (timeout : Nat) : IO (List String × Bool) := do
   return (out, found)
 
 /-- `clever laws F (--explain | --vacuity | --cex) [-n N] [--seed S]`. Exit 0, or 4 when
-`--vacuity` finds a vacuous law or `--cex` a counterexample. -/
+`--vacuity` finds a vacuous law or a trapping guard, or `--cex` a counterexample. -/
 def cmdLaws (file : String) (args : List String) : IO UInt32 := do
   let n := natOpt args "-n" 1000
   let seed := natOpt args "--seed" 1
@@ -368,10 +405,16 @@ def cmdLaws (file : String) (args : List String) : IO UInt32 := do
     match vacuity core n seed with
     | .error e => IO.eprintln s!"{file}: {e}"; return 2
     | .ok vs =>
-      for v in vs do IO.println v.line
-      let (bl, bvVacuous) ← vacuityBV core (bvTimeout args)
+      let (bl, bvFailed, reachable) ← vacuityBV core (bvTimeout args)
+      let mut failed := bvFailed
+      for v in vs do
+        if v.guard && v.untested.isNone && v.gFalse == 0 && reachable.contains v.name && v.traps == 0 then
+          IO.println s!"law {v.name}: guard never false in {v.inputs} samples; solver found a false input"
+        else
+          IO.println v.line
+          if v.guard && v.untested.isNone && (v.gFalse == 0 || v.traps > 0) then failed := true
       for l in bl do IO.println l
-      return (if bvVacuous || vs.any (fun v => v.guard && v.untested.isNone && v.gFalse == 0) then 4 else 0)
+      return if failed then 4 else 0
   if args.contains "--cex" then
     let h ← match Harness.build core with
       | .ok h => pure h
@@ -379,7 +422,8 @@ def cmdLaws (file : String) (args : List String) : IO UInt32 := do
     let results := h.testAll n seed
     for r in results do
       for l in r.lines file n seed do IO.println l
-    let (bl, bvFound) ← cexBV core (bvTimeout args)
+    let shrinkMs := if args.contains "--no-shrink" then 0 else natOpt args "--shrink-ms" 2000
+    let (bl, bvFound) ← cexBV core (bvTimeout args) shrinkMs
     for l in bl do IO.println l
     return (if bvFound || results.any (·.status == "fail") then 4 else 0)
   IO.eprintln "usage: clever laws F (--explain | --vacuity | --cex) [-n N] [--seed S]"

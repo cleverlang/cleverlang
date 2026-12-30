@@ -450,6 +450,15 @@ fun parseI64In(b: &Bytes, from: U64, to: U64, base: U32): Result<I64, ParseError
 // special values (2: infinity, 3: NaN in the first component)
 private data DecNum(val kind: U64, val neg: Bool, val digits: Buf<U64>, val exp: I64)
 
+// The significant digits kept of a decimal number. A value halfway between two F64s has at
+// most 767 (an F32: 112), so past them only whether a nonzero digit follows can decide the
+// rounding: one digit 1 stands for all of them, and the work stays linear in the text.
+private const DEC_DIGITS: U64 = 780
+
+// An exponent stops growing here: far beyond the length of any text, so the digits cannot
+// bring the value back into range, and far enough below 2^63 that no sum overflows.
+private const DEC_EXP_MAX: I64 = 100000000000000000
+
 private fun parseDecimal(b: &Bytes, from: U64, to: U64): Result<DecNum, ParseError> {
   if (from >= to) { return Err(ParseError.Empty) }
   var i = from
@@ -457,9 +466,11 @@ private fun parseDecimal(b: &Bytes, from: U64, to: U64): Result<DecNum, ParseErr
   if (b[from] == 43u8 || neg) { i = from + 1u64 }
   // inf, infinity, nan (any case)
   var low = Bytes()
-  for (j in i until to) {
-    val c = b[j]
-    low.push(if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c })
+  if (to - i <= 8u64) {
+    for (j in i until to) {
+      val c = b[j]
+      low.push(if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c })
+    }
   }
   if (low == b"inf" || low == b"infinity") { return Ok(DecNum(2u64, neg, Buf<U64>(), 0i64)) }
   if (low == b"nan") { return Ok(DecNum(3u64, neg, Buf<U64>(), 0i64)) }
@@ -469,15 +480,20 @@ private fun parseDecimal(b: &Bytes, from: U64, to: U64): Result<DecNum, ParseErr
   var seen = false
   var chunk = 0u64
   var chunkLen = 0u64
-  // integer part, then fraction; each digit after a leading run of zeros joins `d`
+  var tail = false
+  // integer part, then fraction; each digit after a leading run of zeros joins `d`, up to
+  // DEC_DIGITS of them
   var point = false
   var stop = false
   while (i < to && !stop) decreases (to - i) {
     val c = b[i]
     if (c >= 48u8 && c <= 57u8) {
       seen = true
-      if (point) { exp = exp - 1i64 }
-      if (digits > 0u64 || c != 48u8) {
+      if (digits == DEC_DIGITS) {
+        if (c != 48u8) { tail = true }
+        if (!point) { exp = exp + 1i64 }
+      } else if (point) { exp = exp - 1i64 }
+      if (digits < DEC_DIGITS && (digits > 0u64 || c != 48u8)) {
         chunk = chunk * 10u64 + (c - 48u8).toU64()
         chunkLen = chunkLen + 1u64
         digits = digits + 1u64
@@ -498,6 +514,12 @@ private fun parseDecimal(b: &Bytes, from: U64, to: U64): Result<DecNum, ParseErr
   }
   bnMulPow10(d, chunkLen)
   bnAddSmall(d, chunk)
+  if (tail) {
+    bnMulPow10(d, 1u64)
+    bnAddSmall(d, 1u64)
+    digits = digits + 1u64
+    exp = exp - 1i64
+  }
   if (!seen) { return Err(if (i >= to) { ParseError.Empty } else { ParseError.InvalidDigit(i) }) }
   if (i < to) {
     if (b[i] != 101u8 && b[i] != 69u8) { return Err(ParseError.InvalidDigit(i)) }
@@ -512,8 +534,7 @@ private fun parseDecimal(b: &Bytes, from: U64, to: U64): Result<DecNum, ParseErr
     while (i < to) decreases (to - i) {
       val c = b[i]
       if (c < 48u8 || c > 57u8) { return Err(ParseError.InvalidDigit(i)) }
-      // saturate: any exponent beyond 10^6 decides the result alone
-      if (e < 1000000i64) { e = e * 10i64 + (c - 48u8).toI64() }
+      if (e < DEC_EXP_MAX) { e = e * 10i64 + (c - 48u8).toI64() }
       i = i + 1u64
     }
     exp = if (eneg) { exp - e } else { exp + e }
@@ -734,8 +755,7 @@ private inline fun parseFloatCore(b: &Bytes, from: U64, to: U64, p: U64, w: U64)
     while (i < n) decreases (n - i) {
       val c = b[i]
       if (c < 48u8 || c > 57u8) { return (4u64 + i, 0u64) }
-      // saturate: any exponent beyond 10^6 decides the result alone
-      if (e < 1000000i64) { e = e * 10i64 + (c - 48u8).toI64() }
+      if (e < DEC_EXP_MAX) { e = e * 10i64 + (c - 48u8).toI64() }
       i = i + 1u64
     }
     exp = if (eneg) { exp - e } else { exp + e }

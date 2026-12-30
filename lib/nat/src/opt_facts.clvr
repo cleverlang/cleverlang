@@ -1,0 +1,1066 @@
+package nat
+
+// =============================================================================================
+// Check elimination from dominating facts. Walking the dominator tree we collect difference
+// constraints p + w <= q between unsigned values (as integers) from
+//   * a branch into a block that has no other predecessor (its condition, or the negation), and
+//   * an earlier check `trapif c` (after it, c is false).
+// A check is removed when its condition is refuted by a chain of them (M.pr), together with what
+// the instructions say about their results: `x & m <= x`, `x >> k <= x`, `x % n < n`, `x - k` when
+// `x >= k`, `x + k` when it cannot wrap, both sides of a select or join, a loop counter that only
+// goes one way against its start, and the value bounds (M.valueBound).
+//
+// The nodes of the constraints are values without zero extensions; constants are offsets from the
+// node FZ (zero). Two loads count as one value when nothing on the paths between them can write
+// what they read (M.memSame), so a buffer length that is read again is still the length of the
+// guard. No load is moved or replaced for that: only checks go away.
+//
+// Constraints and values are indexed by local value number (chains, undone when the walk leaves a
+// block). Every query has a budget of steps, so the pass is linear in the size of the function.
+// =============================================================================================
+
+const FZ: U32 = 0xFFFFFFFEu32          // the node of the constant 0
+const F_BIG: I64 = 0x2000000000000000i64   // no offset or constant of a constraint is this large
+const F_FUEL: U64 = 48u64
+const F_DEPTH: U64 = 6u64
+const LEN_BOUND: U64 = 0x10000000000u64  // `@load_bound` of the length of a buffer (its largest capacity)
+
+data Facts(
+  val fp: Buf<U32>,      // fact k: fp[k] + fw[k] <= fq[k]
+  val fq: Buf<U32>,
+  val fw: Buf<I64>,
+  val nP: Buf<U32>,      // the previous fact with the same fp / fq (chains), NONE at the end
+  val nQ: Buf<U32>,
+  val hP: Buf<U32>,      // per node (M.fx): its latest fact as fp / as fq
+  val hQ: Buf<U32>,
+  val cHead: Buf<U32>,   // values of facts by structural hash: the latest entry of each slot
+  val cVal: Buf<U32>,    // entry k: the value, the previous entry of its slot, the slot
+  val cNext: Buf<U32>,
+  val cSlot: Buf<U32>,
+  val same: Buf<U32>,    // per local value number: the entry's value it is equal to, + 1 (0: not known)
+  val mUndo: Buf<U32>,
+  val sh: Buf<U32>,      // per local value number: its structural hash (0: not computed)
+  val blkW: Buf<U8>,     // per local block number: 1 no writes, 2 stores, 3 a barrier (0: not computed)
+  val fuel: U64,
+  val fn: U32,
+  val rt: Bool
+)
+
+partial fun M.newFacts(&this, f: U32): Facts {
+  val n = this.nLoc(f)
+  Facts(Buf<U32>(), Buf<U32>(), Buf<I64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), filled32(256u64, NONE),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>.zeros(n), Buf<U32>(), Buf<U32>.zeros(n), Buf<U8>.zeros(this.nLocB(f)),
+    0u64, f, this.isRtFn(f))
+}
+
+@noabort(strict)
+fun ccNot(cc: U64): U64 =
+  if (cc == CC_ULT) CC_UGE else if (cc == CC_UGE) CC_ULT else if (cc == CC_ULE) CC_UGT else if (cc == CC_UGT) CC_ULE
+  else if (cc == CC_EQ) CC_NE else if (cc == CC_NE) CC_EQ
+  else if (cc == CC_SLT) CC_SGE else if (cc == CC_SGE) CC_SLT else if (cc == CC_SLE) CC_SGT else CC_SLE
+
+// ---- equal values ----
+// operations whose result depends on their operands only, and that values of facts are made of
+@noabort(strict)
+fun factOp(op: U8): Bool = (op >= O_ADD && op <= O_LSHR && op != O_SDIV && op != O_SREM) || op == O_SELECT || op == O_ZEXT || op == O_TRUNC
+
+partial fun M.factHash(&this, fa: &mut Facts, v: U32, depth: U64): U32 {
+  if (v == NONE) { return 1u32 }
+  val vi = v.toU64()
+  val l = this.li(vi)
+  if (l < fa.sh.len && fa.sh[l] != 0u32) { return fa.sh[l] }
+  val op = this.iOp[vi]
+  var h = v *% 0x9E3779B1u32
+  if (op == O_CONST || op == O_SLOTADDR || op == O_GADDR) { h = gvnHash(op, this.iTy[vi], NONE, NONE, NONE, this.iImm[vi]).truncU32() }
+  else if (depth < 16u64 && op == O_LOAD) {
+    val a = this.factHash(fa, this.iA[vi], depth + 1u64)
+    h = gvnHash(op, this.iTy[vi], a, NONE, NONE, this.iImm[vi]).truncU32()
+  } else if (depth < 16u64 && factOp(op)) {
+    val a = this.factHash(fa, this.iA[vi], depth + 1u64)
+    val b = this.factHash(fa, this.iB[vi], depth + 1u64)
+    val c = this.factHash(fa, this.iC[vi], depth + 1u64)
+    h = gvnHash(op, this.iTy[vi], a, b, c, 0u64).truncU32()
+  }
+  h = h | 1u32
+  if (l < fa.sh.len) { fa.sh[l] = h }
+  h
+}
+
+// are a and b the same value wherever both are available?
+partial fun M.sameValue(&this, c: &Cfg, fa: &mut Facts, a: U32, b: U32, depth: U64): Bool {
+  if (a == b) { return true }
+  if (a == NONE || b == NONE || depth > 16u64) { return false }
+  val ai = a.toU64()
+  val bi = b.toU64()
+  val op = this.iOp[ai]
+  if (op != this.iOp[bi] || this.iTy[ai] != this.iTy[bi]) { return false }
+  if (op == O_CONST || op == O_SLOTADDR || op == O_GADDR) { return this.iImm[ai] == this.iImm[bi] }
+  if (op != O_LOAD && !factOp(op)) { return false }
+  if (this.factHash(fa, a, 0u64) != this.factHash(fa, b, 0u64)) { return false }
+  if (op == O_LOAD) {
+    return this.iImm[ai] == this.iImm[bi] && this.sameValue(c, fa, this.iA[ai], this.iA[bi], depth + 1u64) && this.memSame(c, fa, a, b)
+  }
+  this.sameValue(c, fa, this.iA[ai], this.iA[bi], depth + 1u64) && this.sameValue(c, fa, this.iB[ai], this.iB[bi], depth + 1u64) &&
+    this.sameValue(c, fa, this.iC[ai], this.iC[bi], depth + 1u64)
+}
+
+// the value of a fact that v is equal to (v itself: none known). add: make v one if there is none
+partial fun M.canon(&this, c: &Cfg, fa: &mut Facts, v: U32, add: Bool): U32 {
+  val vi = v.toU64()
+  val op = this.iOp[vi]
+  if (op != O_LOAD && !factOp(op)) { return v }
+  val l = this.li(vi)
+  if (l < fa.same.len && fa.same[l] != 0u32) { return fa.same[l] - 1u32 }
+  val h = this.factHash(fa, v, 0u64)
+  val slot = (h >> 8u32) & 255u32
+  var k = fa.cHead[slot.toU64()]
+  while (k != NONE) {
+    val r = fa.cVal[k.toU64()]
+    if (r == v || (this.factHash(fa, r, 0u64) == h && this.sameValue(c, fa, r, v, 0u64))) {
+      if (l < fa.same.len) {
+        fa.same[l] = r + 1u32
+        fa.mUndo.push(l.truncU32())
+      }
+      return r
+    }
+    k = fa.cNext[k.toU64()]
+  }
+  if (add) {
+    fa.cVal.push(v)
+    fa.cNext.push(fa.cHead[slot.toU64()])
+    fa.cSlot.push(slot)
+    fa.cHead[slot.toU64()] = (fa.cVal.len - 1u64).truncU32()
+  }
+  v
+}
+
+// is load i the length of a buffer?
+partial fun M.isLenLoad(&this, i: U32): Bool {
+  val ii = i.toU64()
+  this.iOp[ii] == O_LOAD && this.iImm[ii] == 8u64 && this.iTy[ii] == T_I64 && this.loadBound(i) == LEN_BOUND
+}
+
+// Does nothing during the call write what load i of f reads? The memory of a frozen parameter, and
+// the length of a buffer whose handle is there: a buffer is written in place only by the one owner
+// of its only reference, and the parameter keeps one.
+partial fun M.isFrozenLoad(&this, f: U32, i: U32): Bool {
+  val a = this.iA[i.toU64()]
+  if (this.isFrozenParam(f, this.rootOf(a))) { return true }
+  this.isLenLoad(i) && this.iOp[a.toU64()] == O_LOAD && this.iTy[a.toU64()] == T_I64 && this.isFrozenParam(f, this.rootOf(this.iA[a.toU64()]))
+}
+
+// can store s not write the length that load i reads? A length is only ever written as the word at
+// offset 8 of the handle; every other store of a word or less goes to a reference count, a field, a
+// slot or an element.
+partial fun M.sparesLen(&this, s: U32, i: U32): Bool {
+  if (!this.isLenLoad(i) || this.iOp[this.rootOf(this.iA[i.toU64()]).toU64()] == O_SLOTADDR) { return false }
+  if (tySize(this.iTy[this.iA[s.toU64()].toU64()]) > 8u64) { return false }
+  var q = this.iB[s.toU64()]
+  var off = this.iImm[s.toU64()]
+  var steps = 0u64
+  while (steps < 8u64 && (this.iOp[q.toU64()] == O_ADD || this.iOp[q.toU64()] == O_SUB)) {
+    if (this.iOp[q.toU64()] == O_SUB || !this.isC(this.iB[q.toU64()])) { return this.isElement(s) }
+    off = off +% this.cv(this.iB[q.toU64()])
+    q = this.iA[q.toU64()]
+    steps = steps + 1u64
+  }
+  val op = this.iOp[q.toU64()]
+  (op == O_LOAD || op == O_PARAM || op == O_SLOTADDR || op == O_CALL) && (off == 0u64 || (off >= 16u64 && off < 0x8000000000000000u64))
+}
+
+// may store s change what load i reads?
+partial fun M.clobbers(&this, f: U32, s: U32, i: U32): Bool {
+  val si = s.toU64()
+  val ii = i.toU64()
+  if (this.iB[si] == this.iA[ii]) {
+    // two places of one object
+    val sz = tySize(this.iTy[this.iA[si].toU64()])
+    val lz = tySize(this.iTy[ii])
+    val so = this.iImm[si]
+    val lo = this.iImm[ii]
+    return so < lo +% lz && lo < so +% sz
+  }
+  this.mayWrite(f, s, i) && !this.sparesLen(s, i)
+}
+
+// may the instructions from i on, up to `end`, change what load r reads? (NONE as end: the whole block)
+partial fun M.clobberedIn(&this, f: U32, from: U32, end: U32, r: U32): Bool {
+  var i = from
+  while (i != NONE && i != end) {
+    val op = this.iOp[i.toU64()]
+    if (wmemBarrier(op) || (op == O_STORE && this.clobbers(f, i, r))) { return true }
+    i = this.iNext[i.toU64()]
+  }
+  false
+}
+
+partial fun M.blockWrites(&this, fa: &mut Facts, b: U32): U8 {
+  val l = this.lb(b.toU64())
+  if (fa.blkW[l] != 0u8) { return fa.blkW[l] }
+  var w = 1u8
+  var i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val op = this.iOp[i.toU64()]
+    if (wmemBarrier(op)) {
+      w = 3u8
+      i = NONE
+    } else {
+      if (op == O_STORE) { w = 2u8 }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  fa.blkW[l] = w
+  w
+}
+
+// Do the loads a and b, of equal addresses, read the same value? One dominates the other: nothing
+// on a path from it to the other may write the place.
+partial fun M.memSame(&this, c: &Cfg, fa: &mut Facts, a: U32, b: U32): Bool {
+  if (fa.rt) { return false }
+  val f = fa.fn
+  if (this.isFrozenLoad(f, a) && this.isFrozenLoad(f, b)) { return true }
+  val ab = this.iBlk[a.toU64()]
+  val bb = this.iBlk[b.toU64()]
+  if (ab == NONE || bb == NONE) { return false }
+  var lo = a
+  var hi = b
+  if (ab == bb) {
+    var i = this.iNext[a.toU64()]
+    while (i != NONE && i != b) { i = this.iNext[i.toU64()] }
+    if (i == NONE) {
+      lo = b
+      hi = a
+    }
+    return !this.clobberedIn(f, this.iNext[lo.toU64()], hi, lo)
+  }
+  if (!this.dominates(c, ab, bb)) {
+    if (!this.dominates(c, bb, ab)) { return false }
+    lo = b
+    hi = a
+  }
+  val top = this.iBlk[lo.toU64()]
+  val end = this.iBlk[hi.toU64()]
+  // the blocks between: back from the end, not through the top
+  var work = Buf<U32>()
+  var vis = Buf<U32>()
+  work.push(end)
+  while (work.len > 0u64) {
+    val x = work[work.len - 1u64]
+    work.pop()
+    val xl = this.lb(x.toU64())
+    val s = c.pStart[xl].toU64()
+    for (q in 0u64 until c.pCnt[xl].toU64()) {
+      val p = c.preds[s + q]
+      if (p != top && c.rpoIdx[this.lb(p.toU64())] != NONE && !hasU32(vis, p)) {
+        val w = this.blockWrites(fa, p)
+        if (w == 3u8 || vis.len >= 48u64) { return false }
+        if (w == 2u8 && this.clobberedIn(f, this.bFirst[p.toU64()], NONE, lo)) { return false }
+        vis.push(p)
+        work.push(p)
+      }
+    }
+  }
+  !this.clobberedIn(f, this.iNext[lo.toU64()], NONE, lo) && !this.clobberedIn(f, this.bFirst[end.toU64()], hi, lo)
+}
+
+// ---- constraints ----
+// v = node + off, without zero extensions (NONE: a constant that is too large)
+partial fun M.node(&this, c: &Cfg, fa: &mut Facts, v0: U32, add: Bool, off: &mut I64): U32 {
+  var v = v0
+  while (this.iOp[v.toU64()] == O_ZEXT) { v = this.iA[v.toU64()] }
+  off = 0i64
+  if (this.isC(v)) {
+    val k = this.cv(v) & tyMask(this.iTy[v.toU64()])
+    if (k >= 0x2000000000000000u64) { return NONE }
+    off = k.truncI64()
+    return FZ
+  }
+  this.canon(c, fa, v, add)
+}
+
+partial fun M.fx(&this, v: U32): U64 = if (v == FZ) 0u64 else this.li(v.toU64()) + 1u64
+
+// the latest fact with fp == v / fq == v (NONE: none)
+partial fun M.factHeadP(&this, fa: &Facts, v: U32): U32 {
+  val l = this.fx(v)
+  if (l < fa.hP.len) { fa.hP[l] } else { NONE }
+}
+partial fun M.factHeadQ(&this, fa: &Facts, v: U32): U32 {
+  val l = this.fx(v)
+  if (l < fa.hQ.len) { fa.hQ[l] } else { NONE }
+}
+
+// x + w <= y holds from here on
+partial fun M.factAdd(&this, c: &Cfg, fa: &mut Facts, x: U32, y: U32, w: I64) {
+  var ox = 0i64
+  var oy = 0i64
+  val p = this.node(c, fa, x, true, ox)
+  val q = this.node(c, fa, y, true, oy)
+  if (p == NONE || q == NONE || p == q) { return }
+  val pl = this.fx(p)
+  val ql = this.fx(q)
+  while (fa.hP.len <= pl || fa.hP.len <= ql) {
+    fa.hP.push(NONE)
+    fa.hQ.push(NONE)
+  }
+  val k = fa.fp.len.truncU32()
+  fa.fp.push(p)
+  fa.fq.push(q)
+  fa.fw.push(ox + w - oy)
+  fa.nP.push(fa.hP[pl])
+  fa.nQ.push(fa.hQ[ql])
+  fa.hP[pl] = k
+  fa.hQ[ql] = k
+}
+
+// drop the facts, values and equalities added after the marks
+partial fun M.factUndo(&this, fa: &mut Facts, mark: U64, cMark: U64, mMark: U64) {
+  while (fa.fp.len > mark) {
+    val k = fa.fp.len - 1u64
+    fa.hP[this.fx(fa.fp[k])] = fa.nP[k]
+    fa.hQ[this.fx(fa.fq[k])] = fa.nQ[k]
+    fa.fp.pop()
+    fa.fq.pop()
+    fa.fw.pop()
+    fa.nP.pop()
+    fa.nQ.pop()
+  }
+  while (fa.cVal.len > cMark) {
+    val k = fa.cVal.len - 1u64
+    fa.cHead[fa.cSlot[k].toU64()] = fa.cNext[k]
+    fa.cVal.pop()
+    fa.cNext.pop()
+    fa.cSlot.pop()
+  }
+  while (fa.mUndo.len > mMark) {
+    fa.same[fa.mUndo[fa.mUndo.len - 1u64].toU64()] = 0u32
+    fa.mUndo.pop()
+  }
+}
+
+// is x + w <= y known?
+partial fun M.prove(&this, c: &Cfg, fa: &mut Facts, x: U32, y: U32, w: I64): Bool {
+  fa.fuel = F_FUEL
+  this.prv(c, fa, x, y, w, F_DEPTH)
+}
+// is x >= k known?
+partial fun M.proveConst(&this, c: &Cfg, fa: &mut Facts, x: U32, k: I64): Bool {
+  fa.fuel = F_FUEL
+  this.above(c, fa, x, k, F_DEPTH)
+}
+// the same for values that are not nodes yet
+partial fun M.prv(&this, c: &Cfg, fa: &mut Facts, x: U32, y: U32, w: I64, depth: U64): Bool {
+  var ox = 0i64
+  var oy = 0i64
+  val p = this.node(c, fa, x, false, ox)
+  val q = this.node(c, fa, y, false, oy)
+  p != NONE && q != NONE && this.pr(c, fa, p, q, w + ox - oy, depth)
+}
+partial fun M.above(&this, c: &Cfg, fa: &mut Facts, x: U32, k: I64, depth: U64): Bool {
+  var ox = 0i64
+  val q = this.node(c, fa, x, false, ox)
+  q != NONE && this.pr(c, fa, FZ, q, k - ox, depth)
+}
+partial fun M.prFrom(&this, c: &Cfg, fa: &mut Facts, x: U32, q: U32, w: I64, depth: U64): Bool {
+  var ox = 0i64
+  val p = this.node(c, fa, x, false, ox)
+  p != NONE && this.pr(c, fa, p, q, w + ox, depth)
+}
+partial fun M.prTo(&this, c: &Cfg, fa: &mut Facts, p: U32, y: U32, w: I64, depth: U64): Bool {
+  var oy = 0i64
+  val q = this.node(c, fa, y, false, oy)
+  q != NONE && this.pr(c, fa, p, q, w - oy, depth)
+}
+
+// is x + w <= y known, for nodes x and y?
+partial fun M.pr(&this, c: &Cfg, fa: &mut Facts, x: U32, y: U32, w: I64, depth: U64): Bool {
+  if (x == y) { return w <= 0i64 }
+  if (x == FZ && w <= 0i64) { return true }
+  if (w >= F_BIG || w <= 0i64 - F_BIG || fa.fuel == 0u64) { return false }
+  fa.fuel = fa.fuel - 1u64
+  if (y == FZ) {
+    // an upper bound of x
+    val hi = this.valueBound(x)
+    if (hi != 0u64 && w <= 0i64 && hi - 1u64 <= (0i64 - w).truncU64()) { return true }
+  }
+  // one fact
+  var k = if (x == FZ) this.factHeadQ(fa, y) else this.factHeadP(fa, x)
+  var n = 0u64
+  while (k != NONE && n < 64u64) {
+    val ki = k.toU64()
+    if (fa.fw[ki] >= w && (if (x == FZ) true else fa.fq[ki] == y)) { return true }
+    k = if (x == FZ) fa.nQ[ki] else fa.nP[ki]
+    n = n + 1u64
+  }
+  if (depth == 0u64) { return false }
+  if (y != FZ && this.prUnder(c, fa, x, y, w, depth - 1u64)) { return true }
+  if (x != FZ && this.prOver(c, fa, x, y, w, depth - 1u64)) { return true }
+  // a chain of facts
+  k = if (x == FZ) this.factHeadQ(fa, y) else this.factHeadP(fa, x)
+  n = 0u64
+  while (k != NONE && n < 16u64 && fa.fuel != 0u64) {
+    val ki = k.toU64()
+    if (x == FZ) {
+      if (fa.fp[ki] != FZ && this.pr(c, fa, FZ, fa.fp[ki], w - fa.fw[ki], depth - 1u64)) { return true }
+      k = fa.nQ[ki]
+    } else {
+      if (fa.fq[ki] != y && this.pr(c, fa, fa.fq[ki], y, w - fa.fw[ki], depth - 1u64)) { return true }
+      k = fa.nP[ki]
+    }
+    n = n + 1u64
+  }
+  false
+}
+
+// a small constant operand
+partial fun M.smallC(&this, v: U32): Bool = this.isC(v) && (this.cv(v) & tyMask(this.iTy[v.toU64()])) < 0x10000000000u64
+partial fun M.constI(&this, v: U32): I64 = (this.cv(v) & tyMask(this.iTy[v.toU64()])).truncI64()
+
+// Does the addition r not wrap? (Its overflow check passed, or its operands are bounded.)
+partial fun M.noWrap(&this, c: &Cfg, fa: &mut Facts, r: U32, depth: U64): Bool {
+  val ri = r.toU64()
+  val a = this.iA[ri]
+  val b = this.iB[ri]
+  val mk = tyMask(this.iTy[ri])
+  var oa = 0i64
+  val na = this.node(c, fa, a, false, oa)
+  if (na == NONE) { return false }
+  if (this.smallC(b)) {
+    val kc = this.constI(b)
+    var k = this.factHeadP(fa, na)
+    var n = 0u64
+    while (k != NONE && n < 64u64) {
+      val ki = k.toU64()
+      val q = fa.fq[ki]
+      // a <= r; or a + k <= q for a value q of the type of r (or narrower)
+      if (q == r && fa.fw[ki] >= 0i64 && oa == 0i64) { return true }
+      if (q != FZ && fa.fw[ki] - oa >= kc && tyMask(this.iTy[q.toU64()]) <= mk) { return true }
+      k = fa.nP[ki]
+      n = n + 1u64
+    }
+    val room = if (mk > 0x1000000000000000u64) 0x1000000000000000i64 else mk.truncI64()
+    return room >= kc && this.pr(c, fa, na, FZ, oa + kc - room, depth)
+  }
+  var ob = 0i64
+  val nb = this.node(c, fa, b, false, ob)
+  if (nb == NONE) { return false }
+  var k = this.factHeadQ(fa, r)
+  var n = 0u64
+  while (k != NONE && n < 64u64) {
+    val ki = k.toU64()
+    if ((fa.fp[ki] == na && fa.fw[ki] >= oa) || (fa.fp[ki] == nb && fa.fw[ki] >= ob)) { return true }
+    k = fa.nQ[ki]
+    n = n + 1u64
+  }
+  val half = if (mk > 0x1000000000000000u64) 0x1000000000000000i64 else (mk >> 1u64).truncI64()
+  this.pr(c, fa, na, FZ, oa - half, depth) && this.pr(c, fa, nb, FZ, ob - half, depth)
+}
+
+// x + w <= y by what the instruction y is
+partial fun M.prUnder(&this, c: &Cfg, fa: &mut Facts, x: U32, y: U32, w: I64, depth: U64): Bool {
+  val yi = y.toU64()
+  val op = this.iOp[yi]
+  val a = this.iA[yi]
+  val b = this.iB[yi]
+  if (op == O_ADD) {
+    if (this.smallC(b)) { return this.noWrap(c, fa, y, depth) && this.prTo(c, fa, x, a, w - this.constI(b), depth) }
+    return !this.isC(b) && this.noWrap(c, fa, y, depth) && (this.prTo(c, fa, x, a, w, depth) || this.prTo(c, fa, x, b, w, depth))
+  }
+  // (a wrapped difference is larger still)
+  if (op == O_SUB) {
+    if (this.smallC(b)) { return this.prTo(c, fa, x, a, w + this.constI(b), depth) }
+    // k <= a - b when b + k <= a
+    return x == FZ && !this.isC(b) && this.prv(c, fa, b, a, w, depth)
+  }
+  if (op == O_OR) { return this.prTo(c, fa, x, a, w, depth) || this.prTo(c, fa, x, b, w, depth) }
+  if (op == O_SELECT) { return this.prTo(c, fa, x, b, w, depth) && this.prTo(c, fa, x, this.iC[yi], w, depth) }
+  if (op == O_PHI) {
+    val pl = this.iX[yi]
+    if (this.isHeaderPhi(c, y)) {
+      val s = this.phiStart(c, y, false)
+      return s != NONE && this.prTo(c, fa, x, s, w, depth)
+    }
+    if (this.listLen(pl) > 8u64) { return false }
+    for (q in 0u64 until this.listLen(pl) / 2u64) { if (!this.prTo(c, fa, x, this.listAt(pl, 2u64 * q + 1u64), w, depth)) { return false } }
+    return true
+  }
+  false
+}
+
+// x + w <= y by what the instruction x is
+partial fun M.prOver(&this, c: &Cfg, fa: &mut Facts, x: U32, y: U32, w: I64, depth: U64): Bool {
+  val xi = x.toU64()
+  val op = this.iOp[xi]
+  val a = this.iA[xi]
+  val b = this.iB[xi]
+  if (op == O_ADD) {
+    // (a wrapped sum is smaller still)
+    if (this.smallC(b)) { return this.prFrom(c, fa, a, y, w + this.constI(b), depth) }
+    if (this.isC(b)) {
+      val k = (0u64 -% this.cv(b)) & tyMask(this.iTy[xi])
+      return k < 0x10000000000u64 && this.above(c, fa, a, k.truncI64(), depth) && this.prFrom(c, fa, a, y, w - k.truncI64(), depth)
+    }
+    for (side in 0u64 until 2u64) {
+      val u = if (side == 0u64) a else b
+      val v = if (side == 0u64) b else a
+      // u + ((h - u) >> 1) < h when u < h
+      if (this.iOp[v.toU64()] == O_LSHR && this.smallC(this.iB[v.toU64()]) && this.constI(this.iB[v.toU64()]) >= 1i64) {
+        val d = this.iA[v.toU64()].toU64()
+        if (this.iOp[d] == O_SUB && this.sameValue(c, fa, this.iB[d], u, 0u64) && this.prv(c, fa, u, this.iA[d], 1i64, depth) &&
+            this.prFrom(c, fa, this.iA[d], y, w - 1i64, depth)) { return true }
+      }
+      // u + v with v + k <= h - u and u <= h
+      var ov = 0i64
+      val nv = this.node(c, fa, v, false, ov)
+      if (nv != NONE && nv != FZ) {
+        var k = this.factHeadP(fa, nv)
+        var n = 0u64
+        while (k != NONE && n < 16u64) {
+          val ki = k.toU64()
+          val s = fa.fq[ki]
+          if (s != FZ && this.iOp[s.toU64()] == O_SUB && this.sameValue(c, fa, this.iB[s.toU64()], u, 0u64) &&
+              this.prv(c, fa, u, this.iA[s.toU64()], 0i64, depth) &&
+              this.prFrom(c, fa, this.iA[s.toU64()], y, w + ov - fa.fw[ki], depth)) { return true }
+          k = fa.nP[ki]
+          n = n + 1u64
+        }
+      }
+    }
+    return false
+  }
+  if (op == O_SUB) {
+    if (this.smallC(b)) { return this.above(c, fa, a, this.constI(b), depth) && this.prFrom(c, fa, a, y, w - this.constI(b), depth) }
+    if (this.isC(b) || !this.prv(c, fa, b, a, 0i64, depth)) { return false }
+    if (this.prFrom(c, fa, a, y, w, depth)) { return true }
+    return w == 1i64 && this.above(c, fa, b, 1i64, depth) && this.prFrom(c, fa, a, y, 0i64, depth)
+  }
+  if (op == O_AND) { return this.prFrom(c, fa, a, y, w, depth) || this.prFrom(c, fa, b, y, w, depth) }
+  if (op == O_LSHR || op == O_UDIV) {
+    if (this.prFrom(c, fa, a, y, w, depth)) { return true }
+    // (u + v) / 2 < v when u < v
+    if (op == O_LSHR && this.isC(b) && this.cv(b) == 1u64 && this.iOp[a.toU64()] == O_ADD) {
+      val u = this.iA[a.toU64()]
+      val v = this.iB[a.toU64()]
+      if (this.prv(c, fa, u, v, 1i64, depth) && this.prFrom(c, fa, v, y, w - 1i64, depth)) { return true }
+      if (this.prv(c, fa, v, u, 1i64, depth) && this.prFrom(c, fa, u, y, w - 1i64, depth)) { return true }
+    }
+    return false
+  }
+  if (op == O_SHL) {
+    // u << k + (1 << k) <= q when u < q >> k
+    if (!this.smallC(b) || this.constI(b) > 16i64) { return false }
+    val sh = this.constI(b).truncU64()
+    var ou = 0i64
+    val nu = this.node(c, fa, a, false, ou)
+    if (nu == NONE || nu == FZ) { return false }
+    var k = this.factHeadP(fa, nu)
+    var n = 0u64
+    while (k != NONE && n < 16u64) {
+      val ki = k.toU64()
+      val s = fa.fq[ki]
+      if (s != FZ && fa.fw[ki] >= 0i64 && fa.fw[ki] < 0x10000000000i64 && this.iOp[s.toU64()] == O_LSHR && this.isC(this.iB[s.toU64()]) &&
+          this.cv(this.iB[s.toU64()]) == sh && this.prFrom(c, fa, this.iA[s.toU64()], y, w - fa.fw[ki] * (1i64 << sh), depth)) { return true }
+      k = fa.nP[ki]
+      n = n + 1u64
+    }
+    return false
+  }
+  if (op == O_UREM) {
+    return (this.above(c, fa, b, 1i64, depth) && this.prFrom(c, fa, b, y, w - 1i64, depth)) || this.prFrom(c, fa, a, y, w, depth)
+  }
+  if (op == O_TRUNC) { return this.prFrom(c, fa, a, y, w, depth) }
+  if (op == O_SELECT) { return this.prFrom(c, fa, b, y, w, depth) && this.prFrom(c, fa, this.iC[xi], y, w, depth) }
+  if (op == O_PHI) {
+    val pl = this.iX[xi]
+    if (this.isHeaderPhi(c, x)) {
+      val s = this.phiStart(c, x, true)
+      return s != NONE && this.prFrom(c, fa, s, y, w, depth)
+    }
+    if (this.listLen(pl) > 8u64) { return false }
+    for (q in 0u64 until this.listLen(pl) / 2u64) { if (!this.prFrom(c, fa, this.listAt(pl, 2u64 * q + 1u64), y, w, depth)) { return false } }
+    return true
+  }
+  false
+}
+
+// ---- loop counters that go one way ----
+partial fun M.isHeaderPhi(&this, c: &Cfg, p: U32): Bool {
+  val b = this.iBlk[p.toU64()]
+  val l = this.iX[p.toU64()]
+  for (q in 0u64 until this.listLen(l) / 2u64) { if (this.dominates(c, b, this.listAt(l, 2u64 * q))) { return true } }
+  false
+}
+
+// The value that the loop phi p starts with, when no iteration makes it larger (down) / smaller; else
+// NONE. This needs to hold in every iteration, so the facts of the current place are no help here:
+// a step may wrap unless a condition on every way to its back edge says otherwise (M.stepSafe).
+partial fun M.phiStart(&this, c: &Cfg, p: U32, down: Bool): U32 {
+  val b = this.iBlk[p.toU64()]
+  val l = this.iX[p.toU64()]
+  if (this.listLen(l) > 16u64) { return NONE }
+  var start = NONE
+  for (q in 0u64 until this.listLen(l) / 2u64) {
+    val pb = this.listAt(l, 2u64 * q)
+    val v = this.listAt(l, 2u64 * q + 1u64)
+    if (this.dominates(c, b, pb)) {
+      if (!this.goesOneWay(c, p, v, pb, down, 4u64)) { return NONE }
+    } else {
+      if (start != NONE && start != v) { return NONE }
+      start = v
+    }
+  }
+  start
+}
+
+// is v <= p (down) / v >= p whenever control leaves block `at` with v?
+partial fun M.goesOneWay(&this, c: &Cfg, p: U32, v: U32, at: U32, down: Bool, depth: U64): Bool {
+  if (v == p) { return true }
+  if (depth == 0u64) { return false }
+  val vi = v.toU64()
+  val op = this.iOp[vi]
+  if (op == O_SELECT) {
+    return this.goesOneWay(c, p, this.iB[vi], at, down, depth - 1u64) && this.goesOneWay(c, p, this.iC[vi], at, down, depth - 1u64)
+  }
+  if (op == O_PHI) {
+    if (this.isHeaderPhi(c, v)) { return false }
+    val l = this.iX[vi]
+    if (this.listLen(l) > 16u64) { return false }
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      if (!this.goesOneWay(c, p, this.listAt(l, 2u64 * q + 1u64), this.listAt(l, 2u64 * q), down, depth - 1u64)) { return false }
+    }
+    return true
+  }
+  val a = this.iA[vi]
+  if (down && (op == O_LSHR || op == O_UDIV || op == O_AND || op == O_UREM)) { return this.goesOneWay(c, p, a, at, down, depth - 1u64) }
+  if (op != (if (down) O_SUB else O_ADD) || !this.smallC(this.iB[vi])) { return false }
+  this.stepSafe(c, v, at, down) && this.goesOneWay(c, p, a, at, down, depth - 1u64)
+}
+
+// Does the step v = a - k (down) / a + k not wrap, by a condition that holds at the end of block
+// `at`: a check in it or in a block that dominates it, or the branch into one of those?
+partial fun M.stepSafe(&this, c: &Cfg, v: U32, at: U32, down: Bool): Bool {
+  val stop = this.iBlk[this.iA[v.toU64()].toU64()]
+  var b = at
+  for (steps in 0u64 until 24u64) {
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      if (this.iOp[i.toU64()] == O_TRAPIF && this.stepCond(this.iA[i.toU64()], false, v, down)) { return true }
+      i = this.iNext[i.toU64()]
+    }
+    val bl = this.lb(b.toU64())
+    if (b == stop || c.idom[bl] == b || c.idom[bl] == NONE) { return false }
+    if (c.pCnt[bl] == 1u32) {
+      val t = this.bLast[c.preds[c.pStart[bl].toU64()].toU64()].toU64()
+      if (this.iOp[t] == O_CBR && this.iB[t] != this.iC[t] && this.stepCond(this.iA[t], this.iB[t] == b, v, down)) { return true }
+    }
+    b = c.idom[bl]
+  }
+  false
+}
+partial fun M.stepCond(&this, cond: U32, yes: Bool, v: U32, down: Bool): Bool {
+  val ci = cond.toU64()
+  if (this.iOp[ci] != O_ICMP) { return false }
+  val cc = if (yes) this.iImm[ci] else ccNot(this.iImm[ci])
+  val x = this.iA[ci]
+  val y = this.iB[ci]
+  val a = this.iA[v.toU64()]
+  val k = this.constI(this.iB[v.toU64()])
+  if (down) {
+    // k <= a
+    if (y == a && cc == CC_ULT) { return k <= 1i64 }
+    if (x != a) { return false }
+    if (cc == CC_UGT && k <= 1i64) { return true }
+    if (!this.smallC(y)) { return false }
+    val n = this.constI(y)
+    return (cc == CC_UGE && n >= k) || (cc == CC_UGT && n + 1i64 >= k) || (cc == CC_NE && n == 0i64 && k <= 1i64)
+  }
+  // its overflow check, or a + 1 <= something
+  if (x == v && y == a && cc == CC_UGE) { return true }
+  k <= 1i64 && ((x == a && cc == CC_ULT) || (y == a && cc == CC_UGT))
+}
+
+// ---- conditions ----
+// is the unsigned compare i known to be false?
+partial fun M.refuted(&this, c: &Cfg, fa: &mut Facts, i: U32): Bool {
+  val ii = i.toU64()
+  val x = this.iA[ii]
+  val y = this.iB[ii]
+  val cc = this.iImm[ii]
+  if (!isIntTy(this.iTy[x.toU64()]) || this.iTy[x.toU64()] == T_I1) { return false }
+  if (cc == CC_ULT) { return this.prove(c, fa, y, x, 0i64) }
+  if (cc == CC_ULE) { return this.prove(c, fa, y, x, 1i64) }
+  if (cc == CC_UGT) { return this.prove(c, fa, x, y, 0i64) }
+  if (cc == CC_UGE) { return this.prove(c, fa, x, y, 1i64) }
+  if (cc == CC_EQ && this.isC(y) && (this.cv(y) & tyMask(this.iTy[y.toU64()])) == 0u64) { return this.proveConst(c, fa, x, 1i64) }
+  false
+}
+
+// a compare whose result one fact gives: 1 false, 2 true, 0 not known
+partial fun M.icmpKnown(&this, c: &Cfg, fa: &mut Facts, i: U32): U8 {
+  val ii = i.toU64()
+  val cc = this.iImm[ii]
+  if (cc != CC_ULT && cc != CC_UGE && cc != CC_ULE && cc != CC_UGT) { return 0u8 }
+  val x = this.iA[ii]
+  val y = this.iB[ii]
+  val up = cc == CC_ULT || cc == CC_UGE      // x < y, or its negation
+  val lt = if (up) x else y                  // the compare or its negation is lt < ge
+  val ge = if (up) y else x
+  val isLt = cc == CC_ULT || cc == CC_UGT
+  fa.fuel = F_FUEL
+  if (this.prv(c, fa, lt, ge, 1i64, 0u64)) { return if (isLt) 2u8 else 1u8 }
+  if (this.prv(c, fa, ge, lt, 0i64, 0u64)) { return if (isLt) 1u8 else 2u8 }
+  0u8
+}
+
+partial fun M.strictDom(&this, c: &Cfg, a: U32, b: U32): Bool {
+  if (a == NONE || b == NONE || a == b) { return false }
+  var cur = b
+  for (s in 0u64 until 256u64) {
+    val d = c.idom[this.lb(cur.toU64())]
+    if (d == a) { return true } else if (d == NONE || d == cur) { return false }
+    cur = d
+  }
+  false
+}
+
+partial fun M.phiIn(&this, p: U32, pred: U32): U32 {
+  val l = this.iX[p.toU64()]
+  for (r in 0u64 until this.listLen(l) / 2u64) { if (this.listAt(l, 2u64 * r) == pred) { return this.listAt(l, 2u64 * r + 1u64) } }
+  NONE
+}
+
+// is a TR_MEASURE check `seen & (m >= prevM)` provably false because m strictly decreases each iteration?
+partial fun M.measureDecreasing(&this, c: &Cfg, fa: &mut Facts, b: U32, cond: U32): Bool {
+  val ci = cond.toU64()
+  if (this.iOp[ci] != O_AND) { return false }
+  var seen = this.iA[ci]; var cmp = this.iB[ci]
+  if (this.iOp[seen.toU64()] == O_ICMP) { val t = seen; seen = cmp; cmp = t }
+  val si = seen.toU64(); val cmpi = cmp.toU64()
+  if (this.iOp[si] != O_PHI || this.iOp[cmpi] != O_ICMP || this.iImm[cmpi] != CC_UGE) { return false }
+  val m = this.iA[cmpi]; val prevM = this.iB[cmpi]; val pi = prevM.toU64(); val h = this.iBlk[si]
+  if (this.iOp[pi] != O_PHI || this.iBlk[pi] != h || this.listLen(this.iX[si]) != 4u64 || this.listLen(this.iX[pi]) != 4u64) { return false }
+  var pre = NONE; var latch = NONE
+  for (r in 0u64 until 2u64) {
+    val pb = this.listAt(this.iX[si], 2u64 * r); val pv = this.listAt(this.iX[si], 2u64 * r + 1u64)
+    if (this.isC(pv) && this.cv(pv) == 0u64) { pre = pb } else if (this.isC(pv) && this.cv(pv) == 1u64) { latch = pb }
+  }
+  if (pre == NONE || latch == NONE || pre == latch || this.phiIn(prevM, latch) != m) { return false }
+  val mi = m.toU64()
+  if (this.iOp[mi] == O_PHI && this.iBlk[mi] == h && this.listLen(this.iX[mi]) == 4u64) {
+    val u = this.phiIn(m, latch)
+    if (u != NONE && this.iOp[u.toU64()] == O_SUB && this.iA[u.toU64()] == m &&
+        this.isC(this.iB[u.toU64()]) && this.cv(this.iB[u.toU64()]) == 1u64 && this.proveConst(c, fa, m, 1i64)) { return true }
+  }
+  if (this.iOp[mi] == O_SUB && this.iBlk[mi] == b) {
+    val n = this.iA[mi]; val iv = this.iB[mi]; val ivi = iv.toU64()
+    val u = if (this.iOp[ivi] == O_PHI && this.iBlk[ivi] == h && this.listLen(this.iX[ivi]) == 4u64 &&
+        (this.isC(n) || this.strictDom(c, this.iBlk[n.toU64()], h))) this.phiIn(iv, latch) else NONE
+    if (u != NONE && this.iOp[u.toU64()] == O_ADD) {
+      val ua = this.iA[u.toU64()]; val ub = this.iB[u.toU64()]
+      if ((ua == iv && this.isC(ub) && this.cv(ub) == 1u64) || (ub == iv && this.isC(ua) && this.cv(ua) == 1u64)) {
+        if (this.prove(c, fa, iv, n, 1i64)) { return true }
+      }
+    }
+  }
+  false
+}
+
+// record a known i1 boolean value (code: 1 = false, 2 = true) for the current dom-tree scope
+partial fun M.bValSet(&this, bVal: &mut Buf<U8>, bUndo: &mut Buf<U32>, v: U32, code: U8) {
+  if (v == NONE || this.isC(v) || this.iTy[v.toU64()] != T_I1) { return }
+  val vl = this.li(v.toU64())
+  while (bVal.len <= vl) { bVal.push(0u8) }
+  if (bVal[vl] == 0u8) {
+    bVal[vl] = code
+    bUndo.push(vl.truncU32())
+  }
+  val vi = v.toU64()
+  if (this.iOp[vi] == O_XOR && this.isC(this.iB[vi]) && (this.cv(this.iB[vi]) & 1u64) == 1u64) {
+    val x = this.iA[vi]
+    if (x != NONE && !this.isC(x) && this.iTy[x.toU64()] == T_I1) {
+      val xl = this.li(x.toU64())
+      while (bVal.len <= xl) { bVal.push(0u8) }
+      if (bVal[xl] == 0u8) {
+        bVal[xl] = if (code == 2u8) 1u8 else 2u8
+        bUndo.push(xl.truncU32())
+      }
+    }
+  }
+}
+
+// The facts of a condition that is known to hold (yes) or not: of both sides of a conjunction that
+// holds and of a disjunction that does not.
+partial fun M.condFacts(&this, c: &Cfg, fa: &mut Facts, bVal: &mut Buf<U8>, bUndo: &mut Buf<U32>, v: U32, yes: Bool, depth: U64) {
+  this.bValSet(bVal, bUndo, v, if (yes) 2u8 else 1u8)
+  val vi = v.toU64()
+  val op = this.iOp[vi]
+  if (op == (if (yes) O_AND else O_OR) && this.iTy[vi] == T_I1 && depth < 16u64) {
+    this.condFacts(c, fa, bVal, bUndo, this.iA[vi], yes, depth + 1u64)
+    this.condFacts(c, fa, bVal, bUndo, this.iB[vi], yes, depth + 1u64)
+  }
+  if (op == O_PHI && depth < 16u64) { this.joinFacts(c, fa, bVal, bUndo, v, yes, depth) }
+  if (op != O_ICMP) { return }
+  val x = this.iA[vi]
+  val y = this.iB[vi]
+  if (!isIntTy(this.iTy[x.toU64()]) || this.iTy[x.toU64()] == T_I1) { return }
+  // normalize to x < y (strict) or x <= y
+  val cc = if (yes) this.iImm[vi] else ccNot(this.iImm[vi])
+  if (cc == CC_ULT) { this.factAdd(c, fa, x, y, 1i64) }
+  else if (cc == CC_UGT) { this.factAdd(c, fa, y, x, 1i64) }
+  else if (cc == CC_ULE) { this.factAdd(c, fa, x, y, 0i64) }
+  else if (cc == CC_UGE) { this.factAdd(c, fa, y, x, 0i64) }
+  else if (cc == CC_EQ) {
+    this.factAdd(c, fa, x, y, 0i64)
+    this.factAdd(c, fa, y, x, 0i64)
+  } else if (cc == CC_NE && this.isC(y) && (this.cv(y) & tyMask(this.iTy[x.toU64()])) == 0u64) { this.factAdd(c, fa, y, x, 1i64) }
+}
+
+// The facts of a join of booleans (`a && b` as branches) that is known to be `yes`: when only one way
+// into the join gives that, control came that way, and what holds there holds here too.
+partial fun M.joinFacts(&this, c: &Cfg, fa: &mut Facts, bVal: &mut Buf<U8>, bUndo: &mut Buf<U32>, v: U32, yes: Bool, depth: U64) {
+  val l = this.iX[v.toU64()]
+  val n = this.listLen(l) / 2u64
+  if (this.iTy[v.toU64()] != T_I1 || n > 16u64 || this.isHeaderPhi(c, v)) { return }
+  var way = NONE
+  var x = NONE
+  for (q in 0u64 until n) {
+    val w = this.listAt(l, 2u64 * q + 1u64)
+    if (!(this.isC(w) && ((this.cv(w) & 1u64) == 1u64) != yes)) {
+      if (way != NONE) { return }
+      way = this.listAt(l, 2u64 * q)
+      x = w
+    }
+  }
+  if (way == NONE) { return }
+  if (!this.isC(x)) { this.condFacts(c, fa, bVal, bUndo, x, yes, depth + 1u64) }
+  // the branches on the way, back to the block that dominates the join
+  val top = c.idom[this.lb(this.iBlk[v.toU64()].toU64())]
+  var b = way
+  for (steps in 0u64 until 8u64) {
+    val bl = this.lb(b.toU64())
+    if (b == top || c.rpoIdx[bl] == NONE || c.idom[bl] == b) { return }
+    if (c.pCnt[bl] == 1u32) {
+      val t = this.bLast[c.preds[c.pStart[bl].toU64()].toU64()].toU64()
+      if (this.iOp[t] == O_CBR && this.iB[t] != this.iC[t]) {
+        this.condFacts(c, fa, bVal, bUndo, this.iA[t], this.iB[t] == b, depth + 1u64)
+      }
+    }
+    b = c.idom[bl]
+  }
+}
+
+// (c: the blocks of f)
+partial fun M.factsElim(&mut this, f: U32, c: &Cfg): U64 {
+  var ops = Buf<U32>()
+  var fa = this.newFacts(f)
+  var bVal = Buf<U8>.zeros(this.nLoc(f))
+  var bUndo = Buf<U32>()
+  var removed = 0u64
+  var stB = Buf<U32>()
+  var stMark = Buf<U64>()
+  var stCMark = Buf<U64>()
+  var stMMark = Buf<U64>()
+  var stBMark = Buf<U64>()
+  stB.push(this.fEntry[f.toU64()])
+  stMark.push(0xFFFFFFFFFFFFFFFFu64)
+  stBMark.push(0u64)
+  stCMark.push(0u64)
+  stMMark.push(0u64)
+  while (stB.len > 0u64) {
+    val top = stB.len - 1u64
+    val b = stB[top]
+    if (stMark[top] != 0xFFFFFFFFFFFFFFFFu64) {
+      this.factUndo(fa, stMark[top], stCMark[top], stMMark[top])
+      val bmk = stBMark[top]
+      while (bUndo.len > bmk) {
+        bVal[bUndo[bUndo.len - 1u64].toU64()] = 0u8
+        bUndo.pop()
+      }
+      stB.pop()
+      stMark.pop()
+      stBMark.pop()
+      stCMark.pop()
+      stMMark.pop()
+    } else {
+      stMark[top] = fa.fp.len
+      stBMark[top] = bUndo.len
+      stCMark[top] = fa.cVal.len
+      stMMark[top] = fa.mUndo.len
+      val bi = b.toU64()
+      // facts from the branch into b
+      if (c.pCnt[this.lb(bi)] == 1u32) {
+        val p = c.preds[c.pStart[this.lb(bi)].toU64()]
+        val t = this.bLast[p.toU64()]
+        if (t != NONE && this.iOp[t.toU64()] == O_CBR && this.iB[t.toU64()] != this.iC[t.toU64()]) {
+          val cndV = this.iA[t.toU64()]
+          this.condFacts(c, fa, bVal, bUndo, cndV, this.iB[t.toU64()] == b, 0u64)
+        }
+      }
+      // Coalesce consecutive bounds/overflow checks `base + K` inside every call-free run:
+      // local stack-slot stores (non-escaping) do not affect buffer bases/lengths or trap ordering
+      // if hoisted before the first trap of the run (no observable effects before trapping!).
+      var runStart = this.bFirst[bi]
+      while (runStart != NONE) {
+        val rsOp = this.iOp[runStart.toU64()]
+        val rsSlotStore = rsOp == O_STORE && this.iOp[this.rootOf(this.iB[runStart.toU64()]).toU64()] == O_SLOTADDR
+        if ((rsOp == O_STORE && !rsSlotStore) || wmemBarrier(rsOp) || rsOp == O_TRAP) {
+          runStart = this.iNext[runStart.toU64()]
+        } else {
+          var cBase = Buf<U32>()
+          var cLen = Buf<U32>()
+          var cMaxK = Buf<U64>()
+          var cCnt = Buf<U64>()
+          var cFirst = Buf<U32>()
+          var scan = runStart
+          while (scan != NONE) {
+            val sop = this.iOp[scan.toU64()]
+            val sSlotStore = sop == O_STORE && this.iOp[this.rootOf(this.iB[scan.toU64()]).toU64()] == O_SLOTADDR
+            if ((sop == O_STORE && !sSlotStore) || wmemBarrier(sop) || sop == O_TRAP) { break }
+            if (sop == O_TRAPIF) {
+              val trk = this.iImm[scan.toU64()]
+              if (trk != TR_BOUNDS && trk != TR_OVERFLOW) { break }
+              if (trk == TR_BOUNDS) {
+                val sc = this.iA[scan.toU64()].toU64()
+                if (this.iOp[sc] == O_ICMP && this.iImm[sc] == CC_UGE) {
+                  val idx = this.iA[sc]
+                  val len = this.iB[sc]
+                  val idxi = idx.toU64()
+                  var base = idx
+                  var kk0 = 0u64
+                  if (this.iOp[idxi] == O_ADD && this.isC(this.iB[idxi]) && this.iTy[idxi] == T_I64) {
+                    base = this.iA[idxi]
+                    kk0 = this.cv(this.iB[idxi])
+                  }
+                  if (this.iBlk[base.toU64()] != b || this.iOp[base.toU64()] != O_ADD) {
+                    var slot = 0xFFFFFFFFFFFFFFFFu64
+                    for (q in 0u64 until cBase.len) { if (cBase[q] == base && cLen[q] == len) { slot = q } }
+                    if (slot == 0xFFFFFFFFFFFFFFFFu64) {
+                      cBase.push(base); cLen.push(len); cMaxK.push(kk0); cCnt.push(1u64); cFirst.push(scan)
+                    } else {
+                      cCnt[slot] = cCnt[slot] + 1u64
+                      if (kk0 > cMaxK[slot]) { cMaxK[slot] = kk0 }
+                    }
+                  }
+                }
+              }
+            }
+            scan = this.iNext[scan.toU64()]
+          }
+          val runEnd = scan
+          // Only coalesce when a single (base, len) family owns the run (preserves trap ordering)
+          // and insert right before cFirst[q], which is guaranteed dominated by cBase[q] & cLen[q].
+          if (cBase.len == 1u64) {
+            for (q in 0u64 until cBase.len) {
+              if (cCnt[q] >= 4u64 && cMaxK[q] > 0u64 && cMaxK[q] <= 256u64) {
+                val insAt = cFirst[q]
+                val kc = this.before(insAt, O_CONST, T_I64, NONE, NONE, cMaxK[q])
+                val hiIdx = this.before(insAt, O_ADD, T_I64, cBase[q], kc, 0u64)
+                val ovf = this.before(insAt, O_ICMP, T_I1, hiIdx, cBase[q], CC_ULT)
+                val t1 = this.mkInst(O_TRAPIF, T_VOID, ovf, NONE, NONE, TR_OVERFLOW, 0u32)
+                this.insertBefore(insAt, t1)
+                val bnd = this.before(insAt, O_ICMP, T_I1, hiIdx, cLen[q], CC_UGE)
+                val t2 = this.mkInst(O_TRAPIF, T_VOID, bnd, NONE, NONE, TR_BOUNDS, 0u32)
+                this.insertBefore(insAt, t2)
+                var s3 = insAt
+                while (s3 != NONE && s3 != runEnd) {
+                  val s3nx = this.iNext[s3.toU64()]
+                  if (this.iOp[s3.toU64()] == O_TRAPIF) {
+                    val sc = this.iA[s3.toU64()].toU64()
+                    if (this.iOp[sc] == O_ICMP) {
+                      val cc = this.iImm[sc]
+                      val sx = this.iA[sc]
+                      val sy = this.iB[sc]
+                      var sub = false
+                      if (cc == CC_UGE && sy == cLen[q]) {
+                        if (sx == cBase[q]) { sub = true }
+                        else if (this.iOp[sx.toU64()] == O_ADD && this.iA[sx.toU64()] == cBase[q] && this.isC(this.iB[sx.toU64()]) && this.cv(this.iB[sx.toU64()]) <= cMaxK[q]) { sub = true }
+                      } else if (cc == CC_ULT && this.iOp[sx.toU64()] == O_ADD && this.isC(this.iB[sx.toU64()])) {
+                        val a1 = this.iA[sx.toU64()]
+                        val k1 = this.cv(this.iB[sx.toU64()])
+                        if (a1 == cBase[q] && sy == cBase[q] && k1 <= cMaxK[q]) { sub = true }
+                        else if (a1 == cBase[q] && k1 <= cMaxK[q] && this.iOp[sy.toU64()] == O_ADD && this.iA[sy.toU64()] == cBase[q] && this.isC(this.iB[sy.toU64()]) && this.cv(this.iB[sy.toU64()]) <= k1) { sub = true }
+                        else if (this.iOp[a1.toU64()] == O_ADD && this.iA[a1.toU64()] == cBase[q] && this.isC(this.iB[a1.toU64()]) && sy == a1 && this.cv(this.iB[a1.toU64()]) + k1 <= cMaxK[q]) { sub = true }
+                      }
+                      if (sub) {
+                        this.remove(s3)
+                        removed = removed + 1u64
+                      }
+                    }
+                  }
+                  s3 = s3nx
+                }
+              }
+            }
+          }
+          runStart = if (runEnd == runStart && runEnd != NONE) this.iNext[runEnd.toU64()] else runEnd
+        }
+      }
+      var i = this.bFirst[bi]
+      while (i != NONE) {
+        val nx = this.iNext[i.toU64()]
+        val ii = i.toU64()
+        // substitute known dominated i1 boolean values into non-PHI instructions
+        var killed = false
+        if (this.iOp[ii] != O_PHI && bUndo.len > 0u64) {
+          this.operandsInto(i, ops)
+          for (ok in 0u64 until ops.len) {
+            if (!killed) {
+              val o = ops[ok]
+              if (o != NONE && this.iLoc[o.toU64()] != NONE) {
+                val ol = this.li(o.toU64())
+                if (ol < bVal.len && bVal[ol] != 0u8) {
+                  val kv = if (bVal[ol] == 2u8) 1u64 else 0u64
+                  if (this.iOp[ii] == O_TRAPIF && this.iA[ii] == o && kv == 0u64) {
+                    this.remove(i)
+                    removed = removed + 1u64
+                    killed = true
+                  } else if (this.iOp[ii] != O_TRAPIF) {
+                    // (a check that always fires keeps its compare: `trapif 1` in the middle of a
+                    // block is a jump there, which the machine passes do not expect)
+                    val kc = this.before(i, O_CONST, T_I1, NONE, NONE, kv)
+                    this.replaceIn(i, o, kc)
+                    removed = removed + 1u64
+                  }
+                }
+              }
+            }
+          }
+        }
+        // (the compare of the check right after it is decided there)
+        val ofCheck = nx != NONE && this.iOp[nx.toU64()] == O_TRAPIF && this.iA[nx.toU64()] == i
+        if (!killed && this.iOp[ii] == O_ICMP && !ofCheck) {
+          val known = this.icmpKnown(c, fa, i)
+          if (known != 0u8) { this.bValSet(bVal, bUndo, i, known) }
+        }
+        if (!killed && this.iOp[ii] == O_TRAPIF && this.iOp[this.iA[ii].toU64()] == O_ICMP) {
+          val trapCond = this.iA[ii]
+          if (this.refuted(c, fa, trapCond)) {
+            this.remove(i)
+            removed = removed + 1u64
+          }
+          // the check passed (or cannot fire): its condition is false from here on
+          this.condFacts(c, fa, bVal, bUndo, trapCond, false, 0u64)
+        } else if (!killed && this.iOp[ii] == O_TRAPIF) {
+          val trapCond = this.iA[ii]
+          if (this.iImm[ii] == TR_MEASURE && this.measureDecreasing(c, fa, b, trapCond)) {
+            this.remove(i)
+            removed = removed + 1u64
+          }
+          this.condFacts(c, fa, bVal, bUndo, trapCond, false, 0u64)
+        }
+        i = nx
+      }
+      var kk = c.kidCnt[this.lb(bi)].toU64()
+      while (kk > 0u64) {
+        kk = kk - 1u64
+        stB.push(c.kids[(c.kidStart[this.lb(bi)] + kk.truncU32()).toU64()])
+        stMark.push(0xFFFFFFFFFFFFFFFFu64)
+        stBMark.push(0u64)
+        stCMark.push(0u64)
+        stMMark.push(0u64)
+      }
+    }
+  }
+  this.regs[R_BCE] = this.regs[R_BCE] + removed
+  removed
+}

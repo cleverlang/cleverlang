@@ -145,6 +145,7 @@ end FactSet
 `ensures f.ensures.k [key]`. A removed `contract` site is a discharged precondition. -/
 structure Elision where
   func   : String
+  site   : Nat
   reason : TrapReason
   by_    : String
   deriving Repr, BEq, Inhabited

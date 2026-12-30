@@ -1,0 +1,175 @@
+package cleverc
+
+// Elab.lean 3087–3215, 4311–4329.
+fun FunDecl.host(&this): Bool =
+  this.isExport || (this.isExtern && !(this.origin.share() is ModuleOrigin.System))
+fun ElabContext.checkFunBounds(&this,d: &FunDecl): Bytes? {
+  for (i in 0u64 until d.bounds.len) {
+    val v = d.bounds[i].name.share()
+    for (j in 0u64 until d.bounds[i].traits.len) {
+      val b = d.bounds[i].traits[j].share()
+      if (!coreEq(b,b"Share") && this.s.findTrait(b) == null) { return Some(d.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"unknown trait `",b,b"` in the bound `"),v,b": "),b,b"` of `"),d.name,b"`"))) }
+    }
+  }
+  for (i in 0u64 until d.tparams.len) {
+    val tn = d.tparams[i].name.share()
+    val tp = d.tparams[i].pos
+    val builtin = builtinTy(tn)
+    if (builtin != null || coreEq(tn,b"Array") || coreEq(tn,b"Slice") || coreEq(tn,b"Vec") ||
+        coreEq(tn,b"Secret") || coreEq(tn,b"Bytes")) { return Some(tp.errorAt(coreEnclose(coreEnclose(coreEnclose(b"type parameter `",tn,b"` of `"),d.name,b"` would hide the built-in type `"),tn,b"`"))) }
+    val shadowed = aliasLookup(this.s.aliasSrc,tp,tn) ?: tn.share()
+    if (this.isDecl(shadowed,DeclKind.Data)) { return Some(tp.errorAt(coreEnclose(coreEnclose(coreEnclose(b"type parameter `",tn,b"` of `"),d.name,b"` would hide the record `"),tn,b"`"))) }
+    var count = 0u64
+    for (j in 0u64 until d.tparams.len) { if (coreEq(tn,d.tparams[j].name)) { count = count+1u64 } }
+    if (count > 1u64) { return Some(tp.errorAt(coreEnclose(coreEnclose(b"duplicate type parameter `",tn,b"` of `"),d.name,b"`"))) }
+  }
+  val hw = d.hw.share()
+  val nativeName = d.nativeName.share()
+  if (d.tparams.len != 0u64 && (d.isExport || d.isExtern || hw != null || d.isConst || nativeName != null)) {
+    val kw = if (d.isExport) b"export" else if (d.isExtern) b"extern" else if (d.isConst) b"const"
+      else if (nativeName != null) b"@native" else b"@hw"
+    return Some(d.pos.errorAt(coreEnclose(coreEnclose(b"a generic function cannot be `",kw,b"` (`"),d.name,b"`): only its instances exist at run time; call an instance from a monomorphic function")))
+  }
+  null
+}
+partial fun SyntaxArena.checkConstFn(&this,d: &FunDecl): Bytes? {
+  for (i in 0u64 until d.params.len) {
+    val q = d.params[i].share()
+    if (q.mode != SyntaxBorrowKind.Own) { return Some(q.pos.errorAt(coreEnclose(coreEnclose(b"parameter `",q.name,b"` of `const fun "),d.name,b"` must be passed by value"))) }
+  }
+  val hw = d.hw.share()
+  if (hw != null) { return Some(d.pos.errorAt(coreEnclose(b"`const fun ",d.name,b"` cannot be an intrinsic"))) }
+  var tys = Buf<U64>()
+  for (i in 0u64 until d.params.len) { tys.push(d.params[i].ty) }
+  val ret = d.ret
+  if (ret != null) { tys.push(ret) }
+  for (i in 0u64 until tys.len) {
+    if (this.mentionsSecret(tys[i])) { return Some(d.pos.errorAt(coreEnclose(b"`const fun ",d.name,b"` cannot take or return `Secret` values"))) }
+  }
+  null
+}
+partial fun ElabContext.checkCapParams(&this,d: &FunDecl,ps: &Buf<Param>): Bytes? {
+  var seen = Buf<Bytes>()
+  for (i in 0u64 until ps.len) {
+    val q = ps[i].share()
+    val t = this.a.types.ts[q.ty].share()
+    if (t is Ty.Record) {
+      val n = t.name.share()
+      val model = this.s.capModelOf(n)
+      val cap = this.s.holdsCap(this.sx,n)
+      if (model != null || cap != null) {
+        if (d.isExport && coreContains(seen,n)) { return Some(q.pos.errorAt(coreEnclose(coreEnclose(b"export `",d.name,b"` takes two parameters of cap class "),n,b": at most one per cap class (they would be one host resource behind two model values, SPEC-v3 §4.5)"))) }
+        seen.push(n)
+      }
+    }
+  }
+  null
+}
+fun checkSuspendDecl(d: &FunDecl): Bytes? {
+  val prefix = coreEnclose(b"`suspend fun ",d.name,b"` cannot be ")
+  if (d.isExtern) { return Some(d.pos.errorAt(coreCat(prefix,b"`extern`"))) }
+  if (d.isPartial) { return Some(d.pos.errorAt(coreCat(prefix,b"`partial` as well (a suspend fun is already in the program fragment)"))) }
+  if (d.isInline) { return Some(d.pos.errorAt(coreCat(prefix,b"`inline`"))) }
+  if (d.isKernel) { return Some(d.pos.errorAt(coreCat(prefix,b"a `kernel fun`"))) }
+  if (d.isConst) { return Some(d.pos.errorAt(coreCat(prefix,b"`const fun`"))) }
+  if (d.isComptime) { return Some(d.pos.errorAt(coreCat(prefix,b"`comptime`"))) }
+  if (d.tparams.len != 0u64) { return Some(d.pos.errorAt(b"not implemented yet: generic suspend functions")) }
+  if (d.decreaseBy.len != 0u64) { return Some(d.pos.errorAt(b"not implemented yet: recursive suspend functions")) }
+  if (d.postconditions.len != 0u64) {
+    return Some(d.postconditions[0].pos.errorAt(coreEnclose(b"`ensures` on `suspend fun ",d.name,b"`: a suspend fun is in the program fragment; its result is not a function of its arguments (SPEC-v3 §4.2)")))
+  }
+  if (d.preconditions.len != 0u64) {
+    return Some(d.preconditions[0].pos.errorAt(b"not implemented yet: `requires` on a suspend fun"))
+  }
+  null
+}
+fun checkAttributes(d: &FunDecl): Bytes? {
+  val host = d.host()
+  val hw = d.hw.share()
+  val nativeName = d.nativeName.share()
+  val cap = d.capOf.share()
+  val contracts = d.preconditions.len != 0u64 || d.postconditions.len != 0u64
+  val special = d.isExtern || hw != null || d.isSuspend || d.isComptime || d.isMacro || d.isKernel
+  if (d.isInline && host) { return Some(d.pos.errorAt(coreEnclose(b"function `",d.name,b"`: `inline` cannot be combined with `export` or `extern`"))) }
+  if (special && (d.cold || d.inlineAlways || d.musttail)) {
+    val what = if (d.cold) b"@cold" else if (d.inlineAlways) b"@inline(always)" else b"@musttail"
+    return Some(d.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`",what,b" fun "),d.name,b"`: `"),what,b"` is for a plain `fun` (no `extern`, `@hw`, `suspend`, `kernel`, `comptime` or `macro`)")))
+  }
+  if (d.cold && d.inlineAlways) { return Some(d.pos.errorAt(coreEnclose(b"function `",d.name,b"`: `@cold` (kept out of its callers) cannot be combined with `@inline(always)`"))) }
+  if (d.cold && d.isInline) { return Some(d.pos.errorAt(coreEnclose(b"function `",d.name,b"`: `@cold` (kept out of its callers) cannot be combined with `inline`"))) }
+  if (d.inlineAlways && d.isInline) { return Some(d.pos.errorAt(coreEnclose(b"function `",d.name,b"`: `inline fun` already expands every call; remove `@inline(always)`"))) }
+  if (d.inlineAlways && d.isExport) { return Some(d.pos.errorAt(coreEnclose(b"function `",d.name,b"`: `@inline(always)` cannot be combined with `export` (an export is called through its symbol)"))) }
+  if (d.musttail && d.isInline) { return Some(d.pos.errorAt(coreEnclose(b"function `",d.name,b"`: `@musttail` cannot be combined with `inline`"))) }
+  if (d.preserveNone && (host || d.isInline || hw != null || d.isSuspend || d.isComptime || d.isMacro || d.isKernel)) { return Some(d.pos.errorAt(coreEnclose(b"`@preserve_none fun ",d.name,b"`: `@preserve_none` is for a plain `fun` (no `export`, `extern`, `inline`, `@hw`, `suspend`, `kernel`, `comptime` or `macro`)"))) }
+  if (hw != null && (host || d.isInline || contracts)) { return Some(d.pos.errorAt(coreEnclose(b"`@hw fun ",d.name,b"`: an intrinsic is a plain `fun` (no `export`, `extern`, `inline`, `requires` or `ensures`)"))) }
+  if (nativeName != null) {
+    if (host || d.isInline || d.isConst || hw != null || d.isPartial || d.isSuspend || d.isKernel || d.isComptime || contracts) {
+      return Some(nativeName.pos.errorAt(coreEnclose(b"`@native fun ",d.name,b"`: the reference of a native alternative is a plain `fun` (no `export`, `extern`, `inline`, `const`, `@hw`, `partial`, `suspend`, `kernel`, `comptime`, `requires` or `ensures`)")))
+    }
+  }
+  if (d.isPartial && d.postconditions.len != 0u64) { return Some(d.postconditions[0].pos.errorAt(coreEnclose(b"`ensures` on `partial fun ",d.name,b"`: ensures on a partial fun can be neither proven nor checked (SPEC-v3 §4.2)"))) }
+  if (d.isExtern && !d.isPure && cap == null && host) { return Some(d.pos.errorAt(coreEnclose(b"extern fun ",d.name,b" has effects only a capability can grant; declare it in a cap class, or pure extern with a model"))) }
+  null
+}
+fun Ty.variadicOk(&this,mode: BorrowMode): Bool {
+  if (mode != BorrowMode.Own) { return !this.isSlice() }
+  when (this) {
+    is Ty.Bool -> true
+    is Ty.RawPtr -> true
+    is Ty.Uint -> this.w.bits() <= 64u64
+    is Ty.Sint -> this.w.bits() <= 64u64
+    else -> false
+  }
+}
+partial fun TypePool.checkVariadic(&this,d: &FunDecl,ps: &Buf<Param>): Result<U64?,Bytes> {
+  val spec = d.variadic
+  if (spec == null) { return Ok(null) }
+  val vp = spec.pos
+  val n = spec.n
+  if (!d.isExtern) { return Err(vp.errorAt(b"`@variadic(N)` declares the C prototype of an `extern fun`")) }
+  val cap = d.capOf.share()
+  val skip = if (cap != null && ps.len != 0u64) 1u64 else 0u64
+  val count = ps.len-skip
+  if (n > count) {
+    val plural = if (count == 1u64) b"" else b"s"
+    val extra = if (cap != null) b" besides the receiver" else b""
+    return Err(vp.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"`@variadic(",coreNat(n),b")` on `extern fun "),displayFn(d.name),b"`: it has "),coreNat(count),b" parameter"),plural,extra),b", so at most ",coreNat(count)),b" can be fixed")))
+  }
+  for (i in skip+n until ps.len) {
+    val q = ps[i].share()
+    if (!this.ts[q.ty].variadicOk(q.mode)) {
+      val borrow = if (q.mode == BorrowMode.Own) b"" else b"&"
+      return Err(q.pos.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"variadic parameter `",q.name,b": "),borrow,this.render(q.ty)),b"` of `extern fun ",displayFn(d.name)),b"`: a value passed through C `...` is an integer of at most 64 bits, a Bool, a RawPtr or a borrow of an array or record (not a float, a slice or a heap value)")))
+    }
+  }
+  Ok(Some(count-n))
+}
+partial fun ElabContext.checkExtern(&mut this,h: &ResolveHooks,d: &FunDecl,ps: &Buf<Param>,ret: U64?): Result<Bool,Bytes> {
+  if (!d.isPure && d.postconditions.len != 0u64) { return Err(d.postconditions[0].pos.errorAt(coreEnclose(b"`ensures` on `extern fun ",d.name,b"`: nothing could justify it (only `requires` is allowed on an extern)"))) }
+  val env = this.s.datas.share()
+  val seen = Buf<Bytes>()
+  var hasEnum = false
+  for (i in 0u64 until ps.len) {
+    if (this.a.types.hasEnumTy(env,ps[i].ty)) { hasEnum = true; break }
+  }
+  if (ret != null) { if (!hasEnum) { hasEnum = this.a.types.hasEnumTy(env,ret) } }
+  if (hasEnum) { return Err(d.pos.errorAt(b"not implemented yet: enums, Option and Result at an extern boundary (their tags are validated there, SPEC-v3 §1.3)")) }
+  if (ret != null) {
+    if (this.tyHasValueReq(h,d.pos,ret,seen)?) { return Err(d.pos.errorAt(b"not implemented yet: a value class with `requires` in the result of an extern (its invariant is checked on return, SPEC-v3 §1.2)")) }
+  }
+  for (i in 0u64 until ps.len) {
+    val q = ps[i].share()
+    if (q.mode == BorrowMode.RefMut) {
+      if (this.tyHasValueReq(h,q.pos,q.ty,seen)?) { return Err(q.pos.errorAt(coreEnclose(b"not implemented yet: a value class with `requires` in `&mut` parameter `",q.name,b"` of an extern (its invariant is checked on return, SPEC-v3 §1.2)"))) }
+    }
+  }
+  Ok(true)
+}
+fun checkBodyKind(d: &FunDecl): Bytes? {
+  if (d.body.share() is SyntaxFunBody.None) {
+    if (!d.isExtern && !d.traitReq) { return Some(d.pos.errorAt(coreEnclose(b"function `",d.name,b"` needs a body"))) }
+  } else { if (d.isExtern) { return Some(d.pos.errorAt(coreEnclose(b"extern function `",d.name,b"` cannot have a body"))) } }
+  if (d.isExtern && d.isExport) { return Some(d.pos.errorAt(coreEnclose(b"function `",d.name,b"` cannot be both `extern` and `export`"))) }
+  if (d.isSuspend) { return checkSuspendDecl(d) }
+  null
+}

@@ -23,6 +23,7 @@ It makes one build of `F` with the laws it proves in this run, the build of
 | `wasm-unreachable` | no `unreachable` that is not dead code | no export |
 | `unsafe`, `sorry`, `axiom` | the word is not a token of any source file (a proof's text included) | never |
 | `declassify` | the inventory equals the expectation file | no `declassify` and no expectation |
+| `caps` | the inventory of custom capabilities equals the expectation file | no function uses one and none is expected |
 
 Comments, strings and inactive macros do not count: the C and the sources are read as
 tokens, the wasm as a module. The text report lists the first ten places of a failing check,
@@ -49,10 +50,28 @@ function no export reaches. Conditions are not evaluated and a call is taken to 
 counted one may be dead in fact; it is never the other way round.
 
 **Declassifications.** The inventory has one line `FILE FUNCTION COUNT` per function that
-calls `declassify`, in source order: every file of the entry's package, and of other packages
+calls `declassify`, in source order. A method is named with its type (`A.open`; `Op.open<A>` in an
+`impl Op for A`), so moving a `declassify` to another type's method is a change. It covers every file of the entry's package, and of other packages
 the declarations the program uses (`PACKAGE/FILE`). The expectation is `--declassify FILE`, else
 the first of `F.declassify.expect`, `declassify.expect`, `tests/declassify.expect` and
 `../tests/declassify.expect` beside the entry. After a review, `--write-declassify` writes it.
+
+**Custom capabilities.** A `cap class` of your own (`DensityWaiver`, `DestructiveCap`) marks an
+authority. The inventory has one line `FILE FUNCTION CAP,CAP` per function that uses one: it
+takes or returns the capability (also in a tuple, or captured by a lambda), calls a member of
+it, or calls a function that does. `clever check --effects` shows the same names:
+`fun wipe: {abort, cap:DestructiveCap}`. A function that starts to use a capability, uses one
+more, or no longer uses one fails the check until someone has reviewed it:
+
+```sh
+clever gate F.clvr --write-caps      # after a review: writes tests/caps.expect
+```
+
+The expectation is `--caps FILE` (or `--caps-expect FILE`), else the first of `F.caps.expect`,
+`caps.expect`, `tests/caps.expect` and `../tests/caps.expect` beside the entry. Commit it, so
+that a change to it shows in the diff: whoever can run `--write-caps` can also approve. The
+standard capabilities (`Out`, `Fs`, `Net`, ..) are not listed, nor are functions the build
+leaves out (a generic function without an instance, an unused one of a dependency).
 
 **Proofs.** Lean checks every Lean proof again and the kernel every certificate; `--cache DIR`
 accepts the Lean verdicts an earlier run wrote there, and the receipt says which of the two it
@@ -63,7 +82,7 @@ was.
 A JSON object (`clever-trust-receipt/1`): the verdict, the relaxed checks, the SHA-256 of
 every source file, of the Core program, of the C and of the wasm, the compiler (version and
 SHA-256) and Lean, the route and compiler of the wasm, every check with its status, count and
-places, every law with its status and axioms, the `declassify` inventory, and `not_checked`,
+places, every law with its status and axioms, the `declassify` and `caps` inventories, and `not_checked`,
 what no check is about. It holds no time and no path of the machine: the same sources,
 compiler and tools give the same bytes. `--stamp` adds the time, the path and the directory.
 `tests/tools/receipt_schema.py` checks a receipt against the schema.

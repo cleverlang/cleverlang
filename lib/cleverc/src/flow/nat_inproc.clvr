@@ -1,0 +1,184 @@
+package cleverc
+
+import self.pkg.createDirAll
+import nat.{DevMap,M,Obj,NcView,NATOBJ_VERSION,NAT_DARWIN_ARM64,NAT_LINUX_X86_64,NAT_LINUX_ARM64}
+import nat.{natNewModule,natRuntimeSource,natImage,newObj,memoOpen,memoBuild,memoStore,linkRuntime,synthStart,buildModuleJobs}
+import nat.{ncDeclareImports,ncMerge,ncVerifyImage,IC_PATCH}
+import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
+
+// lib/nat linked into this process: Flow -> SSA module -> executable image, with no text, intermediate file,
+// child process, assembler, linker or signing tool.
+// opt: SSA and the first scalar round at level 2 and up. codegen: every per-function pass left.
+// build: Flow -> M. keys and flow: of an incremental build (nat_incr.clvr), the digests of the
+// functions and the Flow passes of the changed ones.
+data NatStats(val build: U64 = 0,val cache: U64 = 0,val prep: U64 = 0,val opt: U64 = 0,val inlined: U64 = 0,val codegen: U64 = 0,val join: U64 = 0,val link: U64 = 0,val write: U64 = 0,val hit: Bool = false,val keys: U64 = 0,val flow: U64 = 0,val recent: Bool = false,val opened: U64 = 0)
+
+// Constants of rt/flow_fs.clvr for one target. System call numbers, then open flags
+// (FS_DIR: directory, no-follow, close-on-exec. FS_FILE: no-follow, close-on-exec,
+// non-blocking), *at flags and stat offsets.
+partial fun natFsHeader(target: U64): Bytes {
+  val names = b"OPENAT UNLINKAT MKDIRAT RENAMEAT FSTATAT READLINKAT PREAD PWRITE DUP CWD DIR ROOTDIR FILE NOLINK RMDIR EAGAIN ST_MODE ST_MTIME GETDENTS DENT_NAME RLIMIT PIPE DUPTO DUPFD CHDIR SETPGID KILL"
+  val values = if (target == 0) b"463 472 475 465 470 473 153 154 41 0xFFFFFFFFFFFFFFFE 0x1100100 0x1100000 0x1000104 0x20 0x80 35 4 48 344 21 194 42 90 67 12 82 37"
+    else if (target == 1) b"257 263 258 264 262 267 17 18 32 0xFFFFFFFFFFFFFF9C 0xB0000 0x90000 0xA0800 0x100 0x200 11 24 88 217 19 302 293 292 1030 80 109 62"
+    else b"56 35 34 38 79 78 67 68 23 0xFFFFFFFFFFFFFF9C 0x8C000 0x84000 0x88800 0x100 0x200 11 16 88 61 19 261 59 24 1030 49 154 129"
+  val ns = lsplit(names)
+  val vs = lsplit(values)
+  var b = Bytes()
+  for (j in 0u64 until ns.len) {
+    b.append(b"const FS_"); b.append(ns[j]); b.append(b": U64 = "); b.append(vs[j]); b.push(10)
+  }
+  b
+}
+partial fun lsplit(s: &Bytes): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var start = 0u64
+  for (j in 0u64 until s.len+1) {
+    if (j == s.len || s[j] == 32) { out.push(lpart(s,start,j)); start = j+1 }
+  }
+  out
+}
+partial fun natTarget(platform: &String): U64 =
+  if (platform == "darwin-arm64") NAT_DARWIN_ARM64.toU64()
+  else if (platform == "linux-x86_64") NAT_LINUX_X86_64.toU64() else NAT_LINUX_ARM64.toU64()
+
+// The runtime for one target and level: its source and, once it is there, its object.
+// sec: how the executables that are linked against it are hardened (nat_secure.clvr). Those with
+// --sandbox have a runtime of their own, so no other image has code or an import for it.
+data NatRuntime(val source: Bytes,val module: M,val view: NcView,val blob: Bytes,val sec: NatSec)
+// The runtime object is compiled once for each target, level and runtime source, and later
+// read from dir. A missing, damaged or unwritable cache only costs time. The object is found by
+// its source, which names this compiler: another one may generate other code.
+partial fun natRuntimeOpen(fs: &mut Fs,platform: &String,level: U64,dir: &String,sec: &NatSec): NatRuntime {
+  val target = natTarget(platform)
+  var rt = natRuntimeSource()
+  rt.append(natFsHeader(target))
+  rt.append(natFsSource())
+  if (sec.sandbox) { rt.append(natSandboxSource()) }
+  rt.append("// ${natBuildId()}\n".utf8)
+  val m = natNewModule(target,level)
+  var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
+  val blob = memoOpen(fs,dir.utf8,rt,m.regs,view)
+  NatRuntime(rt,m,view,blob,sec.share())
+}
+// with memoBuild, which needs no capability and so can run in a task beside the front end
+partial fun NatRuntime.store(&mut this,fs: &mut Fs,stamp: U64,dir: &String,blob: Bytes) {
+  val made = createDirAll(fs,dir)
+  var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
+  if (memoStore(fs,stamp,dir.utf8,this.source,this.module.regs,blob,view)) { this.blob = blob; this.view = view }
+}
+// tidy: the module comes from lowering, and Linear and the passes after it run here (nat_par.clvr).
+suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &FModule,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,
+    tidy: Bool,dir: &String,t: &mut NatStats,stats: &mut MfStats): Result<Bytes,String> {
+  val target = natTarget(platform)
+  var m = natNewModule(target,level)
+  var wall = Buf<U64>.zeros(SW_COUNT)
+  var errs = Bytes()
+  var imports = Buf<U32>()
+  val t1 = c.now()
+  val blob = rt.blob.share()
+  if (blob.len != 0) {
+    ncDeclareImports(m,blob,rt.view,imports)
+    m.regs[R_IMPORTS] = imports.len
+  } else if (!linkRuntime(m,rt.source,target,errs)) { return Err("nat: ${String(errs)}") }
+  natModuleJobs(fs,c,m,input,args,tidy,dir,jobs,rt.sec,stats)?
+  if (!synthStart(m,errs)) { return Err("nat: ${String(errs)}") }
+  val t2 = c.now()
+  t.build = t2-t1
+  var o = newObj()
+  if (!buildModuleJobs(m,target,level,o,errs,jobs,c,wall)) { return Err("nat: ${String(errs)}") }
+  val t3 = c.now()
+  t.prep = wall[SW_PREP]; t.opt = wall[SW_OPT]; t.inlined = wall[SW_INLINE]
+  t.codegen = wall[SW_CODE]; t.join = wall[SW_JOIN]
+  if (blob.len != 0 && !ncMerge(m,o,blob,rt.view,imports,errs)) { return Err("nat: ${String(errs)}") }
+  val image = natImage(m,o,target)
+  if (image.len == 0) { return Err("nat: image layout failed") }
+  // decode every relocated site of the finished image again
+  if (blob.len != 0 && !ncVerifyImage(m,o,image,target,errs)) { return Err("nat: ${String(errs)}") }
+  t.link = c.now()-t3
+  Ok(image)
+}
+
+// Publish OUT in one step. A new inode also keeps macOS from checking the new
+// image against the signature it remembers for the old one.
+// A patch (IC_PATCH) replaces the end of a cache file. It is for the file that begins with the given bytes,
+// which are a checksum of all that stays; a build that ran beside this one may have put another there.
+partial fun natPublish(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,perm: U64): Result<Bool,String> {
+  val tmp = "$out.tmp${c.now()}"
+  if (image.len >= 24 && lprefix(image,IC_PATCH)) { return natPublishTail(fs,out,image,tmp,perm) }
+  val h = fs.create(tmp.utf8,384)
+  if (h == 0) { return Err("cannot create $out") }
+  val n = fs.write(h,image)
+  val flagged = natPaged(fs,h,out,if (image.len >= 40) image.loadLe64(32)+8 else 0u64)
+  val closed = fs.close(h)
+  if (n != image.len || closed != 0 || (perm != 384 && fs.setMode(tmp.utf8,perm) != 0) || fs.rename(tmp.utf8,out.utf8) != 0) {
+    val removed = fs.remove(tmp.utf8)
+    val taken = fs.takeError()
+    return Err("cannot write $out")
+  }
+  Ok(true)
+}
+
+// A snapshot says, at `at`, whether there is a map of the image's pages: only then can an edit of it be small
+// (Snap.input).
+partial fun natPaged(fs: &mut Fs,h: U64,out: &String,at: U64): Bool {
+  if (!out.endsWith(".snap")) { return false }
+  fs.stat(ll2(lpart(out.utf8,0,out.len-5),b".pages")) != null && fs.writeAt(h,at,b"\x01") == 1
+}
+partial fun natPublishTail(fs: &mut Fs,out: &String,p: &Bytes,tmp: &String,perm: U64): Result<Bool,String> {
+  val base = p.loadLe64(8)
+  val n = p.loadLe64(16)
+  val size = p.len-24-n
+  // a clone shares the unchanged part with the old file
+  var h = fs.open(ll3(out.utf8,b"\x00",tmp.utf8),4)
+  var ok = h != 0
+  if (h == 0) {
+    var b = Bytes.zeros(base)
+    val from = fs.open(out.utf8,0)
+    if (from != 0) { ok = fs.read(from,b) == base; fs.close(from) }
+    h = fs.create(tmp.utf8,384)
+    if (h == 0) { return Err("cannot create $out") }
+    ok = ok && fs.write(h,b) == base
+  }
+  var head = Bytes.zeros(n)
+  ok = ok && fs.readAt(h,0,head) == n && feq(head,lpart(p,24,24+n))
+  ok = ok && fs.writeAt(h,base,p.sub(24+n,size)) == size && fs.truncate(h,base+size) == 0
+  val flagged = natPaged(fs,h,out,base+8)
+  if (fs.close(h) != 0 || !ok || fs.setMode(tmp.utf8,perm) != 0 || fs.rename(tmp.utf8,out.utf8) != 0) {
+    val removed = fs.remove(tmp.utf8)
+    val taken = fs.takeError()
+    return Err("cannot patch $out")
+  }
+  Ok(true)
+}
+
+// The clone has already been checked against the map. Without cloning,
+// seed a new inode from exactly the bytes that passed that check.
+partial fun natPublishDev(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,dev: &DevMap,tmp: &String,clone: U64): Result<Bool,String> {
+  if (dev.signature == 0 || dev.dirty.len > 64) {
+    if (clone != 0) { fs.close(clone); fs.remove(tmp.utf8) }
+    return natPublish(fs,c,out,image,493)
+  }
+  val h = if (clone != 0) clone else fs.create(tmp.utf8,384)
+  if (h == 0) { return Err("cannot create $out") }
+  // after natFew the image is all there is
+  var ok = clone != 0 || (if (dev.prev.len == image.len) fs.write(h,dev.prev) else fs.write(h,image)) == image.len
+  for (j in 0u64 until dev.dirty.len) {
+    val off = dev.dirty[j]
+    val n = mfMin64(4096,dev.signature-off)
+    if (fs.writeAt(h,off,image.sub(off,n)) != n) { ok = false; break }
+    if (dev.selective) {
+      val hash = dev.hashStart+32*(off/4096)
+      if (fs.writeAt(h,hash,image.sub(hash,32)) != 32) { ok = false; break }
+    }
+  }
+  if (!dev.selective) {
+    val len = image.len-dev.signature
+    if (ok && fs.writeAt(h,dev.signature,image.sub(dev.signature,len)) != len) { ok = false }
+  }
+  if (fs.close(h) != 0 || !ok || fs.setMode(tmp.utf8,493) != 0 || fs.rename(tmp.utf8,out.utf8) != 0) {
+    val removed = fs.remove(tmp.utf8)
+    val taken = fs.takeError()
+    return Err("cannot patch $out")
+  }
+  Ok(true)
+}

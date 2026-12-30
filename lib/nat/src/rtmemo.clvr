@@ -1,0 +1,74 @@
+package nat
+
+// The cache directory holds executable code and must be trusted. Separate
+// entries for different backend configurations. Bump the revision whenever
+// changing generated runtime code or the target header independently of natrt.
+const RT_REVISION: U64 = 5u64
+
+partial fun runtimePath(dir: &Bytes, abi: U64, opts: &Buf<U64>): Bytes {
+  var p = Bytes()
+  p.append(dir)
+  p.append(b"/rt-")
+  appendHex(p, abi, 16u64)
+  var k = RT_REVISION
+  for (i in 0u64 until opts.len) { k = (k ^ opts[i]) *% 1099511628211u64 }
+  p.push(45u8)
+  appendHex(p, k, 16u64)
+  p.append(b".nco")
+  p
+}
+
+// Populate the view once. An unavailable or damaged file is a miss: no bytes.
+partial fun memoOpen(fs: &mut Fs, dir: &Bytes, rt: &Bytes, opts: &Buf<U64>, view: &mut NcView): Bytes {
+  val t = opts[R_TARGET]
+  val abi = ncAbiHash(rt, t)
+  var ok = true
+  var errs = Bytes()
+  val bytes = readFile(fs, runtimePath(dir, abi, opts), ok)
+  if (ok && ncOpen(bytes, t, abi, view, errs) && view.h[NH_OPT] == opts[R_OPT]) { return bytes.share() }
+  view.h.clear()
+  view.sec.clear()
+  view.exOff.clear()
+  Bytes()
+}
+
+// Compile the runtime; no bytes on an error. It needs no capability: a program can run it in a
+// task of its own next to its front end.
+partial fun memoBuild(rt: &Bytes, opts: &Buf<U64>): Bytes {
+  var lib = newM()
+  for (i in 0u64 until opts.len) { lib.regs[i] = opts[i] }
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  var clock = NoClock(0u8)
+  val r = ncPrecompile(lib, b"", rt, clock, pt)
+  when (r) {
+    is Err -> Bytes()
+    is Ok -> r.value.share()
+  }
+}
+
+// Publish only a complete, validated object, using a same-directory atomic rename. False when
+// it is not valid; a directory that cannot be written only costs the next build time.
+partial fun memoStore(fs: &mut Fs, stamp: U64, dir: &Bytes, rt: &Bytes, opts: &Buf<U64>, blob: &Bytes, view: &mut NcView): Bool {
+  val t = opts[R_TARGET]
+  val abi = ncAbiHash(rt, t)
+  val path = runtimePath(dir, abi, opts)
+  var errs = Bytes()
+  if (blob.len == 0u64 || !ncOpen(blob, t, abi, view, errs)) { return false }
+  var tmp = path.share()
+  tmp.append(b".tmp-")
+  appendU64(tmp, stamp)
+  val h = fs.create(tmp,384)
+  if (h != 0) {
+    val n = fs.write(h,blob)
+    if (fs.close(h) != 0 || n != blob.len || fs.rename(tmp,path) == NC_NONE) { fs.remove(tmp) }
+  }
+  true
+}
+
+partial fun memoRuntime(fs: &mut Fs, stamp: U64, dir: &Bytes, rt: &Bytes, opts: &Buf<U64>, view: &mut NcView, hit: &mut Bool): Bytes {
+  val old = memoOpen(fs, dir, rt, opts, view)
+  hit = old.len != 0u64
+  if (hit) { return old }
+  val blob = memoBuild(rt, opts)
+  if (memoStore(fs, stamp, dir, rt, opts, blob, view)) blob else Bytes()
+}

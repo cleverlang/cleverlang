@@ -1,0 +1,176 @@
+package cleverc
+
+// Arenas.lean. mark is scope.size + 1 inside the innermost arena.
+partial fun maHolds(ir: &MpIR, heap: &Buf<Bool>, t: U64, view: Bool): Bool {
+  val u = ir.ty(t)
+  if (view && u.kind == "slice") { return true }
+  if (u.kind == "array" || u.kind == "slice" || u.kind == "tuple") {
+    for (i in 0u64 until u.args.len) { if (maHolds(ir, heap, u.args[i], view)) { return true } }
+    return false
+  }
+  !view && (u.kind == "rawPtr" || heap[t])
+}
+partial fun maFree(ir: &MpIR, heap: &Buf<Bool>, t: U64): Bool =
+  !maHolds(ir, heap, t, false) && !maHolds(ir, heap, t, true)
+partial fun maOuter(scope: &Buf<String>, mark: U64, n: &String): Bool {
+  if (mark == 0) { return false }
+  for (i in 0u64 until scope.len) {
+    val j = scope.len - 1 - i
+    if (scope[j] == n) { return j + 1 < mark }
+  }
+  true
+}
+partial fun maThrough(ir: &MpIR, heap: &Buf<Bool>, id: U64): Bool {
+  val x = ir.node(id)
+  if (x.form is MpForm.PVar || x.form is MpForm.PConst) { return false }
+  val b = x.kids[0]
+  val ty = ir.nodes[b - 1].ty
+  val t = ir.ty(ty)
+  (heap[ty] && (t.kind == "buf" || t.kind == "str" || t.kind == "adt")) || maThrough(ir, heap, b)
+}
+partial fun maOuterHeap(
+  ir: &MpIR,
+  heap: &Buf<Bool>,
+  scope: &Buf<String>,
+  mark: U64,
+  id: U64
+): Bool =
+  maOuter(scope, mark, mpRoot(ir, id)) &&
+  (maHolds(ir, heap, ir.nodes[id - 1].ty, false) || maThrough(ir, heap, id))
+
+partial fun maCheck(
+  ir: &MpIR,
+  heap: &Buf<Bool>,
+  scope: &Buf<String>,
+  mark: U64,
+  p: MpPos,
+  id: U64
+): String {
+  val x = ir.node(id)
+  val f = x.form.share()
+  val ks = x.kids.share()
+  val q = if (f is MpForm.Binary || f is MpForm.Index || f is MpForm.Call || f is MpForm.SliceOp ||
+      f is MpForm.PIndex || f is MpForm.Sub || f is MpForm.Records || f is MpForm.Let ||
+      f is MpForm.LetTuple ||
+      f is MpForm.Expr || f is MpForm.Ret || f is MpForm.Assign || f is MpForm.ForRange ||
+      f is MpForm.ForChunks || f is MpForm.While) x.pos else p
+  var writes = 0u64
+  var start = ks.len
+  var inner = scope.share()
+  if (f is MpForm.SliceOp) {
+    val count = mpSlicePlaces(ir, x)
+    if (f.ops[0].kind == "arena" && count == 0 && ks.len == 1) {
+      if (!maFree(ir, heap, x.ty)) {
+        val t = mpTyText(ir, x.ty)
+        return mpError(
+          q,
+          "the value of an arena must be heap-free (a heap value would point into the arena, which is freed when it ends): it has type `${t}`"
+        )
+      }
+      return maCheck(ir, heap, scope, scope.len + 1, q, ks[0])
+    }
+    if ((f.ops[0].kind == "atomic" || mpWrites(f.ops[0].kind)) && count > 0) {
+      writes = if (f.ops[0].kind == "bufSwap" && count > 1) 2u64 else 1u64
+    }
+  }
+  if (f is MpForm.Block) { start = 0 }
+  if (f is MpForm.ForRange) { start = 2
+    inner.push(f.name.share()) }
+  if (f is MpForm.While) { start = if (f.hasMeasure) 2u64 else 1u64 }
+  if (f is MpForm.ForChunks) {
+    start = mpChunkCount(ir, x)
+    inner.push(f.idx.share())
+    for (i in 0u64 until start) {
+      val a = ir.nodes[ks[i] - 1].form.share()
+      if (a is MpForm.Chunk) { inner.push(a.name.share()) }
+    }
+  }
+  for (i in 0u64 until ks.len) {
+    val err = if (i < start) maCheck(
+      ir,
+      heap,
+      scope,
+      mark,
+      q,
+      ks[i]
+    ) else maCheck(ir, heap, inner, mark, q, ks[i])
+    if (err != "") { return err }
+    if (i >= start) {
+      val a = ir.nodes[ks[i] - 1].form.share()
+      if (a is MpForm.Let) { inner.push(a.name.share()) }
+      if (a is MpForm.LetTuple) {
+        for (j in 0u64 until a.names.len) { if (a.names[j].name != "") { inner.push(a.names[j].name.share()) } }
+      }
+    }
+  }
+  if (mark == 0) { return "" }
+  if (f is MpForm.RefMutArg) { writes = 1 }
+  if (f is MpForm.RefArg) {
+    val t = ir.ty(ir.nodes[ks[0] - 1].ty)
+    if (t.kind == "record" && mpStarts(t.name, "Locked\$")) { writes = 1 }
+  }
+  if (f is MpForm.Chunk) {
+    if (f.mode == "refMut" && maOuterHeap(ir, heap, scope, mark, ks[0])) {
+      val n = mpDisplay(mpRoot(ir, ks[0]))
+      return mpError(
+        q,
+        "cannot loop over chunks of outer heap value `${n}` inside arena: the loop makes it unique, which may copy it into the arena; do it before or after the arena, or in a function that borrows it as `&`"
+      )
+    }
+  }
+  if (f is MpForm.Assign) {
+    val r = mpRoot(ir, ks[0])
+    if (maOuter(scope, mark, r)) {
+      val n = mpDisplay(r)
+      if (!maFree(ir, heap, ir.nodes[ks[1] - 1].ty)) {
+        return mpError(
+          q,
+          "cannot assign a heap value to `${n}`, declared outside the arena: it would point into the arena, which is freed when it ends"
+        )
+      }
+      if (maThrough(ir, heap, ks[0])) { writes = 1 }
+    }
+  }
+  if (f is MpForm.Ret) {
+    val ty = ir.nodes[ks[0] - 1].ty
+    if (!maFree(ir, heap, ty)) {
+      val t = mpTyText(ir, ty)
+      return mpError(
+        q,
+        "cannot return a heap value from inside an arena (it would point into the arena, which is freed when it ends): it has type `${t}`"
+      )
+    }
+  }
+  for (i in 0u64 until writes) {
+    if (maOuterHeap(ir, heap, scope, mark, ks[i])) {
+      val n = mpDisplay(mpRoot(ir, ks[i]))
+      return mpError(
+        q,
+        "cannot mutate outer heap value `${n}` inside arena; do it before or after the arena"
+      )
+    }
+  }
+  ""
+}
+partial fun mpHasArena(ir: &MpIR, b: U64): Bool {
+  var ids = Buf<U64>()
+  mpWalk(ir, b, ids)
+  for (i in 0u64 until ids.len) {
+    val f = ir.nodes[ids[i] - 1].form.share()
+    if (f is MpForm.SliceOp) { if (f.ops[0].kind == "arena") { return true } }
+  }
+  false
+}
+partial fun mpArenaCheckExpr(ir: &MpIR, heap: &Buf<Bool>, pos: MpPos, id: U64): String =
+  if (mpHasArena(ir, id)) maCheck(ir, heap, Buf<String>(), 0, pos, id) else ""
+partial fun mpArenaCheckFunc(ir: &MpIR, heap: &Buf<Bool>, f: &MpFunc): String {
+  if (f.body == 0 || !mpHasArena(ir, f.body)) { return "" }
+  if (f.flags.isSuspend || f.eff.suspend) {
+    return mpError(
+      f.pos,
+      "not implemented yet: `arena` in a `suspend` function (`${f.name}`; SPEC-v3 §2.6)"
+    )
+  }
+  val error = maCheck(ir, heap, Buf<String>(), 0, f.pos, f.body)
+  if (error == "") "" else "${error} (in function `${f.name}`)"
+}

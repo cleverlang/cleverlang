@@ -309,6 +309,39 @@ private def findBestAtom (posCount negCount : Array Nat) (numAtoms : Nat) : Nat 
   termination_by numAtoms - x
   go 0 numAtoms 0
 
+private def findBestAtomTiered (posCount negCount : Array Nat) (tiers : Array Nat) (numAtoms : Nat) :
+    Nat × Nat :=
+  let rec go (x bestX bestTier bestCost : Nat) : Nat × Nat :=
+    if hx : x < numAtoms then
+      let p := posCount[x]!
+      let n := negCount[x]!
+      if p > 0 || n > 0 then
+        let cost := p * n
+        -- Pure literals (`cost == 0`) always have top priority regardless of tier.
+        let t := if cost == 0 then 0 else tiers.getD x 0
+        if bestX == numAtoms || t < bestTier || (t == bestTier && cost < bestCost) then
+          go (x + 1) x t cost
+        else go (x + 1) bestX bestTier bestCost
+      else go (x + 1) bestX bestTier bestCost
+    else (bestX, bestCost)
+  termination_by numAtoms - x
+  go 0 numAtoms 0 0
+
+/-- Linear terms key of `-(l without index skip)`, for O(1) carry/borrow isolation. -/
+private def FLin.negResidualKey (l : FLin) (skip : Nat) : FLinTerms := Id.run do
+  let n := l.xs.size
+  let mut xs : Array Nat := Array.mkEmpty (n - 1)
+  let mut cs : Array Int := Array.mkEmpty (n - 1)
+  let mut h : UInt64 := 7
+  for i in [0:n] do
+    if i != skip then
+      let xi := l.xs[i]!
+      let nc := -(l.cs[i]!)
+      xs := xs.push xi
+      cs := cs.push nc
+      h := mixHash h (mixHash (hash xi) (hash nc))
+  return ⟨xs, cs, h⟩
+
 private inductive FastOutcome where
   | refuted (derivs : Array Deriv) (flins : Array FLin) (origAtoms : Array Nat) (last : Nat)
   | unknown (budget : Bool)
@@ -324,7 +357,8 @@ private def pushFLin (derivs : Array Deriv) (flins : Array FLin) (l : FLin) (g :
     (derivs, flins, derivs.size - 1)
   else (derivs, flins, i)
 
-private partial def searchFast (hyps : Array LFact) (lim : Limits := {}) (dominance : Bool := true) :
+private partial def searchFast (hyps : Array LFact) (lim : Limits := {}) (dominance : Bool := true)
+    (origTiers : Array Nat := #[]) :
     FastOutcome := Id.run do
   -- Order-preserving dense atom numbering (`origAtoms` sorted ascending so dense `<` matches original `<`)
   let mut seenAtoms : Std.HashSet Nat := {}
@@ -339,14 +373,25 @@ private partial def searchFast (hyps : Array LFact) (lim : Limits := {}) (domina
   let mut atomMap : Std.HashMap Nat Nat := {}
   for i in [0:numAtoms] do
     atomMap := atomMap.insert origAtoms[i]! i
+  let tiers : Array Nat :=
+    if origTiers.isEmpty then Array.replicate numAtoms 0
+    else origAtoms.map fun ox => origTiers.getD ox 0
+  let hasDivisors : Bool := tiers.any (· > 0)
   let initCap := min lim.rows 128
   let mut derivs : Array Deriv := Array.mkEmpty initCap
   let mut flins : Array FLin := Array.mkEmpty initCap
   let mut active : Array Nat := Array.mkEmpty hyps.size
   let mut seenExact : Std.HashSet FLin := {}
   let mut seenBest : Std.HashMap FLinTerms Int := {}
+  let mut seenBestRow : Std.HashMap FLinTerms Nat := {}
   let mut posCount : Array Nat := Array.replicate numAtoms 0
   let mut negCount : Array Nat := Array.replicate numAtoms 0
+  -- Best unit upper (`+1*x + c <= 0`, i.e., `x <= -c`) and lower (`-1*x + c <= 0`, i.e., `x >= c`)
+  -- rows per dense atom, for fast pinned-variable elimination (`lb == ub`) and carry isolation.
+  let mut ubVal : Array (Option Int) := Array.replicate numAtoms none
+  let mut ubRow : Array Nat := Array.replicate numAtoms 0
+  let mut lbVal : Array (Option Int) := Array.replicate numAtoms none
+  let mut lbRow : Array Nat := Array.replicate numAtoms 0
   for h : k in [0:hyps.size] do
     let (fl, g) := FLin.ofLin atomMap hyps[k].lin
     let (ds, fs, i) := pushFLin derivs flins fl g (.hyp k)
@@ -359,16 +404,264 @@ private partial def searchFast (hyps : Array LFact) (lim : Limits := {}) (domina
       let tk := l.termsKey
       if (seenBest.get? tk).any (· ≥ l.const) then continue
       seenBest := seenBest.insert tk l.const
+      if hasDivisors then seenBestRow := seenBestRow.insert tk i
     else
       if seenExact.contains l then continue
       seenExact := seenExact.insert l
+    if l.xs.size == 1 then
+      let x := l.xs[0]!
+      let c := l.cs[0]!
+      if c == 1 then
+        let u := -l.const
+        if (ubVal[x]!).all (u < ·) then
+          ubVal := ubVal.set! x (some u)
+          ubRow := ubRow.set! x i
+      else if c == -1 then
+        let lo := l.const
+        if (lbVal[x]!).all (lo > ·) then
+          lbVal := lbVal.set! x (some lo)
+          lbRow := lbRow.set! x i
     let (pc, nc) := addRowCounts posCount negCount l
     posCount := pc
     negCount := nc
     active := active.push i
   if active.isEmpty || numAtoms == 0 then return .unknown false
+  -- Pre-pass for divisor atoms (`addCarry`, `subBorrow`, `divQuot`): isolate and tighten any
+  -- single divisor atom `d` (`|coeff| >= 2`) using either an exact opposite-sign residual in
+  -- `active` (O(1)) OR unit lower/upper bounds on all remaining variables (e.g. `2*q + r - hi + lo <= 0`
+  -- => `2*q <= 2^64 - 1` => `q <= 2^63 - 1`, which in turn pins `2^64*c1 - q <= 0` => `c1 = 0`).
+  if hasDivisors && dominance then
+    for _ in [0:6] do
+      let mut newlyAdded : Array Nat := #[]
+      for i in active do
+        let l := flins[i]!
+        if l.xs.size < 2 then continue
+        let mut divIdx : Option Nat := none
+        let mut multi := false
+        for j in [0:l.xs.size] do
+          if tiers[l.xs[j]!]! > 0 && l.cs[j]!.natAbs ≥ 2 then
+            if divIdx.isSome then multi := true; break
+            divIdx := some j
+        if multi then continue
+        let some dj := divIdx | continue
+        -- Strategy 1: O(1) opposite-sign residual lookup (e.g., `hi - lo + 2^64*b <= 2^64-1` + `lo - hi <= -1`)
+        if let some rIdx := seenBestRow.get? (l.negResidualKey dj) then
+          let (fl, g) := FLin.combine 1 l 1 flins[rIdx]!
+          if g > 1 || fl.isContra then
+            let (ds, fs, ni) := pushFLin derivs flins fl g (.comb 1 i 1 rIdx)
+            derivs := ds; flins := fs
+            let nl := flins[ni]!
+            if nl.isContra then return .refuted derivs flins origAtoms ni
+            if derivs.size > lim.rows then return .unknown true
+            if !nl.isTrivial then
+              let tk := nl.termsKey
+              if !(seenBest.get? tk).any (· ≥ nl.const) then
+                seenBest := seenBest.insert tk nl.const
+                seenBestRow := seenBestRow.insert tk ni
+                if nl.xs.size == 1 then
+                  let x := nl.xs[0]!; let cc := nl.cs[0]!
+                  if cc == 1 then
+                    let u := -nl.const
+                    if (ubVal[x]!).all (u < ·) then ubVal := ubVal.set! x (some u); ubRow := ubRow.set! x ni
+                  else if cc == -1 then
+                    let lo := nl.const
+                    if (lbVal[x]!).all (lo > ·) then lbVal := lbVal.set! x (some lo); lbRow := lbRow.set! x ni
+                let (pc, nc) := addRowCounts posCount negCount nl
+                posCount := pc; negCount := nc
+                newlyAdded := newlyAdded.push ni
+        -- Strategy 2: interval bounding using known 1-term bounds on all other variables in `l`
+        let mut canBound := true
+        for j in [0:l.xs.size] do
+          if j != dj then
+            let ox := l.xs[j]!
+            let oc := l.cs[j]!
+            if oc > 0 && (lbVal[ox]!).isNone then canBound := false; break
+            if oc < 0 && (ubVal[ox]!).isNone then canBound := false; break
+        if canBound then
+          let mut curIdx := i
+          let mut curL := l
+          for j in [0:l.xs.size] do
+            if j != dj then
+              let ox := l.xs[j]!
+              let oc := l.cs[j]!
+              let rIdx := if oc > 0 then lbRow[ox]! else ubRow[ox]!
+              let mult : Int := oc.natAbs
+              let (fl, g) := FLin.combine 1 curL mult flins[rIdx]!
+              let (ds, fs, ni) := pushFLin derivs flins fl g (.comb 1 curIdx mult rIdx)
+              derivs := ds; flins := fs
+              curIdx := ni; curL := flins[ni]!
+              if curL.isContra then return .refuted derivs flins origAtoms curIdx
+              if derivs.size > lim.rows then return .unknown true
+          if !curL.isTrivial then
+            let tk := curL.termsKey
+            if !(seenBest.get? tk).any (· ≥ curL.const) then
+              seenBest := seenBest.insert tk curL.const
+              seenBestRow := seenBestRow.insert tk curIdx
+              if curL.xs.size == 1 then
+                let x := curL.xs[0]!; let cc := curL.cs[0]!
+                if cc == 1 then
+                  let u := -curL.const
+                  if (ubVal[x]!).all (u < ·) then ubVal := ubVal.set! x (some u); ubRow := ubRow.set! x curIdx
+                else if cc == -1 then
+                  let lo := curL.const
+                  if (lbVal[x]!).all (lo > ·) then lbVal := lbVal.set! x (some lo); lbRow := lbRow.set! x curIdx
+              let (pc, nc) := addRowCounts posCount negCount curL
+              posCount := pc; negCount := nc
+              newlyAdded := newlyAdded.push curIdx
+      if newlyAdded.isEmpty then break
+      active := active ++ newlyAdded
   for _ in [0:lim.elim] do
-    let (bestX, bestCost) := findBestAtom posCount negCount numAtoms
+    -- First check for any unit-pinned variable (`lb[x] == ub[x]`, e.g. `carry == 0`), which
+    -- substitutes out linearly (`p + n` rows instead of `p * n`) with zero blowup.
+    let mut pinnedX : Nat := numAtoms
+    if hasDivisors then
+      for x in [0:numAtoms] do
+        if posCount[x]! > 0 && negCount[x]! > 0 then
+          match lbVal[x]!, ubVal[x]! with
+          | some lo, some hi =>
+            if lo > hi then
+              -- Immediate contradiction from unit bounds `x >= lo` and `x <= hi`
+              let p := ubRow[x]!
+              let n := lbRow[x]!
+              let const := flins[p]!.const + flins[n]!.const
+              derivs := derivs.push (.comb 1 p 1 n)
+              flins := flins.push { emptyFLin with const }
+              return .refuted derivs flins origAtoms (derivs.size - 1)
+            if lo == hi then
+              pinnedX := x
+              break
+          | _, _ => pure ()
+    if pinnedX < numAtoms then
+      let ur := ubRow[pinnedX]!
+      let lr := lbRow[pinnedX]!
+      let fu := flins[ur]!
+      let fl_ := flins[lr]!
+      let mut next : Array Nat := Array.mkEmpty active.size
+      for i in active do
+        let l := flins[i]!
+        let c := l.coeff pinnedX
+        if c == 0 then
+          next := next.push i
+        else
+          let (pc, nc) := subRowCounts posCount negCount l
+          posCount := pc
+          negCount := nc
+          if i == ur || i == lr then continue
+          let (rIdx, fr, b) := if c > 0 then (lr, fl_, c) else (ur, fu, -c)
+          let (fl, g) := FLin.combine 1 l b fr
+          let (ds, fs, ni) := pushFLin derivs flins fl g (.comb 1 i b rIdx)
+          derivs := ds
+          flins := fs
+          let nl := flins[ni]!
+          if nl.isContra then return .refuted derivs flins origAtoms ni
+          if derivs.size > lim.rows then return .unknown true
+          if nl.isTrivial then continue
+          if dominance then
+            let tk := nl.termsKey
+            if (seenBest.get? tk).any (· ≥ nl.const) then continue
+            seenBest := seenBest.insert tk nl.const
+            seenBestRow := seenBestRow.insert tk ni
+          else
+            if seenExact.contains nl then continue
+            seenExact := seenExact.insert nl
+          if nl.xs.size == 1 then
+            let x := nl.xs[0]!
+            let cc := nl.cs[0]!
+            if cc == 1 then
+              let u := -nl.const
+              if (ubVal[x]!).all (u < ·) then
+                ubVal := ubVal.set! x (some u)
+                ubRow := ubRow.set! x ni
+            else if cc == -1 then
+              let lo := nl.const
+              if (lbVal[x]!).all (lo > ·) then
+                lbVal := lbVal.set! x (some lo)
+                lbRow := lbRow.set! x ni
+          let (pc2, nc2) := addRowCounts posCount negCount nl
+          posCount := pc2
+          negCount := nc2
+          next := next.push ni
+      active := next
+      -- After pinning a carry/borrow to 0, re-check for newly exposed carry/borrow isolations!
+      if dominance && !active.isEmpty then
+        let mut newlyAdded : Array Nat := #[]
+        for i in active do
+          let l := flins[i]!
+          if l.xs.size < 2 then continue
+          let mut divIdx : Option Nat := none
+          let mut multi := false
+          for j in [0:l.xs.size] do
+            if tiers[l.xs[j]!]! > 0 && l.cs[j]!.natAbs ≥ 2 then
+              if divIdx.isSome then multi := true; break
+              divIdx := some j
+          if multi then continue
+          let some dj := divIdx | continue
+          if let some rIdx := seenBestRow.get? (l.negResidualKey dj) then
+            let (fl, g) := FLin.combine 1 l 1 flins[rIdx]!
+            if g > 1 || fl.isContra then
+              let (ds, fs, ni) := pushFLin derivs flins fl g (.comb 1 i 1 rIdx)
+              derivs := ds; flins := fs
+              let nl := flins[ni]!
+              if nl.isContra then return .refuted derivs flins origAtoms ni
+              if derivs.size > lim.rows then return .unknown true
+              if !nl.isTrivial then
+                let tk := nl.termsKey
+                if !(seenBest.get? tk).any (· ≥ nl.const) then
+                  seenBest := seenBest.insert tk nl.const
+                  seenBestRow := seenBestRow.insert tk ni
+                  if nl.xs.size == 1 then
+                    let x := nl.xs[0]!; let cc := nl.cs[0]!
+                    if cc == 1 then
+                      let u := -nl.const
+                      if (ubVal[x]!).all (u < ·) then ubVal := ubVal.set! x (some u); ubRow := ubRow.set! x ni
+                    else if cc == -1 then
+                      let lo := nl.const
+                      if (lbVal[x]!).all (lo > ·) then lbVal := lbVal.set! x (some lo); lbRow := lbRow.set! x ni
+                  let (pc2, nc2) := addRowCounts posCount negCount nl
+                  posCount := pc2; negCount := nc2
+                  newlyAdded := newlyAdded.push ni
+          let mut canBound := true
+          for j in [0:l.xs.size] do
+            if j != dj then
+              let ox := l.xs[j]!; let oc := l.cs[j]!
+              if oc > 0 && (lbVal[ox]!).isNone then canBound := false; break
+              if oc < 0 && (ubVal[ox]!).isNone then canBound := false; break
+          if canBound then
+            let mut curIdx := i
+            let mut curL := l
+            for j in [0:l.xs.size] do
+              if j != dj then
+                let ox := l.xs[j]!; let oc := l.cs[j]!
+                let rIdx := if oc > 0 then lbRow[ox]! else ubRow[ox]!
+                let mult : Int := oc.natAbs
+                let (fl, g) := FLin.combine 1 curL mult flins[rIdx]!
+                let (ds, fs, ni) := pushFLin derivs flins fl g (.comb 1 curIdx mult rIdx)
+                derivs := ds; flins := fs
+                curIdx := ni; curL := flins[ni]!
+                if curL.isContra then return .refuted derivs flins origAtoms curIdx
+                if derivs.size > lim.rows then return .unknown true
+            if !curL.isTrivial then
+              let tk := curL.termsKey
+              if !(seenBest.get? tk).any (· ≥ curL.const) then
+                seenBest := seenBest.insert tk curL.const
+                seenBestRow := seenBestRow.insert tk curIdx
+                if curL.xs.size == 1 then
+                  let x := curL.xs[0]!; let cc := curL.cs[0]!
+                  if cc == 1 then
+                    let u := -curL.const
+                    if (ubVal[x]!).all (u < ·) then ubVal := ubVal.set! x (some u); ubRow := ubRow.set! x curIdx
+                  else if cc == -1 then
+                    let lo := curL.const
+                    if (lbVal[x]!).all (lo > ·) then lbVal := lbVal.set! x (some lo); lbRow := lbRow.set! x curIdx
+                let (pc2, nc2) := addRowCounts posCount negCount curL
+                posCount := pc2; negCount := nc2
+                newlyAdded := newlyAdded.push curIdx
+        active := active ++ newlyAdded
+      if active.isEmpty then return .unknown false
+      continue
+    let (bestX, bestCost) :=
+      if hasDivisors then findBestAtomTiered posCount negCount tiers numAtoms
+      else findBestAtom posCount negCount numAtoms
     if bestX == numAtoms then return .unknown false
     let mut next : Array Nat := Array.mkEmpty active.size
     if bestCost == 0 then
@@ -433,9 +726,23 @@ private partial def searchFast (hyps : Array LFact) (lim : Limits := {}) (domina
           let tk := l.termsKey
           if (seenBest.get? tk).any (· ≥ l.const) then continue
           seenBest := seenBest.insert tk l.const
+          if hasDivisors then seenBestRow := seenBestRow.insert tk i
         else
           if seenExact.contains l then continue
           seenExact := seenExact.insert l
+        if hasDivisors && l.xs.size == 1 then
+          let x := l.xs[0]!
+          let cc := l.cs[0]!
+          if cc == 1 then
+            let u := -l.const
+            if (ubVal[x]!).all (u < ·) then
+              ubVal := ubVal.set! x (some u)
+              ubRow := ubRow.set! x i
+          else if cc == -1 then
+            let lo := l.const
+            if (lbVal[x]!).all (lo > ·) then
+              lbVal := lbVal.set! x (some lo)
+              lbRow := lbRow.set! x i
         let (pc, nc) := addRowCounts posCount negCount l
         posCount := pc
         negCount := nc
@@ -480,6 +787,12 @@ same terms exists. The search divides rows and rounds, so dropping rows changes 
 are eliminated first and can lose a proof that only integers give (`refute` tries again). -/
 def search (hyps : Array LFact) (lim : Limits := {}) (dominance : Bool := true) :
     Outcome := (searchFast hyps lim dominance).toOutcome
+
+/-- Fast tiered Fourier–Motzkin over `hyps`: eliminates tier-0 atoms before tier-1 divisor/carry
+atoms and pins 0/1 carries early using unit bounds and O(1) residual cancellation. -/
+def searchTiered (hyps : Array LFact) (tiers : Array Nat) (lim : Limits := {})
+    (dominance : Bool := true) : Outcome :=
+  (searchFast hyps lim dominance tiers).toOutcome
 
 /-- The certificate for row `last`: the rows it depends on, renumbered in order. -/
 def extractCert (rows : Array Row) (last : Nat) : Cert :=

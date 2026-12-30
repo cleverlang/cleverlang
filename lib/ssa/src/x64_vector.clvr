@@ -1,0 +1,221 @@
+package ssa
+
+// x86-64 floating-point, AVX and EVEX lowering.
+
+@noabort(strict)
+fun xVexRR(code: &mut Slice<U8>, st: &mut JitState, w: Bool, mmmmm: U64, pp: U64,
+           op: U64, reg: U64, vvvv: U64, rm: U64) {
+  xVex3(code, st, w, reg, 0u64, rm, vvvv, false, mmmmm, pp)
+  xB(code, st, op)
+  xB(code, st, xjitModRM(3u64, reg, rm))
+}
+
+@noabort(strict)
+fun xVexMemDisp(code: &mut Slice<U8>, st: &mut JitState, w: Bool, mmmmm: U64, pp: U64,
+                op: U64, reg: U64, vvvv: U64, base: U64, disp: U64) {
+  xVex3(code, st, w, reg, 0u64, base, vvvv, false, mmmmm, pp)
+  xB(code, st, op)
+  xMemDisp(code, st, reg, base, disp)
+}
+
+@noabort(strict)
+fun xVexMemSib(code: &mut Slice<U8>, st: &mut JitState, w: Bool, mmmmm: U64, pp: U64,
+               op: U64, reg: U64, vvvv: U64, base: U64, idx: U64, disp: U64) {
+  xVex3(code, st, w, reg, idx, base, vvvv, false, mmmmm, pp)
+  xB(code, st, op)
+  xMemSib(code, st, reg, base, idx, 0u64, disp)
+}
+
+@noabort(strict)
+fun xFpZero(code: &mut Slice<U8>, st: &mut JitState, d: U64) {
+  xVexRR(code, st, false, 1u64, 0u64, 0x57u64, d, d, d) // vxorps d, d, d
+}
+
+@noabort(strict)
+fun xFpCopy(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, d: U64, r: U64) {
+  val _ = wide
+  if (d != r) { xVexRR(code, st, false, 1u64, 0u64, 0x28u64, d, 0u64, r) } // vmovaps d, r
+}
+
+@noabort(strict)
+fun xFpPool(code: &mut Slice<U8>, st: &mut JitState) {
+  if (st.literalUses == 0u64) { return }
+  for (k in 0u64 until 8u64) {
+    if ((st.pos & 7u64) == 0u64) { break }
+    xNop(code, st)
+  }
+  val base = st.pos
+  for (k in 0u64 until 64u64) {
+    if (k >= st.literalCount) { break }
+    xU64(code, st, st.literalBits[k])
+  }
+  // Trailing 8-byte zero guarantees 16-byte vandps/vxorps [rip+disp32] stays in-bounds.
+  xU64(code, st, 0u64)
+  for (k in 0u64 until 256u64) {
+    if (k >= st.literalUses) { break }
+    val site = st.literalSites[k].toU64()
+    if (site >= code.len) { st.fnFailed = 1u64; return }
+    val idx = code[site].toU64()
+    xPatchRel32(code, st, site, base +% (idx *% 8u64))
+  }
+}
+
+@noabort(strict)
+fun xVzeroupper(code: &mut Slice<U8>, st: &mut JitState) {
+  xB(code, st, 0xC5u64); xB(code, st, 0xF8u64); xB(code, st, 0x77u64)
+}
+
+@noabort(strict)
+fun xVmovdquDisp(code: &mut Slice<U8>, st: &mut JitState, is256: Bool, load: Bool, vec: U64, base: U64, disp: U64) {
+  xVex3(code, st, false, vec, 0u64, base, 0u64, is256, 1u64, 2u64)
+  xB(code, st, if (load) { 0x6Fu64 } else { 0x7Fu64 })
+  xMemDisp(code, st, vec, base, disp)
+}
+
+@noabort(strict)
+fun xVmovGpr(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, toXmm: Bool, xmm: U64, gpr: U64) {
+  xVex3(code, st, is64, xmm, 0u64, gpr, 0u64, false, 1u64, 1u64)
+  xB(code, st, if (toXmm) { 0x6Eu64 } else { 0x7Eu64 })
+  xB(code, st, xjitModRM(3u64, xmm, gpr))
+}
+
+@noabort(strict)
+fun xVpbroadcast(code: &mut Slice<U8>, st: &mut JitState, op: U64, dstYmm: U64, srcXmm: U64) {
+  xVex3(code, st, false, dstYmm, 0u64, srcXmm, 0u64, true, 2u64, 1u64)
+  xB(code, st, op)
+  xB(code, st, xjitModRM(3u64, dstYmm, srcXmm))
+}
+
+@noabort(strict)
+fun xAvxRR(code: &mut Slice<U8>, st: &mut JitState, is256: Bool, mmmmm: U64, pp: U64,
+                   op: U64, reg: U64, vvvv: U64, rm: U64) {
+  xVex3(code, st, false, reg, 0u64, rm, vvvv, is256, mmmmm, pp)
+  xB(code, st, op)
+  xB(code, st, xjitModRM(3u64, reg, rm))
+}
+
+@noabort(strict)
+fun xAvxMemDisp(code: &mut Slice<U8>, st: &mut JitState, is256: Bool, mmmmm: U64, pp: U64,
+                        op: U64, reg: U64, vvvv: U64, base: U64, disp: U64) {
+  xVex3(code, st, false, reg, 0u64, base, vvvv, is256, mmmmm, pp)
+  xB(code, st, op)
+  xMemDisp(code, st, reg, base, disp)
+}
+
+@noabort(strict)
+fun xEvexLoad512(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, isFp: Bool,
+                         dst: U64, base: U64, disp: U64) {
+  val pp = if (!isFp) { 2u64 } else if (wide) { 1u64 } else { 0u64 }
+  xEvex512(code, st, wide && isFp, dst, 0u64, base, 0u64, 1u64, pp)
+  xB(code, st, if (isFp) { 0x10u64 } else { 0x6Fu64 })
+  xEvexMemDisp64(code, st, dst, base, disp)
+}
+
+@noabort(strict)
+fun xEvexStore512(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, isFp: Bool,
+                          src: U64, base: U64, disp: U64) {
+  val pp = if (!isFp) { 2u64 } else if (wide) { 1u64 } else { 0u64 }
+  xEvex512(code, st, wide && isFp, src, 0u64, base, 0u64, 1u64, pp)
+  xB(code, st, if (isFp) { 0x11u64 } else { 0x7Fu64 })
+  xEvexMemDisp64(code, st, src, base, disp)
+}
+
+@noabort(strict)
+fun xEvexRR(code: &mut Slice<U8>, st: &mut JitState, w: Bool, mmm: U64, pp: U64,
+                    op: U64, reg: U64, v: U64, rm: U64) {
+  xEvex512(code, st, w, reg, 0u64, rm, v, mmm, pp)
+  xB(code, st, op)
+  xB(code, st, xjitModRM(3u64, reg, rm))
+}
+
+@noabort(strict)
+fun xVectorBroadcast(code: &mut Slice<U8>, st: &mut JitState, use512: Bool, wide: Bool, d: U64, src: U64) {
+  if (!use512) {
+    xAvxRR(code, st, true, 2u64, 1u64, if (wide) { 0x19u64 } else { 0x18u64 }, d, 0u64, src)
+    return
+  }
+  xEvexRR(code, st, wide, 2u64, 1u64, if (wide) { 0x19u64 } else { 0x18u64 }, d, 0u64, src)
+}
+
+@noabort(strict)
+fun xVectorZero(code: &mut Slice<U8>, st: &mut JitState, use512: Bool, d: U64) {
+  if (!use512) { xAvxRR(code, st, true, 1u64, 1u64, 0xEFu64, d, d, d); return }
+  xEvexRR(code, st, false, 1u64, 1u64, 0xEFu64, d, d, d)
+}
+
+@noabort(strict)
+fun xAvxVecFields(op: U64, a: U64): (U64, U64, U64, U64) {
+  if (op >= 0x91u64) {
+    val pp = if (op >= 0x9Fu64) { 1u64 } else { 0u64 }
+    if (op == 0x91u64 || op == 0x9Fu64) { return (1u64, pp, 0x51u64, 0u64) }
+    val k = if (pp == 1u64) { op -% 0xA0u64 } else { op -% 0x92u64 }
+    val inst = if (k == 0u64) { 0x58u64 } else if (k == 1u64) { 0x5Cu64 }
+               else if (k == 2u64) { 0x59u64 } else { 0x5Eu64 }
+    return (1u64, pp, inst, a)
+  }
+  if (op >= 0x39u64 && op <= 0x3Fu64) { return (2u64, 1u64, op, a) }
+  if (op == 0x6Cu64) { return (2u64, 1u64, 0x40u64, a) }
+  val inst = if (op == 0x6Au64) { 0xFEu64 } else if (op == 0x6Bu64) { 0xFAu64 }
+             else if (op == 0x71u64) { 0xDBu64 } else if (op == 0x72u64) { 0xEBu64 } else { 0xEFu64 }
+  (1u64, 1u64, inst, a)
+}
+
+@noabort(strict)
+fun xEvexEmitVecOp(code: &mut Slice<U8>, st: &mut JitState, op: U64, dst: U64, a: U64, b: U64) {
+  val (m, pp, inst, v) = xAvxVecFields(op, a)
+  xEvexRR(code, st, op >= 0x9Fu64, m, pp, inst, dst, v, b)
+}
+
+@noabort(strict)
+fun xAvxEmitVecOp(code: &mut Slice<U8>, st: &mut JitState, op: U64, dst: U64, a: U64, b: U64) {
+  val (m, pp, inst, v) = xAvxVecFields(op, a)
+  xAvxRR(code, st, true, m, pp, inst, dst, v, b)
+}
+
+@noabort(strict)
+fun xAvxReduceInOrder(code: &mut Slice<U8>, st: &mut JitState, wide: Bool,
+                              acc: U64, vec: U64, tmp0: U64, tmp1: U64) {
+  val scalarPp = if (wide) { 3u64 } else { 2u64 }
+  if (wide) {
+    // Lane 0
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, vec)
+    // Lane 1: vunpckhpd tmp0, vec, vec; vaddsd acc, acc, tmp0
+    xAvxRR(code, st, false, 1u64, 1u64, 0x15u64, tmp0, vec, vec)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp0)
+    // Lanes 2..3: vextractf128 tmp1, vec, 1 (NOTE: src=reg, dst=rm!)
+    xAvxRR(code, st, true, 3u64, 1u64, 0x19u64, vec, 0u64, tmp1)
+    xB(code, st, 1u64)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp1)
+    xAvxRR(code, st, false, 1u64, 1u64, 0x15u64, tmp0, tmp1, tmp1)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp0)
+  } else {
+    // Lanes 0..3 from low 128 of `vec`
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, vec)
+    xAvxRR(code, st, false, 1u64, 0u64, 0xC6u64, tmp0, vec, vec); xB(code, st, 0x55u64)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp0)
+    xAvxRR(code, st, false, 1u64, 0u64, 0xC6u64, tmp0, vec, vec); xB(code, st, 0xAAu64)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp0)
+    xAvxRR(code, st, false, 1u64, 0u64, 0xC6u64, tmp0, vec, vec); xB(code, st, 0xFFu64)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp0)
+    // Lanes 4..7 from high 128 via vextractf128 tmp1, vec, 1
+    xAvxRR(code, st, true, 3u64, 1u64, 0x19u64, vec, 0u64, tmp1)
+    xB(code, st, 1u64)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp1)
+    xAvxRR(code, st, false, 1u64, 0u64, 0xC6u64, tmp0, tmp1, tmp1); xB(code, st, 0x55u64)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp0)
+    xAvxRR(code, st, false, 1u64, 0u64, 0xC6u64, tmp0, tmp1, tmp1); xB(code, st, 0xAAu64)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp0)
+    xAvxRR(code, st, false, 1u64, 0u64, 0xC6u64, tmp0, tmp1, tmp1); xB(code, st, 0xFFu64)
+    xVexRR(code, st, false, 1u64, scalarPp, 0x58u64, acc, acc, tmp0)
+  }
+}
+
+@noabort(strict)
+fun xEvexReduceInOrder(code: &mut Slice<U8>, st: &mut JitState, wide: Bool,
+                               acc: U64, vec: U64, tmp0: U64, tmp1: U64) {
+  xAvxReduceInOrder(code, st, wide, acc, vec, tmp0, tmp1)
+  // vextractf64x4 writes r/m. This is a bitwise extract for both element sizes.
+  xEvexRR(code, st, true, 3u64, 1u64, 0x1Bu64, vec, 0u64, tmp1)
+  xB(code, st, 1u64)
+  xAvxReduceInOrder(code, st, wide, acc, tmp1, tmp0, tmp1)
+}

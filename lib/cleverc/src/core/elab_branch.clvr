@@ -1,0 +1,225 @@
+package cleverc
+
+// Elab.lean 4095–4167, 8728–8738 and 8825–8935.
+data VariantLookup(val index: U64,val variant: VariantDef)
+data NarrowPair(val yes: Buf<NamedNarrow>,val no: Buf<NamedNarrow>)
+data Branches(val es: Buf<U64>,val ty: U64)
+data BoundTmp(val e: U64,val lets: Buf<U64>)
+partial fun ElabContext.enumDefOf(&mut this,h: &ResolveHooks,p: Pos,id: U64): Result<DataDef,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Adt) {
+    if (t.args.len == 0u64 && !coreEq(t.name,b"Option") && !coreEq(t.name,b"Result")) {
+      val dd = this.getEnum(h,p,t.name)?
+    }
+  }
+  val env = this.s.datas.share()
+  val d = this.a.types.enumDef(env,id)
+  if (d != null) { return Ok(d) }
+  val rec = this.a.types.genericRecord(env,id)
+  if (rec != null) { return Err(p.errorAt(coreCat(this.a.types.render(id),b" is a record, not an enum, Option or Result"))) }
+  Err(p.errorAt(coreEnclose(b"internal error: ",this.a.types.render(id),b" is not an enum")))
+}
+partial fun ElabContext.variantOf(&mut this,h: &ResolveHooks,p: Pos,id: U64,q: &Bytes): Result<VariantLookup,Bytes> {
+  val d = this.enumDefOf(h,p,id)?
+  var start = 0u64
+  var en = Bytes()
+  for (i in 0u64 until q.len) { if (q[i] == 46u8) { en = corePart(q,0u64,i); start = i+1u64 } }
+  val vn = corePart(q,start,q.len)
+  val t = this.a.types.ts[id].share()
+  var ok = false
+  if (t is Ty.Adt) {
+    if (coreEq(t.name,b"Option")) {
+      ok = (en.len == 0u64 || coreEq(en,b"Option")) && (coreEq(vn,b"Some") || coreEq(vn,b"None") || coreEq(vn,b"null"))
+    } else if (coreEq(t.name,b"Result")) {
+      ok = (en.len == 0u64 || coreEq(en,b"Result")) && (coreEq(vn,b"Ok") || coreEq(vn,b"Err"))
+    } else { ok = coreEq(en,t.name) }
+  }
+  if (ok) {
+    val k = d.variant(if (coreEq(vn,b"null")) b"None" else vn)
+    if (k != null) { return Ok(VariantLookup(k,d.variants[k].share())) }
+  }
+  Err(p.errorAt(coreCat(coreEnclose(b"`",q,b"` is not a variant of "),this.a.types.render(id))))
+}
+fun Local.smartCastable(&this): Bool = this.kind != LocalKind.Var && this.kind != LocalKind.Param(BorrowMode.RefMut)
+fun ElabContext.narrowName(&this,id: U64,n: Narrow): Buf<NamedNarrow> {
+  val e = this.sx.exprs[id].share()
+  var ns = Buf<NamedNarrow>()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l != null) { ns.push(NamedNarrow(l.uname.share(),if (l.smartCastable()) n else Narrow.Blocked)) }
+  }
+  ns
+}
+fun FState.pushNarrow(&mut this,ns: &Buf<NamedNarrow>): Buf<NamedNarrow> {
+  val saved = this.narrow.share()
+  if (ns.len != 0u64) {
+    var newNames = ns.share()
+    newNames.append(saved)
+    this.narrow = newNames
+  }
+  saved
+}
+partial fun ElabContext.condNarrow(&mut this,h: &ResolveHooks,id: U64): Result<NarrowPair,Bytes> {
+  val c = this.sx.exprs[id].share()
+  val empty = Buf<NamedNarrow>()
+  if (c is SyntaxExpr.Binary) {
+    if (this.sx.exprs[c.rhs].share() is SyntaxExpr.Null) {
+      if (c.op == SyntaxBinOp.Ne) { return Ok(NarrowPair(this.narrowName(c.lhs,Narrow.Unwrapped),empty)) }
+      if (c.op == SyntaxBinOp.Eq) { return Ok(NarrowPair(empty,this.narrowName(c.lhs,Narrow.Unwrapped))) }
+    }
+    if (c.op == SyntaxBinOp.And || c.op == SyntaxBinOp.Or) {
+      val a = this.condNarrow(h,c.lhs)?
+      val both = c.op == SyntaxBinOp.And
+      var ns = if (both) a.yes.share() else a.no.share()
+      val saved = this.s.f.pushNarrow(ns)
+      val b = this.condNarrow(h,c.rhs)?
+      this.s.f.narrow = saved
+      if (both) { ns.append(b.yes); return Ok(NarrowPair(ns,empty)) }
+      ns.append(b.no)
+      return Ok(NarrowPair(empty,ns))
+    }
+  }
+  if (c is SyntaxExpr.Unary) {
+    if (c.op == SyntaxUnOp.Not) {
+      val a = this.condNarrow(h,c.arg)?
+      return Ok(NarrowPair(a.no.share(),a.yes.share()))
+    }
+  }
+  if (c is SyntaxExpr.Call) {
+    if ((coreEq(c.callee,b"likely") || coreEq(c.callee,b"unlikely")) && c.args.len == 1u64) {
+      val name = c.args[0].name.share()
+      if (name == null) { return this.condNarrow(h,c.args[0].value) }
+    }
+  }
+  if (c is SyntaxExpr.IsE) {
+    val x = this.sx.exprs[c.e].share()
+    if (x is SyntaxExpr.Ident) {
+      val l = this.s.lookupLocalAt(x.pos,x.name)
+      if (l != null) {
+        if (this.a.types.ts[l.ty].isAdt()) {
+          val v = this.variantOf(h,c.pos,l.ty,c.qual)?
+          val ns = this.narrowName(c.e,Narrow.Variant(v.index))
+          if (c.negated) { return Ok(NarrowPair(empty,ns)) }
+          return Ok(NarrowPair(ns,empty))
+        }
+      }
+    }
+  }
+  Ok(NarrowPair(empty.share(),empty))
+}
+partial fun ElabContext.bindTmp(&mut this,p: Pos,e: U64): BoundTmp {
+  val x = this.a.exprs[e].share()
+  if (x is Expr.Var) { return BoundTmp(e,Buf<U64>()) }
+  val n = this.s.f.freshTemp()
+  val v = this.a.addExpr(Expr.Var(x.typeId(),n.share(),BorrowMode.Own))
+  BoundTmp(v,coreOne(this.a.addStmt(Stmt.Let(p,n,x.typeId(),false,e))))
+}
+fun CoreArena.withLets(&mut this,lets: Buf<U64>,e: U64): U64 {
+  if (lets.len == 0u64) { return e }
+  val t = this.exprs[e].typeId()
+  this.addExpr(Expr.Block(t,lets,e))
+}
+partial fun ElabContext.elabBranch(&mut this,h: &ResolveHooks,b: U64,exp: U64?): Result<U64,Bytes> {
+  val u = this.a.types.intern(Ty.Unit)
+  if (exp != Some(u)) { return this.elabExpr(h,b,exp) }
+  val e = this.elabStmtExpr(h,b)?
+  if (this.a.exprs[e].typeId() == u) { return Ok(e) }
+  val pos = this.sx.exprs[b].position()
+  val s = this.a.addStmt(Stmt.Expr(pos,e))
+  val r = this.a.addExpr(Expr.Unit(u))
+  Ok(this.a.addExpr(Expr.Block(u,coreOne(s),r)))
+}
+partial fun ElabContext.elabBranches(&mut this,h: &ResolveHooks,bs: &Buf<U64>,exp: U64?): Result<Branches,Bytes> =
+  this.elabBranchesN(h,bs,Buf<Buf<NamedNarrow>>(),exp)
+partial fun ElabContext.elabBranchesN(&mut this,h: &ResolveHooks,bs: &Buf<U64>,ns: &Buf<Buf<NamedNarrow>>,exp: U64?): Result<Branches,Bytes> {
+  var es = Buf<U64>()
+  if (exp != null) {
+    for (i in 0u64 until bs.len) {
+      val saved = if (ns.len == 0u64) this.s.f.narrow.share() else this.s.f.pushNarrow(ns[i])
+      es.push(this.elabBranch(h,bs[i],Some(exp))?)
+      this.s.f.narrow = saved
+    }
+    for (i in 0u64 until es.len) { es[i] = this.a.retype(es[i],exp) }
+    return Ok(Branches(es,exp))
+  }
+  var order = Buf<U64>()
+  var late = Buf<U64>()
+  for (i in 0u64 until bs.len) {
+    if (this.sx.needsContext(bs[i])) { late.push(i) } else { order.push(i) }
+    es.push(0u64)
+  }
+  order.append(late)
+  var known: U64? = null
+  for (k in 0u64 until order.len) {
+    val i = order[k]
+    val saved = if (ns.len == 0u64) this.s.f.narrow.share() else this.s.f.pushNarrow(ns[i])
+    val e = this.elabExpr(h,bs[i],known)?
+    this.s.f.narrow = saved
+    if (known == null && !this.a.divE(e)) { known = Some(this.a.exprs[e].typeId()) }
+    es[i] = e
+  }
+  val ty = known ?: (if (order.len == 0u64) this.a.types.intern(Ty.Unit) else this.a.exprs[es[order[0]]].typeId())
+  for (i in 0u64 until es.len) {
+    val t = this.a.exprs[es[i]].typeId()
+    if (t != ty) {
+      if (!this.a.divE(es[i])) {
+        val pos = this.sx.exprs[bs[i]].position()
+        return Err(pos.errorAt(coreCat(coreEnclose(b"branches have different types: expected ",this.a.types.render(ty),b", found "),this.a.types.render(t))))
+      }
+      es[i] = this.a.retype(es[i],ty)
+    }
+  }
+  Ok(Branches(es,ty))
+}
+fun CoreArena.skipBlock(&mut this,u: U64): U64 {
+  val v = this.addExpr(Expr.Unit(u))
+  this.addExpr(Expr.Block(u,Buf<U64>(),v))
+}
+partial fun ElabContext.elabIf(&mut this,h: &ResolveHooks,p: Pos,c: U64,t: U64,el: U64?,exp: U64?): Result<U64,Bytes> {
+  val b = this.a.types.intern(Ty.Bool)
+  val cond = this.elabExpr(h,c,Some(b))?
+  val ns = this.condNarrow(h,c)?
+  val known = this.s.staticTarget(this.sx,c)
+  var ty = this.a.types.intern(Ty.Unit)
+  var thenB = 0u64
+  var elseB = 0u64
+  if (el == null) {
+    if (exp != Some(ty)) { return Err(p.errorAt(b"`if` without `else` has no value; add an `else` branch")) }
+    val saved = this.s.f.pushNarrow(ns.yes)
+    thenB = this.elabBranch(h,t,Some(ty))?
+    this.s.f.narrow = saved
+    elseB = this.a.skipBlock(ty)
+  } else {
+    var narrows = Buf<Buf<NamedNarrow>>()
+    narrows.push(ns.yes.share())
+    narrows.push(ns.no.share())
+    val out = this.elabBranchesN(h,corePair(t,el),narrows,exp)?
+    if (out.es.len != 2u64) { return Err(p.errorAt(b"internal error: if branches")) }
+    thenB = out.es[0]
+    elseB = out.es[1]
+    ty = out.ty
+  }
+  if (known != null) { return Ok(if (known) thenB else elseB) }
+  Ok(this.a.addExpr(Expr.Ite(ty,cond,thenB,elseB)))
+}
+partial fun ElabContext.elabWhen(&mut this,h: &ResolveHooks,p: Pos,arms: &Buf<SyntaxWhenArm>,el: U64?,exp: U64?): Result<U64,Bytes> {
+  val b = this.a.types.intern(Ty.Bool)
+  var cs = Buf<U64>()
+  var ks = Buf<Bool?>()
+  var bs = Buf<U64>()
+  for (i in 0u64 until arms.len) { cs.push(this.elabExpr(h,arms[i].cond,Some(b))?) }
+  for (i in 0u64 until arms.len) { ks.push(this.s.staticTarget(this.sx,arms[i].cond)) }
+  if (el == null) {
+    val u = this.a.types.intern(Ty.Unit)
+    if (exp != Some(u)) { return Err(p.errorAt(b"`when` without `else` has no value; add an `else ->` branch")) }
+    for (i in 0u64 until arms.len) { bs.push(this.elabBranch(h,arms[i].body,Some(u))?) }
+    val skip = this.a.skipBlock(u)
+    return Ok(this.a.nestItePruned(u,ks,cs,bs,skip))
+  }
+  for (i in 0u64 until arms.len) { bs.push(arms[i].body) }
+  bs.push(el)
+  val out = this.elabBranches(h,bs,exp)?
+  var bodies = out.es.share()
+  val fallback = bodies.pop()!!
+  Ok(this.a.nestItePruned(out.ty,ks,cs,bodies,fallback))
+}

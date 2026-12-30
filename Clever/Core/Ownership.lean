@@ -365,6 +365,28 @@ partial def chkCall (p : Pos) (f : String) (args : List CallArg)
           err p s!"`{displayName r}` is borrowed by `{f}` and modified by a later argument of the same call"
 end
 
+/-- `checkProgram` of one function, `funcs` being the program's (their signatures are read). -/
+def checkFunc (funcs : Std.HashMap String Func) (f : Func) : Except String Unit := do
+  let ctx (w : String) : Ctx := { funcs, where_ := w }
+  let mut seen : List String := []
+  for q in f.params do
+    if seen.contains q.name then .error (f.pos.errorAt s!"duplicate parameter `{q.name}` of `{f.name}`")
+    seen := q.name :: seen
+  let init := f.params.reverse.map fun q => (q.name, Binder.param q.mode)
+  if let some b := f.body then
+    ((chkE f.pos b).run (ctx s!"function `{f.name}`")).run' init
+  -- contract clauses (v1 §6): over the parameters; `ensures` also sees the result and the
+  -- entry values of the `&mut` parameters
+  for r in f.requires do
+    ((chkE r.pos r.clause).run (ctx s!"`requires` of `{f.name}`")).run' init
+  let extra : List (String × Binder) :=
+    (match f.ret with
+      | .tuple ts => (List.range ts.length).map fun k => (s!"result.{k}", Binder.val)
+      | _ => [("result", Binder.val)]) ++
+    (f.params.filter (·.mode == .refMut)).map fun q => (s!"old.{q.name}", Binder.param .ref)
+  for e in f.ensures do
+    ((chkE e.pos e.claim).run (ctx s!"`ensures` of `{f.name}`")).run' (extra ++ init)
+
 /-- Check the v0 ownership rules on an elaborated program:
 
 * in one call, a variable passed as `&mut` (any place rooted at it) may be read but not
@@ -390,26 +412,7 @@ def checkProgram (p : Program) : Except String Unit := do
   let ctx (w : String) : Ctx := { funcs, where_ := w }
   -- every function on its own, in parallel tasks (the first error in program order is the
   -- error, as one after the other)
-  let checkFunc (f : Func) : Except String Unit := do
-    let mut seen : List String := []
-    for q in f.params do
-      if seen.contains q.name then .error (f.pos.errorAt s!"duplicate parameter `{q.name}` of `{f.name}`")
-      seen := q.name :: seen
-    let init := f.params.reverse.map fun q => (q.name, Binder.param q.mode)
-    if let some b := f.body then
-      ((chkE f.pos b).run (ctx s!"function `{f.name}`")).run' init
-    -- contract clauses (v1 §6): over the parameters; `ensures` also sees the result and the
-    -- entry values of the `&mut` parameters
-    for r in f.requires do
-      ((chkE r.pos r.clause).run (ctx s!"`requires` of `{f.name}`")).run' init
-    let extra : List (String × Binder) :=
-      (match f.ret with
-        | .tuple ts => (List.range ts.length).map fun k => (s!"result.{k}", Binder.val)
-        | _ => [("result", Binder.val)]) ++
-      (f.params.filter (·.mode == .refMut)).map fun q => (s!"old.{q.name}", Binder.param .ref)
-    for e in f.ensures do
-      ((chkE e.pos e.claim).run (ctx s!"`ensures` of `{f.name}`")).run' (extra ++ init)
-  discard <| Par.parMapE checkFunc p.funcs.toArray
+  discard <| Par.parMapE (checkFunc funcs) p.funcs.toArray
   for l in p.laws do
     for q in l.params do
       if q.mode != .own then

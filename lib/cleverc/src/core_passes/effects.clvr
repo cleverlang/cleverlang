@@ -1,0 +1,216 @@
+package cleverc
+
+data MeLocal(val shared: Bool, val calls: Buf<MdName>)
+// What a function does, itself or through the functions it calls
+const EF_PARTIAL: U8 = 1u8
+const EF_SUSPEND: U8 = 2u8
+const EF_ABORT: U8 = 4u8
+const EF_SHARED: U8 = 8u8
+// By function. index: its first declaration for a name
+data MeTable(val index: MpNameMap, val effects: Buf<U8>, val scan: MpRecs)
+fun meHas(e: U8, what: U8): Bool = (e & what) != 0
+partial fun mpCanTrap(n: &String): Bool =
+  n == "addChecked" ||
+  n == "subChecked" ||
+  n == "mulChecked" ||
+  n == "udivChecked" ||
+  n == "uremChecked" ||
+  n == "shlChecked" || n == "lshrChecked" || n == "saddChecked" || n == "ssubChecked" ||
+  n == "smulChecked" || n == "sdivChecked" || n == "sremChecked" || n == "ashrChecked"
+// Both read without sharing: they run in tasks (scan.clvr).
+partial fun meTraps(ir: &MpIR, f: &MpForm, x: &MpNode): Bool = when (f) {
+  is MpForm.Binary -> mpCanTrap(f.op)
+  is MpForm.Cast -> mpSame(f.kind, "checked")
+  is MpForm.SliceOp -> f.checked
+  is MpForm.Index -> f.checked
+  is MpForm.PIndex -> f.checked
+  is MpForm.Sub -> f.checked
+  is MpForm.Records -> f.checked
+  is MpForm.While -> f.hasMeasure
+  is MpForm.ForChunks -> mpChunkCount(ir, x) > 1
+  MpForm.UnwrapFail -> true
+  else -> false
+}
+partial fun meShares(f: &MpForm): Bool {
+  if (f is MpForm.Call) { return mpStarts(mpCopy(f.callee), "clv\$locked\$") }
+  if (f is MpForm.SliceOp) { return mpSame(f.ops[0].kind, "atomic") }
+  false
+}
+partial fun meSum(ir: &MpIR, s: &mut MeLocal, id: U64) {
+  if (id == 0) { return }
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) { meSum(ir, s, ir.nodes[id - 1].kids[i]) }
+  meNode(s, ir.nodes[id - 1].form, ir.nodes[id - 1].pos)
+}
+partial fun meNode(s: &mut MeLocal, f: &MpForm, p: MpPos) {
+  if (f is MpForm.Call) { s.calls.push(MdName(p, f.callee.share())) }
+  if (meShares(f)) { s.shared = true }
+}
+// The least fixed point over the calls. A name stands for its first declaration.
+suspend fun mpEffectsInfer(p: &MpProgram, jobs: U64): MeTable {
+  val index = mpFuncMap(p.funcs)
+  val scan = mpScan(p.ir, p.funcs, mpQueryOf(MQ_EFFECT, index.share()), jobs)
+  meInfer(p.funcs, index, scan)
+}
+partial fun meInfer(fs: &Buf<MpFunc>, index: MpNameMap, scan: MpRecs): MeTable {
+  var effects = Buf<U8>.withCapacity(fs.len)
+  var first = Buf<U64>.withCapacity(fs.len)
+  for (i in 0u64 until fs.len) {
+    val own = scan.get(i, 0)
+    var e = 0u8
+    if (fs[i].flags.isPartial) { e = e | EF_PARTIAL }
+    if (fs[i].flags.isSuspend) { e = e | EF_SUSPEND }
+    if ((own & ME_TRAP) != 0 || fs[i].flags.isExtern || fs[i].pres.len != 0 || fs[i].decreasesList.len != 0) { e = e | EF_ABORT }
+    if ((own & ME_SHARED) != 0 || mpStarts(fs[i].name, "clv\$locked\$")) { e = e | EF_SHARED }
+    effects.push(e)
+    first.push(index.find(fs[i].name) - 1)
+  }
+  var changed = true
+  while (changed) {
+    changed = false
+    for (i in 0u64 until fs.len) {
+      if (first[i] == i) {
+        val e = meJoin(scan, effects, i, effects[i])
+        if (e != effects[i]) { effects[i] = e; changed = true }
+      }
+    }
+  }
+  for (i in 0u64 until fs.len) { if (first[i] != i) { effects[i] = meJoin(scan, effects, i, effects[first[i]]) } }
+  MeTable(index, effects, scan)
+}
+partial fun meJoin(scan: &MpRecs, effects: &Buf<U8>, i: U64, own: U8): U8 {
+  var e = own
+  for (k in 2u64 until scan.size(i)) {
+    val j = scan.get(i, k)
+    if (j != 0) { e = e | effects[j - 1] }
+  }
+  e
+}
+// Does the body of function i call something that it may not? Then meCheck tells what.
+partial fun meBadBody(t: &MeTable, i: U64, isPartial: Bool): Bool {
+  val bad = if (isPartial) EF_SUSPEND else EF_SUSPEND | EF_PARTIAL
+  for (k in 0u64 until t.scan.get(i, 1)) {
+    val j = t.scan.get(i, 2 + k)
+    if (j != 0 && meHas(t.effects[j - 1], bad)) { return true }
+  }
+  false
+}
+partial fun meCheck(
+  p: &MpProgram,
+  table: &MeTable,
+  what: &String,
+  pos: MpPos,
+  id: U64,
+  isPartial: Bool,
+  noShared: Bool
+): String {
+  var l = MeLocal(false, Buf<MdName>())
+  meSum(p.ir, l, id)
+  for (i in 0u64 until l.calls.len) {
+    val a = l.calls[i].share()
+    val j = table.index.find(a.name)
+    if (j != 0) {
+      val e = table.effects[j - 1]
+      if (!isPartial && meHas(e, EF_PARTIAL)) { return mpError(
+        a.pos,
+        "${what} is logic and cannot call partial fun ${a.name}"
+      ) }
+      if (meHas(e, EF_SUSPEND)) {
+        if (isPartial) { return mpError(
+          a.pos,
+          "partial fun ${what} cannot call suspend fun ${a.name}: only a suspend fun can (SPEC-v3 §10.2)"
+        ) }
+        return mpError(
+          a.pos,
+          "${what} is logic and cannot call suspend fun ${a.name} (only a suspend fun can, SPEC-v3 §10.2)"
+        )
+      }
+    }
+  }
+  if (noShared) {
+    if (l.shared) { return mpError(
+      pos,
+      "${what} cannot use `Atomic` or `Locked` shared state (SPEC-v3 §10.12)"
+    ) }
+    for (i in 0u64 until l.calls.len) {
+      val a = l.calls[i].share()
+      val j = table.index.find(a.name)
+      if (j != 0 && meHas(table.effects[j - 1], EF_SHARED)) { return mpError(
+        a.pos,
+        "${what} cannot call `${a.name}`, which uses `Atomic` or `Locked` shared state (SPEC-v3 §10.12)"
+      ) }
+    }
+  }
+  ""
+}
+// What the scan for effects sees besides them. Few programs have it, and the later passes need not look.
+data MpHas(val par: Bool, val arena: Bool)
+suspend fun mpEffectsRun(input: MpProgram, jobs: U64, has: &mut MpHas): Result<MpProgram, String> {
+  var p = input
+  val table = mpEffectsInfer(p, jobs)
+  for (i in 0u64 until p.funcs.len) {
+    val flags = table.scan.get(i, 0)
+    if ((flags & ME_PAR) != 0) { has.par = true }
+    if ((flags & ME_ARENA) != 0) { has.arena = true }
+  }
+  var fs = Buf<MpFunc>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    if ((f.flags.isPartial || !f.flags.isSuspend) && meBadBody(table, i, f.flags.isPartial)) {
+      val what = if (f.flags.isPartial) f.name.share() else "fun ${f.name}"
+      val err = meCheck(p, table, what, f.pos, f.body, f.flags.isPartial, false)
+      if (err != "") { return Err(err) }
+    }
+    for (j in 0u64 until f.pres.len) {
+      val r = f.pres[j].share()
+      val err =
+        meCheck(p, table, "the `requires` clause of ${f.name}", r.pos, r.clause, false, true)
+      if (err != "") { return Err(err) }
+    }
+    for (j in 0u64 until f.posts.len) {
+      val r = f.posts[j].share()
+      val err =
+        meCheck(p, table, "the `ensures` clause of ${f.name}", r.pos, r.claim, false, true)
+      if (err != "") { return Err(err) }
+    }
+    for (j in 0u64 until f.loopInvs.len) {
+      val r = f.loopInvs[j].share()
+      val err =
+        meCheck(p, table, "the `invariant` clause in ${f.name}", r.pos, r.claim, false, true)
+      if (err != "") { return Err(err) }
+    }
+    val e = table.effects[table.index.find(f.name) - 1]
+    fs.push(f.withEff(MpEff(meHas(e, EF_PARTIAL), meHas(e, EF_SUSPEND), meHas(e, EF_ABORT))))
+  }
+  for (i in 0u64 until p.laws.len) {
+    val l = p.laws[i].share()
+    val err = meCheck(p, table, "law ${l.name}", l.pos, l.claim, false, true)
+    if (err != "") { return Err(err) }
+  }
+  for (i in 0u64 until p.ctFuncs.len) {
+    val a = p.ctFuncs[i].share()
+    val err =
+      meCheck(p, table, "the initializer of const ${a.name}", a.f.pos, a.f.body, false, true)
+    if (err != "") { return Err(err) }
+  }
+  p.funcs = fs
+  Ok(p)
+}
+partial fun meRender(e: MpEff): String {
+  var s = if (e.isPartial) "partial" else ""
+  if (e.suspend) { s = if (s == "") "suspend" else "${s}, suspend" }
+  if (e.abort) { s = if (s == "") "abort" else "${s}, abort" }
+  "{${s}}"
+}
+partial fun mpEffectsRender(p: &MpProgram): String {
+  var out = Bytes()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val a = f.flags.share()
+    val kw =
+      if (a.isPartial) "partial fun" else if (a.isSuspend && !a.isExtern) "suspend fun" else if (a.isExtern) "extern fun" else "fun"
+    val e = meRender(f.eff)
+    val line = "${kw} ${f.name}: ${e}\n"
+    out.append(line.utf8)
+  }
+  String.fromUtf8(out)!!
+}

@@ -1,8 +1,11 @@
+import Lean
 import Clever.Kernel.Kernel
 import Clever.Kernel.LeanRoute
 import Clever.Kernel.Rec.Sound
+import Clever.Kernel.Rec.Memo
 import Clever.Kernel.FromCoreSound
 import Clever.Kernel.Rec.FromCoreSound
+import Clever.Core.Recursion
 
 /-! The axioms of the Clever kernel's metatheory (SPEC-v3 §9.2, §9.6): soundness of `infer`,
 of the `bv` rule, of every rule of `inferP` and of `checkLaw`/`checkLaws` (what `clever
@@ -12,6 +15,7 @@ tests/kernel/run.sh, which accepts only `propext`, `Classical.choice` and `Quot.
 #print axioms Clever.Kernel.infer_sound
 #print axioms Clever.Kernel.checkBV_sound
 #print axioms Clever.Kernel.checkLinear_sound
+#print axioms Clever.Kernel.checkNonlinear_sound
 #print axioms Clever.Kernel.checkRing_sound
 #print axioms Clever.Kernel.checkModP_sound
 #print axioms Clever.Kernel.checkLaw_sound
@@ -21,6 +25,13 @@ tests/kernel/run.sh, which accepts only `propext`, `Classical.choice` and `Quot.
 #print axioms Clever.Kernel.Blast.share
 #print axioms Clever.Kernel.Blast.iteE
 #print axioms Clever.Kernel.Blast.trans
+#print axioms Clever.Kernel.Blast.Binds.push
+#print axioms Clever.Kernel.Blast.readE
+#print axioms Clever.Kernel.Blast.claimBit
+#print axioms Clever.Kernel.checkBVBin_sound
+#print axioms Clever.Kernel.Env.set_get
+#print axioms Clever.Kernel.BOp.eval_eq_evalBounded
+#print axioms Clever.Kernel.Rec.Memo.execute_eq
 #print axioms Clever.Kernel.goal_eval
 #print axioms Clever.Kernel.den_eq
 #print axioms Clever.Kernel.inferP_sound
@@ -28,14 +39,42 @@ tests/kernel/run.sh, which accepts only `propext`, `Classical.choice` and `Quot.
 #print axioms Clever.Kernel.den_replace
 #print axioms Clever.Kernel.den_replace_congr
 #print axioms Clever.Kernel.den_congr_reads
+#print axioms Clever.Core.Recursion.packed_lt_iff
+#print axioms Clever.Core.Recursion.packed_lt_bound
 #print axioms Clever.Kernel.den_closed
 #print axioms Clever.Kernel.den_upd_same
+
+/-! `ac_rfl`, `tauto`, `by_contra` and the built-in `simp` rules (`Clever/Kernel/AC.lean`,
+`Tauto.lean`, `Simp.lean`). -/
+
+#print axioms Clever.Kernel.checkAC_sound
+#print axioms Clever.Kernel.val_canon
+#print axioms Clever.Kernel.checkTauto_sound
+#print axioms Clever.Kernel.contra_valid
+#print axioms Clever.Kernel.simp_valid
+#print axioms Clever.Kernel.den_simpNorm
 
 /-! The data kernel (SPEC-v3 §9.3 K1, `Clever/Kernel/Rec/`): soundness of `check` and of
 `checkLaw`/`checkLaws`, consistency, each rule, the fuel semantics, the type checker, the
 simplifier and the bridge to the word kernel. -/
 
 #print axioms Clever.Kernel.Rec.check_sound
+/-! The array theory (`Clever/Kernel/Rec/Array.lean`, `ArraySound.lean`): the built-in
+read-over-write laws, extensionality over chains of writes, and the evaluation lemmas of
+`$len`, `$get`, `$set` they rest on. -/
+#print axioms Clever.Kernel.Rec.arrLaw_holds
+#print axioms Clever.Kernel.Rec.valid_arr
+#print axioms Clever.Kernel.Rec.valid_ext
+#print axioms Clever.Kernel.Rec.chain_inv
+#print axioms Clever.Kernel.Rec.len_inv
+#print axioms Clever.Kernel.Rec.len_fuel
+#print axioms Clever.Kernel.Rec.get_inv
+#print axioms Clever.Kernel.Rec.get_fuel
+#print axioms Clever.Kernel.Rec.set_inv
+#print axioms Clever.Kernel.Rec.set_fuel
+#print axioms Clever.Kernel.Rec.hasTy_dec
+#print axioms Clever.Kernel.Rec.hasTy_dec_inj
+#print axioms Clever.Kernel.Rec.setBase_varBound
 #print axioms Clever.Kernel.Rec.checkLaw_sound
 #print axioms Clever.Kernel.Rec.checkLaws_sound
 #print axioms Clever.Kernel.Rec.consistent
@@ -63,6 +102,9 @@ simplifier and the bridge to the word kernel. -/
 included (`Clever/Kernel/FromCoreSound.lean`, SPEC-v3 §9.7). -/
 
 #print axioms Clever.Kernel.FromCoreSound.all
+#print axioms Clever.Kernel.FromCoreSound.shareV_ok
+#print axioms Clever.Kernel.FromCoreSound.argsRel_congr
+#print axioms Clever.Kernel.FromCoreSound.finish_ok
 #print axioms Clever.Kernel.FromCoreSound.law_sound
 #print axioms Clever.Kernel.FromCoreSound.law_valid
 #print axioms Clever.Kernel.FromCoreSound.ensures_sound
@@ -141,3 +183,16 @@ runs out of fuel, unfolds exactly, and agrees with the fuel semantics where it h
 #print axioms Clever.Kernel.Rec.holds_cT
 #print axioms Clever.Kernel.Rec.den_cT
 #print axioms Clever.Kernel.Rec.lim_den
+
+-- Make --run enforce the allowlist for the translation even outside the shell suite.
+open Lean in
+elab "translationAxioms" : term => do
+  let mut deps : List Name := []
+  for n in [``Clever.Kernel.FromCoreSound.law_valid, ``Clever.Kernel.FromCoreSound.ensures_valid] do
+    deps := (← collectAxioms n).toList ++ deps
+  return toExpr deps.eraseDups
+
+def main : IO Unit := do
+  let allowed := [``propext, ``Classical.choice, ``Quot.sound]
+  for ax in translationAxioms do
+    unless allowed.contains ax do throw (IO.userError s!"unexpected translation axiom {ax}")

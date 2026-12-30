@@ -1,0 +1,826 @@
+package nat
+
+// =============================================================================================
+// Sparse Conditional Constant Propagation (Wegman & Zadeck 1991): values on a three-level
+// lattice (unknown / constant / varying), only along CFG edges proven executable. Constant
+// branches become jumps, constant values become constants, unreachable blocks disappear.
+// Plus the constant folder shared with the algebraic simplifier.
+// =============================================================================================
+
+const LT_TOP: U8 = 0u8
+const LT_CONST: U8 = 1u8
+const LT_BOT: U8 = 2u8
+
+// sign-extend the low `bits` of x
+@noabort(strict)
+fun sx(x: U64, bits: U64): U64 {
+  if (bits >= 64u64 || bits == 0u64) { return x }
+  val m = 1u64 << (bits - 1u64)
+  val v = x & ((1u64 << bits) - 1u64)
+  (v ^ m) -% m
+}
+
+// signed comparison of 64-bit two's complement values
+@noabort(strict)
+fun slt64(a: U64, b: U64): Bool = (a ^ 0x8000000000000000u64) < (b ^ 0x8000000000000000u64)
+
+// fold op over constants (ok = false when it cannot be folded)
+partial fun foldOp(op: U8, t: U8, at: U8, a: U64, b: U64, c: U64, imm: U64, ok: &mut Bool): U64 {
+  ok = true
+  val mk = tyMask(t)
+  val w = tyBits(t)
+  if (isVecTy(t)) {
+    ok = false
+    return 0u64
+  }
+  if (op == O_ADD) { return (a +% b) & mk }
+  if (op == O_SUB) { return (a -% b) & mk }
+  if (op == O_MUL) { return (a *% b) & mk }
+  if (op == O_AND) { return a & b }
+  if (op == O_OR) { return a | b }
+  if (op == O_XOR) { return (a ^ b) & mk }
+  if (op == O_UDIV || op == O_UREM) {
+    if (b == 0u64) {
+      ok = false
+      return 0u64
+    }
+    return if (op == O_UDIV) a / b else a % b
+  }
+  if (op == O_SDIV || op == O_SREM) {
+    if (b == 0u64) {
+      ok = false
+      return 0u64
+    }
+    val sa = sx(a, w)
+    val sb = sx(b, w)
+    val na = slt64(sa, 0u64)
+    val nb = slt64(sb, 0u64)
+    val ua = if (na) 0u64 -% sa else sa
+    val ub = if (nb) 0u64 -% sb else sb
+    if (op == O_SDIV) {
+      val q = ua / ub
+      return (if (na != nb) 0u64 -% q else q) & mk
+    }
+    val r = ua % ub
+    return (if (na) 0u64 -% r else r) & mk
+  }
+  if (op == O_SHL) { return if (b >= w) 0u64 else ((a << b) & mk) }
+  if (op == O_LSHR) { return if (b >= w) 0u64 else (a >> b) }
+  if (op == O_ASHR) {
+    val sa = sx(a, w)
+    val k = if (b >= w) w - 1u64 else b
+    val r = if (slt64(sa, 0u64)) ~((~sa) >> k) else (sa >> k)
+    return r & mk
+  }
+  if (op == O_ROTR || op == O_ROTL) {
+    val k0 = b % w
+    val k = if (op == O_ROTL) (w - k0) % w else k0
+    if (k == 0u64) { return a }
+    return ((a >> k) | (a << (w - k))) & mk
+  }
+  if (op == O_UMULH) { return mulHi(a, b) }
+  if (op == O_ICMP) {
+    val ww = tyBits(at)
+    var r = false
+    if (imm == CC_EQ) { r = a == b }
+    if (imm == CC_NE) { r = a != b }
+    if (imm == CC_ULT) { r = a < b }
+    if (imm == CC_ULE) { r = a <= b }
+    if (imm == CC_UGT) { r = a > b }
+    if (imm == CC_UGE) { r = a >= b }
+    if (imm == CC_SLT) { r = slt64(sx(a, ww), sx(b, ww)) }
+    if (imm == CC_SLE) { r = !slt64(sx(b, ww), sx(a, ww)) }
+    if (imm == CC_SGT) { r = slt64(sx(b, ww), sx(a, ww)) }
+    if (imm == CC_SGE) { r = !slt64(sx(a, ww), sx(b, ww)) }
+    return if (r) 1u64 else 0u64
+  }
+  if (op == O_SELECT) { return if (a != 0u64) b else c }
+  if (op == O_ZEXT) { return a }
+  if (op == O_SEXT) { return sx(a, tyBits(at)) & mk }
+  if (op == O_TRUNC) { return a & mk }
+  if (op == O_ADC) { return (a +% b +% c) & mk }
+  if (op == O_SBC) { return (a -% b -% c) & mk }
+  if (op == O_ADCO) {
+    val wa = tyBits(at)
+    if (wa == 64u64) {
+      val s1 = a +% b
+      val c1 = s1 < a
+      val s2 = s1 +% c
+      return if (c1 || s2 < s1) 1u64 else 0u64
+    }
+    return if ((a + b + c) > tyMask(at)) 1u64 else 0u64
+  }
+  if (op == O_SBCO) {
+    // borrow out of a - b - c
+    if (b == 0xFFFFFFFFFFFFFFFFu64 && c != 0u64) { return 1u64 }
+    return if (a < b +% c || (b +% c) < b) 1u64 else 0u64
+  }
+  if (op == O_CLZ) {
+    val wa = tyBits(at)
+    if (a == 0u64) { return wa }
+    return clz(a) - (64u64 - wa)
+  }
+  if (op == O_CTZ) {
+    val wa = tyBits(at)
+    if (a == 0u64) { return wa }
+    return ctz(a)
+  }
+  if (op == O_POPCNT) {
+    var x = a
+    var cnt = 0u64
+    while (x != 0u64) {
+      x = x & (x - 1u64)
+      cnt = cnt + 1u64
+    }
+    return cnt
+  }
+  if (op == O_UMIN) { return if (a < b) a else b }
+  if (op == O_UMAX) { return if (a > b) a else b }
+  if (op == O_BSWAP) {
+    var r = 0u64
+    val nb = tyBits(t) / 8u64
+    for (k in 0u64 until nb) { r = r | (((a >> (8u64 * k)) & 255u64) << (8u64 * (nb - 1u64 - k))) }
+    return r
+  }
+  // floats (IEEE semantics of the host, identical to the target's)
+  if (t == T_F64 && (op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV)) {
+    val x = F64.fromBits(a)
+    val y = F64.fromBits(b)
+    val r = if (op == O_FADD) x + y else if (op == O_FSUB) x - y else if (op == O_FMUL) x * y else x / y
+    return r.toBits()
+  }
+  if (t == T_F32 && (op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV)) {
+    val x = F32.fromBits(a.truncU32())
+    val y = F32.fromBits(b.truncU32())
+    val r = if (op == O_FADD) x + y else if (op == O_FSUB) x - y else if (op == O_FMUL) x * y else x / y
+    return r.toBits().toU64()
+  }
+  if (op == O_FNEG && (t == T_F64 || t == T_F32)) { return a ^ (if (t == T_F64) 0x8000000000000000u64 else 0x80000000u64) }
+  if (op == O_BITCAST && !isVecTy(t) && !isVecTy(at)) { return a & mk }
+  ok = false
+  0u64
+}
+
+// ---- loads from the header of a literal ----
+// A `Bytes` or `String` literal is a read-only global: a count that says it is never freed, its
+// length twice, a zero word, then the bytes. Loads from those 32 bytes are constants, and with the
+// count go the tests before a share or a drop.
+//
+// Only that header is folded, and only of a global that cannot be anything else. The incremental build
+// (incr.clvr) names a literal by its contents, but a constant table of the program by its name: code
+// that was inlined with a word of such a table in it would outlive an edit of the table. A table can
+// have the bytes of a literal, but its size is a multiple of its alignment. So a literal counts when
+// its size is not a multiple of 16, which leaves out the empty one.
+const LH_SIZE: U64 = 32u64
+const LH_COUNT: U64 = 0x4000000000000000u64
+const LH_STEPS: U64 = 4u64
+
+// Does global g, whose bytes are at gOff[g] of gData, begin with the header of a literal? The private modules
+// of the workers (shardModule) keep the headers of these. (isMutGlobal does not know of
+// writable globals that start as zero, which have no bytes.)
+partial fun M.isLiteral(&this, g: U64): Bool {
+  if (g >= this.gMut.len || g >= this.gLen.len || g >= this.gAlign.len || this.gMut[g] != 0u8 || this.gAlign[g] != 16u64) { return false }
+  val n = this.gLen[g]
+  val at = this.gOff[g]
+  if (n < LH_SIZE || (n % 16u64 == 0u64 && n != LH_SIZE) || this.gData.len < LH_SIZE || at > this.gData.len - LH_SIZE) { return false }
+  this.gData.loadLe64(at) == LH_COUNT && this.gData.loadLe64(at + 8u64) == n - LH_SIZE &&
+    this.gData.loadLe64(at + 16u64) == n - LH_SIZE && this.gData.loadLe64(at + 24u64) == 0u64
+}
+// The value of type t at address v + off when that is in the header of a literal, or the same in
+// those of all literals that v may be. steps: how many more phis, selects and additions to look through.
+partial fun M.literalWord(&this, v: U32, off: U64, t: U8, steps: U64, ok: &mut Bool): U64 {
+  ok = false
+  if (v == NONE || off >= LH_SIZE) { return 0u64 }
+  val i = v.toU64()
+  val op = this.iOp[i]
+  if (op == O_GADDR) {
+    val g = this.iImm[i]
+    val sz = tySize(t)
+    if (t < T_I8 || t > T_F64 || off + sz > LH_SIZE || !this.isLiteral(g) || this.gLen[g] % 16u64 == 0u64) { return 0u64 }
+    var x = 0u64
+    for (k in 0u64 until sz) { x = x | (this.gData[this.gOff[g] + off + k].toU64() << (8u64 * k)) }
+    ok = true
+    return x
+  }
+  if (steps == 0u64) { return 0u64 }
+  if (op == O_ADD && this.iTy[i] == T_I64) {
+    val b = this.iB[i]
+    if (this.iOp[b.toU64()] != O_CONST || this.iImm[b.toU64()] >= LH_SIZE) { return 0u64 }
+    return this.literalWord(this.iA[i], off + this.iImm[b.toU64()], t, steps - 1u64, ok)
+  }
+  if (op == O_SELECT) {
+    val x = this.literalWord(this.iB[i], off, t, steps - 1u64, ok)
+    if (!ok) { return 0u64 }
+    val y = this.literalWord(this.iC[i], off, t, steps - 1u64, ok)
+    if (x != y) { ok = false }
+    return x
+  }
+  if (op == O_PHI) {
+    val l = this.iX[i]
+    var x = 0u64
+    var some = false
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      val u = this.listAt(l, 2u64 * q + 1u64)
+      if (u != v) {
+        val y = this.literalWord(u, off, t, steps - 1u64, ok)
+        if (!ok) { return 0u64 }
+        if (some && x != y) {
+          ok = false
+          return 0u64
+        }
+        x = y
+        some = true
+      }
+    }
+    ok = some
+    return x
+  }
+  0u64
+}
+
+// def -> users (CSR)
+partial fun M.users(&this, f: U32, uStart: &mut Buf<U32>, uList: &mut Buf<U32>) {
+  var ops = Buf<U32>()
+  val n = this.nLoc(f)
+  var cnt = Buf<U32>.zeros(n)
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      this.operandsInto(i, ops)
+      for (j in 0u64 until ops.len) {
+        if (ops[j] != NONE) {
+          val o = this.li(ops[j].toU64())
+          cnt[o] = cnt[o] + 1u32
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  uStart = Buf<U32>.withCapacity(n + 1u64)
+  var acc = 0u32
+  for (v in 0u64 until n) {
+    uStart.push(acc)
+    acc = acc + cnt[v]
+    cnt[v] = 0u32
+  }
+  uStart.push(acc)
+  uList = Buf<U32>.zeros(acc.toU64())
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      this.operandsInto(i, ops)
+      for (j in 0u64 until ops.len) {
+        val o = ops[j]
+        if (o != NONE) {
+          val oi = this.li(o.toU64())
+          // one entry per (use, user): duplicates are harmless for the worklists
+          uList[(uStart[oi] + cnt[oi]).toU64()] = i
+          cnt[oi] = cnt[oi] + 1u32
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+}
+
+// ---- buffers that never leave the function ----
+//
+// A web is a set of handles joined by phis and by clv_buf_reserve (which takes one and returns one),
+// where every member comes from clv_buf_alloc / clv_buf_reserve, another member, or the empty literal.
+// It is private when no use anywhere in the function lets a handle out or changes a count: no return, no
+// store of the handle, no share, no call but the helpers that take a buffer by its handle. The count
+// of a private buffer is 1 as long as it lives, except that a member may be the empty literal, which
+// says that it is never freed. So a count is 1 where the handle surely is not that literal: its
+// length was found to be above 0, or its capacity enough for something, or its count to be 1.
+//
+// The words of the empty literal are constants too, where it goes to clv_buf_reserve: then it is a buffer,
+// not a table of the program with the same bytes (see isLiteral).
+//
+// OB_MINE: in a private web. OB_ONE: and never the literal.
+const OB_MINE: U8 = 1u8
+const OB_ONE: U8 = 2u8
+const OB_EMPTY: U8 = 3u8     // the empty literal itself, as a buffer that is about to grow
+
+data Web(
+  val mem: Buf<U32>,       // the members
+  val num: Buf<U32>,       // per local value number: its place in mem + 1
+  val up: Buf<U32>,        // union-find over places
+  val bad: Buf<U8>,        // of a root: not private
+  val uStart: Buf<U32>,
+  val uList: Buf<U32>,
+  val core: U32            // M.reserveOf
+)
+partial fun Web.root(&this, k0: U32): U32 {
+  var k = k0
+  while (this.up[k.toU64()] != k) { k = this.up[k.toU64()] }
+  k
+}
+partial fun Web.join(&mut this, a: U32, b: U32) {
+  val x = this.root(a)
+  val y = this.root(b)
+  if (x == y) { return }
+  val lo = if (x < y) x else y
+  val hi = if (x < y) y else x
+  this.up[hi.toU64()] = lo
+  if (this.bad[hi.toU64()] != 0u8) { this.bad[lo.toU64()] = 1u8 }
+}
+partial fun M.webAdd(&this, w: &mut Web, v: U32): U32 {
+  val l = this.li(v.toU64())
+  if (w.num[l] != 0u32) { return w.num[l] - 1u32 }
+  val k = w.mem.len.truncU32()
+  w.mem.push(v)
+  w.up.push(k)
+  w.bad.push(0u8)
+  w.num[l] = k + 1u32
+  k
+}
+
+// the empty literal: only the header, with length and capacity 0
+partial fun M.isEmptyLit(&this, v: U32): Bool {
+  if (this.iOp[v.toU64()] != O_GADDR) { return false }
+  val g = this.iImm[v.toU64()]
+  g < this.gLen.len && this.gLen[g] == LH_SIZE && this.isLiteral(g)
+}
+
+// is v the word at offset off of buffer h?
+partial fun M.isWord(&this, v: U32, h: U32, off: U64): Bool {
+  val vi = v.toU64()
+  this.iOp[vi] == O_LOAD && this.iTy[vi] == T_I64 && this.iImm[vi] == off && this.iA[vi] == h
+}
+// Does condition cnd (when it is `yes`) say that the length of h is above 0? caps: or that its capacity
+// is, which is enough to tell it from the empty literal.
+partial fun M.saysReal(&this, cnd: U32, yes: Bool, h: U32, caps: Bool, depth: U64): Bool {
+  val ci = cnd.toU64()
+  val op = this.iOp[ci]
+  if (depth > 0u64 && ((op == O_AND && yes) || (op == O_OR && !yes))) {
+    return this.saysReal(this.iA[ci], yes, h, caps, depth - 1u64) || this.saysReal(this.iB[ci], yes, h, caps, depth - 1u64)
+  }
+  if (op != O_ICMP) { return false }
+  val cc = if (yes) this.iImm[ci] else ccNot(this.iImm[ci])
+  val a = this.iA[ci]
+  val b = this.iB[ci]
+  val sa = this.isWord(a, h, 8u64) || (caps && this.isWord(a, h, 16u64))
+  val sb = this.isWord(b, h, 8u64) || (caps && this.isWord(b, h, 16u64))
+  if (cc == CC_EQ) { return this.isC(b) && ((caps && this.cv(b) == 1u64 && this.isWord(a, h, 0u64)) || (this.cv(b) != 0u64 && sa)) }
+  if (cc == CC_NE) { return this.isC(b) && this.cv(b) == 0u64 && sa }
+  if (cc == CC_UGT) { return sa }
+  if (cc == CC_ULT) { return sb }
+  if (cc == CC_ULE) { return sb && this.notZero(a) }
+  if (cc == CC_UGE) { return sa && this.notZero(b) }
+  false
+}
+// Is that known of h where control goes from block x0 to block to0 (NONE: at instruction `at` of x0)? Looks
+// back at branches and passed checks while there is only one way.
+partial fun M.realAt(&this, c: &Cfg, h: U32, x0: U32, to0: U32, at: U32, caps: Bool): Bool {
+  var x = x0
+  var to = to0
+  var i = at
+  for (k in 0u64 until 8u64) {
+    val t = this.bLast[x.toU64()]
+    if (to != NONE && t != NONE) {
+      if (this.iOp[t.toU64()] == O_CBR && this.iB[t.toU64()] != this.iC[t.toU64()] &&
+          this.saysReal(this.iA[t.toU64()], this.iB[t.toU64()] == to, h, caps, 3u64)) { return true }
+      i = t
+    }
+    var q = 0u64
+    while (i != NONE && i != h && q < 16u64) {
+      if (this.iOp[i.toU64()] == O_TRAPIF && this.saysReal(this.iA[i.toU64()], false, h, caps, 1u64)) { return true }
+      i = this.iPrev[i.toU64()]
+      q = q + 1u64
+    }
+    val l = this.lb(x.toU64())
+    if (x == this.iBlk[h.toU64()] || c.pCnt[l] != 1u32) { return false }
+    to = x
+    x = c.preds[c.pStart[l].toU64()]
+  }
+  false
+}
+
+// Do the uses of address d, a handle plus a scaled index, stay among the elements (at 32 and up)?
+partial fun M.insideOnly(&this, w: &Web, d: U32, depth: U64): Bool {
+  val l = this.li(d.toU64())
+  for (q in w.uStart[l].toU64() until w.uStart[l + 1u64].toU64()) {
+    val u = w.uList[q].toU64()
+    val op = this.iOp[u]
+    if (op == O_STORE) { if (this.iA[u] == d || this.iImm[u] < LH_SIZE) { return false } }
+    else if (op == O_ADD) {
+      val o = if (this.iA[u] == d) this.iB[u] else this.iA[u]
+      if (o == d || depth == 0u64) { return false }
+      if (!(this.isC(o) && this.cv(o) >= LH_SIZE && this.cv(o) < (1u64 << 40u64)) && !this.insideOnly(w, u.truncU32(), depth - 1u64)) { return false }
+    }
+    else if (op != O_LOAD && op != O_ICMP) { return false }
+  }
+  true
+}
+
+// is u a use of handle v that neither lets it out nor changes its count? (Joins v with what u makes of it.)
+partial fun M.webUse(&this, w: &mut Web, v: U32, u: U32): Bool {
+  val ui = u.toU64()
+  val op = this.iOp[ui]
+  val k = w.num[this.li(v.toU64())] - 1u32
+  if (op == O_LOAD || op == O_ICMP) { return true }
+  if (op == O_PHI) {
+    if (this.iTy[ui] != T_I64) { return false }
+    val j = this.webAdd(w, u)
+    w.join(k, j)
+    return true
+  }
+  if (op == O_STORE) {
+    // (not to the count: the inlined end of a buffer makes it not private)
+    return this.iA[ui] != v && this.iImm[ui] >= 8u64 && this.iImm[ui] < (1u64 << 40u64)
+  }
+  if (op == O_ADD) {
+    val o = if (this.iA[ui] == v) this.iB[ui] else this.iA[ui]
+    if (o == v) { return false }
+    if (this.isC(o)) { return this.cv(o) >= LH_SIZE && this.cv(o) < (1u64 << 40u64) }
+    return this.insideOnly(w, u, 3u64)
+  }
+  if (op != O_CALL) { return false }
+  val l = this.iX[ui]
+  if (this.listAt(l, 0u64) != v) { return false }
+  for (q in 1u64 until this.listLen(l)) { if (this.listAt(l, q) == v) { return false } }
+  if (this.grows(w.core, u)) {
+    val j = this.webAdd(w, u)
+    w.join(k, j)
+    return true
+  }
+  // (clv_eshare / clv_edrop: the counts of its elements. clv_hdrop takes a variable, not a handle)
+  this.sharesItems(w.core, u) || this.dropsHandle(w.core, u)
+}
+
+// what is known of each value of f as a private buffer (OB_*, by local number; empty: there is none).
+// Tests of a count that need the place they are at are folded here.
+partial fun M.privateBufs(&mut this, f: U32, folded: &mut Bool): Buf<U8> {
+  var none = Buf<U8>()
+  folded = false
+  if (this.isRtFn(f) || (this.fn_flags[f.toU64()] & HAS_CALLS) == 0u64) { return none }
+  var seeds = Buf<U32>()
+  val bs = this.liveBlocks(f)
+  val core = this.reserveOf(f, bs)
+  if (core == NONE) { return none }
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (this.bufHelper(core, i) == BH_FRESH) { seeds.push(i) }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  var us = Buf<U32>()
+  var ul = Buf<U32>()
+  this.users(f, us, ul)
+  var w = Web(Buf<U32>(), Buf<U32>.zeros(this.nLoc(f)), Buf<U32>(), Buf<U8>(), us, ul, core)
+  var c = newCfg()
+  this.predLists(f, c)
+  for (k in 0u64 until seeds.len) { val j = this.webAdd(w, seeds[k]) }
+  // forward: all uses of all members
+  var k = 0u64
+  while (k < w.mem.len) {
+    val v = w.mem[k]
+    val l = this.li(v.toU64())
+    var ok = w.bad[w.root(k.truncU32()).toU64()] == 0u8
+    for (q in w.uStart[l].toU64() until w.uStart[l + 1u64].toU64()) {
+      if (!this.webUse(w, v, w.uList[q])) { ok = false }
+    }
+    if (!ok) { val r = w.root(k.truncU32()); w.bad[r.toU64()] = 1u8 }
+    k = k + 1u64
+  }
+  // backward: a member is made of members and the literal
+  for (j in 0u64 until w.mem.len) {
+    val v = w.mem[j].toU64()
+    val l = this.iX[v]
+    var ok = true
+    if (this.iOp[v] == O_PHI) {
+      for (q in 0u64 until this.listLen(l) / 2u64) {
+        val u = this.listAt(l, 2u64 * q + 1u64)
+        if (w.num[this.li(u.toU64())] == 0u32 && !this.isEmptyLit(u)) { ok = false }
+      }
+    } else if (this.grows(core, w.mem[j])) {
+      val u = this.listAt(l, 0u64)
+      if (w.num[this.li(u.toU64())] == 0u32 && !this.isEmptyLit(u)) { ok = false }
+    }
+    if (!ok) { val r = w.root(j.truncU32()); w.bad[r.toU64()] = 1u8 }
+  }
+  var own = Buf<U8>.zeros(this.nLoc(f))
+  var any = false
+  for (j in 0u64 until seeds.len) {
+    val u = this.listAt(this.iX[seeds[j].toU64()], 0u64)
+    if (this.grows(core, seeds[j]) && this.isEmptyLit(u)) { own[this.li(u.toU64())] = OB_EMPTY; any = true }
+  }
+  for (j in 0u64 until w.mem.len) {
+    if (w.bad[w.root(j.truncU32()).toU64()] == 0u8) { own[this.li(w.mem[j].toU64())] = OB_ONE; any = true }
+  }
+  if (!any) { return none }
+  // which may be the literal: from `none is` down to a fixed point
+  var again = true
+  while (again) {
+    again = false
+    for (j in 0u64 until w.mem.len) {
+      val v = w.mem[j].toU64()
+      if (own[this.li(v)] == OB_ONE && !this.staysReal(c, w, own, w.mem[j])) { own[this.li(v)] = OB_MINE; again = true }
+    }
+  }
+  for (j in 0u64 until w.mem.len) {
+    if (own[this.li(w.mem[j].toU64())] == OB_MINE && this.foldCounts(c, w, w.mem[j])) { folded = true }
+  }
+  own
+}
+// is member v not the literal, given what `own` says of the others?
+partial fun M.staysReal(&this, c: &Cfg, w: &Web, own: &Buf<U8>, v: U32): Bool {
+  val vi = v.toU64()
+  val l = this.iX[vi]
+  if (this.iOp[vi] == O_PHI) {
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      val u = this.listAt(l, 2u64 * q + 1u64)
+      if (own[this.li(u.toU64())] != OB_ONE && !this.realAt(c, u, this.listAt(l, 2u64 * q), this.iBlk[vi], NONE, true)) { return false }
+    }
+    return true
+  }
+  if (!this.grows(w.core, v)) { return this.notZero(this.listAt(l, 0u64)) }   // (the capacity)
+  val h = this.listAt(l, 0u64)
+  this.notZero(this.listAt(l, 1u64)) || own[this.li(h.toU64())] == OB_ONE || this.realAt(c, h, this.iBlk[vi], NONE, v, true)
+}
+// The tests of the count of v, which may be the literal: those at a place where it is not, and those
+// next to a test that its capacity (0, for the literal) is enough for something.
+partial fun M.foldCounts(&mut this, c: &Cfg, w: &Web, v: U32): Bool {
+  var did = false
+  val l = this.li(v.toU64())
+  for (q in w.uStart[l].toU64() until w.uStart[l + 1u64].toU64()) {
+    val rc = w.uList[q]
+    if (this.isWord(rc, v, 0u64)) {
+      val rl = this.li(rc.toU64())
+      for (z in w.uStart[rl].toU64() until w.uStart[rl + 1u64].toU64()) {
+        val t = w.uList[z]
+        val ti = t.toU64()
+        if (this.iOp[ti] == O_ICMP && this.iA[ti] == rc && this.isC(this.iB[ti])) {
+          if (this.realAt(c, v, this.iBlk[ti], NONE, t, true)) {
+            var ok = true
+            val x = foldOp(O_ICMP, T_I1, T_I64, 1u64, this.cv(this.iB[ti]), 0u64, this.iImm[ti], ok)
+            if (ok) {
+              this.iOp[ti] = O_CONST
+              this.iA[ti] = NONE
+              this.iB[ti] = NONE
+              this.iImm[ti] = x
+              did = true
+            }
+          } else if (this.iImm[ti] == CC_EQ && this.cv(this.iB[ti]) == 1u64) {
+            val tl = this.li(ti)
+            for (y in w.uStart[tl].toU64() until w.uStart[tl + 1u64].toU64()) {
+              val a = w.uList[y]
+              val ai = a.toU64()
+              if (this.iOp[ai] == O_AND && this.iTy[ai] == T_I1 && this.iA[ai] != this.iB[ai]) {
+                val o = if (this.iA[ai] == t) this.iB[ai] else this.iA[ai]
+                val oi = o.toU64()
+                if (this.iOp[oi] == O_ICMP && this.iImm[oi] == CC_ULE && this.isWord(this.iB[oi], v, 16u64) && this.notZero(this.iA[oi])) {
+                  val yes = this.before(a, O_CONST, T_I1, NONE, NONE, 1u64)
+                  this.iA[ai] = o
+                  this.iB[ai] = yes
+                  did = true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  did
+}
+
+partial fun M.sccp(&mut this, f: U32): Bool {
+  var folded = false
+  val own = this.privateBufs(f, folded)
+  // lattice per instruction and reachability per block, by local number (M.li / M.lb)
+  val n = this.nLoc(f)
+  val nb = this.nLocB(f)
+  var lat = Buf<U8>.zeros(n)
+  var val0 = Buf<U64>.zeros(n)
+  var reach = Buf<U8>.zeros(nb)
+  // executable edges: two flags per block, for the taken / not-taken successor of its
+  // terminator (edgeSlot)
+  var ex = Buf<U8>.zeros(2u64 * nb)
+  var uStart = Buf<U32>()
+  var uList = Buf<U32>()
+  this.users(f, uStart, uList)
+  var cfgWork = Buf<U32>()   // pairs (from, to)
+  var ssaWork = Buf<U32>()
+  val e = this.fEntry[f.toU64()]
+  cfgWork.push(NONE)
+  cfgWork.push(e)
+  // terminates: every value's lattice only descends (top, constant, varying) and an edge is
+  // made executable once
+  while (cfgWork.len > 0u64 || ssaWork.len > 0u64) {
+    if (cfgWork.len > 0u64) {
+      val to = cfgWork[cfgWork.len - 1u64]
+      val from = cfgWork[cfgWork.len - 2u64]
+      cfgWork.pop()
+      cfgWork.pop()
+      // already executable?
+      if (!this.edgeExec(ex, from, to)) {
+        this.edgeSet(ex, from, to)
+        val first = reach[this.lb(to.toU64())] == 0u8
+        reach[this.lb(to.toU64())] = 1u8
+        var i = this.bFirst[to.toU64()]
+        while (i != NONE) {
+          if (this.iOp[i.toU64()] == O_PHI || first) { this.sccpVisit(i, own, lat, val0, reach, ex, cfgWork, ssaWork) }
+          i = this.iNext[i.toU64()]
+        }
+      }
+    } else {
+      val v = ssaWork[ssaWork.len - 1u64]
+      ssaWork.pop()
+      val vi = v.toU64()
+      val vl = this.li(vi)
+      for (q in uStart[vl].toU64() until uStart[vl + 1u64].toU64()) {
+        val u = uList[q]
+        if (u != NONE && this.iBlk[u.toU64()] != NONE && reach[this.lb(this.iBlk[u.toU64()].toU64())] == 1u8) {
+          this.sccpVisit(u, own, lat, val0, reach, ex, cfgWork, ssaWork)
+        }
+      }
+    }
+  }
+  // rewrite
+  var changed = folded
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    val b = bs[k]
+    if (reach[this.lb(b.toU64())] == 0u8) {
+      this.bDead[b.toU64()] = 1u8
+      changed = true
+    }
+  }
+  val live = this.liveBlocks(f)
+  var fw = this.fwdNew(f)
+  for (k in 0u64 until live.len) {
+    var i = this.bFirst[live[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      val ii = i.toU64()
+      this.fwdOperands(fw, i)
+      val op = this.iOp[ii]
+      val il = this.li(ii)
+      if (il < lat.len && lat[il] == LT_CONST && op != O_CONST && this.iTy[ii] != T_VOID && !isVecTy(this.iTy[ii])) {
+        val c = this.mkInst(O_CONST, this.iTy[ii], NONE, NONE, NONE, val0[il], 0u32)
+        // Never insert a constant before a block's leading O_PHI group (isel walks phis from bFirst).
+        var ins = i
+        while (ins != NONE && this.iOp[ins.toU64()] == O_PHI) { ins = this.iNext[ins.toU64()] }
+        if (ins != NONE) { this.insertBefore(ins, c) } else { this.append(live[k], c) }
+        this.fwdSet(fw, i, c)
+        if (!this.hasEffect(i)) { this.remove(i) }
+        changed = true
+        this.regs[R_SCCP] = this.regs[R_SCCP] + 1u64
+      } else if (op == O_CBR) {
+        val ci = this.iA[ii].toU64()
+        val cl = this.li(ci)
+        // a condition replaced by a new constant above has no lattice entry
+        val isK = if (cl >= lat.len) this.iOp[ci] == O_CONST else lat[cl] == LT_CONST
+        val kv = if (cl >= lat.len) this.iImm[ci] else val0[cl]
+        if (isK) {
+          val t = if (kv != 0u64) this.iB[ii] else this.iC[ii]
+          this.iOp[ii] = O_BR
+          this.iB[ii] = t
+          this.iA[ii] = NONE
+          this.iC[ii] = NONE
+          changed = true
+        }
+      } else if (op == O_TRAPIF) {
+        val ci = this.iA[ii].toU64()
+        val cl = this.li(ci)
+        val isK = if (cl >= lat.len) this.iOp[ci] == O_CONST else lat[cl] == LT_CONST
+        val kv = if (cl >= lat.len) this.iImm[ci] else val0[cl]
+        if (isK && kv == 0u64) {
+          this.remove(i)
+          changed = true
+        }
+      }
+      i = nx
+    }
+  }
+  this.fwdFinish(f, fw)
+  if (changed) {
+    // phis lose inputs from removed / no longer branching blocks
+    for (k in 0u64 until live.len) {
+      var i = this.bFirst[live[k].toU64()]
+      while (i != NONE) {
+        if (this.iOp[i.toU64()] == O_PHI) { this.prunePhi(i) }
+        i = this.iNext[i.toU64()]
+      }
+    }
+  }
+  changed
+}
+
+// the flags of edge from -> to in `ex`: bit 1 = the terminator's first target (br, cbr taken),
+// bit 2 = its second (cbr not taken); both when the two targets are the same block. The entry
+// edge (from = NONE) is the entry block's flag 4
+partial fun M.edgeBits(&this, from: U32, to: U32): U8 {
+  if (from == NONE) { return 4u8 }
+  val t = this.bLast[from.toU64()]
+  if (t == NONE) { return 0u8 }
+  val ti = t.toU64()
+  var r = 0u8
+  if ((this.iOp[ti] == O_BR || this.iOp[ti] == O_CBR) && this.iB[ti] == to) { r = r | 1u8 }
+  if (this.iOp[ti] == O_CBR && this.iC[ti] == to) { r = r | 2u8 }
+  r
+}
+partial fun M.edgeExec(&this, ex: &Buf<U8>, from: U32, to: U32): Bool {
+  val k = this.lb((if (from == NONE) to else from).toU64())
+  (ex[k] & this.edgeBits(from, to)) != 0u8
+}
+partial fun M.edgeSet(&this, ex: &mut Buf<U8>, from: U32, to: U32) {
+  val k = this.lb((if (from == NONE) to else from).toU64())
+  ex[k] = ex[k] | this.edgeBits(from, to)
+}
+
+partial fun M.sccpVisit(&this, i: U32, own: &Buf<U8>, lat: &mut Buf<U8>, val0: &mut Buf<U64>, reach: &Buf<U8>, ex: &Buf<U8>,
+    cfgWork: &mut Buf<U32>, ssaWork: &mut Buf<U32>) {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  val b = this.iBlk[ii]
+  if (op == O_CBR) {
+    val ci = this.iA[ii].toU64()
+    if (lat[this.li(ci)] == LT_CONST) {
+      cfgWork.push(b)
+      cfgWork.push(if (val0[this.li(ci)] != 0u64) this.iB[ii] else this.iC[ii])
+    } else if (lat[this.li(ci)] == LT_BOT) {
+      cfgWork.push(b)
+      cfgWork.push(this.iB[ii])
+      cfgWork.push(b)
+      cfgWork.push(this.iC[ii])
+    }
+    return
+  }
+  if (op == O_BR) {
+    cfgWork.push(b)
+    cfgWork.push(this.iB[ii])
+    return
+  }
+  if (this.iTy[ii] == T_VOID || lat[this.li(ii)] == LT_BOT) { return }
+  var nl = LT_BOT
+  var nv = 0u64
+  if (op == O_CONST) {
+    nl = LT_CONST
+    nv = this.iImm[ii]
+  } else if (op == O_PHI) {
+    val l = this.iX[ii]
+    nl = LT_TOP
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      val p = this.listAt(l, 2u64 * q)
+      val v = this.listAt(l, 2u64 * q + 1u64)
+      if (this.edgeExec(ex, p, b)) {
+        val vl = lat[this.li(v.toU64())]
+        if (vl == LT_BOT) { nl = LT_BOT }
+        else if (vl == LT_CONST) {
+          if (nl == LT_TOP) {
+            nl = LT_CONST
+            nv = val0[this.li(v.toU64())]
+          } else if (nl == LT_CONST && nv != val0[this.li(v.toU64())]) { nl = LT_BOT }
+        }
+      }
+    }
+  } else if (op == O_LOAD) {
+    var ok = false
+    nv = this.literalWord(this.iA[ii], this.iImm[ii], this.iTy[ii], LH_STEPS, ok)
+    if (ok) { nl = LT_CONST }
+    else if (own.len != 0u64 && this.iTy[ii] == T_I64 && this.li(this.iA[ii].toU64()) < own.len) {
+      val o = own[this.li(this.iA[ii].toU64())]
+      if (this.iImm[ii] == 0u64 && (o == OB_ONE || o == OB_EMPTY)) {
+        nl = LT_CONST
+        nv = if (o == OB_ONE) 1u64 else LH_COUNT
+      }
+      if (o == OB_EMPTY && (this.iImm[ii] == 8u64 || this.iImm[ii] == 16u64)) { nl = LT_CONST }
+    }
+  } else if (this.isPure(i) && !isVecTy(this.iTy[ii])) {
+    val a = this.iA[ii]
+    val bb = this.iB[ii]
+    val c = this.iC[ii]
+    val la = if (a == NONE) LT_CONST else lat[this.li(a.toU64())]
+    val lb = if (bb == NONE) LT_CONST else lat[this.li(bb.toU64())]
+    val lc = if (c == NONE) LT_CONST else lat[this.li(c.toU64())]
+    if (op == O_SELECT && la == LT_CONST) {
+      // only the chosen operand matters
+      val pick = if (val0[this.li(a.toU64())] != 0u64) bb else c
+      nl = lat[this.li(pick.toU64())]
+      nv = val0[this.li(pick.toU64())]
+    } else if ((op == O_AND || op == O_MUL) && ((la == LT_CONST && val0[this.li(a.toU64())] == 0u64) || (lb == LT_CONST && bb != NONE && val0[this.li(bb.toU64())] == 0u64))) {
+      nl = LT_CONST
+      nv = 0u64
+    } else if (la == LT_BOT || lb == LT_BOT || lc == LT_BOT) {
+      nl = LT_BOT
+    } else if (la == LT_TOP || lb == LT_TOP || lc == LT_TOP) {
+      nl = LT_TOP
+    } else {
+      var ok = true
+      val at = if (a == NONE) T_VOID else this.iTy[a.toU64()]
+      nv = foldOp(op, this.iTy[ii], at, if (a == NONE) 0u64 else val0[this.li(a.toU64())], if (bb == NONE) 0u64 else val0[this.li(bb.toU64())],
+        if (c == NONE) 0u64 else val0[this.li(c.toU64())], this.iImm[ii], ok)
+      nl = if (ok) LT_CONST else LT_BOT
+    }
+  }
+  if (nl != lat[this.li(ii)] || (nl == LT_CONST && nv != val0[this.li(ii)])) {
+    if (lat[this.li(ii)] == LT_CONST && nl == LT_CONST) { nl = LT_BOT }
+    lat[this.li(ii)] = nl
+    val0[this.li(ii)] = nv
+    ssaWork.push(i)
+  }
+}

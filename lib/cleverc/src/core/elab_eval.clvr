@@ -1,0 +1,488 @@
+package cleverc
+
+import self.wire.{wireEval}
+
+// The primitive registry supplies the two pure operations of Clever.Prim.
+// EvalPVal.width is the bit count, including 1 for Bool.
+enum EvalPVal { Bv(val width: U64, val n: U128), Vector(val lanes: Buf<U128>) }
+data EvalPrims(val name: (Prim) -> Bytes)
+data EvalCtx(val consts: Buf<NamedValue>, val funcs: Buf<Func>, val maxSteps: U64,
+  val prims: EvalPrims)
+data EvalSt(val vars: Buf<NamedValue>, val steps: U64)
+data EvalMachine(val ctx: EvalCtx, val st: EvalSt, val a: CoreArena)
+enum EvalStep { Idx(val i: U64), Fld(val i: U64) }
+data Resolved(val v: U64, val root: Bytes, val isConst: Bool, val path: Buf<EvalStep>)
+data WriteBack(val param: Bytes, val root: Bytes, val path: Buf<EvalStep>)
+data EvalOutput(val result: U64, val outs: Buf<U64>)
+const EVAL_MAX_STEPS: U64 = 50000000u64
+
+fun EvalMachine.tick(&mut this): Result<Bool,Signal> {
+  if (this.st.steps >= this.ctx.maxSteps) { return Err(Signal.Err(b"evaluation step limit exceeded")) }
+  this.st.steps = this.st.steps + 1u64
+  Ok(true)
+}
+fun lookupValue(xs: &Buf<NamedValue>,n: &Bytes): U64? {
+  for (i in 0u64 until xs.len) { if (coreEq(xs[i].name,n)) { return Some(xs[i].value) } }
+  null
+}
+fun EvalMachine.getVar(&this,n: &Bytes): Result<U64,Signal> {
+  val v = lookupValue(this.st.vars,n)
+  if (v != null) { return Ok(v) }
+  Err(Signal.Err(coreEnclose(b"unbound variable `",n,b"`")))
+}
+fun EvalMachine.setVar(&mut this,n: &Bytes,v: U64) {
+  var vars = Buf<NamedValue>()
+  vars.push(NamedValue(corePart(n,0u64,n.len),v))
+  for (i in 0u64 until this.st.vars.len) {
+    if (!coreEq(this.st.vars[i].name,n)) { vars.push(this.st.vars[i].share()) }
+  }
+  this.st.vars = vars
+}
+fun EvalMachine.getConst(&this,n: &Bytes): Result<U64,Signal> {
+  val v = lookupValue(this.ctx.consts,n)
+  if (v != null) { return Ok(v) }
+  Err(Signal.Err(coreEnclose(b"unknown constant `",n,b"`")))
+}
+partial fun EvalMachine.asUInt(&this,id: U64): Result<U128,Signal> {
+  val v = this.a.values[id].share()
+  if (v is Value.Uint) { return Ok(v.n) }
+  Err(Signal.Err(coreCat(b"expected an integer, got ",this.a.types.renderValue(this.a.values,id))))
+}
+partial fun EvalMachine.asBool(&this,id: U64): Result<Bool,Signal> {
+  val v = this.a.values[id].share()
+  if (v is Value.Bool) { return Ok(v.b) }
+  Err(Signal.Err(coreCat(b"expected a Bool, got ",this.a.types.renderValue(this.a.values,id))))
+}
+
+partial fun EvalMachine.setAt(&mut this,id: U64,path: &Buf<EvalStep>,at: U64,nv: U64): Result<U64,Signal> {
+  if (at == path.len) { return Ok(nv) }
+  val step = path[at]
+  val v = this.a.values[id].share()
+  if (step is EvalStep.Idx) {
+    if (v is Value.Array) {
+      if (step.i >= v.elems.len) { return Err(Signal.Err(b"path out of range")) }
+      var xs = v.elems.share()
+      val x = this.setAt(xs[step.i],path,at+1u64,nv)?
+      xs[step.i] = x
+      return Ok(pushValue(this.a.values,Value.Array(v.elemTy,xs)))
+    }
+    return Err(Signal.Err(b"index into a non-array"))
+  }
+  if (step is EvalStep.Fld) {
+    if (v is Value.Record) {
+      if (step.i >= v.fields.len) { return Err(Signal.Err(b"bad field")) }
+      var fs = v.fields.share()
+      val x = this.setAt(fs[step.i],path,at+1u64,nv)?
+      fs[step.i] = x
+      return Ok(pushValue(this.a.values,Value.Record(v.name.share(),fs)))
+    }
+  }
+  Err(Signal.Err(b"field of a non-record"))
+}
+partial fun EvalMachine.store(&mut this,n: &Bytes,path: &Buf<EvalStep>,v: U64): Result<Bool,Signal> {
+  val root = this.getVar(n)?
+  val x = this.setAt(root,path,0u64,v)?
+  this.setVar(n,x)
+  Ok(true)
+}
+fun EvalMachine.arrayAt(&this,id: U64,k: U128,checked: Bool): Result<U64,Signal> {
+  val v = this.a.values[id].share()
+  if (v is Value.Array) {
+    if (k < v.elems.len.toU128()) { return Ok(v.elems[k.truncU64()]) }
+    if (checked) { return Err(Signal.Trap(b"outOfBounds")) }
+    return Err(Signal.Err(b"elided bounds check failed"))
+  }
+  Err(Signal.Err(b"index into a non-array"))
+}
+fun EvalMachine.fieldAt(&this,id: U64,k: U64,place: Bool): Result<U64,Signal> {
+  val v = this.a.values[id].share()
+  if (v is Value.Record) {
+    if (k < v.fields.len) { return Ok(v.fields[k]) }
+    return Err(Signal.Err(if (place) b"bad field" else b"bad field index"))
+  }
+  Err(Signal.Err(b"field of a non-record"))
+}
+
+fun EvalMachine.back(&this,t: &Ty,r: &EvalPVal,prim: Prim): Result<Value,Signal> {
+  if (r is EvalPVal.Bv) {
+    if (t is Ty.Bool) { return Ok(Value.Bool(r.n != 0u128)) }
+    if (t is Ty.Uint) { return Ok(Value.Uint(t.w,r.n)) }
+    if (t is Ty.Sint) { return Ok(Value.Sint(t.w,r.n)) }
+    if (t is Ty.Float) { return Ok(Value.Float(t.w,r.n)) }
+  }
+  val name = this.ctx.prims.name
+  evalFail(coreEnclose(b"primitive ",name(prim),b": unsupported result"))
+}
+partial fun EvalMachine.primitive(&mut this,t: &Ty,p: Prim,ids: &Buf<U64>): Result<Value,Signal> {
+  val name = this.ctx.prims.name
+  var pvs = Buf<EvalPVal>()
+  for (i in 0u64 until ids.len) {
+    val v = this.a.values[ids[i]].share()
+    when (v) {
+      is Value.Bool -> pvs.push(EvalPVal.Bv(1u64,if (v.b) 1u128 else 0u128))
+      is Value.Uint -> pvs.push(EvalPVal.Bv(v.w.bits(),v.n))
+      is Value.Sint -> pvs.push(EvalPVal.Bv(v.w.bits(),v.n))
+      is Value.Float -> pvs.push(EvalPVal.Bv(v.w.bits(),v.bits))
+      else -> {
+        val msg = this.a.types.renderValue(this.a.values,ids[i])
+        return evalFail(coreCat(coreEnclose(b"primitive ",name(p.share()),b": unsupported argument "),msg))
+      }
+    }
+  }
+  val rs = wireEval(p,pvs)
+  if (t is Ty.Tuple) {
+    if (t.elems.len != rs.len) { return evalFail(coreEnclose(b"primitive ",name(p.share()),b": result count")) }
+    var out = Buf<U64>()
+    for (i in 0u64 until rs.len) {
+      val v = this.back(this.a.types.ts[t.elems[i]],rs[i],p.share())?
+      out.push(pushValue(this.a.values,v))
+    }
+    return Ok(Value.Tuple(out))
+  }
+  if (rs.len == 1u64) { return this.back(t,rs[0],p.share()) }
+  evalFail(coreEnclose(b"primitive ",name(p.share()),b": result count"))
+}
+
+partial fun EvalMachine.evalList(&mut this,es: &Buf<U64>): Result<Buf<U64>,Signal> {
+  var xs = Buf<U64>()
+  for (i in 0u64 until es.len) { xs.push(this.evalE(es[i])?) }
+  Ok(xs)
+}
+partial fun EvalMachine.evalE(&mut this,id: U64): Result<U64,Signal> {
+  val ticked = this.tick()?
+  val e = this.a.exprs[id].share()
+  val t = this.a.types.ts[e.typeId()].share()
+  val v = when (e) {
+    is Expr.Lit -> {
+      when (t) {
+        is Ty.Uint -> Value.Uint(t.w,e.value)
+        is Ty.Sint -> Value.Sint(t.w,e.value)
+        is Ty.Float -> Value.Float(t.w,e.value)
+        else -> {
+          val s = this.a.types.render(e.ty)
+          return Err(Signal.Err(coreCat(b"integer literal of type ",s)))
+        }
+      }
+    }
+    is Expr.BoolLit -> Value.Bool(e.value)
+    is Expr.Unit -> Value.Unit
+    is Expr.Var -> { return this.getVar(e.name) }
+    is Expr.Const -> { return this.getConst(e.name) }
+    is Expr.Unary -> {
+      val x = this.evalE(e.arg)?
+      val arg = this.a.values[x].share()
+      if (e.op == UnOp.Not) Value.Bool(!(this.asBool(x)?))
+      else if (arg is Value.Sint) Value.Sint(arg.w,arg.w.maxVal()-arg.n)
+      else if (arg is Value.Uint) Value.Uint(arg.w,arg.w.maxVal()-arg.n)
+      else {
+        val got = this.a.types.renderValue(this.a.values,x)
+        return Err(Signal.Err(coreCat(b"expected an integer, got ",got)))
+      }
+    }
+    is Expr.Binary -> {
+      val x = this.evalE(e.lhs)?
+      if (e.op.isShortCircuit()) {
+        val left = this.asBool(x)?
+        if (left == (e.op == BinOp.Or)) Value.Bool(left)
+        else {
+          val y = this.evalE(e.rhs)?
+          Value.Bool(this.asBool(y)?)
+        }
+      } else {
+        val y = this.evalE(e.rhs)?
+        evalBin(e.op,this.a.values[x],this.a.values[y])?
+      }
+    }
+    is Expr.Cast -> {
+      val x = this.evalE(e.arg)?
+      evalCast(t,e.kind,this.a.values[x])?
+    }
+    is Expr.Intrinsic -> {
+      val xs = this.evalList(e.args)?
+      evalIntrinsic(t,e.op,this.a.values,xs)?
+    }
+    is Expr.Call -> { return this.callFn(e.callee,e.args) }
+    is Expr.Field -> {
+      val x = this.evalE(e.recv)?
+      return this.fieldAt(x,e.index,false)
+    }
+    is Expr.Index -> {
+      val x = this.evalE(e.arr)?
+      val i = this.evalE(e.idx)?
+      val k = this.asUInt(i)?
+      return this.arrayAt(x,k,e.checked)
+    }
+    is Expr.Record -> Value.Record(e.name.share(),this.evalList(e.fields)?)
+    is Expr.ArrayLit -> {
+      val arr = t.arrayInfo()
+      if (arr == null) { return Err(Signal.Err(b"array literal type")) }
+      Value.Array(arr.first,this.evalList(e.elems)?)
+    }
+    is Expr.ArrayRepeat -> {
+      val arr = t.arrayInfo()
+      if (arr == null) { return Err(Signal.Err(b"array repeat type")) }
+      val x = this.evalE(e.elem)?
+      var xs = Buf<U64>()
+      for (i in 0u64 until e.count) { xs.push(x) }
+      Value.Array(arr.first,xs)
+    }
+    is Expr.Ite -> {
+      val x = this.evalE(e.cond)?
+      val b = this.asBool(x)?
+      return this.evalE(if (b) e.thenE else e.elseE)
+    }
+    is Expr.Block -> {
+      val done = this.execList(e.stmts)?
+      return this.evalE(e.result)
+    }
+    is Expr.Unreachable -> { return Err(Signal.Err(b"reached `unreachable`")) }
+    is Expr.Prim -> {
+      val xs = this.evalList(e.args)?
+      this.primitive(t,e.p.share(),xs)?
+    }
+    is Expr.Tuple -> Value.Tuple(this.evalList(e.elems)?)
+    is Expr.OfPlace -> {
+      val r = this.resolve(e.p)?
+      return Ok(r.v)
+    }
+    is Expr.SliceOp -> { return Err(Signal.Err(b"slice operations are not supported by the Core evaluator")) }
+    else -> {
+      return Err(Signal.Err(b"not implemented yet: enums, Option and Result in the Core evaluator (constants)"))
+    }
+  }
+  Ok(pushValue(this.a.values,v))
+}
+partial fun EvalMachine.resolve(&mut this,id: U64): Result<Resolved,Signal> {
+  val p = this.a.places[id].share()
+  when (p) {
+    is Place.Var -> Ok(Resolved(this.getVar(p.name)?,p.name.share(),false,Buf<EvalStep>()))
+    is Place.Const -> Ok(Resolved(this.getConst(p.name)?,p.name.share(),true,Buf<EvalStep>()))
+    is Place.Index -> {
+      val r = this.resolve(p.base)?
+      val i = this.evalE(p.idx)?
+      val k = this.asUInt(i)?
+      val x = this.arrayAt(r.v,k,p.checked)?
+      var path = r.path.share()
+      path.push(EvalStep.Idx(k.truncU64()))
+      Ok(Resolved(x,r.root.share(),r.isConst,path))
+    }
+    is Place.Field -> {
+      val r = this.resolve(p.base)?
+      val x = this.fieldAt(r.v,p.index,true)?
+      var path = r.path.share()
+      path.push(EvalStep.Fld(p.index))
+      Ok(Resolved(x,r.root.share(),r.isConst,path))
+    }
+    is Place.VariantField -> Err(Signal.Err(b"not implemented yet: heap values in the Core evaluator"))
+    else -> Err(Signal.Err(b"slice places are not supported by the Core evaluator"))
+  }
+}
+partial fun EvalMachine.execList(&mut this,body: &Buf<U64>): Result<Bool,Signal> {
+  for (i in 0u64 until body.len) { val next = this.execS(body[i])? }
+  Ok(false)
+}
+// StateT over Except restores the state at the catch point.
+partial fun EvalMachine.execBody(&mut this,body: &Buf<U64>): Result<Bool,Signal> {
+  val saved = this.st.share()
+  val r = this.execList(body)
+  if (r is Err) {
+    val sig = r.error.share()
+    if (sig is Signal.Brk) { this.st = saved; return Ok(true) }
+    return Err(sig)
+  }
+  Ok(false)
+}
+partial fun EvalMachine.loopFor(&mut this,n: &Bytes,w: Width,lo: U128,hi: U128,body: &Buf<U64>): Result<Bool,Signal> {
+  var k = lo
+  while (k < hi) {
+    val ticked = this.tick()?
+    val v = pushValue(this.a.values,Value.Uint(w,k))
+    this.setVar(n,v)
+    if (this.execBody(body)?) { break }
+    k = k+1u128
+  }
+  Ok(true)
+}
+// The lexicographic order of two measures of one loop.
+fun wordsBelow(a: &Buf<U128>,b: &Buf<U128>): Bool {
+  for (i in 0u64 until a.len) {
+    if (a[i] < b[i]) { return true }
+    if (a[i] > b[i]) { return false }
+  }
+  false
+}
+partial fun EvalMachine.loopWhile(&mut this,c: U64,m: U64?,body: &Buf<U64>): Result<Bool,Signal> {
+  var prev: Buf<U128>? = null
+  while (true) {
+    val ticked = this.tick()?
+    val x = this.evalE(c)?
+    val cond = this.a.values[x].share()
+    if (cond is Value.Bool) { if (!cond.b) { break } }
+    else { return Err(Signal.Err(b"`while` condition is not a Bool")) }
+    if (m != null) {
+      val whole = this.a.exprs[m].share()
+      val ms = if (whole is Expr.Tuple) whole.elems.share() else coreOne(m)
+      var cur = Buf<U128>()
+      for (j in 0u64 until ms.len) {
+        val i = this.evalE(ms[j])?
+        cur.push(this.asUInt(i)?)
+      }
+      val last = prev.share()
+      if (last != null) { if (!wordsBelow(cur,last)) { return Err(Signal.Trap(b"measure")) } }
+      prev = Some(cur)
+    }
+    if (this.execBody(body)?) { break }
+  }
+  Ok(true)
+}
+partial fun EvalMachine.execS(&mut this,id: U64): Result<Bool,Signal> {
+  val s = this.a.stmts[id].share()
+  when (s) {
+    is Stmt.Let -> {
+      val x = this.evalE(s.init)?
+      this.setVar(s.name,x)
+    }
+    is Stmt.Assign -> {
+      val r = this.resolve(s.place)?
+      if (r.isConst) { return Err(Signal.Err(b"assignment to a constant")) }
+      val x = this.evalE(s.value)?
+      return this.store(r.root,r.path,x)
+    }
+    is Stmt.ForRange -> {
+      val l = this.evalE(s.lo)?
+      val lo = this.asUInt(l)?
+      val h = this.evalE(s.hi)?
+      val hi = this.asUInt(h)?
+      return this.loopFor(s.varName,s.w,lo,hi,s.body)
+    }
+    is Stmt.Ret -> {
+      val x = this.evalE(s.value)?
+      return Err(Signal.Ret(x,this.st.vars.share()))
+    }
+    is Stmt.Expr -> { val x = this.evalE(s.e)? }
+    is Stmt.LetTuple -> {
+      val x = this.evalE(s.init)?
+      val v = this.a.values[x].share()
+      if (v is Value.Tuple) {
+        for (i in 0u64 until s.names.len) {
+          if (i >= v.elems.len) { break }
+          val n = s.names[i].name.share()
+          if (n != null) { this.setVar(n,v.elems[i]) }
+        }
+      } else {
+        return Err(Signal.Err(coreCat(b"expected a tuple, got ",this.a.types.renderValue(this.a.values,x))))
+      }
+    }
+    is Stmt.ForChunks -> { return Err(Signal.Err(b"chunk loops are not supported by the Core evaluator")) }
+    is Stmt.While -> { return this.loopWhile(s.cond,s.measure,s.body) }
+    is Stmt.Brk -> { return Err(Signal.Brk) }
+  }
+  Ok(true)
+}
+
+fun EvalCtx.findFunc(&this,n: &Bytes): U64? {
+  for (i in 0u64 until this.funcs.len) { if (coreEq(this.funcs[i].name,n)) { return Some(i) } }
+  null
+}
+partial fun EvalMachine.evalBody(&mut this,body: U64): Result<U64,Signal> {
+  val steps = this.st.steps
+  val r = this.evalE(body)
+  if (r is Err) {
+    val sig = r.error.share()
+    if (sig is Signal.Ret) {
+      this.st = EvalSt(sig.vars.share(),steps)
+      return Ok(sig.v)
+    }
+    return Err(sig)
+  }
+  r
+}
+partial fun EvalMachine.callFn(&mut this,f: &Bytes,args: &Buf<CallArg>): Result<U64,Signal> {
+  val i = this.ctx.findFunc(f)
+  if (i == null) { return Err(Signal.Err(coreEnclose(b"cannot evaluate a call to `",f,b"` here"))) }
+  val fn = this.ctx.funcs[i].share()
+  val body = fn.body
+  if (body == null) { return Err(Signal.Err(coreEnclose(b"cannot evaluate extern function `",f,b"`"))) }
+  if (fn.params.len != args.len) { return Err(Signal.Err(coreEnclose(b"arity mismatch calling `",f,b"`"))) }
+  var binds = Buf<NamedValue>()
+  var wbs = Buf<WriteBack>()
+  for (j in 0u64 until args.len) {
+    val a = args[j]
+    val x = when (a) {
+      is CallArg.Val -> this.evalE(a.e)?
+      is CallArg.RefTemp -> this.evalE(a.e)?
+      is CallArg.Ref -> {
+        val r = this.resolve(a.p)?
+        r.v
+      }
+      is CallArg.RefMut -> {
+        val r = this.resolve(a.p)?
+        if (r.isConst) { return Err(Signal.Err(b"`&mut` borrow of a constant")) }
+        wbs.push(WriteBack(fn.params[j].name.share(),r.root.share(),r.path.share()))
+        r.v
+      }
+    }
+    binds = corePrepend(NamedValue(fn.params[j].name.share(),x),binds)
+  }
+  val saved = this.st.vars.share()
+  this.st.vars = binds
+  val res = this.evalBody(body)?
+  val last = this.st.vars.share()
+  this.st.vars = saved
+  for (j in 0u64 until wbs.len) {
+    val v = lookupValue(last,wbs[j].param)
+    if (v == null) { return Err(Signal.Err(b"lost &mut parameter")) }
+    val stored = this.store(wbs[j].root,wbs[j].path,v)?
+  }
+  Ok(res)
+}
+fun evalMachine(a: &CoreArena,cv: Buf<NamedValue>,fs: Buf<Func>,maxSteps: U64,prims: EvalPrims): EvalMachine =
+  EvalMachine(EvalCtx(cv,fs,maxSteps,prims),EvalSt(Buf<NamedValue>(),0u64),a.share())
+partial fun CoreArena.evalClosed(&mut this,cv: Buf<NamedValue>,e: U64,prims: EvalPrims): Result<U64,Bytes> {
+  var m = evalMachine(this,cv,Buf<Func>(),EVAL_MAX_STEPS,prims)
+  val r = m.evalE(e)
+  when (r) {
+    is Ok -> {
+    this.values = m.a.values.share()
+    return Ok(r.value)
+    }
+    is Err -> Err(r.error.signalMsg())
+  }
+}
+partial fun CoreArena.runFunction(&mut this,p: &Program,n: &Bytes,args: &Buf<U64>,maxSteps: U64,prims: EvalPrims): Result<EvalOutput,Bytes> {
+  var cv = Buf<NamedValue>()
+  for (j in 0u64 until p.consts.len) { cv.push(NamedValue(p.consts[j].name.share(),p.consts[j].value)) }
+  val i = p.findFunc(n)
+  if (i == null) { return Err(coreEnclose(b"no function `",n,b"`")) }
+  val fn = p.funcs[i].share()
+  val body = fn.body
+  if (body == null) { return Err(b"extern") }
+  var m = evalMachine(this,cv,p.funcs.share(),maxSteps,prims)
+  for (j in 0u64 until fn.params.len) {
+    if (j >= args.len) { break }
+    m.st.vars.push(NamedValue(fn.params[j].name.share(),args[j]))
+  }
+  val r = m.evalBody(body)
+  when (r) {
+    is Ok -> {
+    var outs = Buf<U64>()
+    for (j in 0u64 until fn.params.len) {
+      if (fn.params[j].mode == BorrowMode.RefMut) {
+        val x = lookupValue(m.st.vars,fn.params[j].name)
+        if (x != null) { outs.push(x) }
+      }
+    }
+    this.values = m.a.values.share()
+    return Ok(EvalOutput(r.value,outs))
+    }
+    is Err -> Err(r.error.signalMsg())
+  }
+}
+partial fun St.constNat(&this,a: &mut CoreArena,e: U64,prims: EvalPrims): U128? {
+  val r = a.evalClosed(this.cvals.share(),e,prims)
+  if (r is Ok) {
+    val v = a.values[r.value].share()
+    if (v is Value.Uint) { return Some(v.n) }
+  }
+  null
+}

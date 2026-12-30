@@ -103,6 +103,10 @@ writes none of them; `CLEVER_FLOW_SEQUENTIAL=1` forces the sequential optimizer 
 `--no-cache` builds write byte-identical C, also after edits that change a signature, an effect,
 a generic or line positions.
 
+`clever cache stats` prints the size of every cache; `clever cache gc [--max-mb N] [--dry-run]`
+removes the entries used longest ago until at most N MB (default 512) are left. It keeps temporary
+files somebody may be writing, the package store and the proof caches.
+
 On a 2,001-function program, a one-line `--dev` edit rebuilds in about 2.5 s (62.8 s before
 the caches; 2026-11-28, M5 Max under load). The whole program is still elaborated on every
 build, which dominates edits of large programs; a per-function elaboration cache and a

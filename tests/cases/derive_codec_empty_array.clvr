@@ -1,0 +1,86 @@
+// `@derive(Codec<Scale>)` and `@derive(Codec<Json>)` of `Array<T, 0>` (SPEC-v3 §3.6): an array
+// of no elements has no bytes in the encoding, so the decoder reads none.
+const Z: U64 = 0u64
+const TWO: U64 = 2u64
+
+@derive(Codec<Scale>)
+data P(val a: Array<U32, 0>, val y: U32, val z: U32)
+
+@derive(Codec<Scale>)
+data Q(val a: Array<U32, Z>, val b: Array<U16, TWO>, val c: Array<Array<U8, 0>, 2>, val y: U32)
+
+@derive(Codec<Scale>)
+enum E { A(val a: Array<U32, 0>, val y: U32), B }
+
+@derive(Codec<Json>)
+data J(val a: Array<U32, 0>, val b: Array<U8, Z>, val c: Array<U16, TWO>, val y: U32)
+
+// what follows the value in the buffer is not read
+export fun scaleLit(n: U32): U64 {
+  val e: Array<U32, 0> = [0u32; 0]
+  var out = Buf<U8>()
+  scaleEncode(P(e, n, n +% 1u32), out)
+  out.pushLe32(n +% 2u32)
+  val r = scaleDecode<P>(out, 0u64)
+  when (r) {
+    is Ok -> r.value.value.y.toU64() * 1000u64 + r.value.value.z.toU64()
+    is Err -> 424242u64
+  }
+}
+
+// a valid encoding with nothing after it
+export fun scaleExact(n: U32): U64 {
+  val e: Array<U32, 0> = [0u32; 0]
+  var out = Buf<U8>()
+  scaleEncode(P(e, n, n +% 1u32), out)
+  val r = scaleDecode<P>(out, 0u64)
+  when (r) {
+    is Ok -> r.value.value.y.toU64() * 1000u64 + r.value.value.z.toU64()
+    is Err -> 424242u64
+  }
+}
+
+// lengths that are named constants, and an empty array as an element
+export fun scaleNamed(n: U32): U64 {
+  val e: Array<U32, 0> = [0u32; 0]
+  val f: Array<U8, 0> = [0u8; 0]
+  var out = Buf<U8>()
+  scaleEncode(Q(e, [n.truncU16(), 5u16], [f, f], n), out)
+  val len = out.len
+  val r = scaleDecode<Q>(out, 0u64)
+  when (r) {
+    is Ok -> r.value.value.y.toU64() * 1000000u64 + r.value.value.b[0].toU64() * 1000u64 +
+      r.value.value.b[1].toU64() * 100u64 + len
+    is Err -> 424242u64
+  }
+}
+
+export fun scaleEnum(n: U32): U64 {
+  var out = Buf<U8>()
+  scaleEncode(E.A([], n), out)
+  val r = scaleDecode<E>(out, 0u64)
+  when (r) {
+    is Ok -> out.len
+    is Err -> 424242u64
+  }
+}
+
+fun <T: Codec<Json>> text(x: &T): Bytes {
+  var out = Bytes()
+  x.encode(out)
+  out
+}
+fun <T: Codec<Json>> back(b: &Bytes): T? {
+  val r = T.decode(b, 0u64)
+  when (r) {
+    is Ok -> if (r.value.next == b.len) { r.value.value } else { null }
+    is Err -> null
+  }
+}
+
+// the text, and the last two fields of what decoding it gives back
+export fun json(n: U32): String {
+  val out = text(J([], [], [n.truncU16(), 5u16], n))
+  val x = back<J>(out)
+  if (x != null) { "${String(out)} ${x.y} ${x.c[1]}" } else { "${String(out)} rejected" }
+}
