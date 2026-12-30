@@ -217,6 +217,20 @@ partial fun emitSpMem(o: &mut Obj, load: Bool, rt: U32, off: U64, szl: U64, fp: 
     o.w32(encAddImm(1u32, 17u32, 31u32, (off >> 12u64).truncU32(), 1u32))
     base = 17u32
     o2 = off & 0xFFFu64
+  } else if ((off & ((1u64 << szl) - 1u64)) != 0u64 && (off & 0xFFFu64) < 256u64 && off < 0x1000000u64) {
+    // not a multiple of the size: the form with a byte offset (ldur / stur)
+    if (off >= 4096u64) {
+      o.w32(encAddImm(1u32, 17u32, 31u32, (off >> 12u64).truncU32(), 1u32))
+      base = 17u32
+    }
+    val q = fp && szl == 4u64
+    o.w32(0x38000000u32 | (if (q) 0x800000u32 else szl.truncU32() << 30u32) | (if (fp) 0x4000000u32 else 0u32) |
+      (if (load) 0x400000u32 else 0u32) | ((off & 0xFFFu64).truncU32() << 12u32) | (base << 5u32) | rt)
+    return
+  } else if ((off & ((1u64 << szl) - 1u64)) != 0u64 && off < 4096u64) {
+    o.w32(encAddImm(1u32, 17u32, 31u32, off.truncU32(), 0u32))
+    base = 17u32
+    o2 = 0u64
   } else if ((off >> szl) >= 4096u64 || (off & ((1u64 << szl) - 1u64)) != 0u64) {
     emitMovImm(o, 17u32, off, 1u32)
     o.w32(0x8B206000u32 | (17u32 << 16u32) | (31u32 << 5u32) | 17u32)   // add x17, sp, x17 (uxtx)
@@ -1314,6 +1328,7 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == A_VFMAX) { o.w32(encVFmax(fz, rd, ra, rb)); return }
   if (op == A_VFMLA) { o.w32(encVFmla(fz, rd, ra, rb)); return }
   if (op == A_VDUP) {
+    if (ra == 31u32) { o.w32(0x6F00E400u32 | rd); return }      // movi v.2d, #0
     val imm5 = (1u32 << sz)
     o.w32(encVDupG(imm5, rd, ra))
     return

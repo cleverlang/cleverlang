@@ -16,8 +16,10 @@ package nat
 const SROA_BYTES: U64 = 512u64   // the largest slot
 const SROA_ELEMS: U64 = 32u64    // the most elements of one
 // fills and copies of at most this many bytes that are left become loads and stores
-const SMALL_FILL: U64 = 64u64
-const SMALL_COPY: U64 = 64u64
+// (a fill on x86-64, which has no store of two registers: SMALL_FILL_X64)
+const SMALL_FILL: U64 = 128u64
+const SMALL_FILL_X64: U64 = 64u64
+const SMALL_COPY: U64 = 128u64
 
 // what a call does: 1 fills (__rt_memset), 2 copies (__rt_memmove, __rt_memcpy) memory; 0 otherwise
 partial fun M.memCall(&this, i: U32): U64 {
@@ -424,6 +426,7 @@ partial fun M.maySlot(&this, p: U32, s: U64): Bool {
 partial fun M.expandMem(&mut this, f: U32): U64 {
   var n = 0u64
   var uses = Buf<U32>()
+  val fillMost = if (this.regs[R_TARGET] == 1u64) SMALL_FILL_X64 else SMALL_FILL
   val bs = this.liveBlocks(f)
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
@@ -441,7 +444,7 @@ partial fun M.expandMem(&mut this, f: U32): U64 {
           if (len == 0u64 || (kind == 1u64 && this.iOp[d.toU64()] == O_SLOTADDR && this.filledAgain(i, this.iImm[d.toU64()], 0u64, len))) {
             this.remove(i)
             n = n + 1u64
-          } else if (kind == 1u64 && len <= SMALL_FILL && this.isC(s)) {
+          } else if (kind == 1u64 && len <= fillMost && this.isC(s)) {
             this.smallRange(i, d, NONE, this.cv(s), len)
             n = n + 1u64
           } else if (kind == 2u64 && len <= SMALL_COPY) {
@@ -462,13 +465,15 @@ partial fun M.smallRange(&mut this, i: U32, d: U32, s: U32, b: U64, len: U64) {
   var os = Buf<U64>()
   var vs = Buf<U32>()
   var p = 0u64
+  // zeros go by words: a store of zero needs no register, and arm64 pairs two (stp xzr, xzr)
+  val words = s == NONE && (b & 255u64) == 0u64
   while (p < len) {
     val r = len - p
-    val t = if (r >= 16u64) T_V64X2 else if (r >= 8u64) T_I64 else if (r >= 4u64) T_I32 else if (r >= 2u64) T_I16 else T_I8
+    val t = if (r >= 16u64 && !words) T_V64X2 else if (r >= 8u64) T_I64 else if (r >= 4u64) T_I32 else if (r >= 2u64) T_I16 else T_I8
     ts.push(t)
     os.push(p)
     if (s != NONE) { val v = this.accessAt(i, t, s, p, NONE); vs.push(v) }
-    else if (p >= 16u64 && t == T_V64X2) { vs.push(vs[0u64]) }
+    else if (p >= tySize(t) && t == ts[0u64]) { vs.push(vs[0u64]) }
     else { val v = this.fillConst(i, t, b); vs.push(v) }
     p = p + tySize(t)
   }
