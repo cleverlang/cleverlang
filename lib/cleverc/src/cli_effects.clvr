@@ -16,14 +16,26 @@ import std.strings.*
 
 // What the commands of cli_*.clvr have in common: files, and the options of cleverc itself.
 data CliRequest(val files: Buf<String>,val opts: MirrorOptions,val load: LoadOptions,val timing: Bool,val bad: Bool)
-partial fun cliOptions(args: &Args,root: String,cache: String,jobs: U64): MirrorOptions {
+partial fun cliOptions(args: &Args,proc: &mut Proc,toolchain: String,cache: String,jobs: U64): MirrorOptions {
+  val root = nativeRoot(args,proc,toolchain)
   var r = if (root == ".") "" else root
   if (r != "" && !r.endsWith("/")) { val s = "$r/"; r = s }
   MirrorOptions(r,hostPlatform(),false,false,cache,false,jobs)
 }
+// Is a file of the command outside this directory? Fs has no way there.
+partial fun cliOutside(args: &Args): Bool {
+  for (i in 1u64 until args.len()) {
+    val a = String(args.bytes(i))
+    if (a == "--") { break }
+    if (a.startsWith("-")) { continue }
+    val p = cliPath(args,a)
+    if (p.startsWith("/") || p == ".." || p.startsWith("../")) { return true }
+  }
+  false
+}
 partial fun cliLoad(args: &Args,opts: &MirrorOptions): LoadOptions =
   loadOptionsFromArgs(args,Some("${opts.root}lib/std"),false,Buf<StringPair>())
-partial fun cliRequest(args: &Args,skip: &String): CliRequest {
+partial fun cliRequest(args: &Args,proc: &mut Proc,skip: &String): CliRequest {
   var files = Buf<String>()
   var root = ""
   var cache = ""
@@ -48,7 +60,7 @@ partial fun cliRequest(args: &Args,skip: &String): CliRequest {
     if (a.startsWith("-")) { bad = true }
     files.push(a)
   }
-  val opts = cliOptions(args,root,cache,jobs)
+  val opts = cliOptions(args,proc,root,cache,jobs)
   val load = cliLoad(args,opts)
   val one = files.len == 1
   CliRequest(files,opts,load,timing,bad || !one)
@@ -119,8 +131,8 @@ partial fun effectsRender(p: &Program,uses: &Buf<McUse>): Bytes {
   }
   out
 }
-suspend fun effectsCommand(fs: &mut Fs,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
-  val r = cliRequest(args,"--effects")
+suspend fun effectsCommand(fs: &mut Fs,proc: &mut Proc,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+  val r = cliRequest(args,proc,"--effects")
   if (r.bad) { err.println(b"usage: cleverc check --effects FILE [--toolchain DIR] [--cache DIR] [--jobs N] [--time]"); return 2 }
   val begin = c.now()
   var t = PhaseTimes(begin,MfStats(0,0,0,0))
@@ -811,8 +823,8 @@ partial fun hashRender(core: &ElabOutput): Bytes {
   }
   text
 }
-suspend fun hashCommand(fs: &mut Fs,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
-  val r = cliRequest(args,"")
+suspend fun hashCommand(fs: &mut Fs,proc: &mut Proc,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+  val r = cliRequest(args,proc,"")
   if (r.bad) { err.println(b"usage: cleverc hash FILE [--toolchain DIR] [--cache DIR] [--jobs N] [--time]"); return 2 }
   val begin = c.now()
   var t = PhaseTimes(begin,MfStats(0,0,0,0))

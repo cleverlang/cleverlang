@@ -20,7 +20,7 @@ import std.strings.*
 //
 // An interpreter prints the result of `main`. Here a second `main`, written for the type of the
 // result, calls the script's and prints what it returned. What that cannot do is left to the Lean
-// driver: exit status 125 (SCRIPT_LEAN) and a line on standard error that says why.
+// driver: exit status 125 (SCRIPT_LEAN) of scriptCommand and why, for scriptMain.
 
 const SCRIPT_LEAN: U8 = 125
 // where the text of the second `main` is, on line 1: far behind what a file has there
@@ -378,7 +378,7 @@ partial fun scriptWrap(core: &ElabOutput,whole: &ElabOutput,ret: U64,io: Bool,is
 
 data ScriptUnit(val src: String,val core: ElabOutput,val wrapped: Bool)
 // What a script is as a program. status: 0, or that of the command after it said what is wrong.
-suspend fun scriptUnit(fs: &mut Fs,args: &Args,a: &ScriptArgs,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,err: &mut Out,status: &mut U8): ScriptUnit {
+suspend fun scriptUnit(fs: &mut Fs,args: &Args,a: &ScriptArgs,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,err: &mut Out,lean: &mut String,status: &mut U8): ScriptUnit {
   val file = a.file.share()
   val none = ScriptUnit("",ElabOutput(coreProgram(),Buf<IndexEntry>(),coreArena()),false)
   status = 1
@@ -454,7 +454,7 @@ suspend fun scriptUnit(fs: &mut Fs,args: &Args,a: &ScriptArgs,r: &MirrorRequest,
       }
     }
   }
-  err.println("cleverc script: $why needs the Lean `clever`".utf8)
+  lean = why
   status = SCRIPT_LEAN
   none
 }
@@ -478,12 +478,12 @@ partial fun scriptFound(fs: &mut Fs,r: &MirrorRequest,k: ScriptKind,c: &mut Cloc
   val saved = ticket.save(fs,r,src,wall,".tmp${c.now()}")
   true
 }
-suspend fun scriptBuild(fs: &mut Fs,args: &Args,a: &ScriptArgs,r: &MirrorRequest,c: &mut Clock,err: &mut Out,kind: &mut ScriptKind): U8 {
+suspend fun scriptBuild(fs: &mut Fs,args: &Args,a: &ScriptArgs,r: &MirrorRequest,c: &mut Clock,err: &mut Out,lean: &mut String,kind: &mut ScriptKind): U8 {
   val wall = c.wallNow()
   var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
   var n = NatStats()
   var status = 0u8
-  val u = scriptUnit(fs,args,a,r,c,t,err,status)
+  val u = scriptUnit(fs,args,a,r,c,t,err,lean,status)
   if (status != 0) { return status }
   val built = scriptEmit(fs,u.core,r,c,t,n,err,kind,u.wrapped)
   if (built is Err) { err.println(cliError(a.file,relocate(u.src,built.error)).utf8); return 1 }
@@ -565,12 +565,12 @@ partial fun scriptTrapAt(b: &Bytes): U64 {
   while (at > 0 && b[at-1] != 10) { at -= 1 }
   if (lprefix(lpart(b,at,b.len),b"trap: ")) at else b.len
 }
-suspend fun scriptCommand(fs: &mut Fs,proc: &mut Proc,inp: &mut In,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+suspend fun scriptCommand(fs: &mut Fs,proc: &mut Proc,inp: &mut In,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out,lean: &mut String): U8 {
   val a = scriptArgs(args)
-  if (a.lean != "") { err.println("cleverc script: ${a.lean} needs the Lean `clever`".utf8); return SCRIPT_LEAN }
+  if (a.lean != "") { lean = a.lean.share(); return SCRIPT_LEAN }
   if (a.bad) { err.println(b"usage: cleverc script [--native] F.clvs [--toolchain DIR] [--cache DIR] [--jobs N] [--time] [-- ARGS]"); return 2 }
   val begin = c.now()
-  var opts = cliOptions(args,a.root.share(),a.cache.share(),a.jobs)
+  var opts = cliOptions(args,proc,a.root.share(),a.cache.share(),a.jobs)
   // -O1 of lib/nat can lose a check whose operands are constants, so only --native optimizes
   val level = if (a.native) 2u64 else 0u64
   opts.optimize = level != 0
@@ -579,7 +579,7 @@ suspend fun scriptCommand(fs: &mut Fs,proc: &mut Proc,inp: &mut In,c: &mut Clock
   opts.nat = true
   opts.sec = NatSec()
   val load = cliLoad(args,opts)
-  val dir = if (a.cache != "") a.cache.share() else "${opts.root}lib/cleverc/out"
+  val dir = if (a.cache != "") a.cache.share() else "lib/cleverc/out"
   val path = cliPath(args,a.file)
   val stdDir = load.stdDir.share()
   val std = stdDir ?: "-"
@@ -598,11 +598,23 @@ suspend fun scriptCommand(fs: &mut Fs,proc: &mut Proc,inp: &mut In,c: &mut Clock
     if (!scriptFound(fs,r,kind,c)) {
       kind = ScriptKind.Input
       if (!scriptFound(fs,r,kind,c)) {
-        val status = scriptBuild(fs,args,a,r,c,err,kind)
+        val status = scriptBuild(fs,args,a,r,c,err,lean,kind)
         if (status != 0) { return status }
       }
     }
   }
   if (a.timing) { printMs(err,"build",c.now()-begin) }
   scriptRun(fs,proc,inp,c,args,a,r,kind,out,err)
+}
+// What scriptCommand leaves to Lean goes there, as the other commands of cli_frontdoor.clvr do,
+// unless that is not wanted or the command has options of cleverc.
+suspend fun scriptMain(fs: &mut Fs,proc: &mut Proc,inp: &mut In,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+  var lean = ""
+  val status = scriptCommand(fs,proc,inp,c,args,out,err,lean)
+  if (status != SCRIPT_LEAN) { return status }
+  val a = scriptArgs(args)
+  val engine = envString(args,"CLEVER_ENGINE") ?: ""
+  if (engine != "nat" && a.root == "" && a.cache == "" && a.jobs == 32 && !a.timing) { return delegateToLean(args,proc,err) }
+  err.println("cleverc script: $lean needs the Lean `clever`".utf8)
+  SCRIPT_LEAN
 }

@@ -10,6 +10,7 @@ import concurrent.futures as cf, os, pathlib, shutil, stat, subprocess, sys, tim
 sys.path.insert(0,'tests/fmt')
 from perturb import perturb
 c=os.path.abspath(sys.argv[1]); W=pathlib.Path('lib/cleverc/out')/f'tools-{os.getpid()}'; W.mkdir(parents=True)
+os.environ['CLEVER_ENGINE']='nat'  # nothing goes to Lean behind our back
 CACHE=str(W/'cache'); JOBS=max(2,min(8,(os.cpu_count() or 2)//3)); bad=[]
 def check(ok,why,more=''):
     print('ok ' if ok else 'BAD',why,'' if ok else str(more)[:900],flush=True)
@@ -210,6 +211,8 @@ def script_parity():
         return run(L,'script',*o,f,'--',*ARGS,inp=b'hello',env=e),script(f,*o)
     got=each(one,todo); check(all(a==b for a,b in got),f'script: {len(todo)} runs as Lean',[(str(x[0]),x[1],a,b) for x,(a,b) in zip(todo,got) if a!=b])
     a=[run(x,'script',*o,'tools/torture/gen.clvs','--','5','--profile','heap') for x,o in ((L,[]),(c,['--cache',CACHE]))]
+    auto={**os.environ,'CLEVER_ENGINE':'auto','CLEVER_LEAN_BIN':L}; o=['tests/script/io.clvs','--root','tests/script/root','--','three.txt','one.txt']
+    r=run(c,'script',*o,env=auto); check(r==(0,b'three.txt: 3\none.txt: 1\ntotal: 4\n',b''),'script --root goes to Lean',r)
     check(a[0]==a[1] and a[0][0]==0 and len(a[0][1])>1000,'tools/torture/gen.clvs as Lean',[(x[0],len(x[1]),x[2]) for x in a])
 
 def timings():
