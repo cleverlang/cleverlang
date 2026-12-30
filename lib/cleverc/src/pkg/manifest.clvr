@@ -18,7 +18,7 @@ data ProfileOverrides(val name: String, val kvs: Buf<StringPair>)
 data Manifest(val name: String?, val deps: Buf<Dep>, val objects: Buf<String>, val heap: String?,
   val stack: String?, val codeBudget: String?, val consensus: Bool, val members: Buf<String>,
   val workspace: Bool, val bins: Buf<Target>, val tests: Buf<Target>,
-  val profiles: Buf<ProfileOverrides>, val overrides: Buf<Dep>)
+  val profiles: Buf<ProfileOverrides>, val overrides: Buf<Dep>, val entry: String? = null, val link: Bool = false)
 
 fun emptyManifest(): Manifest = Manifest(null,Buf<Dep>(),Buf<String>(),null,null,null,false,
   Buf<String>(),false,Buf<Target>(),Buf<Target>(),Buf<ProfileOverrides>(),Buf<Dep>())
@@ -296,6 +296,7 @@ partial fun parseManifest(file: &String, text: &String): Result<Manifest,String>
   for (i in 0u64 until t.sections.len) {
     val sec = t.sections[i].share()
     val sn = sec.name.share()
+    if (sn == "link") { m.link = true }
     if (sn == "") {
       if (sec.kvs.len != 0) { return Err("$file: keys must be inside a section (`[package]`, `[deps]`, ...)") }
     } else if (sn == "[[bin]]" || sn == "[[test]]") {
@@ -308,21 +309,25 @@ partial fun parseManifest(file: &String, text: &String): Result<Manifest,String>
     } else if (sn.startsWith("profile.")) {
       m.profiles.push(t.profile(file,sec)?)
     } else {
-      if (sn != "package" && sn != "deps" && sn != "override" && sn != "workspace" && sn != "link" && sn != "build") {
-        return Err("$file: unknown section `[$sn]` (package, deps, link, build, workspace, override, profile.*, [[bin]], [[test]])")
+      if (sn != "package" && sn != "deps" && sn != "dependencies" && sn != "override" && sn != "workspace" && sn != "link" && sn != "build") {
+        return Err("$file: unknown section `[$sn]` (package, deps, dependencies, link, build, workspace, override, profile.*, [[bin]], [[test]])")
       }
       for (j in 0u64 until sec.kvs.len) {
         val k = sec.kvs[j].key.share()
         val v = t.values[sec.kvs[j].value].share()
-        if (sn == "package") {
-          if (k != "name") { return Err("$file: unknown key `$k` in [package] (only `name`)") }
+        if (sn == "package" && k == "entry") {
+          val x = strOf(file,"[package]",k,v)?
+          if (x.startsWith("/") || "/$x/".contains("/../")) { return Err("$file: entry must be inside the package") }
+          m.entry = x
+        } else if (sn == "package") {
+          if (k != "name") { return Err("$file: unknown key `$k` in [package] (`name`, `entry`)") }
           val n = strOf(file,"[package]",k,v)?
           if (!isPkgName(n)) { return Err("$file: package name `$n` must be dotted identifiers (`a.b`)") }
           if (n == "self" || n.startsWith("self.")) {
             return Err("$file: package name `$n`: `self` is reserved (`import self.net..` names this package's own modules)")
           }
           m.name = n
-        } else if (sn == "deps") {
+        } else if (sn == "deps" || sn == "dependencies") {
           m.deps.push(t.parseDep(file,k,v,false)?)
           names.push(k)
         } else if (sn == "override") {

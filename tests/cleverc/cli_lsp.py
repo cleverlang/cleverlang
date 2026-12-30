@@ -2,7 +2,7 @@
 """`cleverc lsp`: cli_lsp.py COMPILER [SECTION..], from the repository root. A session from initialize to exit over
 pipes, the transcripts of the Lean server (tests/lsp), packages with unsaved files, URIs, framing, exit
 statuses, and the time from didChange to publishDiagnostics."""
-import json, os, pathlib, re, shutil, statistics, subprocess, sys, threading, time
+import json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, threading, time
 c=os.path.abspath(sys.argv[1]); root=os.getcwd(); W=pathlib.Path('lib/cleverc/out')/f'lsp-{os.getpid()}'; W.mkdir(parents=True)
 bad=[]
 def check(ok,why,more=''):
@@ -150,7 +150,14 @@ def packages():
     o='file:///elsewhere/x.clvr'; s=Server(); s.ask('initialize')
     check(s.open(o,OK)==[] and s.get('definition',o,*at(OK,'add(y'))['uri']==o,'a file outside the directory')
     d1=s.edit(o,A); check(len(d1)==1 and 'CLEVER_ROOT' in d1[0]['message'],'with imports it says what to do',d1); s.end()
-    # from another directory, with an environment whose PWD is not it
+    # the workspace of a user: another directory, where the toolchain is found by the compiler's own place
+    with tempfile.TemporaryDirectory() as t:
+        x='file://'+os.path.join(t,'x.clvr'); T='import std.strings.*\n\nfun f(s: &String): Bool = s.contains("x")\n'
+        env={k:v for k,v in os.environ.items() if not k.startswith('CLEVER_')}
+        s=Server(cwd=t,env=dict(env,PWD='/nowhere')); s.ask('initialize'); check(s.open(x,T)==[],'a workspace elsewhere')
+        g=s.get('definition',x,*at(T,'contains')); check(g and os.path.realpath(g['uri'][7:])==os.path.realpath('lib/std/src/strings/strings.clvr'),'definition: std from there',g)
+        check(s.end()==0 and os.listdir(t)==[],'and nothing is written there',os.listdir(t))
+    # the whole disk, with an environment whose PWD is not it
     s=Server('--toolchain',root,env=dict(os.environ,CLEVER_ROOT='/',PWD='/')); s.ask('initialize')
     check(s.open(ua,A)==[],'CLEVER_ROOT=/ with an absolute --toolchain'); s.end()
 
@@ -171,14 +178,16 @@ def framing():
 def latency():
     std='import std.strings.*\nimport std.json.*\n\nfun keys(s: &String): U64 { val j = parseJson(s); if (j is Err) { return 0 }; j!!.size() }\nfun has(s: &String): Bool = s.trim().contains("a")\n'
     big=open('lib/cleverc/src/main.clvr').read()
-    for name,u,text,n in [('one file',uri(W/'l.clvr'),OK,60),('std.strings and std.json',uri(W/'m.clvr'),std,16),('cleverc itself (main.clvr)',uri('lib/cleverc/src/main.clvr'),big,6)]:
-        s=Server(); s.ask('initialize'); d=s.open(u,text); check(d==[],f'{name}: clean',d); ts=[]
+    env={k:v for k,v in os.environ.items() if not k.startswith('CLEVER_')}; away=tempfile.mkdtemp()
+    for name,u,text,n in [('one file',uri(W/'l.clvr'),OK,60),('one file, in another directory',uri(os.path.join(away,'l.clvr')),OK,60),('std.strings and std.json',uri(W/'m.clvr'),std,16),('cleverc itself (main.clvr)',uri('lib/cleverc/src/main.clvr'),big,6)]:
+        s=Server(cwd=away,env=env) if away in u else Server(); s.ask('initialize'); d=s.open(u,text); check(d==[],f'{name}: clean',d); ts=[]
         for k in range(n):
             t=text+(f'fun lat{k}(): U64 = {k}\n' if k%2 else f'fun lat{k}(): U64 = true\n'); a=time.perf_counter(); d=s.edit(u,t); ts.append((time.perf_counter()-a)*1e3)
             if len(d)!=1-k%2: check(False,f'{name}: edit {k}',d); break
         l,ch=at(text,re.search(r'\n(?:partial |suspend )*fun (\w+\()',text)[1]); s.edit(u,text); a=time.perf_counter(); h=s.get('hover',u,l,ch); h1=(time.perf_counter()-a)*1e3; a=time.perf_counter(); s.get('hover',u,l,ch); h2=(time.perf_counter()-a)*1e3
         check(h is not None,f'{name}: hover'); s.end(); ts.sort()
         print(f'   didChange -> publishDiagnostics, {name}: median {statistics.median(ts):.1f} ms, p95 {ts[int(len(ts)*.95)]:.1f} ms, min {ts[0]:.1f} ms; hover {h1:.1f} ms, again {h2:.1f} ms',flush=True)
+    os.rmdir(away)
 try:
     for t in [session,transcripts,packages,framing,latency]:
         if len(sys.argv)<3 or t.__name__ in sys.argv[2:]: t()

@@ -159,7 +159,11 @@ fun __fs_walk(dir: U64, c: U64, n: U64, flags: U64, perm: U64): U64 {
   base
 }
 fun __fs_open(fs: U64, p: U64, n: U64, flags: U64, perm: U64): U64 {
-  val dir = __fs_view(fs)
+  val root = __front_dir(fs, p, n)
+  if (root != FS_FAIL && flags == FS_FILE) { return __fs_open_at(root, p + 11, n - 11, flags, perm) }
+  __fs_open_at(__fs_view(fs), p, n, flags, perm)
+}
+fun __fs_open_at(dir: U64, p: U64, n: U64, flags: U64, perm: U64): U64 {
   if (dir == FS_FAIL) { return FS_FAIL }
   if (n == 1 && flags == FS_DIR) {
     if (__peek8(p) == 46u8) {
@@ -310,7 +314,11 @@ fun __rt_fs_take_error(fs: U64): U64 {
 // a final link is read and its target resolved below the directory that holds it.
 fun __fs_meta(fs: U64, p: U64, n: U64, st: U64, follow: Bool): U64 {
   __fs_count(fs)
-  val view = __fs_view(fs)
+  val root = __front_dir(fs, p, n)
+  if (root != FS_FAIL) { return __fs_meta_at(root, p + 11, n - 11, st, follow) }
+  __fs_meta_at(__fs_view(fs), p, n, st, follow)
+}
+fun __fs_meta_at(view: U64, p: U64, n: U64, st: U64, follow: Bool): U64 {
   if (view == FS_FAIL) { return FS_FAIL }
   if (n == 1 && !follow) {
     if (__peek8(p) == 46u8) {
@@ -545,7 +553,8 @@ fun __rt_fs_entry(fs: U64, p: U64, n: U64, k: U64, dst: U64, cap: U64): U64 {
     }
     __rt_unguard(__global(152))
   }
-  val fd = __fs_open(fs, p, n, FS_DIR, 0)
+  val root = __front_dir(fs, p, n)
+  val fd = if (root == FS_FAIL) __fs_open(fs, p, n, FS_DIR, 0) else __fs_open_at(root, p + 11, n - 11, FS_DIR, 0)
   if (__rt_is_err(fd)) { return FS_FAIL }
   __rt_guard(__global(152))
   val c = __rt_table(__global(303), 80)
@@ -944,6 +953,7 @@ fun __proc_wait(pid: U64, st: U64): U64 {
 }
 fun __rt_proc_start(proc: U64, args: U64, n: U64, count: U64, path: U64, pn: U64, cwd: U64, cn: U64, ms: U64, rec: U64, rn: U64): U64 {
   __fs_count(proc - 8)
+  if (pn == 17 && __rt_memcmp(path, __peek64(b"/dev/null/clever\x00"), 17) == 0) { return __front_start(args, count, rec) }
   if (TARGET_OS == 0) { if (__llvm_is(path)) { return __llvm_start(args, n, count, cwd, rec) } }
   val argv = __rt_calloc((count + 1) * 8)
   var at = 0u64
@@ -1009,6 +1019,7 @@ fun __proc_left(rec: U64, most: U64): U64 {
 }
 fun __rt_proc_next(proc: U64, rec: U64, rn: U64, buf: U64, n: U64): U64 {
   __fs_count(proc - 8)
+  if (__peek64(rec) == FS_FAIL) { return __front_next(rec, buf, n) }
   if (TARGET_OS == 0) { if (__peek64(rec) == 0) { return __llvm_next(rec, buf, n) } }
   while (__peek64(rec + 8) != FS_FAIL || __peek64(rec + 16) != FS_FAIL) {
     val left = __proc_left(rec, 1000000)
@@ -1035,6 +1046,10 @@ fun __rt_proc_next(proc: U64, rec: U64, rn: U64, buf: U64, n: U64): U64 {
 }
 fun __rt_proc_finish(proc: U64, rec: U64, rn: U64, late: U64): U64 {
   __fs_count(proc - 8)
+  if (__peek64(rec) == FS_FAIL) {
+    if (__peek64(rec + 8) != 0) { __rt_free(__peek64(rec + 8), 4097) }
+    return 0
+  }
   if (TARGET_OS == 0) { if (__peek64(rec) == 0) { return __llvm_finish(rec) } }
   __proc_shut(rec + 8)
   __proc_shut(rec + 16)

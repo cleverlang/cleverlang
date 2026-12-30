@@ -7,8 +7,8 @@ import self.syntax.{Token,Tok,Pos,Keyword,keywordAll,keywordOf,isIdentChar,isIde
 import self.core.{IndexEntry,ElabOutput,ElabContext,ProgramHooks,Platform,Func,DeclExtra,ScriptInfo,ScriptLoop,PosName,Pos as CorePos,
   elabStart,syntaxArena as coreSyntax}
 import self.core_passes.{MpProgram,mpPlatformOfCross}
-import self.flow.MfStats
-import self.wire.{PassFacts,WireSource,wireParse,wirePreludes,wireSurface,wireSource,wirePasses}
+import self.flow.{MfStats,nativeVersion}
+import self.wire.{PassFacts,PreludeStore,WireSource,wireParse,wirePreludes,wireSurface,wireSource,wirePasses}
 import std.json.*
 import std.strings.*
 
@@ -166,7 +166,7 @@ partial fun lspPublish(out: &mut Out,uri: &String,diags: &String) {
 partial fun lspCapabilities(): String {
   val kinds = lspNames("namespace type struct enum interface typeParameter parameter variable property enumMember function method law")
   val mods = lspNames("declaration readonly mutable defaultLibrary")
-  "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":$kinds,\"tokenModifiers\":$mods},\"full\":true},\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true}},\"serverInfo\":{\"name\":\"clever\",\"version\":\"0.5\"}}"
+  "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":$kinds,\"tokenModifiers\":$mods},\"full\":true},\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true}},\"serverInfo\":{\"name\":\"clever\",\"version\":\"${nativeVersion()}\"}}"
 }
 
 // ---- URIs and paths ----
@@ -218,8 +218,7 @@ partial fun lspPlace(roots: &Buf<String>,path: String): LspPlace {
 }
 // How the directory of Fs may be spelled. The environment's PWD may be that of another process, so pwd
 // says it, with the links that were followed to it and without.
-partial fun lspRoots(proc: Proc,args: &Args): Buf<String> {
-  var p = proc
+partial fun lspRoots(p: &mut Proc,args: &Args): Buf<String> {
   var found = Buf<String>()
   val set = envString(args,"CLEVER_ROOT") ?: ""
   if (set.startsWith("/")) { found.push(display(set)) }
@@ -347,7 +346,8 @@ data LspView(val full: String,val whole: Parsed?,val lines: Buf<String>,val toks
 // ok: `good` is of this text. full: what the compiler saw.
 data LspDoc(val uri: String,val place: LspPlace,val text: String,val lines: Buf<String>,val toks: Buf<Token>,val ast: Parsed?,
   val ok: Bool,val diags: String,val good: LspView?)
-data LspServer(val roots: Buf<String>,val opts: MirrorOptions,val load: LoadOptions,val docs: Buf<LspDoc>,val down: Bool)
+// tool: the absolute directory of the toolchain, which Fs may have as `.toolchain` (cli_frontdoor.clvr)
+data LspServer(val roots: Buf<String>,val tool: String,val opts: MirrorOptions,val load: LoadOptions,val docs: Buf<LspDoc>,val down: Bool)
 
 partial fun LspServer.find(&this,uri: &String): U64? {
   for (i in 0u64 until this.docs.len) { if (this.docs[i].uri == uri) { return Some(i) } }
@@ -392,11 +392,14 @@ partial fun LspServer.source(&this,fs: &mut Fs,place: &LspPlace,text: &String): 
   memo.texts.close(fs)
   src
 }
+// A server leaves nothing in the workspace of a user who did not ask for it with --cache.
+partial fun lspStore(o: &MirrorOptions,c: &mut Clock): PreludeStore =
+  if (o.cache == "" && o.root != "") PreludeStore("","") else o.store(c)
 suspend fun LspServer.check(&this,fs: &mut Fs,c: &mut Clock,full: &String,whole: &mut Buf<Parsed>): Result<ElabOutput,String> {
   var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
   var facts = PassFacts(false)
   val input = wireParse(full,this.opts.jobs,Buf<String>())?
-  val p = wirePreludes(fs,this.opts.root,full,input,this.opts.store(c))?
+  val p = wirePreludes(fs,this.opts.root,full,input,lspStore(this.opts,c))?
   whole.push(p.share())
   val core = mirrorCheck(p,this.opts,c,t,facts)?
   mirrorProfile(fs,core,this.opts,c,t)?
@@ -602,7 +605,7 @@ suspend fun lspScript(fs: &mut Fs,c: &mut Clock,s: &LspServer,text: &String,inde
     p.stmts = Buf<U64>()
   }
   val input = WireSource(p,ts,s.opts.jobs)
-  val whole = wirePreludes(fs,s.opts.root,text,input,s.opts.store(c))?
+  val whole = wirePreludes(fs,s.opts.root,text,input,lspStore(s.opts,c))?
   var hs = Buf<ProgramHooks>()
   var ctx = s.context(whole,Some(info),hs)?
   val h = hs[0].share()
@@ -801,7 +804,14 @@ partial fun lspHover(fs: &mut Fs,d: &LspDoc,p: Pos): String {
 }
 
 // ---- definition and symbols ----
-partial fun lspDefinition(d: &LspDoc,p: Pos): String {
+// A path of Fs as the client sees it.
+partial fun LspServer.shown(&this,d: &LspDoc,path: &String): String {
+  if (!path.startsWith(".toolchain/")) { return joinPath(d.place.base,path) }
+  val p = joinPath(this.tool,path.slice(11,path.len)!!)
+  val at = lspPlace(this.roots,p.share())
+  if (at.inside && d.place.inside) joinPath(d.place.base,at.rel) else p
+}
+partial fun LspServer.definition(&this,d: &LspDoc,p: Pos): String {
   val v = d.good.share()
   if (!d.ok || v == null) { return "null" }
   val k = lspTokenAt(d.toks,p) ?: return "null"
@@ -837,7 +847,7 @@ partial fun lspDefinition(d: &LspDoc,p: Pos): String {
     val s = segs[segs.len-1-j].share()
     if (s.isEntry || s.start > def.line) { continue }
     val q = Pos(def.line-s.start+1,def.col)
-    val path = joinPath(d.place.base,s.path)
+    val path = this.shown(d,s.path)
     val ls = splitStrings(s.text,"\n")
     return "{\"uri\":${lspQuote(lspUriOf(path))},\"range\":${lspRange(ls,q,q)}}"
   }
@@ -1483,7 +1493,9 @@ partial fun lspDeclLine(ds: &Buf<Decl>,line: U64): U64 {
 partial fun lspUsage(): String = "usage: cleverc lsp [--stdio] [--toolchain DIR] [--cache DIR] [--jobs N]"
 partial fun lspServer(proc: Proc,args: &Args): Result<LspServer,String> {
   var opts = MirrorOptions("",hostPlatform(),false,false)
-  val roots = lspRoots(proc,args)
+  var p = proc
+  val roots = lspRoots(p,args)
+  var given = ""
   var i = 1u64
   while (i < args.len()) {
     val flag = String(args.bytes(i))
@@ -1498,14 +1510,19 @@ partial fun lspServer(proc: Proc,args: &Args): Result<LspServer,String> {
       if (opts.jobs == 0) { return Err("expected --jobs N with N >= 1") }
       continue
     }
-    val at = lspPlace(roots,v.share())
-    val dir = if (strMember(roots,v)) "" else at.rel.share()
-    if (dir.startsWith("/")) { return Err("$flag: $dir is not below the server's directory") }
-    if (flag == "--cache") { opts.cache = if (dir == "") "." else dir }
-    else { opts.root = if (dir == "" || dir == "." || dir.endsWith("/")) (if (dir == ".") "" else dir) else "$dir/" }
+    if (flag == "--toolchain") { given = v; continue }
+    val dir = if (strMember(roots,v)) "." else lspPlace(roots,v).rel.share()
+    if (dir.startsWith("/")) { return Err("--cache: $dir is not below the server's directory") }
+    opts.cache = dir
   }
+  val found = if (given == "") findToolchainRoot(args,p) else given.share()
+  val tool = if (found.startsWith("/") || roots.len == 0) found else joinPath(roots[0],found)
+  // the mount is for a toolchain elsewhere: this one Fs has already
+  val at = lspPlace(roots,tool.share())
+  val root = if (strMember(roots,tool)) "" else if (at.inside) at.rel.share() else nativeRoot(args,p,given)
+  opts.root = if (root == "." || root == "") "" else if (root.endsWith("/")) root else "$root/"
   val load = loadOptionsFromArgs(args,Some("${opts.root}lib/std"),false,Buf<StringPair>())
-  Ok(LspServer(roots,opts,load,Buf<LspDoc>(),false))
+  Ok(LspServer(roots,tool,opts,load,Buf<LspDoc>(),false))
 }
 suspend fun LspServer.open(&mut this,fs: &mut Fs,c: &mut Clock,out: &mut Out,uri: String,text: String) {
   val d = this.analyze(fs,c,uri.share(),text)
@@ -1533,7 +1550,7 @@ partial fun LspServer.request(&mut this,fs: &mut Fs,out: &mut Out,id: &String,me
   val f = lspGet(j,"params.context.includeDeclaration")
   if (f != null) { incl = f.asBool() ?: true }
   val r = if (what == "hover") lspHover(fs,d,p)
-    else if (what == "definition") lspDefinition(d,p)
+    else if (what == "definition") this.definition(d,p)
     else if (what == "documentSymbol") lspSymbols(d)
     else if (what == "semanticTokens/full") lspSemanticTokens(d)
     else if (what == "completion") lspCompletion(d,p)
