@@ -308,10 +308,68 @@ def toolchain (platform : Core.Platform) (cfg : Level) : IO Toolchain := do
   let stamp := s!"clever-llvm-obj v3\n{compiler}\n{Hash.Fast.hexStr tools}\n{cfg.opt}|{triple}|{" ".intercalate archFlags.toList}\n"
   return { opt, llc, triple, cpu, archFlags, lib?, stamp }
 
+/-- Compile the module `ir` to the object `target`, which appears whole or not at all. The tools
+read it from `llPath` (`written`: it is there already) and pass it on in `bc`. -/
+def Toolchain.compile (tc : Toolchain) (cfg : Level) (ir : String) (llPath bc : FilePath)
+    (written : Bool) (target : FilePath) : IO Unit := do
+  let { opt, llc, triple, cpu, archFlags, lib?, .. } := tc
+  let level := cfg.opt
+  let dev := level == "-O0"
+  -- (`llc` has no size levels)
+  let llcLevel := if level == "-Os" || level == "-Oz" then "-O2" else level
+  let emitObj (level input out : String) : IO Unit :=
+    run llc (#[level, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
+      "-data-sections", "-relocation-model=pic"] ++ archFlags ++ #[input, "-o", out])
+  unless written || lib?.isSome do IO.FS.writeFile llPath ir
+  if let some d := target.parent then IO.FS.createDirAll d
+  let tmpOut : FilePath := target.toString ++ (← Pkg.Build.tmpSuffix)
+  try
+    if lib?.isSome then
+      let codegen : UInt32 := match llcLevel with
+        | "-O0" => 0 | "-O1" => 1 | "-O3" => 3 | _ => 2
+      let passes := if dev then "" else s!"default<{level.drop 1}>"
+      let err ← InProcess.compile ir tmpOut.toString triple (cpuName cpu) (features archFlags) passes codegen
+      unless err.isEmpty do throw (IO.userError s!"libLLVM: {err}")
+    else if dev then
+      -- At -O0, invoke llc directly on the textual IR to avoid an extra opt pass.
+      emitObj "-O0" llPath.toString tmpOut.toString
+    else
+      run opt (#[level] ++ cpu ++ #[llPath.toString, "-o", bc.toString])
+      emitObj llcLevel bc.toString tmpOut.toString
+    IO.FS.rename tmpOut target
+  catch e =>
+    try IO.FS.removeFile tmpOut catch _ => pure ()
+    throw e
+where
+  cpuName (cpu : Array String) : String := ((cpu[0]?.map (·.drop "-mcpu=".length)).map (·.toString)).getD ""
+  features (flags : Array String) : String :=
+    ((flags.find? (·.startsWith "-mattr=")).map fun f => (f.drop "-mattr=".length).toString).getD ""
+
+/-- `CLEVER_INCR_VERIFY=1`: a key stands for one text. The text's digest is kept beside the
+object (`.sum`, written only under this variable) and compared whenever the key comes again; an
+object without one is compiled again from the text and compared itself. It throws: an error of
+`prepare` would have the program built through C. -/
+private def verifyKey (tc : Toolchain) (cfg : Level) (i : Nat) (obj : FilePath) (ir : String) :
+    IO Unit := do
+  let differs (what : String) : IO Unit :=
+    throw (IO.userError s!"CLEVER_INCR_VERIFY: codegen unit {i} has another {what} than {obj}, cached under its key")
+  let sum := obj.withExtension "sum"
+  let digest := Hash.Fast.hexStr ir
+  if ← sum.pathExists then
+    if (← IO.FS.readFile sum) != digest then differs "text"
+  else
+    if ← obj.pathExists then
+      IO.FS.withTempDir fun dir => do
+        let made := dir / "again.o"
+        tc.compile cfg ir (dir / "again.ll") (dir / "again.bc") (written := false) made
+        if (← IO.FS.readBinFile made) != (← IO.FS.readBinFile obj) then differs "object"
+    Pkg.Build.writeAtomic sum digest.toUTF8
+
 /-- Where each module's object is cached, printing those that are not there (all of them with
 `all`), in parallel. An error is one of printing: a limit of the backend. -/
-def prepare (parts : Array CGU.Part) (tc : Toolchain) (useCache all : Bool) :
+def prepare (parts : Array CGU.Part) (tc : Toolchain) (cfg : Level) (useCache all : Bool) :
     IO (Except String (Array Pkg.Build.CodeUnit)) := do
+  let verify := useCache && Driver.incrVerify ()
   let objDir := (← Pkg.Build.cacheRoot) / "llvm-obj"
   let path (key : String) : FilePath :=
     Pkg.Build.entryPath objDir (Hash.Fast.hexStr (tc.stamp ++ key)) ".o"
@@ -319,7 +377,7 @@ def prepare (parts : Array CGU.Part) (tc : Toolchain) (useCache all : Bool) :
   for part in parts do
     let obj := if useCache then part.key.map path else none
     let needed ← match obj with
-      | some p => do pure (all || !(← p.pathExists))
+      | some p => do pure (all || verify || !(← p.pathExists))
       | none => pure true
     jobs := jobs.push (obj, if needed then some (Task.spawn fun _ =>
       -- hashed here too: a module without a key is found by its text
@@ -334,6 +392,13 @@ def prepare (parts : Array CGU.Part) (tc : Toolchain) (useCache all : Bool) :
       | .error e => return .error e
       | .ok (ir, textKey) =>
         units := units.push { ir := some ir, obj := obj <|> textKey.map path, addon := parts.any (·.addon) }
+  if verify then
+    let keyed := (units.zip parts).zipIdx.filterMap fun ((u, part), i) => do
+      discard part.key
+      return (i, ← u.obj, ← u.ir)
+    for r in ← Pkg.Build.pool (← Pkg.Build.cpuCount) keyed fun (i, obj, ir) =>
+        (verifyKey tc cfg i obj ir).toBaseIO do
+      if let .error e := r then throw e
   return .ok units
 
 /-- Position-independent object code for both platform ABIs, with parallel per-unit
@@ -344,12 +409,9 @@ missing. `keep`: write each module to `llFile` of that name. A program that load
 addons is linked dynamically, and shows them its exports. -/
 def link (units : Array Pkg.Build.CodeUnit) (out : String) (platform : Core.Platform)
     (keep : Option String) (cfg : Level) (jobs : Nat := 0) : IO Units := do
+    let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
     let darwin := platform.os == "darwin"
-    let level := cfg.opt
-    let dev := level == "-O0"
-    -- (`llc` has no size levels)
-    let llcLevel := if level == "-Os" || level == "-Oz" then "-O2" else level
-    let { opt, llc, triple, cpu, archFlags, lib?, .. } ← toolchain platform cfg
+    let tc ← toolchain platform cfg
     let arm := platform.arch == "aarch64"
     let addon := units.any (·.addon)
     let nJobs ← if jobs == 0 then Pkg.Build.cpuCount else pure jobs
@@ -368,29 +430,14 @@ def link (units : Array Pkg.Build.CodeUnit) (out : String) (platform : Core.Plat
         if keep.isSome then IO.FS.writeFile llPath ir
         unless unit.obj.isSome && (← targetPath.pathExists) do
           todo := todo.push (i, ir, llPath, targetPath)
+      -- the longest first: one module can take as long as all the others side by side, and
+      -- started last it would run alone at the end
+      todo := todo.qsort fun a b => a.2.1.utf8ByteSize > b.2.1.utf8ByteSize
       unless todo.isEmpty do
-        let rs ← Pkg.Build.pool nJobs todo fun (i, ir, llPath, targetPath) => do
+        let step := s!"  opt, llc ({todo.size} of {units.size} units)"
+        let rs ← Pkg.Build.phase timing step <| Pkg.Build.pool nJobs todo fun (i, ir, llPath, targetPath) => do
           try
-            unless keep.isSome || lib?.isSome do IO.FS.writeFile llPath ir
-            if let some d := targetPath.parent then IO.FS.createDirAll d
-            let tmpOut : FilePath := targetPath.toString ++ (← Pkg.Build.tmpSuffix)
-            if lib?.isSome then
-              let codegen : UInt32 := match llcLevel with
-                | "-O0" => 0 | "-O1" => 1 | "-O3" => 3 | _ => 2
-              let passes := if dev then "" else s!"default<{level.drop 1}>"
-              let err ← InProcess.compile ir tmpOut.toString triple (if darwin then "apple-m1" else "")
-                (if arm then "-outline-atomics" else "") passes codegen
-              unless err.isEmpty do throw (IO.userError s!"libLLVM: {err}")
-            else if dev then
-              -- At -O0, invoke llc directly on the textual IR to avoid an extra opt pass.
-              run llc (#["-O0", "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
-                "-data-sections", "-relocation-model=pic"] ++ archFlags ++ #[llPath.toString, "-o", tmpOut.toString])
-            else
-              let bc := (dir / s!"cgu{i}.bc").toString
-              run opt (#[level] ++ cpu ++ #[llPath.toString, "-o", bc])
-              run llc (#[llcLevel, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
-                "-data-sections", "-relocation-model=pic"] ++ archFlags ++ #[bc, "-o", tmpOut.toString])
-            IO.FS.rename tmpOut targetPath
+            tc.compile cfg ir llPath (dir / s!"cgu{i}.bc") (written := keep.isSome) targetPath
             return Except.ok ()
           catch e =>
             return Except.error (toString e)
@@ -398,7 +445,7 @@ def link (units : Array Pkg.Build.CodeUnit) (out : String) (platform : Core.Plat
           if let .error e := r then throw (IO.userError e)
       if darwin then
         let (sdk, version) ← appleSDK
-        run "/usr/bin/ld" (#["-arch", "arm64", "-platform_version", "macos", "15.0", version,
+        Pkg.Build.phase timing "  ld" <| run "/usr/bin/ld" (#["-arch", "arm64", "-platform_version", "macos", "15.0", version,
           "-syslibroot", sdk, "-pie", "-dead_strip"] ++ inputs ++ #["-lSystem", "-o", out] ++
           (if addon then #["-export_dynamic"] else #[]))
       else
@@ -415,7 +462,7 @@ def link (units : Array Pkg.Build.CodeUnit) (out : String) (platform : Core.Plat
             pure (#["--export-dynamic", "--dynamic-linker", loader, lib ++ "/libc.so.6"] ++
               (if ← (FilePath.mk dl).pathExists then #[dl] else #[]))
           else pure #["-static", "--no-dynamic-linker"]
-        run linker (#["--gc-sections", "-pie", "-z", "noexecstack",
+        Pkg.Build.phase timing "  ld" <| run linker (#["--gc-sections", "-pie", "-z", "noexecstack",
           "-z", "relro", "-z", "now", "-e", "_start"] ++
           (if cfg.strip then #["-s"] else #[]) ++ inputs ++ #["-o", out] ++ mode)
       return { cached := units.size - todo.size, compiled := todo.size }
@@ -426,7 +473,7 @@ def buildShards (parts : Array CGU.Part) (out : String) (platform : Core.Platfor
     IO UInt32 := do
   try
     let cfg := Level.ofProfile profile
-    match ← prepare parts (← toolchain platform cfg) useCache keep with
+    match ← prepare parts (← toolchain platform cfg) cfg useCache keep with
     | .error e => throw (IO.userError e)
     | .ok units => discard <| link units out platform (if keep then some out else none) cfg jobs
     return 0
@@ -442,18 +489,20 @@ private def abiPath (p : Plan) : IO FilePath := do
 
 /-- The cached and the printed modules of a plan, as `prepare` gives them. With the caches, a
 program whose runtime was compiled before does not lower it again. -/
-private def units (p : Plan) (tc : Toolchain) (useCache all : Bool) :
+private def units (p : Plan) (tc : Toolchain) (cfg : Level) (useCache all : Bool) :
     IO (Except String (Array Pkg.Build.CodeUnit)) := do
   unless useCache && p.fullRuntime && p.shards > 1 do
     match ← IO.lazyPure fun _ => p.parts with
     | .error e => return .error e
-    | .ok parts => return ← prepare parts tc useCache all
+    | .ok parts => return ← prepare parts tc cfg useCache all
   let path ← abiPath p
-  let abi? ← try pure (CGU.RuntimeAbi.parse? (← IO.FS.readFile path)) catch _ => pure none
-  match ← IO.lazyPure fun _ => p.parts abi? with
+  let abi? ← if Driver.incrVerify () then pure none else
+    try pure (CGU.RuntimeAbi.parse? (← IO.FS.readFile path)) catch _ => pure none
+  let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
+  match ← Pkg.Build.phase timing "  unit keys" (IO.lazyPure fun _ => p.parts abi?) with
   | .error e => return .error e
   | .ok parts =>
-    let r ← prepare parts tc useCache all
+    let r ← Pkg.Build.phase timing "  print" (prepare parts tc cfg useCache all)
     if abi?.isNone then
       if let .ok us := r then if us.any (·.ir.isSome) then
         if let .ok rt := p.runtime.get.get then
@@ -532,10 +581,12 @@ def native (cfg : Level) (cgu : Option Nat) (forced keep : Bool) (platform : Str
     emit := fun core m host pf useCache all => do
       -- loading libLLVM takes as long as planning the units: side by side
       let tc ← IO.asTask (toolchain pf cfg)
-      match ← IO.lazyPure fun _ => plan core m host pf cgu (cfg.opt != "-O0") (!cfg.strip && !keep) with
+      let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
+      match ← Pkg.Build.phase timing "  plan" (IO.lazyPure fun _ => plan core m host pf cgu (cfg.opt != "-O0") (!cfg.strip && !keep)) with
       | .error e => return .error e
       | .ok p =>
-        let r ← units p (← IO.ofExcept tc.get) useCache all
+        let tc ← Pkg.Build.phase timing "  toolchain (joined)" (IO.ofExcept tc.get)
+        let r ← units p tc cfg useCache all
         -- a build ends with its process: releasing the program here, reference by reference,
         -- costs as much as planning the units (`Main.finish`, `CLEVER_CLEAN_EXIT`)
         if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then Runtime.forget (core, m, p)
