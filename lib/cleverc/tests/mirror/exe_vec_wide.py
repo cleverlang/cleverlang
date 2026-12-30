@@ -336,6 +336,14 @@ def code_words(image):
         at += size
     raise ValueError("no code")
 
+def kernel_words(image, empty):
+    """the instructions of the kernel alone. An image starts with the program's functions, the kernel and then
+    main; in the image of the empty kernel, which is inlined, main comes first. (The difference of the two
+    images' counts is not the kernel: main itself is compiled differently around the call.)"""
+    ws, main = code_words(image), code_words(empty)[:4]
+    at = next((i for i in range(len(ws) - 3) if ws[i:i + 4] == main), 0)
+    return [w for w in ws[:at] if w]
+
 def kernel_source(body):
     return f"""import std.*
 
@@ -364,14 +372,13 @@ def kernel_job(j):
     count = fs[0].count("  cbr ")
     if count != 1: return f"{count} conditional branches"
     if sys.platform != "darwin": return ""
-    simd, all_ = [], []
     for f in (src, empty):
         why = build(f, "darwin-arm64", "-O2", f.with_suffix(""))
         if why: return why
-        ws = code_words(f.with_suffix("").read_bytes())
-        simd.append(sum(map(is_simd, ws))); all_.append(len([w for w in ws if w]))
-    got = (simd[0] - simd[1]) / max(1, all_[0] - all_[1])
-    return "" if got >= share else f"{simd[0] - simd[1]} of {all_[0] - all_[1]} instructions are SIMD, expected {share:.0%}"
+    ws = kernel_words(src.with_suffix("").read_bytes(), empty.with_suffix("").read_bytes())
+    if not 20 <= len(ws) <= 1000: return f"the kernel is not where it was expected ({len(ws)} instructions)"
+    simd = sum(map(is_simd, ws))
+    return "" if simd >= share * len(ws) else f"{simd} of {len(ws)} instructions are SIMD, expected {share:.0%}"
 
 def programs_job():
     cmd = [sys.executable, "tests/natir/bench_nat_vs_llvm.py", "--compiler", C, "--only", "json,pq,crypto", "--rounds", "1", "--work", W.resolve() / "bench"]
