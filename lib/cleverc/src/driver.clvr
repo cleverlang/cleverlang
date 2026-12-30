@@ -9,7 +9,11 @@ import self.wire.*
 
 data PhaseTimes(val last: U64,val stats: MfStats,val load: U64 = 0,val preludes: U64 = 0,val parse: U64 = 0,val elab: U64 = 0,val passes: U64 = 0,val lower: U64 = 0,val opt: U64 = 0,val linear: U64 = 0,val sched: U64 = 0,val legal: U64 = 0,val emit: U64 = 0,
   // of wirePasses, for mfLowerJobs
-  val late: Buf<MpProgram> = Buf<MpProgram>())
+  val late: Buf<MpProgram> = Buf<MpProgram>(),
+  // of mirrorFlowRest: what functions do with their parameters, for a snapshot (slice.clvr)
+  val params: MfParamSets = MfParamSets(flowIndex(0),Buf<Bytes>(),Buf<Bytes>()),
+  // of lowering, by function of the core program: MfEnv.cowSums and callCost
+  val sums: Buf<MfCowSum> = Buf<MfCowSum>(),val costs: Buf<U64> = Buf<U64>())
 partial fun PhaseTimes.tick(&mut this,c: &mut Clock): U64 {
   val now = c.now()
   val dt = now - this.last
@@ -40,7 +44,10 @@ partial fun PhaseTimes.show(&this,err: &mut Out) {
 // quick (-O1): it goes there as lowered, without the Flow passes and without the facts for them.
 // sec: hardening of the executable (flow/nat_secure.clvr).
 // incr: only the functions that changed are compiled (flow/nat_incr.clvr); helpers have stable names.
-data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool,val cache: String = "",val dev: Bool = false,val jobs: U64 = 32,val direct: Bool = false,val nat: Bool = false,val quick: Bool = false,val incr: Bool = false,val sec: NatSec = natNoSec())
+// lowered: mirrorFlowOf ends after lowering, and mirrorFlowRest is for the whole program: that is so
+// where Flow passes take code from one function to another.
+// known: of the functions of a slice without a body (slice_stub.clvr)
+data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool,val cache: String = "",val dev: Bool = false,val jobs: U64 = 32,val direct: Bool = false,val nat: Bool = false,val quick: Bool = false,val incr: Bool = false,val sec: NatSec = natNoSec(),val lowered: Bool = false,val known: MfKnown = mfNoKnown())
 // Linear and the passes after it run while NatIR is built (flow/nat_par.clvr)
 fun MirrorOptions.tidyNat(&this): Bool = this.optimize && this.dev && !this.quick && !this.requireNoAbort
 partial fun MirrorOptions.store(&this,c: &mut Clock): PreludeStore {
@@ -153,8 +160,13 @@ suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &Mi
   env.opts.unroll = opts.optimize && !opts.dev && options.on(b"expand") && !semantic
   val later = opts.nat && !opts.requireNoAbort
   env.opts.raw = later && (semantic || !opts.optimize)
+  env.opts.known = opts.known.share()
   val err = mfLowerJobs(env,triple,m,notes,opts.jobs,t.late)
   if (err.len != 0) { return Err(String(err)) }
+  if (opts.incr) {
+    t.sums = env.cowSums.share()
+    t.costs = env.callCost.share()
+  }
   val gpu = wireGpu(env,m,notes)
   if (gpu.len != 0) { return Err(String(gpu)) }
   if (env.opts.raw) {
@@ -163,6 +175,14 @@ suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &Mi
   }
   if (opts.direct && !opts.requireNoAbort) { m = natEntryUnit(m) }
   val dtlower = t.tick(c); t.lower += dtlower
+  if (opts.lowered) { return Ok(m) }
+  mirrorFlowRest(fs,env.core,m,opts,c,t)
+}
+// The passes behind lowering.
+suspend fun mirrorFlowRest(fs: &mut Fs,core: &MfCore,lowered: FModule,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<FModule,String> {
+  var m = lowered
+  val options = mfOptOptions()
+  val semantic = opts.direct && opts.dev
   if (opts.nat && (opts.sec.scrub || opts.sec.dit)) { natKeepEntries(m) }
   if (opts.optimize && !opts.quick) {
     var linear = 0u64; var sched = 0u64; var stats = MfStats(0,0,0,0)
@@ -172,13 +192,15 @@ suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &Mi
     if (msg.len != 0) { return Err(String(msg)) }
     val dtopt = t.tick(c); t.opt += dtopt-t.sched
   }
-  if (later) { return Ok(m) }
+  if (opts.nat && !opts.requireNoAbort) { return Ok(m) }
   val legal = mfLegalizeC(m)
   if (legal.len != 0) { return Err(String(legal)) }
-  if (opts.optimize && !opts.quick) { mfStackSlots(m) }
+  if (opts.optimize && !opts.quick) {
+    if (opts.incr) { t.params = mfParamSetsOf(m,opts.known); mfStackSlotsWith(m,t.params) } else { mfStackSlots(m) }
+  }
   mfTailRec(m,true)
   if (opts.requireNoAbort) {
-    val report = mfReport(env.core,m,true)
+    val report = mfReport(core,m,true)
     if (!report.ok) { return Err(String(coreJoin(report.lines,b"\n"))) }
   }
   val dtlegal = t.tick(c); t.legal += dtlegal

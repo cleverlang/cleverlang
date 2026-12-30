@@ -18,7 +18,8 @@ import nat.{incrDigest,icSum,icSumTo,icSumJobs,IC_PATCH}
 // functions in the same order, the same digests, constants and imports. And what a caller, or a
 // pass that looks at callers, can learn of an edited function must be the same: its effects, its
 // recursion group, whether it allocates or has shared state, what it does to buffers it borrows.
-// Anything else is a full build.
+// Anything else is a full build. A slice that would be large has stubs instead of the bodies of
+// functions that are not edited (slice_stub.clvr).
 
 const SC_FIXED: U8 = 0      // always in the slice
 const SC_PLAIN: U8 = 1      // a function whose body may change
@@ -169,7 +170,7 @@ partial fun scDecl(b: &Bytes,p: U64,from: &mut U64): SrcChunk {
     e = f
   }
   if (e >= b.len || b[e] != 40 || name.len == 0) { return SrcChunk(p,SC_FIXED,Bytes()) }
-  if (feq(name,b"main")) { return SrcChunk(p,SC_FUN,b"clever_main") }
+  if (feq(name,b"main")) { return SrcChunk(p,kind,b"clever_main") }
   SrcChunk(p,if (oper) SC_OPER else kind,if (hidden) ll2(b"!",name) else name)
 }
 partial fun scMark(b: &Bytes,p: U64): SrcChunk {
@@ -322,7 +323,14 @@ data Snap(
   val moved: Buf<U64> = Buf<U64>(),
   // Digest of the functions the entry reaches and of the data (Snap.input), 0: not known. Then of an edit:
   // the digest before it, its functions, and whether nothing but their code is different.
-  val program: U64 = 0,val before: U64 = 0,val edited: Buf<U64> = Buf<U64>(),val only: Bool = false,val paged: Bool = false
+  val program: U64 = 0,val before: U64 = 0,val edited: Buf<U64> = Buf<U64>(),val only: Bool = false,val paged: Bool = false,
+  // For the LLVM route: how many trap sites the full build had, and whether an exported function suspends.
+  val sites: U64 = 0,val tasks: Bool = false,
+  // What slices with stubs need (slice_stub.clvr), by function: the callees that calls and contracts name, if
+  // they are not in `calls`, and sliceFact. Of a snapshot from a file: where that is, and `deps` of the
+  // functions with stubs[j] only, for an edit cannot change facts. know: of each function where these two
+  // begin, then the end
+  val deps: Buf<Buf<U64>> = Buf<Buf<U64>>(),val facts: Buf<Bytes> = Buf<Bytes>(),val know: Buf<U64> = Buf<U64>()
 )
 partial fun newSnap(): Snap = Snap(Bytes(),Buf<SrcChunk>(),Buf<Bytes>(),mfEmptyModule(Bytes()),0,Buf<Bytes>(),nameTable(0),
   Buf<Buf<U64>>(),nameTable(0),Buf<U32>(),Buf<Buf<U64>>(),Buf<Bytes>(),Buf<Bytes>(),Buf<Bytes>(),Bytes(),Bytes())
@@ -399,6 +407,8 @@ suspend fun snapOf(src: &Bytes,args: Buf<Bytes>,core: &MfCore,m: &FModule,keys: 
   s.m.bodies = Buf<Buf<FI>>()
   s.m.bodies.push(Buf<FI>())
   s.m.packed = Buf<FPacked>()
+  s.sites = m.sites.len
+  for (j in 0u64 until core.program.funcs.len) { if (core.program.funcs[j].isExport && core.program.funcs[j].isSuspend) { s.tasks = true } }
   s.m.sites = Buf<FSite>()
   s.m.datas = Buf<FData>()
   for (j in 0u64 until m.datas.len) {
@@ -451,6 +461,7 @@ partial fun scFirst(b: &Bytes): U64 {
 const SNAP_HEAD: U64 = 40
 const SNAP_TAIL: U64 = 16
 const SNAP_SLACK: U64 = 65536
+const SITE_BLOCK: U64 = 16384
 partial fun Snap.encodeStamps(&this): Bytes {
   var b = Bytes()
   putNat(b,this.files.len)
@@ -515,6 +526,7 @@ partial fun Snap.changes(&this,stamps: &Bytes,whole: Bool,code: Bool): Bytes {
     putIds(b,this.calls[j])
     putBlob(b,this.stubs[j])
     putBlob(b,this.bodies[j])
+    putIds(b,this.deps[j])
   }
   b
 }
@@ -536,7 +548,7 @@ partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
   var size = this.src.len+1000000+this.backing.len
   for (j in 0u64 until this.bodies.len) { size += this.bodies[j].len+this.stubs[j].len+80 }
   var b = Buf<U8>.withCapacity(size)
-  b.append(b"CLVSNAP5")
+  b.append(b"CLVSNAP7")
   b.append(config)
   b.pushLe64(0)
   b.pushLe64(0)
@@ -553,6 +565,8 @@ partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
   putStrings(b,this.fixed)
   putBlob(b,encodeFlow(this.m,4096))
   putNat(b,this.lead)
+  putNat(b,this.sites)
+  putBool(b,this.tasks)
   putStrings(b,this.lits)
   putStrings(b,this.units.keys)
   for (j in 0u64 until this.uses.len) { putIds(b,this.uses[j]) }
@@ -568,6 +582,15 @@ partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
     putBlob(b,this.stubs[j])
   }
   if (first < this.bodies.len) { b.append(this.backing.sub(this.meta[3*first],this.meta[3*this.bodies.len]-this.meta[3*first])) }
+  for (j in 0u64 until this.bodies.len) {
+    if (this.facts.len != 0) { putIds(b,this.deps[j]); putBlob(b,this.facts[j]) }
+    else {
+      val end = this.know[2*j+2]
+      val from = if (this.stubs[j].len != 0) this.know[2*j+1] else this.know[2*j]
+      if (this.stubs[j].len != 0) { putIds(b,this.deps[j]) }
+      b.append(this.backing.sub(from,end-from))
+    }
+  }
   // Absolute offsets including a sentinel. Unchanged runs are copied together.
   val table = b.len
   b.append(Bytes.zeros(8*(this.bodies.len+1)))
@@ -601,7 +624,7 @@ partial fun FReader.readBlobs(&mut this): Buf<Bytes> {
   xs
 }
 suspend fun snapDecode(b: Bytes,config: &Bytes): Snap? {
-  if (b.len < SNAP_HEAD || !scIs(b,0,b"CLVSNAP5") || !scIs(b,8,config)) { return null }
+  if (b.len < SNAP_HEAD || !scIs(b,0,b"CLVSNAP7") || !scIs(b,8,config)) { return null }
   val end = b.loadLe64(32)
   if (end < SNAP_HEAD || end > b.len || b.len-end < SNAP_TAIL || b.loadLe64(end) != (icSumTo(b,end+SNAP_TAIL,b.len) ^ b.loadLe64(24))) { return null }
   if (icSumJobs(b,SNAP_HEAD,end,6) != b.loadLe64(24)) { return null }
@@ -659,6 +682,8 @@ partial fun snapRead(b: Bytes,end: U64,tail: &Bytes): Snap? {
   s.m.bodies.push(Buf<FI>())
   s.lead = r.readNat()
   if (s.lead > s.m.datas.len) { return null }
+  s.sites = r.readNat()
+  s.tasks = r.readBool()
   s.lits = r.readBlobs()
   val us = r.readBlobs()
   s.units = nameTable(us.len)
@@ -685,8 +710,19 @@ partial fun snapRead(b: Bytes,end: U64,tail: &Bytes): Snap? {
     s.calls.push(Buf<U64>())
     s.stubs.push(Bytes())
     s.bodies.push(Bytes())
+    s.deps.push(Buf<U64>())
   }
   s.meta.push(r.pos[0])
+  for (j in 0u64 until n) {
+    s.know.push(r.pos[0])
+    val count = r.readCount()
+    for (k in 0u64 until count) { val z = r.readNat(); if (z == 0 || z > n || r.failed()) { return null } }
+    s.know.push(r.pos[0])
+    val len = r.readCount()
+    if (len == 0) { return null }
+    r.pos[0] += len
+  }
+  s.know.push(r.pos[0])
   val table = r.pos[0]
   if (r.failed() || table > end || n+1 > (end-table)/8) { return null }
   var prev = table+8*(n+1)
@@ -734,6 +770,8 @@ partial fun Snap.take(&mut this,t: &mut FReader): Bool {
     for (q in 0u64 until this.calls[j].len) { if (this.calls[j][q] == 0 || this.calls[j][q] > this.bodies.len) { return false } }
     this.stubs[j] = t.readBlob()
     this.bodies[j] = t.readBlob()
+    this.deps[j] = t.readIds()
+    for (q in 0u64 until this.deps[j].len) { if (this.deps[j][q] == 0 || this.deps[j][q] > this.bodies.len) { return false } }
     if (this.stubs[j].len == 0 || this.bodies[j].len == 0) { return false }
   }
   !t.failed()
@@ -827,19 +865,71 @@ partial fun Snap.few(&this,keys: &mut Buf<U32>): FModule {
   m.packed.push(FPacked(this.changes(b"\x00",false,true),0))
   m
 }
-partial fun Snap.all(&this,keys: &mut Buf<U32>): FModule {
-  var m = this.m.share()
-  var datas = Buf<FData>()
-  for (j in 0u64 until this.lead) { datas.push(this.m.datas[j].share()) }
+// The literals in the order that a full build numbers them in: by first mention.
+partial fun Snap.litOrder(&this): Buf<U64> {
+  var out = Buf<U64>()
   var seen = Bytes.zeros(this.lits.len)
   for (j in 0u64 until this.uses.len) {
     for (k in 0u64 until this.uses[j].len) {
       val u = this.uses[j][k]
-      if (seen[u] == 0) { seen[u] = 1; datas.push(FData(ll2(b"clv$bytes",lnum(u)),this.lits[u].share(),mfLitData(Bytes(),Bytes()).align)) }
+      if (seen[u] == 0) { seen[u] = 1; out.push(u) }
     }
   }
+  out
+}
+partial fun Snap.datasOf(&this,order: &Buf<U64>): Buf<FData> {
+  var datas = Buf<FData>()
+  for (j in 0u64 until this.lead) { datas.push(this.m.datas[j].share()) }
+  for (j in 0u64 until order.len) { datas.push(FData(ll2(b"clv$bytes",lnum(order[j])),this.lits[order[j]].share(),mfLitData(Bytes(),Bytes()).align)) }
   for (j in this.lead until this.m.datas.len) { datas.push(this.m.datas[j].share()) }
-  m.datas = datas
+  datas
+}
+// The whole module with its code unpacked, for the LLVM route: what a full build has at this point, down
+// to the numbers of the literals. Only trap sites differ. A function keeps the numbers it was lowered
+// with; they matter inside it only, for the inliner renumbers what it copies, and nothing prints them.
+// The table has one text for all and a round size, for both are part of the keys of the Flow cache.
+// Without functions: damaged.
+partial fun Snap.unit(&this): FModule {
+  var m = this.m.share()
+  val order = this.litOrder()
+  m.datas = this.datasOf(order)
+  var name = Buf<Bytes>()
+  var moved = false
+  for (u in 0u64 until this.lits.len) { name.push(Bytes()) }
+  for (j in 0u64 until order.len) {
+    name[order[j]] = ll2(b"clv$bytes",lnum(j))
+    m.datas[this.lead+j].name = name[order[j]].share()
+    if (order[j] != j) { moved = true }
+  }
+  var r = mfReader(this.backing.share())
+  var sites = (this.sites/SITE_BLOCK+2)*SITE_BLOCK
+  for (j in 0u64 until this.bodies.len) {
+    val own = this.bodies[j].len != 0
+    r.bytes = if (own) this.bodies[j].share() else this.backing.share()
+    r.pos[0] = if (own) 0u64 else this.offsets[j]
+    val from = r.bodies.len
+    var f = r.readFunc(512)
+    if (r.failed()) { return mfEmptyModule(Bytes()) }
+    if (moved || own) {
+      for (b in from until r.bodies.len) {
+        for (k in 0u64 until r.bodies[b].len) {
+          val i = r.bodies[b][k].share()
+          if (i is FI.DataAddr) { if (litNumber(i.name) != 0) { r.bodies[b][k] = FI.DataAddr(i.d,name[litNumber(i.name)-1].share()) } }
+          if (i is FI.Trap) { while (i.site >= sites) { sites += SITE_BLOCK } }
+        }
+      }
+      for (k in 0u64 until f.locals.len) { if (litNumber(f.locals[k].name) != 0) { f.locals[k].name = name[litNumber(f.locals[k].name)-1].share() } }
+    }
+    m.funcs.push(f)
+  }
+  m.bodies = r.bodies.share()
+  r.bodies = Buf<Buf<FI>>()
+  for (j in 0u64 until sites) { m.sites.push(FSite(0,0,Bytes(),4,Buf<Bytes>())) }
+  m
+}
+partial fun Snap.all(&this,keys: &mut Buf<U32>): FModule {
+  var m = this.m.share()
+  m.datas = this.datasOf(this.litOrder())
   var reader = mfReader(this.backing.share())
   var live = Bytes.zeros(this.bodies.len)
   var todo = Buf<U64>()
@@ -973,7 +1063,9 @@ data SliceNeed(
   val types: NameTable = nameTable(256),
   val there: Bytes = Bytes(),
   val members: Buf<Buf<U64>> = Buf<Buf<U64>>(),
-  val asked: Bytes = Bytes()
+  val asked: Bytes = Bytes(),
+  // with stubs: by chunk whether it has one, and its function + 1; by function whether it must not have one
+  val light: Bool = false,val stub: Bytes = Bytes(),val main: Buf<U64> = Buf<U64>(),val bar: Bytes = Bytes()
 )
 partial fun scShort(n: &Bytes): Bytes {
   for (j in 0u64 until n.len) { if (n[j] == 36) { return lpart(n,j+1,n.len) } }
@@ -1094,6 +1186,7 @@ partial fun SliceNeed.add(&mut this,c: U64) {
   if (this.take[c] != 0) { return }
   this.take[c] = 1
   this.todo.push(c)
+  if (this.light && this.stubbed(c)) { this.stub[c] = 1 }
   if (this.chunks[c].kind == SC_NAMED) {
     val z = this.types.find(this.chunks[c].name)
     if (z != 0 && this.there[z-1] == 0) {
@@ -1117,7 +1210,7 @@ partial fun Snap.edges(&this,f: U64): Buf<U64> {
   r.pos[0] = this.meta[3*f+1]
   r.readIds()
 }
-// function j of the module and all it calls
+// function j of the module and all it calls; with stubs, not what other declarations call
 partial fun SliceNeed.visit(&mut this,j: U64) {
   var work = Buf<U64>()
   work.push(j)
@@ -1127,6 +1220,7 @@ partial fun SliceNeed.visit(&mut this,j: U64) {
     if (this.seen[f] == 0) {
       this.seen[f] = 1
       if (this.owner[f] != 0) { this.add(this.owner[f]-1) }
+      if (this.light && f != j && this.owner[f] != 0) { this.seen[f] = 0; continue }
       val edges = this.snap.edges(f)
       for (k in 0u64 until edges.len) { work.push(edges[k]-1) }
     }
@@ -1135,7 +1229,8 @@ partial fun SliceNeed.visit(&mut this,j: U64) {
 // What chunk c names. The calls of an unchanged function are known from its code, so of functions
 // only names that are not among them count: of those that leave no call.
 partial fun SliceNeed.names(&mut this,src: &Bytes,chunks: &Buf<SrcChunk>,c: U64,all: Bool) {
-  val to = scEnd(chunks,c,src.len)
+  val end = scEnd(chunks,c,src.len)
+  val to = if (this.light && this.stub[c] != 0) scBody(src,chunks[c].at,end) else end
   var p = chunks[c].at
   // `@native(f)` is a call too
   val attr = src[p] == 64
@@ -1193,6 +1288,11 @@ partial fun SliceNeed.close(&mut this,dirty: &Buf<U64>) {
   while (q < this.todo.len) {
     val c = this.todo[q]
     q += 1
+    if (this.light && this.stub[c] != 0) {
+      this.size += 100+scBody(src,cs[c].at,scEnd(cs,c,src.len))-cs[c].at
+      this.names(src,cs,c,true)
+      continue
+    }
     this.size += scEnd(this.chunks,c,this.src.len)-this.chunks[c].at
     for (k in 0u64 until this.flows[c].len) { this.visit(this.flows[c][k]) }
     this.names(src,cs,c,(cs[c].kind >= SC_NAMED && cs[c].kind != SC_OPER) || has64(dirty,c))
@@ -1244,6 +1344,7 @@ partial fun joinBytes(xs: &Buf<Bytes>): Bytes {
   b
 }
 partial fun SliceNeed.gone(&this,n: &Bytes): Bool {
+  if (n.len == 0) { return false }        // `import a.*`; an operator can have an empty name here
   val z = this.short.find(n)
   if (z == 0) { return false }
   for (k in 0u64 until this.those[z-1].len) { if (this.take[this.those[z-1][k]] != 0) { return false } }
@@ -1290,6 +1391,11 @@ partial fun SliceNeed.text(&this,src: &Bytes,chunks: &Buf<SrcChunk>): Bytes {
     else if (!there) { }
     else if (chunks[c].kind == SC_FIXED && scIs(src,from,b"import ")) {
       if (full[file] != 0) { this.importLine(this.chunks[c].at,scEnd(this.chunks,c,this.src.len),out) }
+    }
+    else if (this.light && this.stub[c] != 0) {
+      val body = scBody(src,from,to)
+      out.append(src.sub(from,body-from))
+      out.append(stubBody(src,from,body))
     }
     else if (this.take[c] != 0) { out.append(src.sub(from,scTail(src,from,to)-from)) }
   }

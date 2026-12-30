@@ -8,26 +8,8 @@ import nat.incrDigest
 
 // Running a slice (slice.clvr) and taking its result into the snapshot.
 
-data SliceRun(val said: SliceSaid,val m: FModule,val core: MfCore,val evaluated: Buf<Bytes>)
-partial fun putNames(b: &mut Buf<U8>,xs: &Buf<Buf<Bytes>>) {
-  putNat(b,xs.len)
-  for (j in 0u64 until xs.len) { putStrings(b,xs[j]) }
-}
-// What others can learn of function j other than from its declaration.
-partial fun sliceFact(env: &MfEnv,p: &Program,j: U64,shared: &FlowIndex,heap: &FlowIndex): Bytes {
-  var b = Bytes()
-  val f = p.funcs[j].share()
-  putBool(b,f.eff.isPartial)
-  putBool(b,f.eff.isSuspend)
-  putBool(b,f.eff.abort)
-  putBool(b,shared.find(f.name) != 0)
-  putBool(b,heap.find(f.name) != 0)
-  putStrings(b,f.recGroup)
-  putBool(b,env.cowSums[j].top)
-  putNames(b,env.cowSums[j].kills)
-  putNames(b,env.cowSums[j].est)
-  b
-}
+// at: by function of `said`, which of the module it is
+data SliceRun(val said: SliceSaid,val m: FModule,val at: Buf<U64>,val core: MfCore,val facts: PassFacts)
 // Function k of the core program, j of the module: its types with helpers and the functions it
 // calls that no declaration has the name of, by first mention.
 partial fun sliceOwn(env: &MfEnv,m: &FModule,j: U64,k: U64,at: &FlowIndex): Bytes {
@@ -44,31 +26,40 @@ fun generated(n: &Bytes): Bool {
   for (j in 0u64 until n.len) { if (n[j] == 60) { return true } }
   false
 }
-suspend fun sliceRun(fs: &mut Fs,src: String,roots: &Buf<String>,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<SliceRun,String> {
+// stubs: of the functions whose bodies are stubs
+suspend fun sliceRun(fs: &mut Fs,src: String,roots: &Buf<String>,stubs: &SliceStubs,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<SliceRun,String> {
   val input = wireParse(src,opts.jobs,roots)?
   val dtparse = t.tick(c); t.parse += dtparse
   val parsed = wirePreludes(fs,opts.root,src,input,opts.store(c))?
   val dtpreludes = t.tick(c); t.preludes += dtpreludes
   var facts = PassFacts(true)
+  facts.stubs = stubs.names.share()
+  facts.known = stubs.moves.share()
   val core = mirrorCheck(parsed,opts,c,t,facts)?
   if (core.program.stackLimit != null || core.program.codeBudget != null) { return Err("a limit on the stack or the code") }
   for (j in 0u64 until core.program.funcs.len) { if (core.program.funcs[j].isKernel) { return Err("a kernel") } }
-  var env = wireStableEnv(core.arena,core.program)
-  val m = mirrorFlowOf(fs,core,env.share(),opts,c,t)?
-  env.cowSummaries()
-  var shared = flowIndex(16)
-  var heap = flowIndex(16)
-  for (j in 0u64 until facts.shared.len) { shared.add(facts.shared[j].utf8) }
-  for (j in 0u64 until facts.heap.len) { heap.add(facts.heap[j].utf8) }
-  var at = flowIndex(core.program.funcs.len)
-  for (j in 0u64 until core.program.funcs.len) { at.add(core.program.funcs[j].name) }
+  for (j in 0u64 until facts.evaluated.len) { if (stubs.at.find(facts.evaluated[j]) != 0) { return Err("constants use a function with a stub") } }
+  for (j in 0u64 until core.program.funcs.len) { if (stubs.names.len != 0 && mfSuffix(core.program.funcs[j].name,b"$spawn")) { return Err("tasks beside stubs") } }
+  val env = wireStableEnv(core.arena,core.program)
+  t.params = MfParamSets(flowIndex(0),Buf<Bytes>(),Buf<Bytes>())
+  // the Flow cache is for whole programs
+  var own = opts.share()
+  if (!opts.nat) { own.cache = "" }
+  own.known = stubs.flow.share()
+  val m = mirrorFlowOf(fs,core,env.share(),own,c,t)?
+  val x = sliceFacts(core.program,facts)
+  val used = sliceUsed(m,x.at,stubs.at)
   val keys = natDigests(m,opts.jobs)
-  var said = SliceSaid(flowIndex(m.funcs.len),keys,Buf<Bytes>(),Buf<Bytes>(),Bytes())
+  var said = SliceSaid(flowIndex(m.funcs.len),Buf<U32>(),Buf<Bytes>(),Buf<Bytes>(),Bytes())
+  var at = Buf<U64>()
   for (j in 0u64 until m.funcs.len) {
-    if (said.names.add(m.funcs[j].name) != j+1) { return Err("two functions of one name") }
-    val z = at.find(m.funcs[j].name)
-    said.facts.push(if (z == 0) Bytes() else sliceFact(env,core.program,z-1,shared,heap))
-    said.own.push(if (z == 0) Bytes() else sliceOwn(env,m,j,z-1,at))
+    if (used[j] == 0) { continue }
+    if (said.names.add(m.funcs[j].name) != at.len+1) { return Err("two functions of one name") }
+    at.push(j)
+    for (k in 0u64 until 4u64) { said.keys.push(keys[4*j+k]) }
+    val z = x.at.find(m.funcs[j].name)
+    said.facts.push(x.of(core.program,facts,t,m,j))
+    said.own.push(if (z == 0) Bytes() else sliceOwn(env,m,j,z-1,x.at))
   }
   var rest = Bytes()
   putImports(rest,m.imports)
@@ -79,7 +70,26 @@ suspend fun sliceRun(fs: &mut Fs,src: String,roots: &Buf<String>,opts: &MirrorOp
   }
   said.rest = snapDigest(rest)
   val dt = t.tick(c); t.lower += dt
-  Ok(SliceRun(said,m,env.core.share(),facts.evaluated.share()))
+  Ok(SliceRun(said,m,at,env.core.share(),facts))
+}
+// The functions of the slice that count: all, or with stubs those that the others use.
+partial fun sliceUsed(m: &FModule,at: &FlowIndex,stubs: &FlowIndex): Bytes {
+  var out = Bytes.zeros(m.funcs.len)
+  val ns = mfNames(m)
+  var todo = Buf<U64>()
+  for (j in 0u64 until m.funcs.len) { if (stubs.keys.len == 0 || (at.find(m.funcs[j].name) != 0 && stubs.find(m.funcs[j].name) == 0)) { todo.push(j) } }
+  while (todo.len != 0) {
+    val j = todo.pop()!!
+    if (out[j] == 0 && stubs.find(m.funcs[j].name) == 0) {
+      out[j] = 1
+      if (stubs.keys.len != 0) {
+        var cs = Buf<Bytes>()
+        snapScan(m,j,cs)
+        for (k in 0u64 until cs.len) { val z = ns.find(cs[k]); if (z != 0) { todo.push(z-1) } }
+      }
+    }
+  }
+  out
 }
 partial fun same64(a: &Buf<U64>,b: &Buf<U64>): Bool {
   if (a.len != b.len) { return false }
@@ -103,7 +113,7 @@ partial fun Snap.lit(&mut this,x: &Bytes): U64 {
   if (u == this.lits.len) { this.lits.push(lcopy(x)) }
   u
 }
-partial fun Snap.put(&mut this,i: U64,m: &FModule,j: U64,keys: &Buf<U32>,lits: &FlowIndex): Bool {
+partial fun Snap.put(&mut this,i: U64,m: &FModule,j: U64,keys: &Buf<U32>,at: U64,lits: &FlowIndex): Bool {
   var cs = Buf<Bytes>()
   snapScan(m,j,cs)
   var a = Buf<U64>()
@@ -127,7 +137,7 @@ partial fun Snap.put(&mut this,i: U64,m: &FModule,j: U64,keys: &Buf<U32>,lits: &
   this.calls[i] = a
   this.bodies[i] = snapCode(one,0)
   this.stubs[i] = snapFunc(this.m,natStub(m.funcs[j],0))
-  for (k in 0u64 until 4u64) { this.keys[4*i+k] = keys[4*j+k] }
+  for (k in 0u64 until 4u64) { this.keys[4*i+k] = keys[4*at+k] }
   true
 }
 // Helpers whose code has the numbers of types in it. They are not the slice's concern: that the
@@ -135,7 +145,7 @@ partial fun Snap.put(&mut this,i: U64,m: &FModule,j: U64,keys: &Buf<U32>,lits: &
 partial fun ofAllTypes(n: &Bytes): Bool =
   lprefix(n,b"clv$hrel$") || lprefix(n,b"clv$hshare$") || lprefix(n,b"clv$hdrop$") || lprefix(n,b"clv$eshare$") || lprefix(n,b"clv$edrop$") || lprefix(n,b"clv$helems$") ||
   feq(n,b"clv$cell$rel") || feq(n,b"clv$cells$drain")
-data SliceNote(val why: String,val funcs: U64 = 0,val changed: U64 = 0,val bytes: U64 = 0,val split: U64 = 0,val old: U64 = 0,val fresh: U64 = 0,val edit: SrcEdit? = null)
+data SliceNote(val why: String,val funcs: U64 = 0,val changed: U64 = 0,val stubs: U64 = 0,val bytes: U64 = 0,val split: U64 = 0,val old: U64 = 0,val fresh: U64 = 0,val edit: SrcEdit? = null)
 // Bring the snapshot to the new source. On an error, whose text is for --time, it is unchanged.
 suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,note: &mut SliceNote): Result<Bool,String> {
   val t0 = c.now()
@@ -150,9 +160,33 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
   s.before = snap.program
   s.only = snap.program != 0 && snap.paged && opts.quick
   if (e.dirty.len == 0) { snap = s; return Ok(true) }
+  note.split = 0; note.old = 0; note.fresh = 0
   var need = sliceNeed(snap.share(),b.share(),e.chunks.share())
   need.close(e.dirty)
+  if (need.size > SLICE_LIGHT) {
+    var light = sliceNeed(snap.share(),b.share(),e.chunks.share())
+    light.allowStubs(e.dirty)
+    light.close(e.dirty)
+    if (2*light.size < need.size) {
+      need.snap = newSnap()
+      note.split = c.now()-t0
+      val r = sliceTry(fs,snap,s,light,e,opts,c,t,note)
+      if (r is Ok) { return Ok(true) }
+      if (r is Err) { if (4*need.size > b.len+400000) { return Err("with stubs: ${r.error}") } }
+    }
+  }
   if (4*need.size > b.len+400000) { return Err("the edited functions use ${need.size} of ${b.len} bytes") }
+  if (note.split == 0) { note.split = c.now()-t0 }
+  sliceTry(fs,snap,s,need,e,opts,c,t,note)
+}
+// from this many bytes on, try stubs first
+const SLICE_LIGHT: U64 = 10000
+// The slice that `need` says, from snapshot snap to `start`, which has the new source.
+suspend fun sliceTry(fs: &mut Fs,snap: &mut Snap,start: &Snap,need: &SliceNeed,e: &SrcEdit,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,note: &mut SliceNote): Result<Bool,String> {
+  var s = start.share()
+  val b = s.src.share()
+  val t1 = c.now()
+  note.changed = 0
   val before = need.text(snap.src,snap.chunks)
   val after = need.text(b,e.chunks)
   note.bytes = after.len
@@ -161,12 +195,24 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
   for (k in 0u64 until roots.len) {
     for (j in 0u64 until snap.fixed.len) { if (feq(snap.fixed[j],roots[k].utf8)) { return Err("constants use ${roots[k]}") } }
   }
-  val t1 = c.now()
-  note.split = t1-t0
+  var stubs = noStubs()
+  val cs = need.stubs()
+  for (k in 0u64 until cs.len) {
+    val f = need.main[cs[k]]-1
+    if (!stubs.add(snap.names.keys[f],snap.factOf(f),true)) { return Err("a damaged snapshot") }
+  }
+  for (k in 0u64 until need.take.len) {
+    if (need.take[k] == 0 || has64(e.dirty,k) || (need.light && need.stub[k] != 0)) { continue }
+    for (q in 0u64 until need.flows[k].len) {
+      val f = need.flows[k][q]
+      if (!stubs.add(snap.names.keys[f],snap.factOf(f),false)) { return Err("a damaged snapshot") }
+    }
+  }
+  note.stubs = cs.len
   var was: SliceSaid? = null
   if (feq(dg,s.slice)) { was = saidDecode(s.said.share()) }
   if (was == null) {
-    val r = sliceRun(fs,String(before.share()),roots,opts,c,t)
+    val r = sliceRun(fs,String(before.share()),roots,stubs,opts,c,t)
     if (r is Err) { return Err("old slice: ${r.error}") }
     val x = r!!
     was = Some(x.said.share())
@@ -175,19 +221,21 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
   for (j in 0u64 until old.names.keys.len) {
     val z = snap.names.find(old.names.keys[j])
     if (z == 0) { return Err("only the slice has ${String(old.names.keys[j].share())}") }
+    if (!feq(old.facts[j],snap.factOf(z-1))) { return Err("the program knows more of ${String(old.names.keys[j].share())}") }
     if (!sameKey(old.keys,j,snap.keys,z-1) && !ofAllTypes(old.names.keys[j])) { return Err("the slice has another ${String(old.names.keys[j].share())}") }
   }
   val t2 = c.now()
-  note.old = t2-t1
-  val r = sliceRun(fs,String(after.share()),roots,opts,c,t)
+  note.old += t2-t1
+  val r = sliceRun(fs,String(after.share()),roots,stubs,opts,c,t)
   if (r is Err) { return Err("new slice: ${r.error}") }
   val x = r!!
   val now = x.said.share()
-  note.fresh = c.now()-t2
+  note.fresh += c.now()-t2
   note.funcs = now.names.keys.len
   if (!feq(now.rest,old.rest)) { return Err("other constants or imports") }
   var lits = flowIndex(x.m.datas.len)
   for (j in 0u64 until x.m.datas.len) { lits.add(x.m.datas[j].name) }
+  val calls = snap.coreCalls(x.facts)
   // the same functions in the same order; more, if the program has them elsewhere
   val more = now.names.keys.len != old.names.keys.len
   var at = 0u64
@@ -201,7 +249,8 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
       if (!sameKey(now.keys,j,old.keys,at) && !(more && ofAllTypes(n))) {
         if (need.owner[z-1] == 0 || !has64(e.dirty,need.owner[z-1]-1)) { return Err("the edit changes ${String(n)}") }
         s.program = s.program -% snapTerm(n,snap.keys,4*(z-1)) +% snapTerm(n,now.keys,4*j)
-        if (!s.put(z-1,x.m,j,now.keys,lits)) { return Err("a literal of ${String(n)}") }
+        if (!s.put(z-1,x.m,x.at[j],now.keys,j,lits)) { return Err("a literal of ${String(n)}") }
+        s.deps[z-1] = calls.of(x.facts,n)
         s.edited.push(z-1)
         if (!sameCalls(snap.edges(z-1),s.calls[z-1])) { s.only = false }
         note.changed += 1
@@ -230,7 +279,7 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
       }
     }
   }
-  for (j in 0u64 until x.evaluated.len) { if (!coreContains(s.fixed,x.evaluated[j])) { s.fixed.push(x.evaluated[j].share()) } }
+  for (j in 0u64 until x.facts.evaluated.len) { if (!coreContains(s.fixed,x.facts.evaluated[j])) { s.fixed.push(x.facts.evaluated[j].share()) } }
   s.slice = snapDigest(after)
   s.said = now.encode()
   snap = s
@@ -346,4 +395,132 @@ partial fun Snap.refresh(&mut this,fs: &mut Fs,begin: U64,note: &mut SliceNote):
   note.edit = Some(edit)
   this.files = now
   Some(String(out))
+}
+
+// ---- the start of an incremental build, for both back ends ----
+
+// file: the snapshot is FILE.snap. have: it is one of `src`, brought there by a slice. same: the source is that of the last build.
+// indexed: the source was made of the snapshot's and the files that changed. The times: of opening the
+// snapshot, of loading the source, of the slice, of unpacking the module.
+data IncrFront(val file: String,val config: Bytes,val snap: Snap,val have: Bool,val src: String,val note: SliceNote,
+  val indexed: Bool = false,val same: Bool = false,val opened: U64 = 0,val loaded: U64 = 0,val sliced: U64 = 0,val unpacked: U64 = 0)
+partial fun noFront(): IncrFront = IncrFront("",Bytes(),newSnap(),false,"",SliceNote(""))
+suspend fun incrFront(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,previous: String?,wall: U64): Result<IncrFront,String> {
+  var x = noFront()
+  val std = r.load.stdDir.share() ?: "-"
+  val back = if (opts.nat) opts.sec.key() else r.backend.share()
+  val what = "${natBuildId()} ${opts.target} ${r.level} $back root=${opts.root} std=$std store=${r.load.store} in=${r.path}"
+  x.file = "${r.ticket}/incr-${hexStr(what)}"
+  // the preludes are part of the program too
+  val preludes = ticketHash(fs,opts.root,"") ?: ""
+  x.config = snapDigest("$what $preludes".utf8)
+  x.note = SliceNote("no snapshot")
+  val old = readBinary(fs,"${x.file}.snap")
+  if (old is Ok) {
+    val s = snapDecode(old.value.share(),x.config)
+    if (s != null) { x.snap = s; x.have = true }
+  }
+  x.opened = t.tick(c)
+  var snap = x.snap.share()
+  x.snap = newSnap()
+  var note = x.note.share()
+  val fast = if (x.have) snap.refresh(fs,wall,note) else null
+  x.indexed = fast != null
+  x.src = fast.share() ?: ticketSource(fs,r)?
+  if (previous != null) {
+    val hash = ticketHash(fs,opts.root,x.src)
+    if (hash != null && hash == previous) { x.same = true; x.loaded = t.tick(c); return Ok(x) }
+  }
+  if (!x.indexed) { snap.files = Buf<SourceStamp>() }
+  x.loaded = t.tick(c); t.load += x.loaded
+  if (x.have) {
+    val done = sliceUpdate(fs,snap,x.src,opts,c,t,note)
+    if (done is Err) { note.why = done.error.share(); x.have = false }
+    else { note.why = "used" }
+  }
+  x.snap = snap
+  x.note = note
+  x.sliced = t.tick(c)
+  Ok(x)
+}
+partial fun IncrFront.show(&this,err: &mut Out) {
+  if (this.file == "") { return }
+  printMs(err,"snap_open",this.opened)
+  printMs(err,"slice_split",this.note.split)
+  printMs(err,"slice_old",this.note.old)
+  printMs(err,"slice_new",this.note.fresh)
+  printMs(err,"snap_unpack",this.unpacked)
+  err.println("[source] indexed=${this.snap.files.len} reused=${this.indexed}".utf8)
+  err.println("[slice] ${this.note.why}: funcs=${this.note.funcs} changed=${this.note.changed} bytes=${this.note.bytes} of ${this.src.len} stubs=${this.note.stubs}".utf8)
+}
+partial fun IncrFront.save(&mut this,fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,wall: U64,n: &mut NatStats) {
+  // as in incrCommand: a ticket would refuse files as recent as these
+  for (j in 0u64 until this.snap.files.len) { if (this.snap.files[j].time == 0) { n.recent = true } }
+  if (!this.have) { return }
+  if (this.snap.files.len == 0) {
+    val stamps = this.snap.indexFiles(fs,r,wall)
+    if (stamps != null) { this.snap.files = stamps }
+  }
+  val kept = natPublish(fs,c,"${this.file}.snap",this.snap.encode(this.config,this.snap.encodeStamps()),384)
+}
+// The program for the LLVM route. After an edit the front end compiles a slice, and all else is from the
+// snapshot. At --dev and -O0 every pass on Flow works on one function, so the snapshot has the code that
+// the printer gets. From -O2 on it has the lowered code, for the passes behind that inline: they run
+// on the whole program, with the Flow cache.
+suspend fun llvmUnit(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,front: &mut IncrFront,previous: String?,wall: U64): Result<MirrorUnit,String> {
+  if (!opts.incr) { return mirrorUnit(fs,r,opts,c,t) }
+  var o = opts.share()
+  o.lowered = r.level >= 2
+  front = incrFront(fs,r,o,c,t,previous,wall)?
+  val main = tinyMain(front.snap.tasks)
+  val env = wireEnv(main.arena,main.program)
+  var u = MirrorUnit(front.src.share(),main,mfEmptyModule(Bytes()),env.core.share(),PassFacts(false))
+  if (front.same) { return Ok(u) }
+  if (front.have) {
+    u.full = front.snap.unit()
+    if (u.full.funcs.len == 0) { front.have = false; front.note.why = "a damaged snapshot" }
+  }
+  if (!front.have) {
+    u = mirrorUnitOf(fs,front.src.share(),o,c,t)?
+    var none = ""
+    // without `main`, or with a policy, the build ends with an error
+    val args = mirrorArgsBytes(u.core)?
+    val keys = natDigests(u.full,opts.jobs)
+    val fixed = u.facts.evaluated.share()
+    val text = u.src.utf8
+    val s = snapOf(text,args,u.lowered,u.full,keys,fixed,opts.jobs,none)
+    if (s != null) {
+      var z = s
+      z.learn(u.core.program,u.facts,t,u.full)
+      front.snap = z
+      front.have = true
+      // the Flow cache gets the keys that it is asked for after an edit
+      if (o.lowered) { u.full = front.snap.unit() }
+    } else {
+      val both = "${front.note.why}; none kept: $none"
+      front.note.why = both
+    }
+  }
+  front.unpacked = t.tick(c)
+  if (o.lowered) {
+    val code = u.full.share()
+    u.full = mfEmptyModule(Bytes())
+    val core = u.lowered.share()
+    u.full = mirrorFlowRest(fs,core,code,opts,c,t)?
+  }
+  Ok(u)
+}
+// What mirrorBundle has to know of a program besides its code. The arguments of `main` are in the snapshot.
+partial fun tinyMain(tasks: Bool): ElabOutput {
+  var a = coreArena()
+  var p = coreProgram()
+  val unit = a.types.intern(Ty.Unit)
+  p.funcs.push(coreFunc(b"clever_main",Buf<Param>(),unit,null))
+  if (tasks) {
+    var f = coreFunc(b"clever_tasks",Buf<Param>(),unit,null)
+    f.isExport = true
+    f.isSuspend = true
+    p.funcs.push(f)
+  }
+  ElabOutput(p,Buf<IndexEntry>(),a)
 }

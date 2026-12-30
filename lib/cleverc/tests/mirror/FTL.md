@@ -71,21 +71,31 @@ unchanged function is only declared, and the first build with `DIR` runs in para
   The file is a first part and a tail. An edit of a few functions looks them up in the tail's
   index and replaces only the tail, so the other records are neither decoded nor written.
   When the tail is about a quarter of the first part, the whole file is written again.
-- `incr-*.snap`, the front end (`src/slice.clvr`, `src/slice_build.clvr`): the last source and its
-  lowered functions, also as a first part and a tail. When the edit stays in the bodies of
-  plain functions (those with `@noabort` too), the front end compiles only a slice: the bodies of
+- `incr-*.snap`, the front end (`src/slice.clvr`, `src/slice_build.clvr`, `src/slice_stub.clvr`):
+  the last source and its lowered functions, also as a first part and a tail. When the edit stays in the bodies of
+  plain functions (`fun` and `partial fun`, `main`, those with `@noabort` too), the front end compiles only a slice: the bodies of
   those functions and of what they call, and of the other declarations only those that these
   need. Constants, types, traits, impls and operators are chosen one by one, and an impl or
   operator comes with its type. A one-line edit of `cleverc` itself is a slice of 4 KB out of
   6.5 MB. The slice of the old source must reproduce the recorded digests, and the new one
   must differ from it in the edited functions alone.
+  When the bodies would be more than 10 KB, as those behind `main` are, functions that are not
+  edited get a stub for a body if they can. What callers may learn of a function besides its declaration
+  (effects, allocation, references it keeps, copy-on-write facts, cost, what it does with
+  pointers) is in the snapshot from the last full build, and the passes take it from there.
+  Every slice also has to come to the same facts as the full build.
+  `--backend=llvm --cache` has such a snapshot too, for each level. At `--dev` and `-O0` it holds the
+  code that the printer gets, from `-O2` on the lowered code, for the passes behind that copy
+  code between functions.
 
 Everything else runs the whole front end and still reuses the machine code: an edit of a signature,
-type, constant, import, `inline`, generic or `suspend` function, contract or `main`; a function
-that constants are computed with; new functions; a change of effects or recursion; and
-functions that use more than about a quarter of the program. Programs with `generate`
+type, constant, import, `inline`, generic or `suspend` function, or contract; a function
+that constants are computed with, or that a kernel calls; one that `main` does not reach; new functions; a change of effects or recursion; and
+functions that use more than about a quarter of the program even with stubs. At `-O2` also a
+change of the size of a function so small that callers unroll loops around it. Programs with `generate`
 lines always do. `--time` says which it was (`[slice]`) and what was reused (`[incr]`).
 `tests/mirror/exe_incr_cache.py` compares each kind of edit with a clean build.
+`tests/mirror/exe_slice.py` checks that errors are the same with and without the cache, for both back ends.
 `tests/mirror/exe_fold.py` checks which functions share their code, and that a function of
 secrets never does with one of public values.
 
