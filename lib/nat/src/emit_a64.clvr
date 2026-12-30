@@ -217,6 +217,20 @@ partial fun emitSpMem(o: &mut Obj, load: Bool, rt: U32, off: U64, szl: U64, fp: 
     o.w32(encAddImm(1u32, 17u32, 31u32, (off >> 12u64).truncU32(), 1u32))
     base = 17u32
     o2 = off & 0xFFFu64
+  } else if ((off & ((1u64 << szl) - 1u64)) != 0u64 && (off & 0xFFFu64) < 256u64 && off < 0x1000000u64) {
+    // not a multiple of the size: the form with a byte offset (ldur / stur)
+    if (off >= 4096u64) {
+      o.w32(encAddImm(1u32, 17u32, 31u32, (off >> 12u64).truncU32(), 1u32))
+      base = 17u32
+    }
+    val q = fp && szl == 4u64
+    o.w32(0x38000000u32 | (if (q) 0x800000u32 else szl.truncU32() << 30u32) | (if (fp) 0x4000000u32 else 0u32) |
+      (if (load) 0x400000u32 else 0u32) | ((off & 0xFFFu64).truncU32() << 12u32) | (base << 5u32) | rt)
+    return
+  } else if ((off & ((1u64 << szl) - 1u64)) != 0u64 && off < 4096u64) {
+    o.w32(encAddImm(1u32, 17u32, 31u32, off.truncU32(), 0u32))
+    base = 17u32
+    o2 = 0u64
   } else if ((off >> szl) >= 4096u64 || (off & ((1u64 << szl) - 1u64)) != 0u64) {
     emitMovImm(o, 17u32, off, 1u32)
     o.w32(0x8B206000u32 | (17u32 << 16u32) | (31u32 << 5u32) | 17u32)   // add x17, sp, x17 (uxtx)
@@ -1314,6 +1328,7 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == A_VFMAX) { o.w32(encVFmax(fz, rd, ra, rb)); return }
   if (op == A_VFMLA) { o.w32(encVFmla(fz, rd, ra, rb)); return }
   if (op == A_VDUP) {
+    if (ra == 31u32) { o.w32(0x6F00E400u32 | rd); return }      // movi v.2d, #0
     val imm5 = (1u32 << sz)
     o.w32(encVDupG(imm5, rd, ra))
     return
@@ -1823,8 +1838,14 @@ partial fun Mf.undoTmp(&mut this, p: U64, q: U64, r: U32, tmp: U32): Bool {
 //   - one that ends the function (a return, a tail call, a trap) gets a copy for each side, when short;
 //   - for any other the blocks before it join the region, until this settles. When the entry block has to
 //     join, the prologue stays there.
+// A short block that only goes on to such an end (mov x0, #0; b return) counts as one, joined with it.
 // The entry block often moves parameters to callee-saved registers or spill slots, for later. Such an
 // instruction goes to the heads, when nothing on the way there reads its result or writes what it reads.
+// Where the part without a frame does read the callee-saved register, it reads another in its place: the one
+// copied, if that keeps its value, else a caller-saved one that is free there, which the heads copy back:
+//   mov x20, x0; ldr x8, [x20, #8]; cbz x8, end   ->   ldr x8, [x0, #8]; cbz x8, end; <prologue>; mov x20, x0
+// Where the entry block goes on into a loop, the frame gets a block of its own between them. When the loop
+// starts with its test (while (n != 0) { .. }), the entry block makes that test itself, the first time.
 // Functions that handle secrets keep the frame they have.
 
 // the control flow of allocated code
@@ -1894,21 +1915,209 @@ const WRAP_HEADS: U64 = 6u64     // the most prologues
 partial fun Mf.shrinkFrameA64(&mut this, m: &M, f: U32, g: &Buf<U32>, fl: &Buf<U32>, inF: &mut Buf<U8>): Bool {
   val nb = this.bStart.len
   if (nb < 3u64 || isSecretEntry(m, f.toU64()) || (m.fFlags[f.toU64()] & FF_SECRET) != 0u64) { return false }
+  for (i in this.bStart[0u64].toU64() until this.bEnd[0u64].toU64()) {
+    if (this.mOp[i] != 0u8 && touchesFrameA64(this, i) && !sinksA64(this, i)) { return false }
+  }
   val saved = regMask(g) | regMask(fl) | (1u64 << 29u64)
+  // (one that preserves nearly all registers has none to spare)
+  val pres = (m.fFlags[f.toU64()] & FF_PRESERVE) != 0u64
+  var c = flowA64(this)
+  if (this.wrapFlowA64(c, saved, pres, inF)) { return true }
+  // again with a block between the entry and what it goes on to
+  val at0 = this.bStart[0u64]
+  val end0 = this.bEnd[0u64]
+  val nOps = this.mOp.len
+  if (!this.splitEntryA64(c)) { return false }
+  c = flowA64(this)
+  if (this.wrapFlowA64(c, saved, pres, inF)) { return true }
+  // as it was
+  this.bStart[0u64] = at0
+  this.bEnd[0u64] = end0
+  for (b in 1u64 until nb) { this.bStart[b] = this.bStart[b + 1u64]; this.bEnd[b] = this.bEnd[b + 1u64]; this.bDepth[b] = this.bDepth[b + 1u64] }
+  this.bStart.pop(); this.bEnd.pop(); this.bDepth.pop()
+  for (i in nOps until this.mOp.len) { this.mOp[i] = 0u8 }
+  for (i in 0u64 until nOps) { if (isBranchA64(this.mOp[i]) && this.mImm[i] > 1u64) { this.mImm[i] = this.mImm[i] - 1u64 } }
+  false
+}
+
+// Insert a block 1 on the way from the entry block to a block that others lead to as well; the numbers of
+// the others go up by one. When the entry block only leads to a short test, it gets a copy of that, and
+// block 1 is on the side that does not end the function. False: nothing changed.
+partial fun Mf.splitEntryA64(&mut this, c: &FlowA64): Bool {
+  val nb = this.bStart.len
+  val n0 = c.sAt[1u64].toU64()
+  if (n0 == 0u64) { return false }
+  var x = 1u64
+  if (n0 == 1u64) { x = c.sTo[0u64].toU64() }
+  else if (c.falls[0u64] == 0u8) { return false }
+  if (x == 0u64 || c.pAt[x + 1u64] - c.pAt[x] < 2u32) { return false }
+  var goes = NONE              // where block 1 goes, by its old number (NONE: it falls into the next)
+  var flip = POS_NONE          // the test to invert
+  var peel = n0 == 1u64 && c.sAt[x + 1u64] - c.sAt[x] >= 2u32 && nextLiveCount(this, x) <= WRAP_COPY && !this.settledA64(x)
+  if (peel) {
+    var last = POS_NONE        // the last instruction before a final jump
+    goes = if (c.falls[x] == 1u8) (x + 1u64).truncU32() else NONE
+    for (i in this.bStart[x].toU64() until this.bEnd[x].toU64()) {
+      if (noopA64(this, i)) { continue }
+      val op = this.mOp[i]
+      if (op == A_JT || op == A_JTE || touchesFrameA64(this, i)) { peel = false; break }
+      if (op == A_B) { goes = this.mImm[i].truncU32(); break }
+      last = i
+    }
+    if (goes == NONE || last == POS_NONE || goes.toU64() >= nb) { peel = false }
+    else if (isCondA64(this.mOp[last]) && endsA64(this, c, goes.toU64()) && !endsA64(this, c, this.mImm[last])) {
+      flip = last
+      goes = this.mImm[last].truncU32()
+    }
+  }
+  if (!peel) {
+    if (c.falls[0u64] == 0u8) { return false }
+    goes = NONE
+  }
+  if (peel) {
+    val y = this.beginBlock(0u32)
+    for (i in this.bStart[0u64].toU64() until this.bEnd[0u64].toU64()) {
+      if (this.mOp[i] == A_B) { break }
+      if (this.mOp[i] != 0u8) { this.copyInst(i) }
+    }
+    for (i in this.bStart[x].toU64() until this.bEnd[x].toU64()) {
+      if (this.mOp[i] == A_B) { break }
+      if (this.mOp[i] == 0u8) { continue }
+      this.copyInst(i)
+      if (i == flip) {
+        val k = this.mOp.len - 1u64
+        invertA64(this, k)
+        this.mImm[k] = (if (c.falls[x] == 1u8) x + 1u64 else this.jumpOf(x))
+      }
+    }
+    this.endBlock(y)
+    this.replaceBlock(0u64)
+  }
+  // block 1
+  val y = this.beginBlock(0u32)
+  if (goes != NONE) { val z = this.add(A_B, SH_BR, NONE, NONE, NONE, NONE, goes.toU64(), 0u64) }
+  this.endBlock(y)
+  val s1 = this.bStart[nb]; val e1 = this.bEnd[nb]
+  var b = nb
+  while (b > 1u64) {
+    this.bStart[b] = this.bStart[b - 1u64]; this.bEnd[b] = this.bEnd[b - 1u64]; this.bDepth[b] = this.bDepth[b - 1u64]
+    b = b - 1u64
+  }
+  this.bStart[1u64] = s1
+  this.bEnd[1u64] = e1
+  this.bDepth[1u64] = 0u32
+  for (i in 0u64 until this.mOp.len) { if (isBranchA64(this.mOp[i]) && this.mImm[i] > 0u64) { this.mImm[i] = this.mImm[i] + 1u64 } }
+  true
+}
+// does block x, behind the entry block, only look at constants (for (i in 0 until 4))? Its test tells nothing then
+partial fun Mf.settledA64(&this, x: U64): Bool {
   var tmp = Buf<U32>()
+  var wr = 0u64; var rd = 0u64
+  var known = 1u64 << 31u64
+  for (b in 0u64 until 2u64) {
+    val k = if (b == 0u64) 0u64 else x
+    for (i in this.bStart[k].toU64() until this.bEnd[k].toU64()) {
+      if (noopA64(this, i)) { continue }
+      regsOfA64(this, i, tmp, wr, rd)
+      if (b == 1u64 && (rd & ~known) != 0u64) { return false }
+      if (this.mOp[i] == A_MOVI) { known = known | wr } else if (b == 0u64) { known = known & ~wr }
+    }
+  }
+  true
+}
+// where the final jump of block x goes
+partial fun Mf.jumpOf(&this, x: U64): U64 {
+  for (i in this.bStart[x].toU64() until this.bEnd[x].toU64()) { if (this.mOp[i] == A_B) { return this.mImm[i] } }
+  x + 1u64
+}
+// does block x end the function, itself or by the next one?
+partial fun endsA64(mf: &Mf, c: &FlowA64, x: U64): Bool {
+  if (x >= c.live.len) { return false }
+  if (c.sAt[x] == c.sAt[x + 1u64]) { return true }
+  if (c.sAt[x + 1u64] != c.sAt[x] + 1u32) { return false }
+  val y = c.sTo[c.sAt[x].toU64()].toU64()
+  c.sAt[y] == c.sAt[y + 1u64]
+}
+
+partial fun Mf.wrapFlowA64(&mut this, c: &FlowA64, saved: U64, pres: Bool, inF: &mut Buf<U8>): Bool {
+  val nb = this.bStart.len
+  var tmp = Buf<U32>()
+  // 1: needs the frame; 2: only reads callee-saved registers, which others may stand in for
   var need = Buf<U8>.zeros(nb)
+  var reads = false
   var wr = 0u64; var rd = 0u64
   for (b in 0u64 until nb) {
     for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
-      if (this.mOp[i] == 0u8) { continue }
+      if (noopA64(this, i)) { continue }
       if (touchesFrameA64(this, i)) { need[b] = 1u8; break }
       regsOfA64(this, i, tmp, wr, rd)
-      if (((wr | rd) & saved) != 0u64) { need[b] = 1u8; break }
+      if ((wr & saved) != 0u64 || (pres && (rd & saved) != 0u64)) { need[b] = 1u8; break }
+      if ((rd & saved) != 0u64) { need[b] = 2u8 }
+    }
+    if (b > 0u64 && need[b] == 2u8) { reads = true }
+  }
+  if (this.wrapA64(c, need, saved, pres, inF)) { return true }
+  if (!reads) { return false }
+  for (b in 0u64 until nb) { if (need[b] == 2u8) { need[b] = 1u8 } }
+  this.wrapA64(c, need, saved, pres, inF)
+}
+
+// the short end that block x, which has no part in the frame, only leads to (NONE: there is none)
+partial fun chainEndA64(mf: &Mf, c: &FlowA64, need: &Buf<U8>, x: U64): U32 {
+  if (c.sAt[x + 1u64] != c.sAt[x] + 1u32 || need[x] != 0u8) { return NONE }
+  val y = c.sTo[c.sAt[x].toU64()].toU64()
+  for (i in mf.bStart[x].toU64() until mf.bEnd[x].toU64()) {
+    val op = mf.mOp[i]
+    if (op == A_JT || (isBranchA64(op) && (op != A_B || mf.mImm[i] != y))) { return NONE }
+  }
+  if (y == x || c.sAt[y] != c.sAt[y + 1u64] || need[y] != 0u8) { return NONE }
+  if (nextLiveCount(mf, x) + nextLiveCount(mf, y) > WRAP_COPY + 1u64) { return NONE }
+  y.truncU32()
+}
+
+// the registers live at the start of any of the blocks bs
+partial fun liveAtA64(mf: &Mf, c: &FlowA64, bs: &Buf<U32>): U64 {
+  val nb = c.live.len
+  var use = Buf<U64>.zeros(nb)
+  var def = Buf<U64>.zeros(nb)
+  var into = Buf<U64>.zeros(nb)
+  var tmp = Buf<U32>()
+  var wr = 0u64; var rd = 0u64
+  for (b in 0u64 until nb) {
+    var left = false
+    for (i in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
+      if (mf.mOp[i] == 0u8) { continue }
+      regsOfA64(mf, i, tmp, wr, rd)
+      use[b] = use[b] | (rd & ~def[b])
+      // (what is written behind a branch out of the block may be live where that leads)
+      if (isBranchA64(mf.mOp[i])) { left = true }
+      if (!left) { def[b] = def[b] | wr }
     }
   }
-  val c = flowA64(this)
-  // the region, and the ends that both sides reach
+  var again = true
+  while (again) {
+    again = false
+    var b = nb
+    while (b > 0u64) {
+      b = b - 1u64
+      var o = 0u64
+      for (q in c.sAt[b].toU64() until c.sAt[b + 1u64].toU64()) { o = o | into[c.sTo[q].toU64()] }
+      val n = use[b] | (o & ~def[b])
+      if (n != into[b]) { into[b] = n; again = true }
+    }
+  }
+  var s = 0u64
+  for (k in 0u64 until bs.len) { s = s | into[bs[k].toU64()] }
+  s
+}
+
+// shrinkFrameA64 for one choice of the blocks that need the frame. Changes nothing when it returns false.
+partial fun Mf.wrapA64(&mut this, c: &FlowA64, need: &Buf<U8>, saved: U64, pres: Bool, inF: &mut Buf<U8>): Bool {
+  val nb = c.live.len
+  // the region, and the ends that both sides reach; end[x]: the end that x is joined with
   var inR = Buf<U8>.zeros(nb)
+  var end = Buf<U32>()
+  for (b in 0u64 until nb) { end.push(NONE) }
   var both = Buf<U32>()
   var heads = Buf<U32>()
   var work = Buf<U32>()
@@ -1931,7 +2140,9 @@ partial fun Mf.shrinkFrameA64(&mut this, m: &M, f: U32, g: &Buf<U32>, fl: &Buf<U
       }
       if (!out) { continue }
       if (!within) { heads.push(x.truncU32()); continue }
-      if (c.sAt[x] == c.sAt[x + 1u64] && need[x] == 0u8 && nextLiveCount(this, x) <= WRAP_COPY) { both.push(x.truncU32()); continue }
+      if (need[x] == 0u8 && ((c.sAt[x] == c.sAt[x + 1u64] && nextLiveCount(this, x) <= WRAP_COPY) || end[x] != NONE)) { both.push(x.truncU32()); continue }
+      val y = chainEndA64(this, c, need, x)
+      if (y != NONE) { end[x] = y; both.push(x.truncU32()); continue }
       for (q in c.pAt[x].toU64() until c.pAt[x + 1u64].toU64()) {
         val p = c.pTo[q].toU64()
         if (inR[p] == 0u8 && c.live[p] == 1u8) { inR[p] = 1u8; work.push(c.pTo[q]) }
@@ -1940,54 +2151,143 @@ partial fun Mf.shrinkFrameA64(&mut this, m: &M, f: U32, g: &Buf<U32>, fl: &Buf<U
       again = true
     }
   }
-  if (heads.len > WRAP_HEADS) { return false }
+  if (heads.len == 0u64 || heads.len > WRAP_HEADS) { return false }
+  // what runs without the frame: 1, and 2 where it can still come to a head
+  var out = Buf<U8>.zeros(nb)
+  for (b in 0u64 until nb) { if (inR[b] == 0u8 && c.live[b] == 1u8) { out[b] = 1u8 } }
+  for (k in 0u64 until both.len) { out[both[k].toU64()] = 1u8 }
   // is there a return without the frame?
   var early = false
   for (b in 0u64 until nb) {
-    if (c.live[b] == 0u8) { continue }
-    var free = inR[b] == 0u8
-    for (k in 0u64 until both.len) { if (both[k].toU64() == b) { free = true } }
-    if (free) { for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) { if (this.mOp[i] == A_RET || this.mOp[i] == A_TAIL) { early = true } } }
+    if (out[b] == 0u8) { continue }
+    val e = if (end[b] != NONE) end[b].toU64() else b
+    for (i in this.bStart[e].toU64() until this.bEnd[e].toU64()) { if (this.mOp[i] == A_RET || this.mOp[i] == A_TAIL) { early = true } }
   }
   if (!early) { return false }
-  // what runs without the frame, except the entry block
+  for (k in 0u64 until heads.len) { work.push(heads[k]) }
+  while (work.len > 0u64) {
+    val x = work[work.len - 1u64].toU64(); work.pop()
+    for (q in c.pAt[x].toU64() until c.pAt[x + 1u64].toU64()) {
+      val p = c.pTo[q].toU64()
+      if (inR[p] == 0u8 && out[p] == 1u8) { out[p] = 2u8; work.push(c.pTo[q]) }
+    }
+  }
+  // what those blocks write and read, except the entry block; wrP: on the way to a head
+  var tmp = Buf<U32>()
+  var wr = 0u64; var rd = 0u64
+  var wrP = 0u64
   var wrO = 0u64
   var rdO = 0u64
   for (b in 1u64 until nb) {
-    var free = inR[b] == 0u8 && c.live[b] == 1u8
-    for (k in 0u64 until both.len) { if (both[k].toU64() == b) { free = true } }
-    if (!free) { continue }
-    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
-      if (this.mOp[i] == 0u8) { continue }
-      regsOfA64(this, i, tmp, wr, rd)
-      wrO = wrO | wr
-      rdO = rdO | rd
+    if (out[b] == 0u8) { continue }
+    var part = b
+    while (true) {
+      for (i in this.bStart[part].toU64() until this.bEnd[part].toU64()) {
+        if (noopA64(this, i)) { continue }
+        regsOfA64(this, i, tmp, wr, rd)
+        wrO = wrO | wr
+        rdO = rdO | rd
+        if (out[b] == 2u8) { wrP = wrP | wr }
+      }
+      if (end[b] == NONE || part == end[b].toU64()) { break }
+      part = end[b].toU64()
     }
   }
-  // the entry block, from its end: what needs the frame has to go to the heads
+  // the entry block, from its end: what needs the frame has to go to the heads, or write another register
   var sink = Buf<U64>()
+  var from = Buf<U32>()        // instead of from[k] the part without the frame uses to[k]
+  var to = Buf<U32>()
+  var back = Buf<U32>()        // the heads copy to[back[k]] to from[back[k]]
+  var defs = Buf<U64>()        // where the entry block writes that
+  var wants = rdO & saved      // callee-saved registers read further on without the frame
+  val wantsO = wants
+  var later = 0u64             // callee-saved registers written further on
+  var moved = 0u64             // those that the heads copy back
+  var spare = 0u64
   var i = this.bEnd[0u64].toU64()
   while (i > this.bStart[0u64].toU64()) {
     i = i - 1u64
-    if (this.mOp[i] == 0u8) { continue }
+    if (noopA64(this, i)) { continue }
     regsOfA64(this, i, tmp, wr, rd)
-    if (touchesFrameA64(this, i) || ((wr | rd) & saved) != 0u64) {
-      if (!sinksA64(this, i) || (wr & (wrO | rdO)) != 0u64 || (rd & wrO) != 0u64) { return false }
+    val frame = touchesFrameA64(this, i)
+    val s = wr & saved
+    if (s == 0u64 && !frame && ((rd & saved) == 0u64 || !pres)) {
+      if ((rd & saved) == 0u64 || !sinksA64(this, i) || (wr & (wrP | rdO)) != 0u64 || (rd & wrP) != 0u64) {
+        wrP = wrP | wr
+        wrO = wrO | wr
+        rdO = rdO | rd
+        wants = wants | (rd & saved)
+        continue
+      }
+    }
+    if ((moved & s) != 0u64) { return false }
+    val sinks = sinksA64(this, i) && (wr & (wrP | (rdO & ~saved))) == 0u64 && (rd & wrP) == 0u64
+    if (sinks && (wants & s) == 0u64) {
+      later = later | s
+      sink.push(i)
+      continue
+    }
+    if (pres || frame || s == 0u64 || s != wr || (later & s) != 0u64) { return false }
+    later = later | s
+    if (sinks && (this.mOp[i] == A_MOV || this.mOp[i] == A_FMOV) && (rd & saved) == 0u64 && this.mA[i] < 64u32 && this.mA[i] != 31u32 &&
+        ((wantsO & s) == 0u64 || (rd & wrO) == 0u64)) {
+      // the copied register keeps the value
+      from.push(this.mD[i])
+      to.push(this.mA[i])
+      rdO = rdO | rd
       sink.push(i)
     } else {
-      wrO = wrO | wr
+      if (!passableA64(this, i) || this.mShape[i] == SH_DU || this.mD[i] >= 32u32) { return false }
+      if (defs.len == 0u64) {
+        // x1 .. x15 that nothing here uses, and no head expects
+        spare = 0xFFFEu64 & ~(wrO | rdO | saved | liveAtA64(this, c, heads))
+        for (j in this.bStart[0u64].toU64() until this.bEnd[0u64].toU64()) {
+          if (this.mOp[j] == 0u8) { continue }
+          var w2 = 0u64; var r2 = 0u64
+          regsOfA64(this, j, tmp, w2, r2)
+          spare = spare & ~(w2 | r2)
+        }
+      }
+      var t = 15u64
+      while (t > 0u64 && ((spare >> t) & 1u64) == 0u64) { t = t - 1u64 }
+      if (t == 0u64) { return false }
+      spare = spare & ~(1u64 << t)
+      back.push(from.len.truncU32())
+      from.push(this.mD[i])
+      to.push(t.truncU32())
+      defs.push(i)
+      moved = moved | s
       rdO = rdO | rd
+      wants = wants | (rd & saved)
     }
+    wants = wants & ~s
   }
+  if (wants != 0u64) { return false }
   // rewrite: first the ends that both sides reach
   inF.clear()
   for (b in 0u64 until nb) { inF.push(if (c.live[b] == 1u8) inR[b] else 0u8) }
   for (k in 0u64 until both.len) {
     val x = both[k].toU64()
+    if (end[x] == NONE) { continue }
+    // x and its end become one block
+    val e = end[x].toU64()
+    val y = this.beginBlock(0u32)
+    for (j in this.bStart[x].toU64() until this.bEnd[x].toU64()) {
+      if (this.mOp[j] == A_B) { break }
+      if (this.mOp[j] != 0u8) { this.copyInst(j) }
+    }
+    for (j in this.bStart[e].toU64() until this.bEnd[e].toU64()) { if (this.mOp[j] != 0u8) { this.copyInst(j) } }
+    this.endBlock(y)
+    this.replaceBlock(x)
+  }
+  for (k in 0u64 until both.len) {
+    val x = both[k].toU64()
     // the side that falls into it keeps it
     val framed = x > 0u64 && c.falls[x - 1u64] == 1u8 && inR[x - 1u64] == 1u8
     val y = this.bStart.len
-    this.copyRange(this.bStart[x].toU64(), this.bEnd[x].toU64(), sink, 0u64)
+    val z = this.beginBlock(0u32)
+    for (j in this.bStart[x].toU64() until this.bEnd[x].toU64()) { this.copyInst(j) }
+    this.endBlock(z)
     inF[x] = if (framed) 1u8 else 0u8
     inF.push(if (framed) 0u8 else 1u8)
     for (q in c.pAt[x].toU64() until c.pAt[x + 1u64].toU64()) {
@@ -1999,29 +2299,42 @@ partial fun Mf.shrinkFrameA64(&mut this, m: &M, f: U32, g: &Buf<U32>, fl: &Buf<U
   for (k in 0u64 until heads.len) {
     val h = heads[k].toU64()
     inF[h] = 2u8
-    if (sink.len == 0u64) { continue }
+    if (sink.len == 0u64 && back.len == 0u64) { continue }
     // the head again, behind what sinks (which the entry block loses)
-    val y = this.bStart.len
-    this.copyRange(this.bStart[h].toU64(), this.bEnd[h].toU64(), sink, sink.len)
-    this.bStart[h] = this.bStart[y]
-    this.bEnd[h] = this.bEnd[y]
-    this.bStart.pop(); this.bEnd.pop(); this.bDepth.pop()
+    val y = this.beginBlock(0u32)
+    for (q in 0u64 until back.len) {
+      val r = back[q].toU64()
+      val z = this.add(A_MOV, SH_MOV, from[r], to[r], NONE, NONE, 0u64, 0u64)
+    }
+    var q = sink.len
+    while (q > 0u64) { q = q - 1u64; this.copyInst(sink[q]) }
+    for (j in this.bStart[h].toU64() until this.bEnd[h].toU64()) { this.copyInst(j) }
+    this.endBlock(y)
+    this.replaceBlock(h)
   }
   for (k in 0u64 until sink.len) { this.mOp[sink[k]] = 0u8 }
+  for (k in 0u64 until defs.len) { this.mD[defs[k]] = to[back[k].toU64()] }
+  if (from.len > 0u64) {
+    for (b in 0u64 until nb) {
+      if (inR[b] == 1u8 || c.live[b] == 0u8) { continue }
+      for (j in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+        if (!noopA64(this, j)) { for (k in 0u64 until from.len) { this.rereadA64(j, from[k], to[k]) } }
+      }
+    }
+  }
   true
+}
+// the last block takes the place of block b
+partial fun Mf.replaceBlock(&mut this, b: U64) {
+  val y = this.bStart.len - 1u64
+  this.bStart[b] = this.bStart[y]
+  this.bEnd[b] = this.bEnd[y]
+  this.bStart.pop(); this.bEnd.pop(); this.bDepth.pop()
 }
 partial fun nextLiveCount(mf: &Mf, b: U64): U64 {
   var n = 0u64
   for (i in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) { if (!noopA64(mf, i)) { n = n + 1u64 } }
   n
-}
-// a new block: the last n of pre, from the last to the first, then the instructions from .. end
-partial fun Mf.copyRange(&mut this, from: U64, end: U64, pre: &Buf<U64>, n: U64) {
-  val b = this.beginBlock(0u32)
-  var k = n
-  while (k > 0u64) { k = k - 1u64; this.copyInst(pre[k]) }
-  for (i in from until end) { this.copyInst(i) }
-  this.endBlock(b)
 }
 partial fun Mf.copyInst(&mut this, i: U64) {
   val z = this.add(this.mOp[i], this.mShape[i], this.mD[i], this.mA[i], this.mB[i], this.mC[i], this.mImm[i], this.mAux[i])
