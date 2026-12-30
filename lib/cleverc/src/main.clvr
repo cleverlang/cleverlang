@@ -205,7 +205,7 @@ suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &mut FModule,r: &Mirr
   }
   Ok(true)
 }
-data MirrorUnit(val src: String,val core: ElabOutput,val full: FModule,val lowered: MfCore,val evaluated: Buf<Bytes>)
+data MirrorUnit(val src: String,val core: ElabOutput,val full: FModule,val lowered: MfCore,val facts: PassFacts)
 suspend fun mirrorUnit(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<MirrorUnit,String> {
   val src = ticketSource(fs,r)?
   val dtload = t.tick(c); t.load += dtload
@@ -213,7 +213,7 @@ suspend fun mirrorUnit(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mu
 }
 // stable: helpers have names that an edit elsewhere does not change, as with opts.incr
 suspend fun mirrorUnitOf(fs: &mut Fs,src: String,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,stable: Bool = false): Result<MirrorUnit,String> {
-  var facts = PassFacts(false)
+  var facts = PassFacts(opts.incr)
   val checked = mirrorFrontend(fs,src,opts,c,t,facts)
   if (checked is Err) { return Err(strJoin(diagForDisplay(relocate(src,checked.error)),"\n")) }
   val core = checked!!
@@ -221,43 +221,23 @@ suspend fun mirrorUnitOf(fs: &mut Fs,src: String,opts: &MirrorOptions,c: &mut Cl
   val lowered = env.core.share()
   val result = mirrorFlowOf(fs,core,env,opts,c,t)
   if (result is Err) { return Err(strJoin(diagForDisplay(relocate(src,result.error)),"\n")) }
-  Ok(MirrorUnit(src,core,result!!,lowered,facts.evaluated.share()))
+  Ok(MirrorUnit(src,core,result!!,lowered,facts))
 }
 // The same for the functions that changed since the last build of the program, target and level:
 // its snapshot (slice.clvr) and its machine code (flow/nat_incr.clvr) are kept beside the tickets.
 suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,rt: &NatRuntime,n: &mut NatStats,err: &mut Out,previous: String?,wall: U64): Result<String,String> {
-  val std = r.load.stdDir.share() ?: "-"
-  val what = "${natBuildId()} ${opts.target} ${r.level} ${opts.sec.key()} root=${opts.root} std=$std store=${r.load.store} in=${r.path}"
-  val file = "${r.ticket}/incr-${hexStr(what)}"
-  // the preludes are part of the program too
-  val preludes = ticketHash(fs,opts.root,"") ?: ""
-  val config = snapDigest("$what $preludes".utf8)
-  var snap = newSnap()
-  var have = false
-  var note = SliceNote("no snapshot")
-  val old = readBinary(fs,"$file.snap")
-  if (old is Ok) {
-    val s = snapDecode(old.value.share(),config)
-    if (s != null) { snap = s; have = true }
+  val front = incrFront(fs,r,opts,c,t,previous,wall)?
+  val src = front.src.share()
+  val file = front.file.share()
+  val config = front.config.share()
+  val dtopen = front.opened
+  if (front.same) {
+    if (r.timing) { printMs(err,"unchanged",dtopen+front.loaded) }
+    return Ok(src)
   }
-  val dtopen = t.tick(c)
-  val fast = if (have) snap.refresh(fs,wall,note) else null
-  val src = fast.share() ?: ticketSource(fs,r)?
-  if (previous != null) {
-    val hash = ticketHash(fs,opts.root,src)
-    if (hash != null && hash == previous) {
-      if (r.timing) { printMs(err,"unchanged",dtopen+t.tick(c)) }
-      return Ok(src)
-    }
-  }
-  if (fast == null) { snap.files = Buf<SourceStamp>() }
-  val dtload = t.tick(c); t.load += dtload
-  if (have) {
-    val done = sliceUpdate(fs,snap,src,opts,c,t,note)
-    if (done is Err) { note.why = done.error.share(); have = false }
-    else { note.why = "used" }
-  }
-  val dtslice = t.tick(c)
+  var snap = front.snap.share()
+  var have = front.have
+  var note = front.note.share()
   var program = mfEmptyModule(Bytes())
   var keys = Buf<U32>()
   var args = Buf<Bytes>()
@@ -268,10 +248,14 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     args = natArgsBytes(u.core,full)?
     keys = natDigests(full,opts.jobs)
     var none = ""
-    val fixed = u.evaluated.share()
+    val fixed = u.facts.evaluated.share()
     val s = snapOf(src.utf8,args.share(),u.lowered,full,keys.share(),fixed,opts.jobs,none)
-    if (s != null) { snap = s; have = true }
-    else {
+    if (s != null) {
+      var z = s
+      z.learn(u.core.program,u.facts,t,full)
+      snap = z
+      have = true
+    } else {
       val both = "${note.why}; none kept: $none"
       note.why = both
       program = full
@@ -350,7 +334,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     printMs(err,"backend_wall",dt)
     printMs(err,"pack_open",n.opened)
     printMs(err,"patch_reloc_sign",inc.x.dev.patchTime)
-    err.println("[source] indexed=${snap.files.len} reused=${fast != null}".utf8)
+    err.println("[source] indexed=${snap.files.len} reused=${front.indexed}".utf8)
     printMs(err,"slice_split",note.split)
     printMs(err,"slice_old",note.old)
     printMs(err,"slice_new",note.fresh)
@@ -368,7 +352,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     printMs(err,"incr_save",dtsave)
     printMs(err,"pages_snap_encode",dtencoded-dtpack)
     printMs(err,"snap_write",dtend-dtencoded)
-    err.println("[slice] ${note.why}: funcs=${note.funcs} changed=${note.changed} bytes=${note.bytes} of ${src.len}".utf8)
+    err.println("[slice] ${note.why}: funcs=${note.funcs} changed=${note.changed} bytes=${note.bytes} of ${src.len} stubs=${note.stubs}".utf8)
     err.println("[incr] funcs=${inc.total} hits=${inc.hits} reused=${inc.x.reused} compiled=${inc.x.built} tries=${inc.tries} pack=${inc.pack.len}".utf8)
     err.println("[nat] output=${image.len}".utf8)
   }
@@ -376,19 +360,24 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
 }
 // The LLVM route: the units of the program (flow/llvm_cgu.clvr) become objects, those that the
 // cache has are not compiled again, and a linker makes the executable (flow/llvm_link.clvr).
-suspend fun llvmCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,err: &mut Out): Result<String,String> {
+suspend fun llvmCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,s: &mut NatStats,err: &mut Out,previous: String?,wall: U64): Result<String,String> {
   val (finder,compilers) = proc.split()
   val target = llvmTarget(opts.target,r.llvmLevel)
   val darwin = target.darwin
   // look for the tools beside the front end
   var probe = Bytes()
   var unit: Result<MirrorUnit,String> = Err("")
+  var front = noFront()
   scope {
     val job = spawn { llvmProbe(finder,darwin) }
-    unit = mirrorUnit(fs,r,opts,c,t)
+    unit = llvmUnit(fs,r,opts,c,t,front,previous,wall)
     probe = job.await()
   }
   val u = unit?
+  if (front.same) {
+    if (r.timing) { printMs(err,"unchanged",front.opened+front.loaded) }
+    return Ok(front.src.share())
+  }
   val tools = llvmTools(probe,darwin)?
   val waited = t.tick(c)
   val jobs = mfMin64(opts.jobs,r.cores)
@@ -408,8 +397,10 @@ suspend fun llvmCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOp
     runtime = t.tick(c)
     if (found is Err) { planning = Err(found.error.share()) }
     else {
-      val b = found!!
+      var b = found!!
       key = b.key.share()
+      // after an edit there is no `main` to read them from
+      if (front.have) { b.rt.args = front.snap.args.share() }
       val code = m.module.share()
       // inlining across units costs an edit more units
       planning = llvmUnits(code,m.scan,b.system.share(),b.rt.share(),cgu,r.level > 1)
@@ -428,7 +419,11 @@ suspend fun llvmCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOp
   t.emit = planned+n.print
   if (n.note.len != 0) { err.write(n.note) }
   val total = t.tick(c)
+  front.save(fs,r,c,wall,s)
+  val dtsave = t.tick(c)
   if (r.timing) {
+    front.show(err)
+    printMs(err,"snap_save",dtsave)
     t.show(err)
     printMs(err,"llvm_tools",waited)
     printMs(err,"llvm_scan",scanned)
@@ -506,7 +501,7 @@ suspend fun exeCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOpt
     }
     rt = x
   }
-  else if (r.backend == "llvm") { done = llvmCommand(fs,proc,r,opts,c,t,err) }
+  else if (r.backend == "llvm") { done = llvmCommand(fs,proc,r,opts,c,t,n,err,previous,wall) }
   else { unit = mirrorUnit(fs,r,opts,c,t) }
   if (!opts.incr && r.backend != "llvm") {
     var u = unit?
@@ -555,7 +550,8 @@ suspend fun mirrorCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,c: &mut Clock
   // -O3 inlines in Flow, where functions depend on each other in other ways; --sandbox looks at
   // the whole program
   val incr = r.cmd == "exe" && r.backend == "nat" && opts.cache != "" && r.level < 3 && !opts.requireNoAbort && !opts.sec.sandbox && !r.show
-  opts.incr = incr
+  val llvm = r.cmd == "exe" && r.backend == "llvm" && opts.cache != "" && !opts.requireNoAbort
+  opts.incr = incr || llvm
   if (r.show) {
     var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
     val u = mirrorUnit(fs,r,opts,c,t)?
