@@ -1,0 +1,311 @@
+// Programs for lib/nat's check elimination from dominating facts (src/opt_facts.clvr). In each
+// one a check is provable for some of the code and must stay for the rest: every function is
+// called with arguments that pass and with arguments that trap (bce_facts.py).
+
+fun fill(n: U64): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(i + 1u64) }
+  b
+}
+fun grow(b: &mut Buf<U64>) { b.push(100u64) }
+fun shrink(b: &mut Buf<U64>, k: U64) { for (i in 0u64 until k) { b.pop() } }
+
+// a countdown: the first index is n - 1
+partial fun down(len: U64, n: U64): U64 {
+  val b = fill(len)
+  var i = n
+  var s = 0u64
+  while (i > 0u64) {
+    i = i - 1u64
+    s = s + b[i]
+  }
+  s
+}
+
+// a countdown by two passes one and steps below zero
+partial fun downTwo(len: U64, n: U64): U64 {
+  val b = fill(len)
+  var i = n
+  var s = 0u64
+  while (i != 0u64) {
+    i = i -% 2u64
+    s = s + b[i]
+  }
+  s
+}
+
+// the same from a start that is in range: every index is only while no step wraps
+partial fun downFrom(len: U64, n: U64): U64 {
+  val b = fill(len)
+  if (n >= b.len) { return 0u64 }
+  var i = n
+  var s = 0u64
+  while (i != 0u64) {
+    s = s + b[i]
+    i = i -% 2u64
+  }
+  s
+}
+partial fun upFrom(len: U64, n: U64): U64 {
+  val b = fill(len)
+  var i = 200u8
+  var s = 0u64
+  for (k in 0u64 until n) {
+    s = s + b[(i - 200u8).toU64()]
+    i = i +% 20u8
+  }
+  s
+}
+
+// a stride of four that reads the whole group
+partial fun stride(len: U64, n: U64): U64 {
+  val b = fill(len)
+  var i = 0u64
+  var s = 0u64
+  while (i < n) {
+    s = s + b[i] + b[i + 3u64]
+    i = i + 4u64
+  }
+  s
+}
+
+// two ways back to the loop header
+partial fun skips(len: U64, n: U64): U64 {
+  val b = fill(len)
+  var i = 0u64
+  var s = 0u64
+  while (i < n) {
+    if (i % 3u64 == 1u64) {
+      i = i + 2u64
+      continue
+    }
+    s = s + b[i]
+    i = i + 1u64
+  }
+  s
+}
+
+// the loop leaves early, and the index is used after it
+partial fun early(len: U64, x: U64): U64 {
+  val b = fill(len)
+  var i = 0u64
+  while (i < b.len) {
+    if (b[i] == x) { break }
+    i = i + 1u64
+  }
+  b[i]
+}
+
+// the length read again after stores to the elements is the same, after pop it is not
+fun popped(len: U64, i: U64, k: U64): U64 {
+  var b = fill(len)
+  if (i < b.len) {
+    b[i] = 7u64
+    val x = b[i]
+    shrink(b, k)
+    return x + b[i]
+  }
+  0u64
+}
+fun poppedHere(len: U64, i: U64): U64 {
+  var b = fill(len)
+  if (i < b.len) {
+    b.pop()
+    return b[i]
+  }
+  0u64
+}
+partial fun poppedInLoop(len: U64, at: U64): U64 {
+  var b = fill(len)
+  val n = b.len
+  var s = 0u64
+  for (i in 0u64 until n) {
+    s = s + b[i]
+    if (i == at) { b.pop() }
+  }
+  s
+}
+fun cleared(len: U64, i: U64, c: U64): U64 {
+  var b = fill(len)
+  if (i >= b.len) { return 0u64 }
+  if (c == 1u64) { b.clear() }
+  b[i]
+}
+fun grown(len: U64, i: U64): U64 {
+  var b = fill(len)
+  if (i <= b.len) {
+    grow(b)
+    return b[i]
+  }
+  b[i]
+}
+// checks that always fire
+fun past(len: U64, i: U64): U64 {
+  val b = fill(len)
+  if (i >= b.len) { return b[i] }
+  b[i]
+}
+fun replaced(len: U64, m: U64, i: U64): U64 {
+  var b = fill(len)
+  if (i < b.len) {
+    b = fill(m)
+    return b[i]
+  }
+  0u64
+}
+
+data Two(val a: Buf<U64>, val b: Buf<U64>)
+fun popB(t: &mut Two) { t.b.pop() }
+fun twoLens(la: U64, lb: U64, i: U64, c: U64): U64 {
+  var t = Two(fill(la), fill(lb))
+  if (i < t.a.len && i < t.b.len) {
+    t.a[i] = 50u64
+    if (c == 1u64) { popB(t) }
+    return t.a[i] + t.b[i]
+  }
+  1u64
+}
+
+// a sum that wraps
+fun wraps(len: U64, i: U64, k: U64): U64 {
+  val b = fill(len)
+  if (i +% k < b.len) { return b[i] }
+  0u64
+}
+fun wrapsOne(len: U64, i: U64): U64 {
+  val b = fill(len)
+  if (i +% 1u64 <= b.len) { return b[i] }
+  0u64
+}
+// a sum that wraps in 32 bits, not in 64
+fun wraps32(len: U64, i: U64): U64 {
+  val b = fill(len)
+  val j = i.truncU32()
+  if ((j +% 2u32).toU64() < b.len) { return b[j.toU64()] }
+  0u64
+}
+fun under(len: U64, i: U64, k: U64): U64 {
+  val b = fill(len)
+  if (i < b.len) { return b[i -% k] }
+  0u64
+}
+
+// two facts in a chain, one of them not strict
+fun chain(len: U64, i: U64, m: U64): U64 {
+  val b = fill(len)
+  if (i < m && m <= b.len) { return b[i] }
+  if (i <= m && m <= b.len) { return b[i] + 1000u64 }
+  0u64
+}
+
+// bounds that the instructions give
+fun masked(len: U64, x: U64): U64 {
+  val b = fill(len)
+  if (b.len >= 8u64) { return b[x & 7u64] }
+  b[x & 7u64]
+}
+fun maskedShort(len: U64, x: U64): U64 {
+  val b = fill(len)
+  if (b.len >= 7u64) { return b[x & 7u64] }
+  0u64
+}
+fun modulo(len: U64, x: U64): U64 {
+  val b = fill(len)
+  if (b.len == 0u64) { return 0u64 }
+  b[x % b.len]
+}
+fun moduloOther(len: U64, x: U64, n: U64): U64 {
+  val b = fill(len)
+  if (n == 0u64) { return 0u64 }
+  b[x % n]
+}
+fun shifted(len: U64, x: U64): U64 {
+  val b = fill(len)
+  if (b.len >= 16u64) { return b[(x & 255u64) >> 4u64] }
+  b[(x & 255u64) >> 4u64]
+}
+fun byteTable(len: U64, x: U64): U64 {
+  val b = fill(len)
+  if (b.len >= 255u64) { return b[x.truncU8().toU64()] }
+  0u64
+}
+
+// the middle of a range
+partial fun bisect(len: U64, hi0: U64, x: U64): U64 {
+  val b = fill(len)
+  var lo = 0u64
+  var hi = hi0
+  while (lo < hi) {
+    val m = lo + (hi - lo) / 2u64
+    if (b[m] < x) { lo = m + 1u64 } else { hi = m }
+  }
+  lo
+}
+fun middleOfEqual(len: U64, lo: U64, hi: U64): U64 {
+  val b = fill(len)
+  if (lo <= hi && hi <= b.len) { return b[lo + (hi - lo) / 2u64] }
+  0u64
+}
+
+// i < n - at, with at + n in range or not
+fun window(len: U64, at: U64, n: U64): U64 {
+  val b = fill(len)
+  var s = 0u64
+  if (at <= b.len) {
+    for (i in 0u64 until n) { s = s + b[at + i] }
+  }
+  s
+}
+fun rest(len: U64, at: U64, i: U64): U64 {
+  val b = fill(len)
+  if (at <= b.len && i < b.len - at) { return b[at + i] }
+  if (i <= b.len -% at) { return b[at +% i] }
+  0u64
+}
+
+// pairs: 2 * i + 1 < len when i < len / 2
+fun pairs(len: U64, i: U64, k: U64): U64 {
+  val b = fill(len)
+  if (i < b.len / 2u64) { return b[2u64 * i + k] }
+  0u64
+}
+
+// a conjunction as a value; a disjunction says nothing about its sides
+fun both(len: U64, i: U64, c: U64): U64 {
+  val b = fill(len)
+  val ok = c == 1u64 && i < b.len
+  if (ok) { return b[i] }
+  0u64
+}
+fun either(len: U64, i: U64, c: U64): U64 {
+  val b = fill(len)
+  val ok = c == 1u64 || i < b.len
+  if (ok) { return b[i] }
+  0u64
+}
+
+// a counter that goes one way only in one branch
+partial fun zigzag(len: U64, n: U64, c: U64): U64 {
+  val b = fill(len)
+  var i = 3u64
+  var s = 0u64
+  for (k in 0u64 until n) {
+    s = s + b[i]
+    if (c == k) { i = i + 2u64 } else { if (i > 0u64) { i = i - 1u64 } }
+  }
+  s
+}
+
+// equal to a value in range
+fun equal(len: U64, i: U64, j: U64): U64 {
+  val b = fill(len)
+  if (j < b.len && i == j) { return b[i] }
+  if (j < b.len && i != j) { return b[i] + 1u64 }
+  0u64
+}
+// not zero, so not empty
+fun nonEmpty(len: U64, k: U64): U64 {
+  val b = fill(len)
+  if (b.len != 0u64) { return b[b.len - 1u64] + b[k] }
+  b[0u64]
+}
