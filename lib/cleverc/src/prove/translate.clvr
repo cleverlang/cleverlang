@@ -1,0 +1,971 @@
+package cleverc
+
+import self.core.*
+import self.flow.{FlowIndex,flowIndex}
+
+// Elaborated Core to terms (word.clvr), as Clever/Kernel/FromCore.lean does it for Lean's kernel:
+// calls are unfolded, `for`s over literal bounds unrolled, records, tuples and fixed arrays taken
+// apart into their scalars. Each value comes with the Bool `ok`: evaluating it did not trap.
+//
+// Like Lean's, this translation is trusted. So everything that it does not know for certain is
+// refused, and `clever prove` leaves the program to Lean.
+//
+// `Trans.eff` is true when nothing evaluated so far (and not part of a value still in hand) has
+// trapped. A value that is bound, stored or thrown away gives its `ok` to it.
+
+const pvMaxDepth: U64 = 64u64
+const pvMaxUnroll: U64 = 64u64
+const pvMaxNest: U64 = 12u64       // Lean: 32, counted another way
+const pvMaxLeaves: U64 = 256u64
+// Lean refuses a claim of more than 100000 nodes, and counts repeated ones
+const pvMaxWork: U64 = 60000u64
+
+const PV_UNIT: U64 = 0u64
+const PV_WORD: U64 = 1u64
+const PV_AGG: U64 = 2u64
+// A value: nothing, a scalar `v`, or the scalars `xs` of an aggregate in order.
+data PvVal(val kind: U64,val v: U32,val ok: U32,val xs: Buf<U32>)
+fun pvUnit(): PvVal = PvVal(PV_UNIT,0,W_TRUE,Buf<U32>())
+fun pvWord(v: U32,ok: U32): PvVal = PvVal(PV_WORD,v,ok,Buf<U32>())
+fun pvAgg(xs: Buf<U32>): PvVal = PvVal(PV_AGG,0,W_TRUE,xs)
+// The scalars of a value that is not Unit.
+partial fun PvVal.push(&this,out: &mut Buf<U32>) { if (this.kind == PV_WORD) { out.push(this.v) } else { out.append(this.xs) } }
+
+// Kinds of traps, one bit each. PT_OTHER: one whose name is not certain here.
+const PT_OVERFLOW: U64 = 1u64
+const PT_DIV: U64 = 2u64
+const PT_SHIFT: U64 = 4u64
+const PT_BOUNDS: U64 = 8u64
+const PT_REQUIRES: U64 = 16u64
+const PT_OTHER: U64 = 32u64
+partial fun pvTrapName(kinds: U64): Bytes =
+  if (kinds == PT_OVERFLOW) b"overflow" else if (kinds == PT_DIV) b"division by zero"
+    else if (kinds == PT_SHIFT) b"shift amount out of range" else if (kinds == PT_BOUNDS) b"index out of bounds"
+    else if (kinds == PT_REQUIRES) b"precondition failed" else Bytes()
+
+// The program, and where its functions and constants are.
+data PvProgram(val a: CoreArena,val p: Program,val funcs: FlowIndex,val consts: FlowIndex,val datas: FlowIndex)
+partial fun pvProgram(core: &ElabOutput): PvProgram {
+  val p = core.program.share()
+  var fs = flowIndex(p.funcs.len)
+  var cs = flowIndex(p.consts.len)
+  var ds = flowIndex(p.datas.len)
+  for (i in 0u64 until p.funcs.len) { fs.add(p.funcs[i].name) }
+  for (i in 0u64 until p.consts.len) { cs.add(p.consts[i].name) }
+  for (i in 0u64 until p.datas.len) { ds.add(p.datas[i].name) }
+  PvProgram(core.arena.share(),p,fs,cs,ds)
+}
+// Every name is there once, so that a number of an index is one of the table?
+partial fun PvProgram.plain(&this): Bool =
+  this.funcs.keys.len == this.p.funcs.len && this.consts.keys.len == this.p.consts.len && this.datas.keys.len == this.p.datas.len
+
+// An input of the claim: a scalar of a parameter. w: 1 for a Bool.
+data PvInput(val name: Bytes,val w: U64)
+
+// One step from an aggregate to a part of it: the scalars from `off` on, or element number `at`
+// of `n`. len: the scalars of the part.
+data PvStep(val known: Bool,val off: U64,val len: U64,val at: U32,val n: U64)
+data PvPlace(val name: Bytes,val steps: Buf<PvStep>,val ty: U64)
+
+data Trans(val d: WordDag,val inputs: Buf<PvInput>,val names: Buf<Bytes>,val vals: Buf<PvVal>,val eff: U32,val sizes: Buf<U64>,val depth: U64,
+  // did the claim have a record, a tuple or an array?
+  val aggs: Bool = false,
+  // the kinds of the traps that the claim may have (PT_..)
+  val traps: U64 = 0u64)
+partial fun newTrans(): Trans = Trans(wordDag(),Buf<PvInput>(),Buf<Bytes>(),Buf<PvVal>(),W_TRUE,Buf<U64>(),0)
+
+fun pvRefuse(what: Bytes): Result<PvVal,Bytes> = Err(what)
+const pvNone: U64 = 0xFFFFFFFFu64
+
+// ---- types ----
+
+// The width of a scalar type (1: Bool), 0 for any other.
+partial fun PvProgram.scalarWidth(&this,ty: U64): U64 {
+  val t = this.a.types.ts[ty].share()
+  when (t) {
+    is Ty.Bool -> 1
+    is Ty.Uint -> t.w.bits()
+    else -> 0
+  }
+}
+partial fun PvProgram.kindOf(&this,ty: U64): U64 = if (this.scalarWidth(ty) != 0) PV_WORD else PV_AGG
+// The types of the components of a record or tuple; empty with ok = false for any other type.
+partial fun PvProgram.fieldTys(&this,ty: U64,ok: &mut Bool): Buf<U64> {
+  val t = this.a.types.ts[ty].share()
+  ok = true
+  if (t is Ty.Tuple) { return t.elems.share() }
+  if (t is Ty.Record) {
+    val k = this.datas.find(t.name)
+    if (k != 0) {
+      val d = this.p.datas[k-1].share()
+      if (!d.isEnum && d.tparams.len == 0) {
+        var out = Buf<U64>()
+        for (i in 0u64 until d.fields.len) { if (d.fields[i].boxed) { ok = false }; out.push(d.fields[i].ty) }
+        return out
+      }
+    }
+  }
+  ok = false
+  Buf<U64>()
+}
+// How many scalars a value of the type has; pvNone for a type that is not translated.
+partial fun Trans.size(&mut this,cx: &PvProgram,ty: U64): U64 = this.sizeIn(cx,ty,0)
+partial fun Trans.sizeIn(&mut this,cx: &PvProgram,ty: U64,nest: U64): U64 {
+  if (ty < this.sizes.len && this.sizes[ty] != 0) { return this.sizes[ty]-1 }
+  if (nest > pvMaxNest) { return pvNone }
+  val n = this.sizeOf(cx,ty,nest)
+  while (this.sizes.len <= ty) { this.sizes.push(0) }
+  this.sizes[ty] = n+1
+  n
+}
+partial fun Trans.sizeOf(&mut this,cx: &PvProgram,ty: U64,nest: U64): U64 {
+  if (cx.scalarWidth(ty) != 0) { return 1 }
+  val t = cx.a.types.ts[ty].share()
+  if (t is Ty.Array) {
+    if (t.len > pvMaxUnroll) { return pvNone }
+    val e = this.sizeIn(cx,t.elem,nest+1)
+    return if (e == pvNone || e*t.len > 65536) pvNone else e*t.len
+  }
+  var ok = false
+  val fs = cx.fieldTys(ty,ok)
+  if (!ok || fs.len > pvMaxUnroll) { return pvNone }
+  var n = 0u64
+  for (i in 0u64 until fs.len) {
+    val k = this.sizeIn(cx,fs[i],nest+1)
+    if (k == pvNone) { return pvNone }
+    n += k
+  }
+  if (n > 65536) pvNone else n
+}
+// The scalars of a type: the width of each.
+partial fun PvProgram.widths(&this,ty: U64,out: &mut Buf<U64>) {
+  val w = this.scalarWidth(ty)
+  if (w != 0) { out.push(w); return }
+  val t = this.a.types.ts[ty].share()
+  if (t is Ty.Array) { for (i in 0u64 until t.len) { this.widths(t.elem,out) }; return }
+  var ok = false
+  val fs = this.fieldTys(ty,ok)
+  for (i in 0u64 until fs.len) { this.widths(fs[i],out) }
+}
+// The names of the scalars of `x`: `x.route`, `x.xs[2]`, `x.0`.
+partial fun PvProgram.scalarNames(&this,x: Bytes,ty: U64,out: &mut Buf<Bytes>) {
+  if (this.scalarWidth(ty) != 0) { out.push(x.share()); return }
+  val t = this.a.types.ts[ty].share()
+  if (t is Ty.Array) {
+    for (i in 0u64 until t.len) { this.scalarNames(coreCat(coreEnclose(x,b"[",coreNat(i)),b"]"),t.elem,out) }
+    return
+  }
+  var ok = false
+  val fs = this.fieldTys(ty,ok)
+  for (i in 0u64 until fs.len) {
+    var name = coreNat(i)
+    if (t is Ty.Record) { val k = this.datas.find(t.name); name = this.p.datas[k-1].fields[i].name.share() }
+    this.scalarNames(coreEnclose(x,b".",name),fs[i],out)
+  }
+}
+
+// ---- locals ----
+
+partial fun Trans.find(&this,n: &Bytes): U64 {
+  var i = this.names.len
+  while (i != 0) {
+    i -= 1
+    if (coreEq(this.names[i],n)) { return i }
+  }
+  pvNone
+}
+// A name that is there gets the new value in its place: what goes out of scope is then what came
+// after the scope began.
+partial fun Trans.bind(&mut this,n: Bytes,v: PvVal) {
+  val i = this.find(n)
+  val x = PvVal(v.kind,v.v,W_TRUE,v.xs.share())
+  if (i != pvNone) { this.vals[i] = x; return }
+  this.names.push(n)
+  this.vals.push(x)
+}
+partial fun Trans.leave(&mut this,n: U64) { this.names.truncate(n); this.vals.truncate(n) }
+partial fun Trans.record(&mut this,ok: U32) { val eff = this.d.and(this.eff,ok); this.eff = eff }
+// An operand must be a scalar.
+partial fun pvScalar(v: PvVal): Result<PvVal,Bytes> = if (v.kind == PV_WORD) Ok(v) else pvRefuse(b"an operand that is not a scalar")
+partial fun Trans.word(&mut this,cx: &PvProgram,e: U64): Result<PvVal,Bytes> { val v = this.expr(cx,e)?; pvScalar(v) }
+
+partial fun Trans.muxAll(&mut this,c: U32,x: &Buf<U32>,y: &Buf<U32>): Buf<U32> {
+  var out = Buf<U32>.withCapacity(x.len)
+  for (i in 0u64 until x.len) { out.push(this.d.ite(c,x[i],y[i])) }
+  out
+}
+partial fun Trans.mux(&mut this,c: U32,x: &PvVal,y: &PvVal): Result<PvVal,Bytes> {
+  if (x.kind != y.kind || x.xs.len != y.xs.len) { return pvRefuse(b"branches of different types") }
+  if (x.kind == PV_UNIT) { return Ok(pvUnit()) }
+  val ok = this.d.ite(c,x.ok,y.ok)
+  if (x.kind == PV_WORD) { return Ok(pvWord(this.d.ite(c,x.v,y.v),ok)) }
+  Ok(PvVal(PV_AGG,0,ok,this.muxAll(c,x.xs,y.xs)))
+}
+// The locals after `if (c)` with the locals `x` after one branch and `y` after the other.
+partial fun Trans.merge(&mut this,c: U32,x: &Buf<PvVal>,y: &Buf<PvVal>,names: Buf<Bytes>): Result<PvVal,Bytes> {
+  var out = Buf<PvVal>.withCapacity(names.len)
+  for (i in 0u64 until names.len) { val v = this.mux(c,x[i],y[i])?; out.push(v) }
+  this.names = names
+  this.vals = out
+  Ok(pvUnit())
+}
+
+// ---- operators ----
+
+partial fun Trans.binary(&mut this,cx: &PvProgram,op: BinOp,l: &PvVal,r: &PvVal,isBool: Bool): Result<PvVal,Bytes> {
+  val x = l.v
+  val y = r.v
+  val w = this.d.width(x)
+  if (this.d.width(y) != w) { return pvRefuse(b"operands of different widths") }
+  val ok = this.d.and(l.ok,r.ok)
+  if (isBool) {
+    // (`&`, `|` and `^` evaluate both operands)
+    val b = when (op) {
+      is BinOp.Band -> this.d.and(x,y)
+      is BinOp.Bor -> this.d.or(x,y)
+      is BinOp.Bxor -> this.d.bin(W_XOR,x,y)
+      is BinOp.Ne -> this.d.bin(W_XOR,x,y)
+      is BinOp.Eq -> this.d.bin(W_EQ,x,y)
+      else -> { return pvRefuse(b"this operator on Bool") }
+    }
+    return Ok(pvWord(b,ok))
+  }
+  val zero = this.d.lit(w,0)
+  when (op) {
+    is BinOp.AddChecked -> {
+      val s = this.d.bin(W_ADD,x,y)
+      val over = this.d.bin(W_LT,s,x)
+      this.checked(s,ok,over,false,PT_OVERFLOW)
+    }
+    is BinOp.SubChecked -> { val over = this.d.bin(W_LT,x,y); val s = this.d.bin(W_SUB,x,y); this.checked(s,ok,over,false,PT_OVERFLOW) }
+    is BinOp.MulChecked -> {
+      val hi = this.d.bin(W_MULHI,x,y)
+      val fits = this.d.bin(W_EQ,hi,zero)
+      val s = this.d.bin(W_MUL,x,y)
+      this.checked(s,ok,fits,true,PT_OVERFLOW)
+    }
+    is BinOp.AddWrap -> Ok(pvWord(this.d.bin(W_ADD,x,y),ok))
+    is BinOp.SubWrap -> Ok(pvWord(this.d.bin(W_SUB,x,y),ok))
+    is BinOp.MulWrap -> Ok(pvWord(this.d.bin(W_MUL,x,y),ok))
+    is BinOp.UdivChecked -> { val no = this.d.bin(W_EQ,y,zero); val s = this.d.bin(W_DIV,x,y); this.checked(s,ok,no,false,PT_DIV) }
+    is BinOp.UremChecked -> { val no = this.d.bin(W_EQ,y,zero); val s = this.d.bin(W_REM,x,y); this.checked(s,ok,no,false,PT_DIV) }
+    is BinOp.UdivNZ -> Ok(pvWord(this.d.bin(W_DIV,x,y),ok))
+    is BinOp.UremNZ -> Ok(pvWord(this.d.bin(W_REM,x,y),ok))
+    is BinOp.Band -> Ok(pvWord(this.d.bin(W_AND,x,y),ok))
+    is BinOp.Bor -> Ok(pvWord(this.d.bin(W_OR,x,y),ok))
+    is BinOp.Bxor -> Ok(pvWord(this.d.bin(W_XOR,x,y),ok))
+    is BinOp.ShlChecked -> { val top = this.d.lit(w,w.toU128()); val fits = this.d.bin(W_LT,y,top); val s = this.d.bin(W_SHL,x,y); this.checked(s,ok,fits,true,PT_SHIFT) }
+    is BinOp.LshrChecked -> { val top = this.d.lit(w,w.toU128()); val fits = this.d.bin(W_LT,y,top); val s = this.d.bin(W_SHR,x,y); this.checked(s,ok,fits,true,PT_SHIFT) }
+    is BinOp.ShlInRange -> Ok(pvWord(this.d.bin(W_SHL,x,y),ok))
+    is BinOp.LshrInRange -> Ok(pvWord(this.d.bin(W_SHR,x,y),ok))
+    is BinOp.Eq -> Ok(pvWord(this.d.bin(W_EQ,x,y),ok))
+    is BinOp.Ne -> { val e = this.d.bin(W_EQ,x,y); Ok(pvWord(this.d.not(e),ok)) }
+    is BinOp.Ult -> Ok(pvWord(this.d.bin(W_LT,x,y),ok))
+    is BinOp.Ugt -> Ok(pvWord(this.d.bin(W_LT,y,x),ok))
+    is BinOp.Ule -> { val e = this.d.bin(W_LT,y,x); Ok(pvWord(this.d.not(e),ok)) }
+    is BinOp.Uge -> { val e = this.d.bin(W_LT,x,y); Ok(pvWord(this.d.not(e),ok)) }
+    else -> pvRefuse(b"this operator on words")
+  }
+}
+partial fun Trans.may(&mut this,ok: U32,kind: U64) { if (ok != W_TRUE) { this.traps = this.traps | kind } }
+// `s`, which traps when `c` is not `want`.
+partial fun Trans.checked(&mut this,s: U32,ok: U32,c: U32,want: Bool,kind: U64): Result<PvVal,Bytes> {
+  val good = if (want) c else this.d.not(c)
+  this.may(good,kind)
+  Ok(pvWord(s,this.d.and(ok,good)))
+}
+// (x << m) | (x >> (w - m)) with m = k % w
+partial fun Trans.rotate(&mut this,left: Bool,x: U32,k: U32): U32 {
+  val w = this.d.width(x)
+  val bits = this.d.lit(w,w.toU128())
+  val m = this.d.bin(W_REM,k,bits)
+  val r = this.d.bin(W_SUB,bits,m)
+  val a = this.d.bin(if (left) W_SHL else W_SHR,x,m)
+  val b = this.d.bin(if (left) W_SHR else W_SHL,x,r)
+  this.d.or(a,b)
+}
+// The number of zero bits above (high) or below the first set bit of x; w for 0.
+partial fun Trans.zeros(&mut this,x: U32,high: Bool): U32 {
+  val w = this.d.width(x)
+  var r = this.d.lit(w,w.toU128())
+  var i = w
+  while (i != 0) {
+    i -= 1
+    val b = this.d.bit(x,if (high) w-1-i else i)
+    val k = this.d.lit(w,i.toU128())
+    r = this.d.ite(b,k,r)
+  }
+  r
+}
+
+// ---- parts of aggregates ----
+
+partial fun PvProgram.part(&this,xs: &Buf<U32>,off: U64,len: U64,ty: U64): PvVal {
+  if (this.kindOf(ty) == PV_WORD) { return pvWord(xs[off],W_TRUE) }
+  var out = Buf<U32>.withCapacity(len)
+  for (i in 0u64 until len) { out.push(xs[off+i]) }
+  pvAgg(out)
+}
+partial fun pvCut(xs: &Buf<U32>,off: U64,len: U64): Buf<U32> {
+  var out = Buf<U32>.withCapacity(len)
+  for (i in 0u64 until len) { out.push(xs[off+i]) }
+  out
+}
+// The step to component `index` of a value of type `ty`, and that component's type.
+partial fun Trans.fieldStep(&mut this,cx: &PvProgram,ty: U64,index: U64,to: &mut U64): Result<PvStep,Bytes> {
+  this.aggs = true
+  var ok = false
+  val fs = cx.fieldTys(ty,ok)
+  if (!ok || index >= fs.len) { return Err(b"a component of this value") }
+  var off = 0u64
+  for (i in 0u64 until index) {
+    val n = this.size(cx,fs[i])
+    if (n == pvNone) { return Err(b"values of this type") }
+    off += n
+  }
+  val len = this.size(cx,fs[index])
+  if (len == pvNone) { return Err(b"values of this type") }
+  to = fs[index]
+  Ok(PvStep(true,off,len,0,0))
+}
+// The step to element `k` of an array. The traps of k and of the bounds check are recorded.
+partial fun Trans.indexStep(&mut this,cx: &PvProgram,ty: U64,k: &PvVal,checked: Bool,to: &mut U64): Result<PvStep,Bytes> {
+  this.aggs = true
+  this.record(k.ok)
+  val t = cx.a.types.ts[ty].share()
+  if (!(t is Ty.Array)) { return Err(b"an index into this value") }
+  val n = t.len
+  if (n > pvMaxUnroll || n == 0 || this.d.width(k.v) < 8) { return Err(b"arrays of more than 64 elements") }
+  val len = this.size(cx,t.elem)
+  if (len == pvNone) { return Err(b"values of this type") }
+  to = t.elem
+  if (this.d.isLit(k.v) && this.d.value(k.v) < n.toU128()) {
+    return Ok(PvStep(true,this.d.value(k.v).truncU64()*len,len,0,0))
+  }
+  if (checked) {
+    val end = this.d.lit(this.d.width(k.v),n.toU128())
+    val inside = this.d.bin(W_LT,k.v,end)
+    this.may(inside,PT_BOUNDS)
+    this.record(inside)
+  }
+  Ok(PvStep(false,0,len,k.v,n))
+}
+partial fun Trans.isIndex(&mut this,at: U32,j: U64): U32 {
+  val k = this.d.lit(this.d.width(at),j.toU128())
+  this.d.bin(W_EQ,at,k)
+}
+// (an index that is out of bounds, which traps, gives the last element)
+partial fun Trans.get(&mut this,xs: &Buf<U32>,s: &PvStep): Buf<U32> {
+  if (s.known) { return pvCut(xs,s.off,s.len) }
+  var r = pvCut(xs,(s.n-1)*s.len,s.len)
+  var j = s.n-1
+  while (j != 0) {
+    j -= 1
+    val c = this.isIndex(s.at,j)
+    r = this.muxAll(c,pvCut(xs,j*s.len,s.len),r)
+  }
+  r
+}
+partial fun Trans.put(&mut this,xs: &Buf<U32>,steps: &Buf<PvStep>,k: U64,u: &Buf<U32>): Buf<U32> {
+  if (k == steps.len) { return u.share() }
+  val s = steps[k]
+  var out = xs.share()
+  if (s.known) {
+    val r = this.put(pvCut(xs,s.off,s.len),steps,k+1,u)
+    for (i in 0u64 until s.len) { out[s.off+i] = r[i] }
+    return out
+  }
+  for (j in 0u64 until s.n) {
+    val old = pvCut(xs,j*s.len,s.len)
+    val r = this.put(old,steps,k+1,u)
+    val c = this.isIndex(s.at,j)
+    for (i in 0u64 until s.len) { out[j*s.len+i] = this.d.ite(c,r[i],old[i]) }
+  }
+  out
+}
+partial fun Trans.place(&mut this,cx: &PvProgram,id: U64): Result<PvPlace,Bytes> {
+  val p = cx.a.places[id].share()
+  when (p) {
+    is Place.Var -> {
+      if (p.mode == BorrowMode.RefMut) { return Err(b"`&mut` parameters") }
+      Ok(PvPlace(p.name.share(),Buf<PvStep>(),p.ty))
+    }
+    is Place.Field -> {
+      var b = this.place(cx,p.base)?
+      var to = 0u64
+      val s = this.fieldStep(cx,b.ty,p.index,to)?
+      b.steps.push(s)
+      b.ty = to
+      Ok(b)
+    }
+    is Place.Index -> {
+      var b = this.place(cx,p.base)?
+      val k = this.word(cx,p.idx)?
+      var to = 0u64
+      val s = this.indexStep(cx,b.ty,k,p.checked,to)?
+      b.steps.push(s)
+      b.ty = to
+      Ok(b)
+    }
+    else -> Err(b"places other than elements and fields of locals")
+  }
+}
+partial fun Trans.readPlace(&mut this,cx: &PvProgram,p: &PvPlace): Result<PvVal,Bytes> {
+  val i = this.find(p.name)
+  if (i == pvNone) { return pvRefuse(b"an unknown local") }
+  val v = this.vals[i].share()
+  if (p.steps.len == 0) { return Ok(v) }
+  if (v.kind != PV_AGG) { return pvRefuse(b"a part of a scalar") }
+  var xs = v.xs.share()
+  for (k in 0u64 until p.steps.len) { xs = this.get(xs,p.steps[k]) }
+  Ok(cx.part(xs,0,xs.len,p.ty))
+}
+
+// ---- constants ----
+
+partial fun PvProgram.constant(&this,id: U64,d: &mut WordDag,out: &mut Buf<U32>): Bool {
+  val v = this.a.values[id].share()
+  when (v) {
+    is Value.Bool -> { out.push(if (v.b) W_TRUE else W_FALSE); true }
+    is Value.Uint -> { out.push(d.lit(v.w.bits(),v.n)); true }
+    is Value.Array -> v.elems.len <= pvMaxUnroll && this.constants(v.elems,d,out)
+    is Value.Record -> this.constants(v.fields,d,out)
+    is Value.Tuple -> this.constants(v.elems,d,out)
+    else -> false
+  }
+}
+partial fun PvProgram.constants(&this,ids: &Buf<U64>,d: &mut WordDag,out: &mut Buf<U32>): Bool {
+  for (i in 0u64 until ids.len) { if (!this.constant(ids[i],d,out)) { return false } }
+  true
+}
+partial fun Trans.constOf(&mut this,cx: &PvProgram,name: &Bytes,ty: U64): Result<PvVal,Bytes> {
+  val k = cx.consts.find(name)
+  if (k == 0) { return pvRefuse(b"an unknown constant") }
+  val n = this.size(cx,ty)
+  if (cx.scalarWidth(ty) == 0) { this.aggs = true }
+  var out = Buf<U32>()
+  if (n == pvNone || !cx.constant(cx.p.consts[k-1].value,this.d,out) || out.len != n) {
+    return pvRefuse(b"constants that are not scalars or aggregates of them")
+  }
+  Ok(cx.part(out,0,n,ty))
+}
+
+// ---- expressions ----
+
+partial fun Trans.aggregate(&mut this,cx: &PvProgram,es: &Buf<U64>): Result<PvVal,Bytes> {
+  this.aggs = true
+  var parts = Buf<PvVal>()
+  for (i in 0u64 until es.len) { val v = this.expr(cx,es[i])?; parts.push(v) }
+  if (es.len > pvMaxUnroll) { return pvRefuse(b"aggregates of more than 64 components") }
+  var out = Buf<U32>()
+  for (i in 0u64 until parts.len) {
+    if (parts[i].kind == PV_UNIT) { return pvRefuse(b"unit components") }
+    this.record(parts[i].ok)
+    parts[i].push(out)
+  }
+  Ok(pvAgg(out))
+}
+partial fun Trans.logic(&mut this,cx: &PvProgram,isAnd: Bool,lhs: U64,rhs: U64): Result<PvVal,Bytes> {
+  val x = this.word(cx,lhs)?
+  // the right operand is evaluated only when the left one does not decide, so its traps and what
+  // it assigns count only then
+  val names = this.names.share()
+  val before = this.vals.share()
+  val eff = this.eff
+  this.eff = W_TRUE
+  val y = this.word(cx,rhs)?
+  val ok = this.d.and(this.eff,y.ok)
+  val after = this.vals.share()
+  if (isAnd) { this.merge(x.v,after,before,names)? } else { this.merge(x.v,before,after,names)? }
+  this.eff = eff
+  val skip = if (isAnd) this.d.not(x.v) else x.v
+  val fine = this.d.or(skip,ok)
+  val good = this.d.and(x.ok,fine)
+  Ok(pvWord(if (isAnd) this.d.and(x.v,y.v) else this.d.or(x.v,y.v),good))
+}
+partial fun Trans.cond(&mut this,cx: &PvProgram,ty: U64,c: U64,a: U64,b: U64): Result<PvVal,Bytes> {
+  val cv = this.word(cx,c)?
+  if (this.d.width(cv.v) != 1) { return pvRefuse(b"a condition that is not a Bool") }
+  this.record(cv.ok)
+  val names = this.names.share()
+  val before = this.vals.share()
+  val eff = this.eff
+  this.eff = W_TRUE
+  val x = this.expr(cx,a)?
+  val ex = this.eff
+  val after = this.vals.share()
+  this.names = names.share()
+  this.vals = before
+  this.eff = W_TRUE
+  val y = this.expr(cx,b)?
+  val ey = this.eff
+  val other = this.vals.share()
+  this.merge(cv.v,after,other,names)?
+  val both = this.d.ite(cv.v,ex,ey)
+  val all = this.d.and(eff,both)
+  this.eff = all
+  this.mux(cv.v,x,y)
+}
+partial fun Trans.cast(&mut this,cx: &PvProgram,ty: U64,kind: CastKind,arg: U64): Result<PvVal,Bytes> {
+  val v = this.word(cx,arg)?
+  val tw = cx.scalarWidth(ty)
+  val fw = this.d.width(v.v)
+  if (tw < 8) { return pvRefuse(b"cast to a type that is not a word") }
+  if (kind == CastKind.BoolToUInt) {
+    if (fw != 1) { return pvRefuse(b"this cast") }
+    val one = this.d.lit(tw,1)
+    val zero = this.d.lit(tw,0)
+    return Ok(pvWord(this.d.ite(v.v,one,zero),v.ok))
+  }
+  if (fw < 8) { return pvRefuse(b"this cast") }
+  if (kind == CastKind.Zext || kind == CastKind.Trunc) { return Ok(pvWord(this.d.cast(v.v,tw),v.ok)) }
+  if (kind != CastKind.Checked) { return pvRefuse(b"signed casts") }
+  val x = this.d.cast(v.v,tw)
+  if (tw >= fw) { return Ok(pvWord(x,v.ok)) }
+  val most = this.d.lit(fw,wordMask(tw))
+  val over = this.d.bin(W_LT,most,v.v)
+  this.checked(x,v.ok,over,false,PT_OTHER)
+}
+partial fun Trans.intrinsic(&mut this,cx: &PvProgram,ty: U64,op: Intrinsic,args: &Buf<U64>): Result<PvVal,Bytes> {
+  if (args.len != 2) { return pvRefuse(b"this intrinsic") }
+  val a = this.word(cx,args[0])?
+  val b = this.word(cx,args[1])?
+  val tw = cx.scalarWidth(ty)
+  val w = this.d.width(a.v)
+  if (tw < 8 || w < 8 || this.d.width(b.v) != w) { return pvRefuse(b"this intrinsic") }
+  val ok = this.d.and(a.ok,b.ok)
+  if (op == Intrinsic.MulWide) {
+    val x = this.d.cast(a.v,tw)
+    val y = this.d.cast(b.v,tw)
+    return Ok(pvWord(this.d.bin(W_MUL,x,y),ok))
+  }
+  if (tw != w) { return pvRefuse(b"this intrinsic") }
+  if (op == Intrinsic.MulHi) { return Ok(pvWord(this.d.bin(W_MULHI,a.v,b.v),ok)) }
+  if (op == Intrinsic.Rotl || op == Intrinsic.Rotr) { return Ok(pvWord(this.rotate(op == Intrinsic.Rotl,a.v,b.v),ok)) }
+  pvRefuse(b"this intrinsic")
+}
+partial fun Trans.expr(&mut this,cx: &PvProgram,id: U64): Result<PvVal,Bytes> {
+  if (this.d.work > pvMaxWork) { return pvRefuse(b"a term of too many nodes") }
+  val e = cx.a.exprs[id].share()
+  when (e) {
+    is Expr.Lit -> {
+      val w = cx.scalarWidth(e.ty)
+      if (w < 8) { return pvRefuse(b"signed integers") }
+      Ok(pvWord(this.d.lit(w,e.value),W_TRUE))
+    }
+    is Expr.BoolLit -> Ok(pvWord(if (e.value) W_TRUE else W_FALSE,W_TRUE))
+    is Expr.Unit -> Ok(pvUnit())
+    is Expr.Var -> {
+      if (e.mode == BorrowMode.RefMut) { return pvRefuse(b"`&mut` parameters") }
+      val i = this.find(e.name)
+      if (i == pvNone) { return pvRefuse(b"an unknown local") }
+      Ok(this.vals[i].share())
+    }
+    is Expr.Const -> this.constOf(cx,e.name,e.ty)
+    is Expr.Unary -> {
+      val v = this.word(cx,e.arg)?
+      val w = cx.scalarWidth(e.ty)
+      if (w == 0 || w != this.d.width(v.v) || (e.op == UnOp.Not) != (w == 1)) { return pvRefuse(b"this operator") }
+      Ok(pvWord(this.d.not(v.v),v.ok))
+    }
+    is Expr.Binary -> {
+      if (e.op == BinOp.And || e.op == BinOp.Or) { return this.logic(cx,e.op == BinOp.And,e.lhs,e.rhs) }
+      val w = cx.scalarWidth(cx.a.exprs[e.lhs].typeId())
+      if (w == 0) { return pvRefuse(b"signed integers") }
+      val l = this.word(cx,e.lhs)?
+      val r = this.word(cx,e.rhs)?
+      this.binary(cx,e.op,l,r,w == 1)
+    }
+    is Expr.Cast -> {
+      if (cx.scalarWidth(cx.a.exprs[e.arg].typeId()) == 0) { return pvRefuse(b"signed casts") }
+      this.cast(cx,e.ty,e.kind,e.arg)
+    }
+    is Expr.Intrinsic -> this.intrinsic(cx,e.ty,e.op,e.args)
+    is Expr.Prim -> {
+      if (e.args.len != 1) { return pvRefuse(b"this primitive") }
+      // `likely(x)` is x
+      if (corePrefix(e.p.key,b"Clever.Prim.scalar (Clever.ScalarPrim.expect ")) { return this.expr(cx,e.args[0]) }
+      val high = corePrefix(e.p.key,b"Clever.Prim.scalar (Clever.ScalarPrim.clz ")
+      if (!high && !corePrefix(e.p.key,b"Clever.Prim.scalar (Clever.ScalarPrim.ctz ")) { return pvRefuse(b"this primitive") }
+      val v = this.word(cx,e.args[0])?
+      if (cx.scalarWidth(e.ty) < 8 || cx.scalarWidth(e.ty) != this.d.width(v.v)) { return pvRefuse(b"this primitive") }
+      Ok(pvWord(this.zeros(v.v,high),v.ok))
+    }
+    is Expr.Call -> {
+      val f = cx.funcs.find(e.callee)
+      if (f == 0) { return pvRefuse(b"an unknown function") }
+      this.mayCall(cx,f-1)?
+      var vals = Buf<PvVal>()
+      for (i in 0u64 until e.args.len) { val v = this.argument(cx,e.args[i])?; vals.push(v) }
+      this.call(cx,f-1,vals)
+    }
+    is Expr.Ite -> this.cond(cx,e.ty,e.cond,e.thenE,e.elseE)
+    is Expr.Block -> {
+      val n = this.names.len
+      this.stmts(cx,e.stmts,e.stmts.len)?
+      val v = this.expr(cx,e.result)?
+      this.leave(n)
+      Ok(v)
+    }
+    is Expr.Unreachable -> {
+      this.may(W_FALSE,PT_OTHER)
+      this.record(W_FALSE)
+      if (cx.a.types.ts[e.ty].isUnit()) { return Ok(pvUnit()) }
+      if (this.size(cx,e.ty) == pvNone) { return pvRefuse(b"values of this type") }
+      var ws = Buf<U64>()
+      cx.widths(e.ty,ws)
+      var out = Buf<U32>()
+      for (i in 0u64 until ws.len) { out.push(this.d.lit(ws[i],0)) }
+      Ok(cx.part(out,0,out.len,e.ty))
+    }
+    is Expr.Field -> {
+      val v = this.expr(cx,e.recv)?
+      if (v.kind != PV_AGG) { return pvRefuse(b"a field of this value") }
+      this.record(v.ok)
+      var to = 0u64
+      val s = this.fieldStep(cx,cx.a.exprs[e.recv].typeId(),e.index,to)?
+      Ok(cx.part(v.xs,s.off,s.len,to))
+    }
+    is Expr.Index -> {
+      val v = this.expr(cx,e.arr)?
+      val k = this.word(cx,e.idx)?
+      if (v.kind != PV_AGG) { return pvRefuse(b"an index into this value") }
+      this.record(v.ok)
+      var to = 0u64
+      val s = this.indexStep(cx,cx.a.exprs[e.arr].typeId(),k,e.checked,to)?
+      val xs = this.get(v.xs,s)
+      Ok(cx.part(xs,0,xs.len,to))
+    }
+    is Expr.Record -> this.aggregate(cx,e.fields)
+    is Expr.Tuple -> this.aggregate(cx,e.elems)
+    is Expr.ArrayLit -> this.aggregate(cx,e.elems)
+    is Expr.ArrayRepeat -> {
+      if (e.count > pvMaxUnroll) { return pvRefuse(b"arrays of more than 64 elements") }
+      val v = this.expr(cx,e.elem)?
+      if (v.kind == PV_UNIT) { return pvRefuse(b"unit components") }
+      this.aggs = true
+      this.record(v.ok)
+      var out = Buf<U32>()
+      for (i in 0u64 until e.count) { v.push(out) }
+      Ok(pvAgg(out))
+    }
+    else -> pvRefuse(b"this expression")
+  }
+}
+
+// ---- calls ----
+
+partial fun Trans.argument(&mut this,cx: &PvProgram,a: &CallArg): Result<PvVal,Bytes> {
+  when (a) {
+    is CallArg.Val -> this.taken(cx,a.e)
+    is CallArg.RefTemp -> this.taken(cx,a.e)
+    is CallArg.Ref -> {
+      val p = cx.a.places[a.p].share()
+      if (p is Place.Const) { return this.constOf(cx,p.name,p.ty) }
+      if (this.size(cx,p.typeId()) == pvNone) { return pvRefuse(b"arguments of this type") }
+      val at = this.place(cx,a.p)?
+      this.readPlace(cx,at)
+    }
+    is CallArg.RefMut -> pvRefuse(b"`&mut` arguments")
+  }
+}
+partial fun Trans.taken(&mut this,cx: &PvProgram,e: U64): Result<PvVal,Bytes> {
+  val v = this.expr(cx,e)?
+  if (v.kind == PV_UNIT) { return pvRefuse(b"unit argument") }
+  this.record(v.ok)
+  Ok(PvVal(v.kind,v.v,W_TRUE,v.xs.share()))
+}
+partial fun Trans.mayCall(&mut this,cx: &PvProgram,k: U64): Result<Bool,Bytes> {
+  if (this.depth >= pvMaxDepth) { return Err(b"calls nested deeper than 64") }
+  val f = cx.p.funcs[k].share()
+  if (f.recGroup.len != 0 || f.isExtern || f.isSuspend || f.body == null) { return Err(b"a function that is recursive, extern, suspend or without a body") }
+  for (i in 0u64 until f.params.len) { if (f.params[i].mode == BorrowMode.RefMut) { return Err(b"`&mut` parameters") } }
+  Ok(true)
+}
+// The body of function `k`, after its `requires` clauses, each of which traps when it is false.
+partial fun Trans.call(&mut this,cx: &PvProgram,k: U64,args: &Buf<PvVal>): Result<PvVal,Bytes> {
+  this.mayCall(cx,k)?
+  val f = cx.p.funcs[k].share()
+  if (args.len != f.params.len) { return pvRefuse(b"a call with other arguments") }
+  val names = this.names.share()
+  val vals = this.vals.share()
+  this.names = Buf<Bytes>()
+  this.vals = Buf<PvVal>()
+  for (i in 0u64 until args.len) { this.bind(f.params[i].name.share(),args[i].share()) }
+  this.depth += 1
+  for (i in 0u64 until f.preconditions.len) {
+    val c = this.word(cx,f.preconditions[i].clause)?
+    val holds = this.d.and(c.ok,c.v)
+    this.may(c.v,PT_REQUIRES)
+    this.record(holds)
+  }
+  val body = f.body
+  if (body == null) { return pvRefuse(b"a function without a body") }
+  val v = this.fnBody(cx,body)?
+  this.depth -= 1
+  this.names = names
+  this.vals = vals
+  Ok(v)
+}
+// (a `return` only as the last statement)
+partial fun Trans.fnBody(&mut this,cx: &PvProgram,body: U64): Result<PvVal,Bytes> {
+  val e = cx.a.exprs[body].share()
+  if (e is Expr.Block) {
+    val n = e.stmts.len
+    if (n != 0) {
+      val last = cx.a.stmts[e.stmts[n-1]].share()
+      if (last is Stmt.Ret) {
+        this.stmts(cx,e.stmts,n-1)?
+        return this.expr(cx,last.value)
+      }
+    }
+    this.stmts(cx,e.stmts,n)?
+    return this.expr(cx,e.result)
+  }
+  this.expr(cx,body)
+}
+
+// ---- statements ----
+
+partial fun Trans.stmts(&mut this,cx: &PvProgram,ss: &Buf<U64>,n: U64): Result<PvVal,Bytes> {
+  for (i in 0u64 until n) { this.stmt(cx,ss[i])? }
+  Ok(pvUnit())
+}
+partial fun Trans.stmt(&mut this,cx: &PvProgram,id: U64): Result<PvVal,Bytes> {
+  if (this.d.work > pvMaxWork) { return pvRefuse(b"a term of too many nodes") }
+  val s = cx.a.stmts[id].share()
+  when (s) {
+    is Stmt.Let -> {
+      val v = this.expr(cx,s.init)?
+      if (v.kind == PV_UNIT) { this.bind(s.name.share(),pvWord(W_TRUE,W_TRUE)); return Ok(pvUnit()) }
+      this.record(v.ok)
+      this.bind(s.name.share(),v)
+    }
+    is Stmt.Assign -> {
+      val p = this.place(cx,s.place)?
+      val v = this.expr(cx,s.value)?
+      if (v.kind == PV_UNIT) { return pvRefuse(b"unit assignment") }
+      this.record(v.ok)
+      if (p.steps.len == 0) { this.bind(p.name.share(),v); return Ok(pvUnit()) }
+      val i = this.find(p.name)
+      if (i == pvNone || this.vals[i].kind != PV_AGG) { return pvRefuse(b"an unknown local") }
+      var u = Buf<U32>()
+      v.push(u)
+      if (u.len != p.steps[p.steps.len-1].len) { return pvRefuse(b"a value of another size") }
+      val old = this.vals[i].xs.share()
+      val xs = this.put(old,p.steps,0,u)
+      this.vals[i] = pvAgg(xs)
+    }
+    is Stmt.LetTuple -> {
+      val v = this.expr(cx,s.init)?
+      if (v.kind != PV_AGG) { return pvRefuse(b"a tuple") }
+      this.record(v.ok)
+      var off = 0u64
+      for (i in 0u64 until s.names.len) {
+        val b = s.names[i].share()
+        val n = this.size(cx,b.ty)
+        if (n == pvNone || off+n > v.xs.len) { return pvRefuse(b"a tuple of another size") }
+        val name = b.name.share()
+        if (name != null) { this.bind(name.share(),cx.part(v.xs,off,n,b.ty)) }
+        off += n
+      }
+      if (off != v.xs.len) { return pvRefuse(b"a tuple of another size") }
+    }
+    is Stmt.Expr -> { val v = this.expr(cx,s.e)?; this.record(v.ok) }
+    is Stmt.ForRange -> {
+      val lo = cx.a.exprs[s.lo].share()
+      val hi = cx.a.exprs[s.hi].share()
+      if (!(lo is Expr.Lit) || !(hi is Expr.Lit)) { return pvRefuse(b"`for` with bounds that are not literals") }
+      val a = lo.value
+      val b = hi.value
+      if (b > a && b-a > pvMaxUnroll.toU128()) { return pvRefuse(b"`for` with more than 64 iterations") }
+      val n = this.names.len
+      if (a < b) {
+        val t = cx.breakTail(s.body)
+        if (t == null) {
+          var k = a
+          while (k < b) {
+            val at = this.d.lit(s.w.bits(),k)
+            this.bind(s.varName.share(),pvWord(at,W_TRUE))
+            this.stmts(cx,s.body,s.body.len)?
+            k += 1
+          }
+        } else { val x = s.varName.share(); this.breaking(cx,x,s.w.bits(),s.body,t,a,b)? }
+      }
+      this.leave(n)
+    }
+    else -> { return pvRefuse(b"this statement") }
+  }
+  Ok(pvUnit())
+}
+// A loop body that ends in `if (cond) { arm; break }`. arm: with the `break`.
+data PvBreak(val cond: U64,val arm: Buf<U64>)
+partial fun PvProgram.breakTail(&this,body: &Buf<U64>): PvBreak? {
+  if (body.len == 0) { return null }
+  val last = this.a.stmts[body[body.len-1]].share()
+  if (!(last is Stmt.Expr)) { return null }
+  val e = this.a.exprs[last.e].share()
+  if (!(e is Expr.Ite)) { return null }
+  val no = this.a.exprs[e.elseE].share()
+  if (no is Expr.Block) { if (no.stmts.len != 0 || !(this.a.exprs[no.result].share() is Expr.Unit)) { return null } }
+  else if (!(no is Expr.Unit)) { return null }
+  val yes = this.a.exprs[e.thenE].share()
+  if (!(yes is Expr.Block)) { return null }
+  if (yes.stmts.len == 0 || !(this.a.exprs[yes.result].share() is Expr.Unit)) { return null }
+  if (!(this.a.stmts[yes.stmts[yes.stmts.len-1]].share() is Stmt.Brk)) { return null }
+  Some(PvBreak(e.cond,yes.stmts.share()))
+}
+// Iterations `k` until `end` of such a loop: `pre; if (cond) arm else the other iterations`.
+partial fun Trans.breaking(&mut this,cx: &PvProgram,x: Bytes,w: U64,body: &Buf<U64>,t: &PvBreak,k: U128,end: U128): Result<PvVal,Bytes> {
+  if (k >= end) { return Ok(pvUnit()) }
+  val at = this.d.lit(w,k)
+  this.bind(x.share(),pvWord(at,W_TRUE))
+  this.stmts(cx,body,body.len-1)?
+  val c = this.word(cx,t.cond)?
+  this.record(c.ok)
+  val names = this.names.share()
+  val before = this.vals.share()
+  val eff = this.eff
+  this.eff = W_TRUE
+  this.stmts(cx,t.arm,t.arm.len-1)?
+  val ex = this.eff
+  val after = this.vals.share()
+  this.names = names.share()
+  this.vals = before
+  this.eff = W_TRUE
+  this.breaking(cx,x.share(),w,body,t,k+1,end)?
+  val ey = this.eff
+  val other = this.vals.share()
+  this.merge(c.v,after,other,names)?
+  val both = this.d.ite(c.v,ex,ey)
+  val all = this.d.and(eff,both)
+  this.eff = all
+  Ok(pvUnit())
+}
+
+// ---- claims ----
+
+// A claim to prove: true and without a trap for every value of the inputs. ok, holds: terms;
+// traps: the kinds it may have.
+data PvClaim(val d: WordDag,val inputs: Buf<PvInput>,val ok: U32,val holds: U32,val aggs: Bool,val traps: U64)
+
+// The parameters as locals: each scalar an input.
+partial fun Trans.params(&mut this,cx: &PvProgram,ps: &Buf<Param>): Result<Bool,Bytes> {
+  for (i in 0u64 until ps.len) {
+    val p = ps[i].share()
+    if (p.mode == BorrowMode.RefMut) { return Err(b"`&mut` parameters") }
+    val n = this.size(cx,p.ty)
+    if (n == pvNone) { return Err(b"parameters of this type") }
+    if (cx.scalarWidth(p.ty) == 0) { this.aggs = true }
+    if (n > pvMaxLeaves) { return Err(b"parameters of more than 256 scalars") }
+    var ws = Buf<U64>()
+    var ns = Buf<Bytes>()
+    cx.widths(p.ty,ws)
+    cx.scalarNames(p.name.share(),p.ty,ns)
+    var xs = Buf<U32>()
+    for (j in 0u64 until ws.len) {
+      xs.push(this.d.input(this.inputs.len,ws[j]))
+      this.inputs.push(PvInput(ns[j].share(),ws[j]))
+    }
+    this.bind(p.name.share(),cx.part(xs,0,xs.len,p.ty))
+  }
+  Ok(true)
+}
+// An invariant of a value class: its function `C$$ok` and the field of a value that it is about.
+data PvGuard(val func: U64,val arg: PvVal)
+// Those of every value of such a class in a value of type `ty`, outermost first.
+partial fun Trans.invariants(&mut this,cx: &PvProgram,ty: U64,v: &PvVal,out: &mut Buf<PvGuard>) {
+  if (v.kind != PV_AGG) { return }
+  val t = cx.a.types.ts[ty].share()
+  if (t is Ty.Array) {
+    val n = this.size(cx,t.elem)
+    for (i in 0u64 until t.len) { this.invariants(cx,t.elem,cx.part(v.xs,i*n,n,t.elem),out) }
+    return
+  }
+  // (Lean's rule names records only: nothing for the values in a tuple)
+  if (!(t is Ty.Record)) { return }
+  var ok = false
+  val fs = cx.fieldTys(ty,ok)
+  val k = cx.funcs.find(coreCat(t.name,b"$$ok"))
+  if (k != 0 && fs.len == 1) { out.push(PvGuard(k-1,cx.part(v.xs,0,v.xs.len,fs[0]))) }
+  var off = 0u64
+  for (i in 0u64 until fs.len) {
+    val n = this.size(cx,fs[i])
+    this.invariants(cx,fs[i],cx.part(v.xs,off,n,fs[i]),out)
+    off += n
+  }
+}
+// `!inv || (!inv || .. claim)`: a law says nothing of a value that its class does not have.
+partial fun Trans.guarded(&mut this,cx: &PvProgram,gs: &Buf<PvGuard>,k: U64,claim: U64): Result<PvVal,Bytes> {
+  if (k == gs.len) { return this.word(cx,claim) }
+  var args = Buf<PvVal>()
+  args.push(gs[k].arg.share())
+  val i = this.call(cx,gs[k].func,args)?
+  val x = pvScalar(i)?
+  val eff = this.eff
+  this.eff = W_TRUE
+  // (the claim's own assignments, if it has any, are of nobody's concern after it)
+  val y = this.guarded(cx,gs,k+1,claim)?
+  val no = this.d.not(x.v)
+  val fair = this.d.and(this.eff,y.ok)
+  val fine = this.d.or(no,fair)
+  this.eff = eff
+  val v = this.d.or(no,y.v)
+  Ok(pvWord(v,this.d.and(x.ok,fine)))
+}
+partial fun Trans.guards(&mut this,cx: &PvProgram,ps: &Buf<Param>): Buf<PvGuard> {
+  var gs = Buf<PvGuard>()
+  for (i in 0u64 until ps.len) {
+    val k = this.find(ps[i].name)
+    val v = this.vals[k].share()
+    this.invariants(cx,ps[i].ty,v,gs)
+  }
+  gs
+}
+partial fun pvLaw(cx: &PvProgram,l: &Law): Result<PvClaim,Bytes> {
+  var t = newTrans()
+  t.params(cx,l.params)?
+  val gs = t.guards(cx,l.params)
+  val v = t.guarded(cx,gs,0,l.claim)?
+  t.finish(v.ok,v.v)
+}
+partial fun Trans.finish(this,ok: U32,holds: U32): Result<PvClaim,Bytes> {
+  var t = this
+  if (t.d.width(holds) != 1) { return Err(b"a claim that is not a Bool") }
+  val good = t.d.and(t.eff,ok)
+  if (t.d.work > pvMaxWork) { return Err(b"a term of too many nodes") }
+  Ok(PvClaim(t.d.share(),t.inputs.share(),good,holds,t.aggs,t.traps))
+}
+// Clause `k` of the `ensures` of function `f`: for all arguments, if the call does not trap, the
+// clause holds of them and the result.
+partial fun pvEnsures(cx: &PvProgram,f: U64,k: U64): Result<PvClaim,Bytes> {
+  val fn = cx.p.funcs[f].share()
+  var t = newTrans()
+  t.params(cx,fn.params)?
+  val names = t.names.share()
+  val vals = t.vals.share()
+  val r = t.call(cx,f,vals)?
+  if (r.kind == PV_UNIT) { return Err(b"a function returning Unit") }
+  val returns = t.d.and(t.eff,r.ok)
+  t.names = names
+  t.vals = vals
+  t.eff = W_TRUE
+  val gs = t.guards(cx,fn.params)
+  t.bind(b"result",r.share())
+  val ret = cx.a.types.ts[fn.ret].share()
+  if (ret is Ty.Tuple) {
+    var off = 0u64
+    for (i in 0u64 until ret.elems.len) {
+      val n = t.size(cx,ret.elems[i])
+      t.bind(coreCat(b"result.",coreNat(i)),cx.part(r.xs,off,n,ret.elems[i]))
+      off += n
+    }
+  }
+  val v = t.guarded(cx,gs,0,fn.postconditions[k].claim)?
+  val no = t.d.not(returns)
+  val fair = t.d.and(t.eff,v.ok)
+  val fine = t.d.or(no,fair)
+  val holds = t.d.or(no,v.v)
+  t.eff = W_TRUE
+  t.finish(fine,holds)
+}

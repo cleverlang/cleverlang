@@ -1,0 +1,257 @@
+package cleverc
+
+// The terms of a claim: a DAG of words of 1 to 128 bits, equal terms being one node (hash-consed),
+// so a value that a program names once is one node however often it is read. A Bool is a word of
+// one bit. No term traps. The translation (translate.clvr) keeps beside each value the Bool "no
+// trap on the way here", as okTm and strip of Clever/Kernel/FromCore.lean do for Lean's kernel.
+//
+// `wordOp` is what every operator means: the values of BitVec, as in Clever/Kernel/BV.lean. The
+// simplifications of `WordDag.mk`, the circuits (blast.clvr) and the check of a counterexample
+// (WordDag.eval) all go by it.
+
+const W_VAR: U8 = 0u8      // a: number of the input
+const W_LIT: U8 = 1u8      // a: index in `lits`
+const W_NOT: U8 = 2u8
+const W_AND: U8 = 3u8
+const W_OR: U8 = 4u8
+const W_XOR: U8 = 5u8
+const W_ADD: U8 = 6u8
+const W_SUB: U8 = 7u8
+const W_MUL: U8 = 8u8
+const W_MULHI: U8 = 9u8    // the high w bits of the product of 2w bits
+const W_DIV: U8 = 10u8     // x / 0 = 0
+const W_REM: U8 = 11u8     // x % 0 = x
+const W_SHL: U8 = 12u8     // 0 when the amount is w or more
+const W_SHR: U8 = 13u8
+const W_EQ: U8 = 14u8      // of one bit
+const W_LT: U8 = 15u8
+const W_ITE: U8 = 16u8     // a: the condition
+const W_CAST: U8 = 17u8    // zero-extended, or cut to the low bits
+const W_BIT: U8 = 18u8     // bit number b of a
+
+data WordDag(val op: Buf<U8>,val w: Buf<U8>,val a: Buf<U32>,val b: Buf<U32>,val c: Buf<U32>,
+  val lits: Buf<U128>,val slots: Buf<U32>,
+  // how many terms were asked for, those that were there already included
+  val work: U64)
+// Node 0 is false and node 1 is true.
+partial fun wordDag(): WordDag {
+  var d = WordDag(Buf<U8>(),Buf<U8>(),Buf<U32>(),Buf<U32>(),Buf<U32>(),Buf<U128>(),Buf<U32>.zeros(256),0)
+  d.lit(1,0)
+  d.lit(1,1)
+  d
+}
+const W_FALSE: U32 = 0u32
+const W_TRUE: U32 = 1u32
+
+// Stops the program when what has to be so is not.
+fun wordMust(c: Bool) { val x: U64? = if (c) Some(0u64) else null; val y = x!! }
+fun wordMask(w: U64): U128 = if (w >= 128) ~0u128 else (1u128 << w.toU128()) - 1
+
+fun wordMulHi128(x: U128,y: U128): U128 {
+  val m = 0xFFFFFFFFFFFFFFFFu128
+  val x0 = x & m
+  val x1 = x >> 64
+  val y0 = y & m
+  val y1 = y >> 64
+  val p00 = x0 *% y0
+  val p01 = x0 *% y1
+  val p10 = x1 *% y0
+  val mid = (p00 >> 64) +% (p01 & m) +% (p10 & m)
+  x1 *% y1 +% (p01 >> 64) +% (p10 >> 64) +% (mid >> 64)
+}
+
+// The value of an operator with a result of w bits. x, y and z are the values of the operands
+// (below 2^width each); for W_BIT, y is the number of the bit.
+partial fun wordOp(op: U8,w: U64,x: U128,y: U128,z: U128): U128 {
+  val m = wordMask(w)
+  if (op == W_NOT) { return ~x & m }
+  if (op == W_AND) { return x & y }
+  if (op == W_OR) { return x | y }
+  if (op == W_XOR) { return x ^ y }
+  if (op == W_ADD) { return (x +% y) & m }
+  if (op == W_SUB) { return (x -% y) & m }
+  if (op == W_MUL) { return (x *% y) & m }
+  if (op == W_MULHI) { return if (w <= 64) (x *% y) >> w.toU128() else wordMulHi128(x,y) }
+  if (op == W_DIV) { return if (y == 0) 0 else x / y }
+  if (op == W_REM) { return if (y == 0) x else x % y }
+  if (op == W_SHL) { return if (y >= w.toU128()) 0 else (x << y) & m }
+  if (op == W_SHR) { return if (y >= w.toU128()) 0 else x >> y }
+  if (op == W_EQ) { return if (x == y) 1 else 0 }
+  if (op == W_LT) { return if (x < y) 1 else 0 }
+  if (op == W_ITE) { return if (x != 0) y else z }
+  if (op == W_CAST) { return x & m }
+  wordMust(op == W_BIT)
+  if (y >= 128) 0 else (x >> y) & 1
+}
+fun wordCommutes(op: U8): Bool = op == W_AND || op == W_OR || op == W_XOR || op == W_ADD || op == W_MUL || op == W_MULHI || op == W_EQ
+
+partial fun WordDag.size(&this): U64 = this.op.len
+partial fun WordDag.width(&this,n: U32): U64 = this.w[n.toU64()].toU64()
+partial fun WordDag.isLit(&this,n: U32): Bool = this.op[n.toU64()] == W_LIT
+partial fun WordDag.value(&this,n: U32): U128 = this.lits[this.a[n.toU64()].toU64()]
+partial fun wordHash(op: U8,w: U64,a: U64,b: U64,c: U64): U64 {
+  var h = (op.toU64() << 8 | w) *% 0x9E3779B97F4A7C15u64
+  h = (h ^ a) *% 0xBF58476D1CE4E5B9u64
+  h = (h ^ (h >> 29) ^ b) *% 0x94D049BB133111EBu64
+  h = (h ^ (h >> 31) ^ c) *% 0x9E3779B97F4A7C15u64
+  h ^ (h >> 32)
+}
+partial fun WordDag.hashOf(&this,k: U64): U64 {
+  if (this.op[k] == W_LIT) {
+    val v = this.lits[this.a[k].toU64()]
+    return wordHash(W_LIT,this.w[k].toU64(),v.truncU64(),(v >> 64).truncU64(),0)
+  }
+  wordHash(this.op[k],this.w[k].toU64(),this.a[k].toU64(),this.b[k].toU64(),this.c[k].toU64())
+}
+partial fun WordDag.add(&mut this,op: U8,w: U64,a: U32,b: U32,c: U32,slot: U64): U32 {
+  val n = this.op.len
+  this.op.push(op)
+  this.w.push(w.truncU8())
+  this.a.push(a)
+  this.b.push(b)
+  this.c.push(c)
+  this.slots[slot] = (n+1).truncU32()
+  if (n*2 >= this.slots.len) {
+    val m = this.slots.len*2-1
+    var s = Buf<U32>.zeros(m+1)
+    for (k in 0u64 until n+1) {
+      var i = this.hashOf(k) & m
+      while (s[i] != 0) { i = (i+1) & m }
+      s[i] = (k+1).truncU32()
+    }
+    this.slots = s
+  }
+  n.truncU32()
+}
+partial fun WordDag.lit(&mut this,w: U64,v: U128): U32 {
+  this.work += 1
+  val x = v & wordMask(w)
+  val m = this.slots.len-1
+  var i = wordHash(W_LIT,w,x.truncU64(),(x >> 64).truncU64(),0) & m
+  while (this.slots[i] != 0) {
+    val k = this.slots[i].toU64()-1
+    if (this.op[k] == W_LIT && this.w[k].toU64() == w && this.lits[this.a[k].toU64()] == x) { return k.truncU32() }
+    i = (i+1) & m
+  }
+  this.lits.push(x)
+  this.add(W_LIT,w,(this.lits.len-1).truncU32(),0,0,i)
+}
+partial fun WordDag.node(&mut this,op: U8,w: U64,a: U32,b: U32,c: U32): U32 {
+  this.work += 1
+  val m = this.slots.len-1
+  var i = wordHash(op,w,a.toU64(),b.toU64(),c.toU64()) & m
+  while (this.slots[i] != 0) {
+    val k = this.slots[i].toU64()-1
+    if (this.op[k] == op && this.a[k] == a && this.b[k] == b && this.c[k] == c && this.w[k].toU64() == w) { return k.truncU32() }
+    i = (i+1) & m
+  }
+  this.add(op,w,a,b,c,i)
+}
+partial fun WordDag.input(&mut this,i: U64,w: U64): U32 = this.node(W_VAR,w,i.truncU32(),0,0)
+
+// Operators. Operands of one operator have one width (but for W_ITE's condition). What is
+// simplified is true of wordOp at every value.
+partial fun WordDag.not(&mut this,x: U32): U32 {
+  if (this.isLit(x)) { return this.lit(this.width(x),~this.value(x)) }
+  if (this.op[x.toU64()] == W_NOT) { return this.a[x.toU64()] }
+  this.node(W_NOT,this.width(x),x,0,0)
+}
+partial fun WordDag.isNot(&this,x: U32,y: U32): Bool =
+  (this.op[x.toU64()] == W_NOT && this.a[x.toU64()] == y) || (this.op[y.toU64()] == W_NOT && this.a[y.toU64()] == x)
+partial fun WordDag.bin(&mut this,op: U8,x0: U32,y0: U32): U32 {
+  var x = x0
+  var y = y0
+  val w = this.width(x)
+  wordMust(w == this.width(y))
+  val rw = if (op == W_EQ || op == W_LT) 1u64 else w
+  val lx = this.isLit(x)
+  val ly = this.isLit(y)
+  if (lx && ly) { return this.lit(rw,wordOp(op,rw,this.value(x),this.value(y),0)) }
+  // literals second, else the older term first
+  if (wordCommutes(op) && (lx || (!ly && x > y))) { x = y0; y = x0 }
+  if (lx || ly) {
+    val second = this.isLit(y)
+    val v = if (second) this.value(y) else this.value(x)
+    val ones = wordMask(w)
+    if (second) {
+      if (v == 0) {
+        if (op == W_ADD || op == W_SUB || op == W_OR || op == W_XOR || op == W_SHL || op == W_SHR || op == W_REM) { return x }
+        if (op == W_AND || op == W_MUL || op == W_MULHI || op == W_DIV || op == W_LT) { return this.lit(rw,0) }
+      }
+      if (v == 1) {
+        if (op == W_MUL || op == W_DIV) { return x }
+        if (op == W_REM) { return this.lit(w,0) }
+      }
+      if (v == ones) {
+        if (op == W_AND) { return x }
+        if (op == W_OR) { return y }
+        if (op == W_XOR) { return this.not(x) }
+      }
+      if ((op == W_SHL || op == W_SHR) && v >= w.toU128()) { return this.lit(w,0) }
+      if ((op == W_MUL || op == W_DIV || op == W_REM) && v != 0 && (v & (v-1)) == 0) {
+        // a power of two
+        if (op == W_REM) { val low = this.lit(w,v-1); return this.bin(W_AND,x,low) }
+        var k = 0u128
+        while ((v >> k) != 1) { k += 1 }
+        val by = this.lit(w,k)
+        return this.bin(if (op == W_MUL) W_SHL else W_SHR,x,by)
+      }
+      if (op == W_EQ && w == 1) { return if (v == 1) x else this.not(x) }
+    } else {
+      if (v == 0 && (op == W_SHL || op == W_SHR || op == W_DIV || op == W_REM)) { return x }
+      if (v == ones && op == W_LT) { return this.lit(1,0) }
+    }
+  }
+  if (x == y) {
+    if (op == W_AND || op == W_OR) { return x }
+    if (op == W_XOR || op == W_SUB || op == W_LT) { return this.lit(rw,0) }
+    if (op == W_EQ) { return this.lit(1,1) }
+  }
+  if (this.isNot(x,y)) {
+    if (op == W_AND || op == W_EQ) { return this.lit(rw,0) }
+    if (op == W_OR || op == W_XOR) { return this.lit(w,wordMask(w)) }
+  }
+  this.node(op,rw,x,y,0)
+}
+partial fun WordDag.and(&mut this,x: U32,y: U32): U32 = this.bin(W_AND,x,y)
+partial fun WordDag.or(&mut this,x: U32,y: U32): U32 = this.bin(W_OR,x,y)
+partial fun WordDag.ite(&mut this,c: U32,x: U32,y: U32): U32 {
+  wordMust(this.width(c) == 1 && this.width(x) == this.width(y))
+  if (c == W_TRUE || x == y) { return x }
+  if (c == W_FALSE) { return y }
+  if (this.width(x) == 1) {
+    if (x == W_TRUE) { return this.or(c,y) }
+    if (y == W_FALSE) { return this.and(c,x) }
+    if (x == W_FALSE) { val n = this.not(c); return this.and(n,y) }
+    if (y == W_TRUE) { val n = this.not(c); return this.or(n,x) }
+  }
+  if (this.op[c.toU64()] == W_NOT) { return this.node(W_ITE,this.width(x),this.a[c.toU64()],y,x) }
+  this.node(W_ITE,this.width(x),c,x,y)
+}
+partial fun WordDag.cast(&mut this,x: U32,w: U64): U32 {
+  if (this.width(x) == w) { return x }
+  if (this.isLit(x)) { return this.lit(w,this.value(x)) }
+  this.node(W_CAST,w,x,0,0)
+}
+partial fun WordDag.bit(&mut this,x: U32,i: U64): U32 {
+  wordMust(i < this.width(x))
+  if (this.isLit(x)) { return this.lit(1,this.value(x) >> i.toU128()) }
+  if (this.width(x) == 1) { return x }
+  this.node(W_BIT,1,x,i.truncU32(),0)
+}
+
+// The value of every term, given those of the inputs. A term comes after its operands.
+partial fun WordDag.eval(&this,inputs: &Buf<U128>,out: &mut Buf<U128>) {
+  out.clear()
+  for (k in 0u64 until this.op.len) {
+    val op = this.op[k]
+    val w = this.w[k].toU64()
+    if (op == W_VAR) { out.push(inputs[this.a[k].toU64()] & wordMask(w)); continue }
+    if (op == W_LIT) { out.push(this.lits[this.a[k].toU64()]); continue }
+    val x = out[this.a[k].toU64()]
+    if (op == W_NOT || op == W_CAST) { out.push(wordOp(op,w,x,0,0)); continue }
+    if (op == W_BIT) { out.push(wordOp(op,w,x,this.b[k].toU128(),0)); continue }
+    val y = out[this.b[k].toU64()]
+    out.push(wordOp(op,w,x,y,if (op == W_ITE) out[this.c[k].toU64()] else 0))
+  }
+}

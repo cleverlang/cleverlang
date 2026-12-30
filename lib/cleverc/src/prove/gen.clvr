@@ -1,0 +1,149 @@
+package cleverc
+
+import self.core.*
+
+// The inputs of `clever test` for a law of unsigned scalars, and what they say about its claim:
+// Clever/Tools/{Gen,Test}.lean, number for number, so that a seed gives the same run.
+
+const pvMaxNats: U64 = 96u64
+const pvEdgeCap: U64 = 256u64
+
+// xorshift64*, its state from one splitmix64 step
+data PvRng(val s: U64)
+fun pvRng(seed: U64): PvRng {
+  var z = seed +% 0x9E3779B97F4A7C15u64
+  z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9u64
+  z = (z ^ (z >> 27)) *% 0x94D049BB133111EBu64
+  z = z ^ (z >> 31)
+  PvRng(if (z == 0) 0x9E3779B97F4A7C15u64 else z)
+}
+fun PvRng.next(&mut this): U64 {
+  var x = this.s
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  this.s = x
+  x *% 0x2545F4914F6CDD1Du64
+}
+partial fun PvRng.below(&mut this,n: U64): U64 { val x = this.next(); if (n == 0) 0 else x%n }
+
+// The values of the scalar constants of a program, then its integer literals; each once.
+partial fun PvProgram.nats(&this): Buf<U128> {
+  var out = Buf<U128>()
+  for (i in 0u64 until this.p.consts.len) {
+    val v = this.a.values[this.p.consts[i].value].share()
+    if (v is Value.Uint) { addLiteral(out,v.n) } else if (v is Value.Sint) { addLiteral(out,v.n) }
+    if (out.len >= pvMaxNats) { return out }
+  }
+  for (i in 0u64 until this.p.funcs.len) {
+    val f = this.p.funcs[i].share()
+    for (k in 0u64 until f.preconditions.len) { this.literals(f.preconditions[k].clause,out) }
+    val body = f.body
+    if (body != null) { this.literals(body,out) }
+    for (k in 0u64 until f.postconditions.len) { this.literals(f.postconditions[k].claim,out) }
+    if (out.len >= pvMaxNats) { break }
+  }
+  for (i in 0u64 until this.p.laws.len) {
+    if (out.len >= pvMaxNats) { break }
+    this.literals(this.p.laws[i].claim,out)
+  }
+  out.truncate(coreMin(out.len,pvMaxNats))
+  out
+}
+partial fun PvProgram.literals(&this,e: U64,out: &mut Buf<U128>) {
+  var ids = Buf<U64>()
+  this.a.foldExpr(ids,e)
+  for (i in 0u64 until ids.len) {
+    val x = this.a.exprs[ids[i]].share()
+    if (x is Expr.Lit) { addLiteral(out,x.value) }
+  }
+}
+// The edge values of width w (1: Bool), the most telling first.
+partial fun pvEdges(nats: &Buf<U128>,w: U64): Buf<U128> {
+  var out = Buf<U128>()
+  if (w == 1) { out.push(0); out.push(1); return out }
+  val top = wordMask(w)
+  val half = 1u128 << (w-1).toU128()
+  addLiteral(out,0)
+  addLiteral(out,1)
+  addLiteral(out,top)
+  addLiteral(out,2)
+  addLiteral(out,top-1)
+  addLiteral(out,half)
+  addLiteral(out,half-1)
+  addLiteral(out,half+1)
+  for (i in 0u64 until nats.len) {
+    val c = nats[i]
+    if (c > 0 && c-1 <= top) { addLiteral(out,c-1) }
+    if (c <= top) { addLiteral(out,c) }
+    if (c < top) { addLiteral(out,c+1) }
+  }
+  out
+}
+partial fun PvRng.value(&mut this,edges: &Buf<U128>,w: U64): U128 {
+  if (w == 1) { return this.below(2).toU128() }
+  val k = this.below(8)
+  if (k < 2) { return edges[this.below(edges.len)] }
+  if (k == 2) { return this.below(16).toU128() }
+  var x = this.next().toU128()
+  if (w > 64) { x = (x << 64) | this.next().toU128() }
+  x & wordMask(w)
+}
+
+// What the inputs of a run say. bad: the shrunk input at which the claim is not true, if there is one.
+data PvTested(val ran: U64,val bad: Buf<U128>?)
+partial fun PvClaim.tested(&this,nats: &Buf<U128>,n: U64,seed: U64): PvTested {
+  var room = Buf<U128>()
+  val m = this.inputs.len
+  if (m == 0) {
+    val none = Buf<U128>()
+    return if (this.good(none,room)) PvTested(1,null) else PvTested(1,Some(none.share()))
+  }
+  var edges = Buf<Buf<U128>>()
+  var total = 1u64
+  for (i in 0u64 until m) {
+    val es = pvEdges(nats,this.inputs[i].w)
+    if (total <= pvEdgeCap) { total = total*es.len }
+    edges.push(es)
+  }
+  var r = pvRng(seed)
+  val all = total <= pvEdgeCap
+  val first = if (all) total else pvEdgeCap
+  for (k in 0u64 until first+n) {
+    var at = Buf<U128>.zeros(m)
+    var rest = k
+    for (j in 0u64 until m) {
+      if (k >= first) { at[j] = r.value(edges[j],this.inputs[j].w) }
+      else if (all) {
+        // the first input varies slowest
+        val i = m-1-j
+        at[i] = edges[i][rest%edges[i].len]
+        rest = rest/edges[i].len
+      } else { at[j] = edges[j][r.below(edges[j].len)] }
+    }
+    if (!this.good(at,room)) { return PvTested(k+1,Some(this.halved(at,room))) }
+  }
+  PvTested(first+n,null)
+}
+// Each scalar 0, or else halved for as long as the claim stays bad; three rounds at most.
+partial fun PvClaim.halved(&this,start: Buf<U128>,room: &mut Buf<U128>): Buf<U128> {
+  var at = start
+  for (round in 0u64 until 3u64) {
+    var same = true
+    for (i in 0u64 until coreMin(at.len,96)) {
+      var v = at[i]
+      if (v == 0) { continue }
+      at[i] = 0
+      if (!this.good(at,room)) { same = false; continue }
+      while (v != 0) {
+        at[i] = v/2
+        if (this.good(at,room)) { break }
+        v = v/2
+        same = false
+      }
+      at[i] = v
+    }
+    if (same) { break }
+  }
+  at
+}
