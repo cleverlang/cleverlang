@@ -2,7 +2,7 @@ package cleverc
 
 import self.pkg.*
 import self.syntax.{diagForDisplay,StringPair,strJoin}
-import self.base.writeFile
+import self.base.{slabIs,writeFile}
 import self.core.ElabOutput
 import self.flow.*
 import self.wire.{PassFacts,imageVersion,wireEnv,wireStableEnv}
@@ -236,7 +236,23 @@ suspend fun mirrorUnitOf(fs: &mut Fs,src: String,opts: &MirrorOptions,c: &mut Cl
 // The same for the functions that changed since the last build of the program, target and level:
 // its snapshot (slice.clvr) and its machine code (flow/nat_incr.clvr) are kept beside the tickets.
 suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,rt: &NatRuntime,n: &mut NatStats,err: &mut Out,previous: String?,wall: U64): Result<String,String> {
-  val front = incrFront(fs,r,opts,c,t,previous,wall)?
+  // The machine code of the last build is unpacked beside the front end, which does not need it.
+  val stored = readBinary(fs,"${incrFile(r,opts)}.pack")
+  val packed = if (stored is Ok) stored.value.share() else Bytes()
+  var pack = Bytes()
+  var opened: Result<IncrFront,String> = Err("")
+  if (packed.len != 0 && opts.jobs > 1) {
+    val few = (opts.jobs+2)/3
+    scope {
+      val job = spawn { natOpenPack(packed,few) }
+      opened = incrFront(fs,r,opts,c,t,previous,wall)
+      pack = job.await()
+    }
+  } else {
+    pack = natOpenPack(packed,1)
+    opened = incrFront(fs,r,opts,c,t,previous,wall)
+  }
+  val front = opened?
   val src = front.src.share()
   val file = front.file.share()
   val config = front.config.share()
@@ -282,7 +298,6 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   }
 
   val dtinput = n.keys
-  val pack = natReadPack(fs,"$file.pack",opts.jobs)
   var inc = NatIncr(newIncr())
   inc.known = known
   val tmp = "${r.out}.tmp${c.now()}"
@@ -299,7 +314,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   // and defer publication until the executable has succeeded.
   var encoded = Bytes()
   var built: Result<Bytes,String> = Err("")
-  val overlap = have && opts.jobs > 1 && snap.files.len != 0
+  val overlap = have && opts.jobs > 1
   if (overlap) {
     val snapshot = snap.share()
     val stamps = snap.encodeStamps()
@@ -334,6 +349,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   if (have && snap.files.len == 0) {
     val stamps = snap.indexFiles(fs,r,wall)
     if (stamps != null) { snap.files = stamps }
+    if (encoded.len != 0 && snap.files.len != 0) { encoded = if (slabIs(encoded)) snap.stamped(encoded,snap.encodeStamps()) else Bytes() }
   }
   if (have && encoded.len == 0) { encoded = snap.written(config,opts.jobs) }
   val dtencoded = c.now()
