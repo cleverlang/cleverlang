@@ -7,7 +7,12 @@
 #      builds and runs the same after a sweep of everything;
 #   3. packed: Flow cache entries are half as large or less (read here by another decoder), entries as
 #      they were written before are read, and damaged ones are misses that are made again;
-#   4. rate: one sweep in ten minutes, and nothing to pay in between.
+#   4. rate: one sweep in ten minutes, and nothing to pay in between;
+#   5. ssd: what a build of lib/nat and an edit of it write: Flow snapshots, and the front end's
+#      (`Build.ElabCache`: a small root, only the parts an edit changes, the same base read back);
+#   6. legacy: files in forms that are not written any more go first, a build looks after `units/`
+#      too, and `clever cache stats` says what each directory holds.
+#   7. refused: a build that is refused while it still writes its snapshot ends.
 #
 #   CLEVER=.lake/build/bin/clever tests/buildsys/auto_gc.sh [SECTION..]
 #
@@ -325,6 +330,14 @@ s_ssd() {
     grep -qxF "$f" <<< "$elab_before" && reused=$((reused + 1))
   done <<< "$elab_after"
   (( reused >= 10 )) && ok "ElabCache reused $reused/$total_parts unchanged slices on disk" || no "ElabCache reused only $reused/$total_parts slices"
+  # The base itself: its root has nothing that grows with the program but a byte an item
+  local root_sz elab_sz wrote_sz
+  sizes() { local f t=0; while IFS= read -r f; do [[ -z $f ]] || t=$((t + $(wc -c < "$f"))); done; echo $t; }
+  root_sz=$(grep '\.0$' <<< "$elab_after" | sizes); elab_sz=$(sizes <<< "$elab_after")
+  wrote_sz=$(grep -vxF "$elab_before" <<< "$elab_after" | sizes)
+  (( root_sz > 0 && root_sz < 1000000 )) && ok "the ElabCache root is slim ($root_sz bytes < 1 MB)" || no "the ElabCache root has $root_sz bytes"
+  (( elab_sz > 1000000 && elab_sz < 45000000 )) && ok "ElabCache is compact ($elab_sz bytes < 45 MB)" || no "ElabCache has $elab_sz bytes"
+  (( wrote_sz > 0 && wrote_sz < 10000000 )) && ok "an edit of a body writes $wrote_sz bytes of it (< 10 MB)" || no "an edit of a body writes $wrote_sz bytes of ElabCache"
   # Verify corrupted .csnap shard recovers cleanly
   local victim
   victim=$(find "$snapdir" -name '*.csnap' | head -n 1)
@@ -337,7 +350,47 @@ s_ssd() {
   [[ ! -d $snapdir ]] && ok "CLEVER_NO_SNAP=1 skips writing flow/snap" || no "CLEVER_NO_SNAP=1 still created flow/snap"
 }
 
-sections=("$@"); (( $# )) || sections=(projects budget packed rate ssd)
+s_legacy() {
+  local c=$PWD/cache b=$PWD/cache/build u=$PWD/cache/units h=00000000000000000000000000000 d
+  export CLEVER_CACHE=$c
+  program p p
+  build() { fresh env "$@" "$C" c p/main.clvr --exe --dev -o p.exe > log 2>&1; }
+  build A=1 || { no "the program itself"; cat log; return; }
+  "$C" check p/main.clvr > /dev/null 2>&1; there "a check has its cache in units/" "$u/elab/.projects"
+  tool make 0 3000 "$b/flow/snap/${h}001/0.csnap"
+  for d in elab ast flow flow/snap llvm-obj out; do
+    mkdir -p "$b/$d"
+    [[ $("$C" cache stats) == *$'\n'"  $d "* ]] && ok "stats has a row for $d" || no "stats says nothing of $d"
+  done
+  [[ $("$C" cache stats | grep '^  flow/snap ') == *" 3.0 MB "* ]] && ok "with the size of flow/snap" || no "flow/snap has another size"
+  [[ $("$C" cache stats | grep '^  flow ') != *" 3."* ]] && ok "which does not count as flow's" || no "flow/snap is counted twice"
+  # over the budget: what is in an old form goes before what was used longer ago
+  tool age 2 "$b"; tool make 9 1000 "$b/flow/00/${h}002" "$b/ast/00/${h}003.src"
+  tool make 1 6000 "$b/ast/00/${h}004.ast" "$b/flow/snap/${h}005/0.reg"
+  touch -t 202001010000 "$b/flow/snap/${h}005"
+  tool make 3 12000 "$u/src/00/${h}006.c"
+  build CLEVER_CACHE_MAX_MB=10 CLEVER_CACHE_GC_INTERVAL_SEC=0
+  gone "files in old forms go first" "$b/ast/00/${h}004.ast" "$b/flow/snap/${h}005"
+  there "and older ones in the new forms stay" "$b/flow/00/${h}002" "$b/ast/00/${h}003.src" "$b/flow/snap/${h}001/0.csnap"
+  gone "a build sweeps units/ too" "$u/src/00/${h}006.c"
+  # a directory that is only called `units` is somebody's own
+  tool make 3 12000 "$PWD/mine/units/src/00/${h}007.c"
+  build CLEVER_BUILD_CACHE="$PWD/mine/build" CLEVER_CACHE_MAX_MB=1 CLEVER_CACHE_GC_INTERVAL_SEC=0
+  there "but no directory that only has the name" "$PWD/mine/units/src/00/${h}007.c" "$PWD/mine/build/.last-gc"
+}
+
+s_refused() {
+  export CLEVER_CACHE=$PWD/cache
+  program p p
+  printf '@noabort\nexport fun hot(x: U64): U64 = twice(x)\n' >> p/main.clvr
+  # (a process that waits for itself does so for ever: `alarm` ends it, with 142)
+  build() { fresh perl -e 'alarm 60; exec @ARGV' "$C" c p/main.clvr --exe --dev --require-noabort -o p.exe > log 2>&1; }
+  build && ok "the program itself" || { no "the program itself"; cat log; return; }
+  printf 'package p\nfun sneak(a: U64): U64 = a + 1u64\nfun leaf(x: U64): U64 = sneak(x)\nfun twice(x: U64): U64 = leaf(leaf(x))\n' > p/leaf.clvr
+  build; is "an edit that may trap is refused, and the build ends" $? 1
+}
+
+sections=("$@"); (( $# )) || sections=(projects budget packed rate ssd legacy refused)
 for name in "${sections[@]}"; do
   mkdir "$T/$name"
   ( cd "$T/$name" && "s_$name"; exit $bad ) > "$T/$name.log" 2>&1 &

@@ -68,44 +68,40 @@ private def parseManifest (path : FilePath) (text : String) : Option (Array (Str
 
 /-- Keep `root` and `parts` at `path`, each compacted by a task of its own: compacting is a pass
 over a table of every object, slow and the slower the more there are. What two parts share is
-written twice. When `reuse[k]` is `true` and the previous manifest at `path` names a live file for
-part `k + 1`, that file is kept in place with zero bytes written to disk. The manifest at `path`
-names each part's file and checksum, and is put there last: a reader sees one write or the other. -/
+written twice.
+
+`files`: what `readParts?` said of the write that the caller started from (the root first). Where
+`reuse[k]` is `true` the caller has found the `k`th of that write (`0`: the root) to be what it is
+now: its file is kept in place, and nothing is written for it. It is never the file that the manifest
+names now, which may be another build's. The manifest at `path` names each part's file and
+checksum, and is put there last: a reader sees one write or the other. -/
 def writeParts {α β : Type} (path : FilePath) (name : String) (root : α) (parts : Array β)
-    (reuse : Array Bool := #[]) : IO Unit := do
+    (reuse : Array Bool := #[]) (files : Array (String × String) := #[]) : IO Unit := do
   let gen := s!"g{← IO.Process.getPID}t{← IO.monoNanosNow}"
   let some dir := path.parent | return
   try
     IO.FS.createDirAll dir
     let old ← partFiles path
-    let prevManifest : Option (Array (String × String)) ←
-      if reuse.size == parts.size && reuse.any id then
-        try
-          let txt ← IO.FS.readFile path
-          match parseManifest path txt with
-          | some entries =>
-            if entries.size == parts.size + 1 then pure (some entries) else pure none
-          | none => pure none
-        catch _ => pure none
-      else pure none
-    let mut reused : Array (Option (String × String)) := Array.replicate parts.size none
-    if let some prev := prevManifest then
-      for k in [:parts.size] do
-        if reuse[k]! then
-          let (fname, sum) := prev[k + 1]!
-          if ← (dir / fname).pathExists then
-            reused := reused.set! k (some (fname, sum))
+    let mut kept : Array (Option (String × String)) := Array.replicate (parts.size + 1) none
+    if reuse.size == parts.size + 1 && files.size == parts.size + 1 then
+      for k in [:parts.size + 1] do
+        if reuse[k]! && (← (dir / files[k]!.1).pathExists) then kept := kept.set! k files[k]!
     let tasks ← parts.mapIdxM fun k x =>
-      match reused[k]! with
+      match kept[k + 1]! with
       | some entry => pure (Task.pure (Except.ok entry))
       | none => IO.asTask (prio := .dedicated) (one gen (k + 1) x)
-    let first ← (one gen 0 root).toBaseIO
+    let first ← match kept[0]! with
+      | some entry => pure (Except.ok entry)
+      | none => (one gen 0 root).toBaseIO
     let rest := tasks.map (·.get)
     let mut entries : Array (String × String) := #[]
     for r in #[first] ++ rest do entries := entries.push (← IO.ofExcept r)
-    let lines := "parts2" :: (entries.toList.map fun (f, s) => s!"{f} {s}")
+    let text := "\n".intercalate ("parts2" :: (entries.toList.map fun (f, s) => s!"{f} {s}"))
+    -- (every part as it was, and nobody wrote since: there is nothing to say)
+    if kept.all (·.isSome) && (← try some <$> IO.FS.readFile path catch _ => pure none) == some text then
+      return
     let tmp : FilePath := s!"{path}.tmp{← IO.Process.getPID}"
-    IO.FS.writeFile tmp ("\n".intercalate lines)
+    IO.FS.writeFile tmp text
     IO.FS.rename tmp path
     let live : Std.HashSet String := entries.foldl (fun h (f, _) => h.insert f) {}
     -- (a build that maps one of these now has it still, or starts from nothing)
@@ -120,9 +116,10 @@ where
     return (p.fileName.getD "", sum)
   remove (p : FilePath) : IO Unit := do try IO.FS.removeFile p catch _ => pure ()
 
-/-- What `writeParts` put at `path`; `none` where there is nothing sound there. -/
+/-- What `writeParts` put at `path`, and its files with their checksums (for the next
+`writeParts`); `none` where there is nothing sound there. -/
 def readParts? (α β : Type) [Nonempty α] [Nonempty β] (path : FilePath) :
-    IO (Option (α × Array β)) := do
+    IO (Option (α × Array β × Array (String × String))) := do
   try
     let some dir := path.parent | return none
     let some entries := parseManifest path (← IO.FS.readFile path) | return none
@@ -138,7 +135,7 @@ def readParts? (α β : Type) [Nonempty α] [Nonempty β] (path : FilePath) :
     for t in tasks do
       let some x ← IO.ofExcept (← IO.wait t) | return none
       parts := parts.push x
-    return some (root, parts)
+    return some (root, parts, entries)
   catch _ => return none
 
 /-- Keep `x` at `path`. A cache that cannot be written is one that has nothing. -/
