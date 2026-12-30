@@ -163,20 +163,22 @@ partial fun markRuntime(m: &mut M) {
 }
 
 // ---- which registers a call leaves alone ----
-// What a function changes is known when it is compiled, but its callers are compiled beside it, on other
-// threads, and in an incremental build perhaps long before it. So a keep set (mir.clvr) comes from one of
-// two places that no order can touch:
+// A keep set (mir.clvr) comes from one of two places:
 //
 //   keepContracts   by name, before any code: the function saves what it promised to keep (savedRegs)
-//   recordKeeps     of a runtime that is compiled once, on its own: what its code was found to change
+//   Keeps           (shard.clvr) of a function with code: what it and all it calls were found to change.
+//                   Functions are compiled callees first, so callers know it. A runtime that is compiled
+//                   on its own hands it to the programs that link it.
 //
-// Neither depends on the body of a function of the program, so a cached caller stays right when one changes.
+// The second depends on the bodies of other functions. The record of a cached function therefore has the
+// keep sets that its code relies on, and it is compiled again when one of them is another (Incr.reuse).
 
 // x3..x7, x12..x15 and the vector registers. The allocator hands out x8..x11 first, which with x0..x2 is
 // all that a count of references needs; whoever drops the last one saves what the rest takes.
 const KEEP_DROP: U64 = 0x3FFCF0F8u64
-// x4..x7 and the vector registers: the test that a buffer has room takes more
-const KEEP_ROOM: U64 = 0x3FFC00F0u64
+// x3..x7, x10..x12 and the vector registers: the test that a buffer has room takes five of the others. (With one
+// more to keep it needs a stack frame, and that test is all that most calls do.)
+const KEEP_ROOM: U64 = 0x3FFC1CF8u64
 
 // The helpers that drop, share and grow heap values (heap.clvr, heap_enum.clvr of cleverc) are the callees of
 // most calls of a program. A function that only happens to have such a name keeps the registers as well.
@@ -219,37 +221,6 @@ partial fun M.symHas(&this, f: U64, k: U64, with: &Bytes): Bool {
   true
 }
 
-// The keep sets of a finished library, for the programs that link it: what the instructions of a function
-// change (Obj.clob), and what the functions it calls or ends in do. Least fixed point over the calls that
-// are in the code, so recursion needs no special case. A function without code may change everything.
-partial fun recordKeeps(m: &mut M, o: &Obj, caller: &Buf<U32>, callee: &Buf<U32>) {
-  val nf = m.fName.len
-  var clob = Buf<U64>()
-  for (f in 0u64 until nf) {
-    val own = if (m.fDefined[f] == 1u8) o.clob[f] else 0xFFFFFFFFFFFFFFFFu64
-    clob.push(own & ~keepRegs(promiseOf(m, f)))
-  }
-  var edges = Buf<U32>()
-  var offsets = Buf<U32>()
-  csrGroup(callee, caller, nf, offsets, edges)
-  var work = Buf<U32>()
-  for (f in 0u64 until nf) { work.push(f.truncU32()) }
-  while (work.len > 0u64) {
-    val g = work[work.len - 1u64].toU64()
-    work.pop()
-    for (j in offsets[g].toU64() until offsets[g + 1u64].toU64()) {
-      val f = edges[j].toU64()
-      val s = clob[f] | (clob[g] & ~keepRegs(promiseOf(m, f)))
-      if (s != clob[f]) { clob[f] = s; work.push(edges[j]) }
-    }
-  }
-  for (f in 0u64 until nf) {
-    if (m.fDefined[f] == 1u8 && (m.fFlags[f] & (FF_PRESERVE | FF_SECRET | FF_SCRUB | FF_DIT)) == 0u64) {
-      m.fFlags[f] = (m.fFlags[f] & ~(KEEP_BITS << FF_KEEP_AT)) | (keepOutside(clob[f]) << FF_KEEP_AT)
-    }
-  }
-}
-
 // SSA construction and the first scalar round of one function; false on an error (in m.errs)
 partial fun <C: NatTime> preFn(m: &mut M, fu: U32, opt: U64, zero: U32, clk: &mut C, pt: &mut Buf<U64>): Bool {
   val f = fu.toU64()
@@ -286,8 +257,9 @@ partial fun <C: NatTime> postFn(m: &mut M, fu: U32, clk: &mut C, pt: &mut Buf<U6
   // Inlined code always looks like a loop to fnFlags (its blocks come after the one it returns to).
   // Most functions have none, and skip the loop passes.
   if ((m.fn_flags[f] & HAS_LOOPS) != 0u64 && !m.hasLoop(fu)) { m.fn_flags[f] = m.fn_flags[f] & ~HAS_LOOPS }
-  // At -O2, the scalar passes have nothing new to see in a function without loops that is as preFn left it.
-  var fresh = m.regs[R_OPT] != 2u64 || (m.fn_flags[f] & (HAS_LOOPS | HAS_INLINED)) != 0u64
+  // At -O2, the scalar passes have nothing new to see in a function without loops that is as preFn left it,
+  // unless something is known of its callees by now.
+  var fresh = m.regs[R_OPT] != 2u64 || (m.fn_flags[f] & (HAS_LOOPS | HAS_INLINED)) != 0u64 || ((m.fn_flags[f] & HAS_CALLS) != 0u64 && m.callsKnown(fu))
   if ((m.fn_flags[f] & HAS_ALLOCA) != 0u64 && (m.regs[R_PASSMASK] & 128u64) != 0u64) { if (m.sroa(fu) > 0u64) { fresh = true }; if (!m.verifyFn(fu, b"sroa")) { return false } }
   if ((m.fn_flags[f] & HAS_CALLS) != 0u64 && (m.fn_flags[f] & HAS_LOOPS) == 0u64) { if (smallMem(m, fu)) { fresh = true }; if (!m.verifyFn(fu, b"expandMem")) { return false } }
   t = tick(clk, pt, PT_SROA, t)
@@ -372,12 +344,26 @@ partial fun <C: NatTime> optimizeModule(m: &mut M, opt: U64, clk: &mut C, pt: &m
     val t = clk.natNow()
     if ((m.regs[R_PASSMASK] & 64u64) != 0u64) {
       var none = newIncr()
-      m.inlineModule(none)
+      var calls = Buf<Buf<U32>>()
+      m.inlineModule(none, calls)
       if (!m.verifyModule(b"inline")) { return }
     }
     val t2 = tick(clk, pt, PT_INLINE, t)
+    // callees first: a function sees the facts of those it calls (M.callFacts)
+    val k = keepsStart(m, m.allCalls())
+    for (c in 0u64 until k.left.len) {
+      var facts = Buf<U32>()
+      for (j in k.start[c].toU64() until k.start[c + 1u64].toU64()) {
+        if (!postFn(m, k.member[j], clk, pt)) { return }
+        facts.push(m.callFacts(k.member[j]))
+      }
+      for (j in 0u64 until facts.len) {
+        val f = k.member[k.start[c].toU64() + j].toU64()
+        m.fFlags[f] = withFacts(m.fFlags[f], facts[j])
+      }
+    }
     for (f in 0u64 until nf) {
-      if (m.fDefined[f] == 1u8 && !postFn(m, f.truncU32(), clk, pt)) { return }
+      if (m.fDefined[f] == 1u8 && k.comp[f] == NONE && !postFn(m, f.truncU32(), clk, pt)) { return }
     }
   }
   markNoVec(m)
@@ -573,27 +559,50 @@ partial fun <C: NatTime> buildModuleEx(m: &mut M, target: U64, opt: U64, o: &mut
   for (f in 0u64 until nf) { o.fnOff.push(0xFFFFFFFFFFFFFFFFu64) }
   if (withStart && target == 1u64) { emitStartX64(m, o) }
   if (withStart && target == 2u64) { emitStartLinuxA64(m, o) }
-  val record = !withStart && target != 1u64 && opt >= 2u64
-  if (record) { o.clob = Buf<U64>.zeros(nf) }
-  var caller = Buf<U32>()
-  var callee = Buf<U32>()
-  for (f in 0u64 until nf) {
-    if (m.fDefined[f] == 1u8) {
-      if (target != 1u64) {
-        val fix = o.fixOff.len
-        if (!backendA64(m, f.truncU32(), o, errs, clk, pt)) { return false }
-        if (record) {
-          for (k in fix until o.fixOff.len) {
-            if (o.fixKind[k] == FX_BL || o.fixKind[k] == FX_B) { caller.push(f.truncU32()); callee.push(o.fixTgt[k].truncU32()) }
-          }
-        }
-      } else {
-        if (!backendX64(m, f.truncU32(), o, errs, clk, pt)) { return false }
+  if (target != 1u64 && opt >= 2u64) {
+    if (!emitUpwards(m, o, errs, clk, pt)) { return false }
+  } else {
+    for (f in 0u64 until nf) {
+      if (m.fDefined[f] == 1u8) {
+        val ok = if (target != 1u64) backendA64(m, f.truncU32(), o, errs, clk, pt) else backendX64(m, f.truncU32(), o, errs, clk, pt)
+        if (!ok) { return false }
       }
     }
   }
-  if (record) { recordKeeps(m, o, caller, callee) }
   joinAliases(m, o)
+  true
+}
+
+// M.callsOf of every function with a body
+partial fun M.allCalls(&this): Buf<Buf<U32>> {
+  var mark = Buf<U32>.zeros(this.fName.len)
+  var calls = Buf<Buf<U32>>()
+  for (f in 0u64 until this.fName.len) { calls.push(if (this.fDefined[f] == 1u8) this.callsOf(f.truncU32(), mark) else Buf<U32>()) }
+  calls
+}
+
+// Machine code for every function, callees first, as codeRun (shard.clvr) does it on several threads
+partial fun <C: NatTime> emitUpwards(m: &mut M, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
+  val nf = m.fName.len
+  val calls = m.allCalls()
+  var k = keepsStart(m, calls)
+  o.clob = Buf<U64>.zeros(nf)
+  for (c in 0u64 until k.left.len) {
+    for (j in k.start[c].toU64() until k.start[c + 1u64].toU64()) {
+      val f = k.member[j]
+      val fix = o.fixOff.len
+      if (!backendA64(m, f, o, errs, clk, pt)) { return false }
+      var targets = Buf<U32>()
+      for (q in fix until o.fixOff.len) { if (o.fixKind[q] == FX_BL || o.fixKind[q] == FX_B) { targets.push(o.fixTgt[q].truncU32()) } }
+      k.take(m, f.toU64(), keepOutside(o.clob[f.toU64()]).truncU32(), factsIn(m, f.toU64()), targets, calls[f.toU64()])
+    }
+    k.settle(m, c)
+    for (j in k.start[c].toU64() until k.start[c + 1u64].toU64()) { k.publish(m, k.member[j].toU64()) }
+  }
+  // those that promise what they keep
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 && k.comp[f] == NONE && !backendA64(m, f.truncU32(), o, errs, clk, pt)) { return false }
+  }
   true
 }
 
