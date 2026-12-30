@@ -43,7 +43,9 @@ def load (dir : FilePath) (compiler : String) (platform : Core.Platform) (src : 
   let segs := split.1.toArray
   if (← IO.getEnv "CLEVER_ELAB_CACHE") == some "0" then
     return { parsed := ← AstCache.files ast compiler segs, segs := some split }
-  let p := ElabCache.path (dir / "elab") compiler (reprStr platform ++ tag) (split.1.map (·.path))
+  let segKey (s : Pkg.Seg) : String :=
+    s!"{s.pkg}:{s.mod}:{(s.path : FilePath).fileName.getD s.path}"
+  let p := ElabCache.path (dir / "elab") compiler (reprStr platform ++ tag) (split.1.map segKey)
   let base ← IO.asTask (ElabCache.read p)
   if align then
     let places ← ElabCache.readPlaces p

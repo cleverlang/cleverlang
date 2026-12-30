@@ -29,8 +29,38 @@ private def keyOf (compiler : String) (s : Pkg.Seg) (i : Nat) : String :=
 /-- Re-exported for callers (`Pkg.Build` Flow snapshot checksums). -/
 abbrev sum64 := Region.sum64
 
+@[extern "clever_zlib_compress"]
+private opaque astZlibCompress (bytes : @& ByteArray) : ByteArray
+
+@[extern "clever_zlib_decompress"]
+private opaque astZlibDecompress (bytes : @& ByteArray) : Option ByteArray
+
 private def pathOf (dir : FilePath) (name : String) : FilePath :=
   dir / (name.take 2).toString / (name ++ ".ast")
+
+private def srcPathOf (dir : FilePath) (name : String) : FilePath :=
+  dir / (name.take 2).toString / (name ++ ".src")
+
+private def writeSrc (dir : FilePath) (name text : String) : IO Unit := do
+  try
+    let p := srcPathOf dir name
+    if ← p.pathExists then return
+    if let some d := p.parent then IO.FS.createDirAll d
+    let tmp : FilePath := s!"{p}.tmp{← IO.Process.getPID}"
+    IO.FS.writeBinFile tmp (astZlibCompress text.toUTF8)
+    IO.FS.rename tmp p
+  catch _ => pure ()
+
+private def readOldToks? (dir : FilePath) (s : Pkg.Seg) (name : String) :
+    IO (Option (Array Syntax.Token)) := do
+  try
+    let raw ← IO.FS.readBinFile (srcPathOf dir name)
+    let some plain := astZlibDecompress raw | return none
+    let some oldText := String.fromUTF8? plain | return none
+    match Pkg.lexFile { s with text := oldText } with
+    | .ok toks => return some toks
+    | .error _ => return none
+  catch _ => return none
 
 /-- The files of a build, by index: what `Pkg.parseFile` answered (`none`: it does not parse;
 `Pkg.resolve` says why). -/
@@ -51,23 +81,28 @@ private def kept? (dir : FilePath) (key name : String) :
   let some e ← Region.read? Entry (pathOf dir name) | return none
   return if e.key == key then some (e.file, e.toks) else none
 
-/-- `Pkg.parseFile` of file `s`, from `dir` where it is there, else parsed now and kept. -/
+/-- `Pkg.parseFile` of file `s`. By default, parses directly in memory and stores only the tiny
+zlib-compressed source text (`.src`, ~200× smaller than `CompactedRegion` `.ast` dumps) for
+incremental token alignment (`aligned`). Set `CLEVER_AST_CACHE=1` to opt into legacy
+`CompactedRegion` `.ast` caching, or `CLEVER_AST_CACHE=0` to write nothing. -/
 private def one (dir : FilePath) (compiler : String) (s : Pkg.Seg) (i : Nat) :
     IO (Option (Pkg.PFile × Array Syntax.Token)) := do
   let key := keyOf compiler s i
   let name := Hash.Fast.hexStr key
-  if let some r ← kept? dir key name then return some r
+  let mode ← IO.getEnv "CLEVER_AST_CACHE"
+  if mode == some "1" then
+    if let some r ← kept? dir key name then return some r
+    let .ok (file, toks) := Pkg.parseFile s i | return none
+    let file := { file with key := name }
+    Region.write (pathOf dir name) name ({ key, file, toks } : Entry)
+    return (← kept? dir key name) <|> some (file, toks)
   let .ok (file, toks) := Pkg.parseFile s i | return none
   let file := { file with key := name }
-  if (← IO.getEnv "CLEVER_AST_CACHE") == some "0" then return some (file, toks)
-  Region.write (pathOf dir name) name ({ key, file, toks } : Entry)
-  return (← kept? dir key name) <|> some (file, toks)
+  if mode != some "0" then writeSrc dir name s.text
+  return some (file, toks)
 
 /-- `Pkg.parseFile` of every file of the combined source `src`, from `dir` where it is there,
-else parsed now and kept (`segs`: its files). A cache
-that cannot be read or written is one that has nothing. The files are read, or parsed, side by
-side; a parsed one is mapped back in from its entry, as a later build does: the objects of a
-region are shared by threads at no cost, those a task made are counted atomically. -/
+else parsed now and kept (`segs`: its files). -/
 def files (dir : FilePath) (compiler : String) (segs : Array Pkg.Seg) : IO Files :=
   each segs (one dir compiler)
 
@@ -78,6 +113,7 @@ those of the last build. -/
 def aligned (dir : FilePath) (compiler : String) (segs : Array Pkg.Seg) (last : Array Pkg.Place) :
     IO (Option (Files × Option Pkg.Moved)) := do
   if segs.size != last.size || segs.isEmpty then return none
+  let legacy := (← IO.getEnv "CLEVER_AST_CACHE") == some "1"
   -- each file, its place then and now, and its tokens' places where it is another
   let edited ← IO.mkRef (#[] : Array (Nat × Array (Pos × Pos)))
   let failed ← IO.mkRef false
@@ -90,12 +126,27 @@ def aligned (dir : FilePath) (compiler : String) (segs : Array Pkg.Seg) (last : 
     let key := keyOf compiler s i
     let name := Hash.Fast.hexStr key
     if name == was.key then
-      if let some r ← kept? dir key name then return some r
+      if legacy then
+        if let some r ← kept? dir key name then return some r
+      else
+        if let .ok (file, toks) := Pkg.parseFile s i then
+          return some ({ file with key := name }, toks)
     let r : Option (Pkg.PFile × Array Syntax.Token × Array Syntax.Token) ← do
-      let some e ← Region.read? Entry (pathOf dir was.key) | pure none
-      if Hash.Fast.hexStr e.key != was.key then pure none else
+      let oldToks? : Option (Array Syntax.Token) ←
+        if legacy then
+          match ← Region.read? Entry (pathOf dir was.key) with
+          | some e => pure (if Hash.Fast.hexStr e.key == was.key then some e.toks else none)
+          | none => pure none
+        else
+          match ← readOldToks? dir s was.key with
+          | some ts => pure (some ts)
+          | none =>
+            match ← Region.read? Entry (pathOf dir was.key) with
+            | some e => pure (if Hash.Fast.hexStr e.key == was.key then some e.toks else none)
+            | none => pure none
+      let some oldToks := oldToks? | pure none
       let .ok toks := Pkg.lexFile s | pure none
-      let some there := Pkg.Align.align e.toks toks | pure none
+      let some there := Pkg.Align.align oldToks toks | pure none
       let .ok file := Pkg.parseToks s i there was.lines | pure none
       pure (some ({ file with key := "moved " ++ name }, there, toks))
     let some (file, there, toks) := r | failed.set true; return none
