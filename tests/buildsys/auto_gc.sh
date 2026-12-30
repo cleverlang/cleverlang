@@ -12,6 +12,7 @@
 #      (`Build.ElabCache`: a small root, only the parts an edit changes, the same base read back);
 #   6. legacy: files in forms that are not written any more go first, a build looks after `units/`
 #      too, and `clever cache stats` says what each directory holds.
+#   7. refused: a build that is refused while it still writes its snapshot ends.
 #
 #   CLEVER=.lake/build/bin/clever tests/buildsys/auto_gc.sh [SECTION..]
 #
@@ -378,7 +379,18 @@ s_legacy() {
   there "but no directory that only has the name" "$PWD/mine/units/src/00/${h}007.c" "$PWD/mine/build/.last-gc"
 }
 
-sections=("$@"); (( $# )) || sections=(projects budget packed rate ssd legacy)
+s_refused() {
+  export CLEVER_CACHE=$PWD/cache
+  program p p
+  printf '@noabort\nexport fun hot(x: U64): U64 = twice(x)\n' >> p/main.clvr
+  # (a process that waits for itself does so for ever: `alarm` ends it, with 142)
+  build() { fresh perl -e 'alarm 60; exec @ARGV' "$C" c p/main.clvr --exe --dev --require-noabort -o p.exe > log 2>&1; }
+  build && ok "the program itself" || { no "the program itself"; cat log; return; }
+  printf 'package p\nfun sneak(a: U64): U64 = a + 1u64\nfun leaf(x: U64): U64 = sneak(x)\nfun twice(x: U64): U64 = leaf(leaf(x))\n' > p/leaf.clvr
+  build; is "an edit that may trap is refused, and the build ends" $? 1
+}
+
+sections=("$@"); (( $# )) || sections=(projects budget packed rate ssd legacy refused)
 for name in "${sections[@]}"; do
   mkdir "$T/$name"
   ( cd "$T/$name" && "s_$name"; exit $bad ) > "$T/$name.log" 2>&1 &

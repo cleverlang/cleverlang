@@ -234,9 +234,9 @@ private def indexOf (fs : Array Core.Func) : Std.HashMap String Nat :=
 private def funcMap (fs : Array Core.Func) : Std.HashMap String Core.Func :=
   fs.foldl (fun h f => h.insert f.name f) (Std.HashMap.emptyWithCapacity fs.size)
 
-/-- `f` on another thread, unless that is not worth it. -/
-private def par {α : Type} (n : Nat) (f : Unit → α) : Task α :=
-  if n < 256 then .pure (f ()) else Task.spawn f
+/-- `f` on another thread, unless that is not worth it. `prio`: see `write`. -/
+private def par {α : Type} (prio : Task.Priority) (n : Nat) (f : Unit → α) : Task α :=
+  if n < 256 then .pure (f ()) else Task.spawn f prio
 
 private def derivedOf (b : Driver.Base) (tail checked : Array Core.Func) : Derived :=
   let st := b.snap.st
@@ -265,14 +265,14 @@ private def ofMap {α : Type} (m : Std.HashMap String α) : Array (Array (String
 
 private def ofSet (m : Std.HashSet String) : Array (Array String) := scatter m.toArray id (· < ·)
 
-private def toMap {κ α : Type} [BEq κ] [Hashable κ] (xs : Array (Array (κ × α))) : Task (Std.HashMap κ α) :=
+private def toMap {κ α : Type} [BEq κ] [Hashable κ] (prio : Task.Priority) (xs : Array (Array (κ × α))) : Task (Std.HashMap κ α) :=
   let n := xs.foldl (· + ·.size) 0
-  par n fun _ => xs.foldl (fun h ys => ys.foldl (fun h (k, v) => h.insert k v) h)
+  par prio n fun _ => xs.foldl (fun h ys => ys.foldl (fun h (k, v) => h.insert k v) h)
     (Std.HashMap.emptyWithCapacity n)
 
-private def toSet (xs : Array (Array String)) : Task (Std.HashSet String) :=
+private def toSet (prio : Task.Priority) (xs : Array (Array String)) : Task (Std.HashSet String) :=
   let n := xs.foldl (· + ·.size) 0
-  par n fun _ => xs.foldl (fun h ys => ys.foldl (·.insert ·) h) (Std.HashSet.emptyWithCapacity n)
+  par prio n fun _ => xs.foldl (fun h ys => ys.foldl (·.insert ·) h) (Std.HashSet.emptyWithCapacity n)
 
 /-- `prog` without what `Col` has of it. -/
 private def bare (prog : Core.Program) : Core.Program :=
@@ -369,19 +369,19 @@ def split (b : Driver.Base) : Root × Array Slice := Id.run do
   return ({ base, orders, derived, headsOf := files.map (·.decls.length), namesOf := kept.map (·.2.size) }, out)
 
 /-- What `split` took apart. -/
-def join (r : Root) (parts : Array Slice) : Driver.Base :=
+def join (r : Root) (parts : Array Slice) (prio : Task.Priority := .default) : Driver.Base :=
   -- (every long list on a thread of its own, with the tables that follow from it: a warm check waits
   -- for this)
   let get {α β : Type} (c : Col) (f : Slice → Array α) (as : Array α → β) : Task β :=
     let order := r.orders[c.ctorIdx]?.getD .empty
-    par order.size fun _ => as (unbucket order (parts.map f))
+    par prio order.size fun _ => as (unbucket order (parts.map f))
   let list {α : Type} (c : Col) (f : Slice → Array α) : Task (List α) := get c f (·.toList)
-  let sigs := toMap (parts.map (·.sigs))
-  let apart := toSet (parts.map (·.apart))
-  let calls := toMap (parts.map (·.tailCalls))
-  let heap := toSet (parts.map (·.heap))
-  let own := toMap (parts.map (·.own))
-  let uses := toMap (parts.map (·.uses))
+  let sigs := toMap prio (parts.map (·.sigs))
+  let apart := toSet prio (parts.map (·.apart))
+  let calls := toMap prio (parts.map (·.tailCalls))
+  let heap := toSet prio (parts.map (·.heap))
+  let own := toMap prio (parts.map (·.own))
+  let uses := toMap prio (parts.map (·.uses))
   let heads := get .heads (·.heads) id
   let names := get .names (·.names) id
   let b := r.base
@@ -485,13 +485,18 @@ def placesOf (b : Driver.Base) : Array Pkg.Place :=
 def readPlaces (p : FilePath) : IO (Array Pkg.Place) :=
   return (← Region.read? (Array Pkg.Place) (placesPath p)).getD #[]
 
+/-- Keep `b` at `p`. `prev?`: what `read` gave, if it gave any.
+
+Everything here that runs beside it has a thread of its own (`.dedicated`). A build that is refused
+ends while this is at work; the process then waits for such threads, but what is still in the queue
+of the common ones is never run, and to wait for that is to wait forever. -/
 def write (p : FilePath) (b : Driver.Base) (prev? : Option Driver.Base := none) : IO Unit := do
   let places := placesOf b
   let prevPlaces := prev?.map placesOf
   unless prevPlaces == some places && (← (placesPath p).pathExists) do
     Region.write (placesPath p) "places" places
   let (root, parts) := split b
-  if Driver.incrVerify () && join root parts != b then
+  if Driver.incrVerify () && join root parts .dedicated != b then
     -- (a build does not look at what became of its cache writes)
     IO.eprintln "CLEVER_INCR_VERIFY: the snapshot does not come back as it was (Build.ElabCache)"
     IO.Process.exit 1
@@ -502,7 +507,8 @@ def write (p : FilePath) (b : Driver.Base) (prev? : Option Driver.Base := none) 
   let mut reuse := #[]
   if let some was := was then
     if was.parts.size == slices then
-      let tasks := (Array.range slices).map fun k => Task.spawn fun _ => sameSlice was.parts[k]! parts[k]!
+      let tasks := (Array.range slices).map fun k =>
+        Task.spawn (prio := .dedicated) fun _ => sameSlice was.parts[k]! parts[k]!
       reuse := #[sameRoot was.root root] ++ tasks.map (·.get)
   Region.writeParts p (p.fileName.getD "elab") root parts reuse ((was.map (·.files)).getD #[])
   let some snaps := p.parent.bind (·.parent) | return
