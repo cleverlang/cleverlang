@@ -403,7 +403,7 @@ partial fun Snap.refresh(&mut this,fs: &mut Fs,begin: U64,note: &mut SliceNote):
 // indexed: the source was made of the snapshot's and the files that changed. The times: of opening the
 // snapshot, of loading the source, of the slice, of unpacking the module.
 data IncrFront(val file: String,val config: Bytes,val snap: Snap,val have: Bool,val src: String,val note: SliceNote,
-  val indexed: Bool = false,val same: Bool = false,val opened: U64 = 0,val loaded: U64 = 0,val sliced: U64 = 0,val unpacked: U64 = 0)
+  val indexed: Bool = false,val same: Bool = false,val opened: U64 = 0,val loaded: U64 = 0,val sliced: U64 = 0,val unpacked: U64 = 0,val pack: Bytes = Bytes())
 partial fun noFront(): IncrFront = IncrFront("",Bytes(),newSnap(),false,"",SliceNote(""))
 partial fun incrWhat(r: &MirrorRequest,opts: &MirrorOptions): String {
   val std = r.load.stdDir.share() ?: "-"
@@ -412,7 +412,7 @@ partial fun incrWhat(r: &MirrorRequest,opts: &MirrorOptions): String {
 }
 // the files of the program in the cache, without the ending
 partial fun incrFile(r: &MirrorRequest,opts: &MirrorOptions): String = "${r.ticket}/incr-${hexStr(incrWhat(r,opts))}"
-suspend fun incrFront(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,previous: String?,wall: U64): Result<IncrFront,String> {
+suspend fun incrFront(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,previous: String?,wall: U64,packs: Bool = false): Result<IncrFront,String> {
   var x = noFront()
   val what = incrWhat(r,opts)
   x.file = incrFile(r,opts)
@@ -438,8 +438,24 @@ suspend fun incrFront(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut
   }
   if (!x.indexed) { snap.files = Buf<SourceStamp>() }
   x.loaded = t.tick(c); t.load += x.loaded
+  // packs: the machine code of the last build is wanted too. It is unpacked beside the slice, which does not need it.
+  var packed = Bytes()
+  if (packs) {
+    val stored = readBinary(fs,"${x.file}.pack")
+    if (stored is Ok) { packed = stored.value.share() }
+  }
+  val few = opts.jobs
+  if (packed.len != 0 && (!x.have || opts.jobs < 2)) { x.pack = natOpenPack(packed,opts.jobs); packed = Bytes() }
   if (x.have) {
-    val done = sliceUpdate(fs,snap,x.src,opts,c,t,note)
+    var sliced: Result<Bool,String> = Ok(true)
+    if (packed.len != 0) {
+      scope {
+        val job = spawn { natOpenPack(packed,few) }
+        sliced = sliceUpdate(fs,snap,x.src,opts,c,t,note)
+        x.pack = job.await()
+      }
+    } else { sliced = sliceUpdate(fs,snap,x.src,opts,c,t,note) }
+    val done = sliced
     if (done is Err) { note.why = done.error.share(); x.have = false }
     else { note.why = "used" }
   }
