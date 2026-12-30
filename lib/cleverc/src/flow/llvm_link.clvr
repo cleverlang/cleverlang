@@ -7,8 +7,9 @@ import std.strings.*
 //
 // The tools, their flags and the linker's are those of Clever/Cli/LLVM.lean: `opt` and `llc` for
 // each module, then /usr/bin/ld on a Mac or ld.lld. With `--cache DIR` the object of a module is
-// DIR/llvm-<hash>.o. The hash is of the module's text, the tools and their flags, so an object is
-// never out of date, and one that is there need not be compiled.
+// DIR/llvm-<hash>.o. The hash is of all that the module's text depends on (LlvmUnits.keys), the
+// tools and their flags, so an object is never out of date, and for one that is there the module is
+// neither printed nor compiled.
 //
 // Fs reaches only the files below its directory, and the tools are elsewhere: a shell script finds
 // and identifies them. They get the names of our files relative to that directory. The linker
@@ -171,12 +172,13 @@ suspend fun llvmWorkers(proc: Proc,jobs: &LlvmJobs,next: &Atomic<U64>,width: U64
 // ---- a build ----
 
 // What a build did, and what the linker printed.
-data LlvmStats(val units: U64 = 0,val cached: U64 = 0,val compiled: U64 = 0,val bytes: U64 = 0,val keys: U64 = 0,val codegen: U64 = 0,val link: U64 = 0,val note: Bytes = Bytes())
+data LlvmStats(val units: U64 = 0,val cached: U64 = 0,val compiled: U64 = 0,val bytes: U64 = 0,val keys: U64 = 0,val print: U64 = 0,val codegen: U64 = 0,val link: U64 = 0,val note: Bytes = Bytes())
 partial fun llvmThere(fs: &mut Fs,path: &String): Bool { val n = fs.size(path.utf8); n != fsFail && n != 0 }
 
+// bytes: of the modules that were printed.
 // Compile the modules that have no object in `cache` (empty: all of them) with at most `width`
 // processes at a time, and link the objects into `out`.
-suspend fun llvmBuild(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &Buf<Bytes>,out: &String,cache: &String,cwd: &Bytes,width: U64,n: &mut LlvmStats): Result<Bool,String> {
+suspend fun llvmBuild(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &LlvmUnits,out: &String,cache: &String,cwd: &Bytes,width: U64,n: &mut LlvmStats): Result<Bool,String> {
   val work = "$out.tmp${c.now()}"
   if (fs.mkdir(work.utf8) != 0) { return Err("cannot create $out") }
   var files = Buf<String>()
@@ -189,22 +191,21 @@ suspend fun llvmBuild(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,tar
   r
 }
 // files: everything that may be left in `work`
-suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &Buf<Bytes>,out: &String,cache: &String,cwd: &Bytes,width: U64,work: &String,files: &mut Buf<String>,n: &mut LlvmStats): Result<Bool,String> {
+suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &LlvmUnits,out: &String,cache: &String,cwd: &Bytes,width: U64,work: &String,files: &mut Buf<String>,n: &mut LlvmStats): Result<Bool,String> {
   var last = c.now()
   val stamp = target.stamp(tools)
   var objs = Buf<String>()
-  n.units = units.len
-  for (j in 0u64 until units.len) {
-    n.bytes += units[j].len
+  n.units = units.count
+  for (j in 0u64 until units.count) {
     if (cache == "") { val o = "$work/$j.o"; files.push(o.share()); objs.push(o) }
     else {
-      var b = Buf<U8>.withCapacity(stamp.len+units[j].len)
+      var b = Buf<U8>.withCapacity(stamp.len+units.keys[j].len)
       b.append(stamp)
-      b.append(units[j])
+      b.append(units.keys[j])
       objs.push("$cache/llvm-${hexBytes(b)}.o")
     }
   }
-  val dtkeys = c.now(); n.keys = dtkeys-last; last = dtkeys
+  val dtkeys = c.now(); n.keys += dtkeys-last; last = dtkeys
   // the linker's output has the name of the program: the signature of a Mach-O file holds it
   val image = "$work/out/${fileName(out)}"
   if (fs.mkdir("$work/out".utf8) != 0) { return Err("cannot create $out") }
@@ -217,22 +218,27 @@ suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,t
     var to = Buf<Bytes>()
     var made = Buf<String>()
     var into = Buf<String>()
-    for (j in 0u64 until units.len) {
-      if (cache != "" && llvmThere(fs,objs[j])) { continue }
+    var ids = Buf<U64>()
+    for (j in 0u64 until units.count) { if (cache == "" || !llvmThere(fs,objs[j])) { ids.push(j) } }
+    val texts = units.print(ids)?
+    val dtprint = c.now(); n.print += dtprint-last; last = dtprint
+    for (i in 0u64 until ids.len) {
+      val j = ids[i]
+      n.bytes += texts[i].len
       val ll = "$work/$round-$j.ll"
       files.push(ll.share())
       files.push("$ll.bc")
       val h = fs.create(ll.utf8,384)
       if (h == 0) { return Err("cannot create $ll") }
-      val put = fs.write(h,units[j])
-      if (fs.close(h) != 0 || put != units[j].len) { return Err("cannot write $ll") }
+      val put = fs.write(h,texts[i])
+      if (fs.close(h) != 0 || put != texts[i].len) { return Err("cannot write $ll") }
       from.push(llvmArg(ll))
       val obj = if (cache == "") objs[j].share() else "${objs[j]}.tmp${last}-$j"
       to.push(llvmArg(obj))
       made.push(obj)
       into.push(objs[j].share())
     }
-    if (round == 0) { n.compiled = into.len; n.cached = units.len-into.len }
+    if (round == 0) { n.compiled = into.len; n.cached = units.count-into.len }
     else if (into.len == 0) { break }
     if (into.len != 0) {
       val (p,q) = rest.split()

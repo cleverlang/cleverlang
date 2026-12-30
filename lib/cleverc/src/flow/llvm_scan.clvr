@@ -1,0 +1,168 @@
+package cleverc
+
+// One walk over the bodies of a program, by several tasks: what the LLVM route asks of every
+// function before it prints any. On an edit little is printed, and such walks one after the other
+// would be most of the time.
+
+const LS_PAR: U32 = 1           // has a parallel loop
+const LS_FMA: U32 = 2
+const LS_VEC: U32 = 4
+const LS_LIMB: U32 = 8          // has limb operations (llvm_limb.clvr)
+const LS_NONE: U32 = 0xffffffff
+// By function: the LS_ flags; the number of instructions (cguCountBody); its calls in the order of
+// the text, each 4*callee, + 1 of a parallel loop, + 2 of a foreign function with the name of one of
+// the module; the foreign functions it calls, as numbers of m.imports, or LS_NONE.
+// Without entries: not scanned.
+data LScan(val flags: Buf<U32> = Buf<U32>(),val weight: Buf<U64> = Buf<U64>(),val calls: Buf<Buf<U32>> = Buf<Buf<U32>>(),
+  val externs: Buf<Buf<U32>> = Buf<Buf<U32>>())
+data LScanOne(val flags: U32,val weight: U64,val calls: Buf<U32>,val externs: Buf<U32>)
+
+partial fun LScanOne.body(&mut this,m: &FModule,names: &FlowIndex,imports: &FlowIndex,body: U64) {
+  this.weight += m.bodies[body].len
+  for (j in 0u64 until m.bodies[body].len) { this.inst(m,names,imports,m.bodies[body][j]) }
+}
+partial fun LScanOne.inst(&mut this,m: &FModule,names: &FlowIndex,imports: &FlowIndex,i: &FI) {
+  when (i) {
+    is FI.Direct -> {
+      val d = names.find(i.name)
+      if (d != 0) { this.calls.push((4*(d-1)).truncU32()) }
+    }
+    is FI.Par -> {
+      this.flags = this.flags | LS_PAR
+      val d = names.find(i.name)
+      if (d != 0) { this.calls.push((4*(d-1)+1).truncU32()) }
+    }
+    is FI.Extern -> {
+      val d = names.find(i.name)
+      if (d != 0) { this.calls.push((4*(d-1)+2).truncU32()) }
+      val e = imports.find(i.name)
+      this.externs.push(if (e == 0) LS_NONE else (e-1).truncU32())
+    }
+    is FI.Prim -> {
+      if (lcontains(i.prim,b"FloatPrim.fma")) { this.flags = this.flags | LS_FMA }
+      if (lcontains(i.prim,b"VecPrim.")) { this.flags = this.flags | LS_VEC }
+      if (lcontains(i.prim,b"ScalarPrim.limb")) { this.flags = this.flags | LS_LIMB }
+    }
+    is FI.Block -> { this.body(m,names,imports,i.body) }
+    is FI.Loop -> { this.body(m,names,imports,i.body) }
+    is FI.Ite -> { this.body(m,names,imports,i.yes); this.body(m,names,imports,i.no) }
+    is FI.Switch -> {
+      for (a in 0u64 until i.arms.len) { this.body(m,names,imports,i.arms[a].body) }
+      this.body(m,names,imports,i.fallback)
+    }
+    else -> {}
+  }
+}
+// function, flags, weight, number of calls, of externs, calls, externs; the next function, ..
+partial fun lscanWork(m: &FModule,names: &FlowIndex,imports: &FlowIndex,next: &Atomic<U64>): Buf<U32> {
+  var out = Buf<U32>()
+  var j = next.fetchAdd(32)
+  while (j < m.funcs.len) {
+    for (k in j until mfMin64(j+32,m.funcs.len)) {
+      var x = LScanOne(0,0,Buf<U32>(),Buf<U32>())
+      x.body(m,names,imports,m.funcs[k].body)
+      out.push(k.truncU32())
+      out.push(x.flags)
+      out.push(x.weight.truncU32())
+      out.push(x.calls.len.truncU32())
+      out.push(x.externs.len.truncU32())
+      out.append(x.calls)
+      out.append(x.externs)
+    }
+    j = next.fetchAdd(32)
+  }
+  out
+}
+suspend fun lscanModule(m: &FModule,jobs: U64): LScan {
+  val names = mfNames(m)
+  var imports = flowIndex(m.imports.len)
+  var number = Buf<U32>()
+  for (j in 0u64 until m.imports.len) { if (imports.add(m.imports[j].name) > number.len) { number.push(j.truncU32()) } }
+  val next = Atomic<U64>(0u64)
+  var parts = Buf<Buf<U32>>()
+  val width = mfMin64(mfMin64(jobs,12),m.funcs.len/64+1)
+  if (width <= 1) { parts.push(lscanWork(m,names,imports,next)) }
+  else {
+    scope {
+      val done = Channel<Buf<U32>>(width)
+      for (j in 0u64 until width) { spawn { val r = lscanWork(m,names,imports,next); done.send(r) } }
+      for (j in 0u64 until width) { val r = done.receive(); parts.push(r) }
+    }
+  }
+  var s = LScan(Buf<U32>.zeros(m.funcs.len),Buf<U64>.zeros(m.funcs.len))
+  for (j in 0u64 until m.funcs.len) { s.calls.push(Buf<U32>()); s.externs.push(Buf<U32>()) }
+  for (p in 0u64 until parts.len) {
+    var at = 0u64
+    while (at < parts[p].len) {
+      val j = parts[p][at].toU64()
+      s.flags[j] = parts[p][at+1]
+      s.weight[j] = parts[p][at+2].toU64()
+      val nc = parts[p][at+3].toU64()
+      val ne = parts[p][at+4].toU64()
+      at += 5
+      for (k in 0u64 until nc) { s.calls[j].push(parts[p][at+k]) }
+      at += nc
+      for (k in 0u64 until ne) {
+        val e = parts[p][at+k]
+        s.externs[j].push(if (e == LS_NONE) e else number[e.toU64()])
+      }
+      at += ne
+    }
+  }
+  s
+}
+
+// The program that LLVM gets, and its scan: the functions that an exported one reaches (as of
+// mfNativeUnit), without limb operations. externs: the foreign functions it calls. par: is there a
+// parallel loop in the whole program?
+data LlvmProgram(val module: FModule,val scan: LScan,val externs: FlowIndex,val par: Bool)
+suspend fun llvmProgram(full: &FModule,jobs: U64): Result<LlvmProgram,String> {
+  val all = lscanModule(full,jobs)
+  var par = false
+  var todo = Buf<U64>()
+  for (j in 0u64 until full.funcs.len) {
+    if ((all.flags[j] & LS_PAR) != 0) { par = true }
+    if (full.funcs[j].exportName.present) { todo.push(j) }
+  }
+  // the new number of a live function, plus one
+  var to = Buf<U32>.zeros(full.funcs.len)
+  var limbs = false
+  while (todo.len != 0) {
+    val j = todo.pop()!!
+    if (to[j] != 0) { continue }
+    to[j] = 1
+    if ((all.flags[j] & LS_LIMB) != 0) { limbs = true }
+    for (k in 0u64 until all.calls[j].len) { todo.push((all.calls[j][k]/4).toU64()) }
+  }
+  var m = full.share()
+  var s = LScan()
+  if (limbs) {
+    m = lexpanded(mfNativeUnit(full))?
+    s = lscanModule(m,jobs)
+  } else {
+    m.funcs = Buf<FFunc>()
+    for (j in 0u64 until full.funcs.len) {
+      if (to[j] == 0) { continue }
+      m.funcs.push(full.funcs[j].share())
+      to[j] = m.funcs.len.truncU32()
+      s.flags.push(all.flags[j])
+      s.weight.push(all.weight[j])
+      s.calls.push(all.calls[j].share())
+      s.externs.push(all.externs[j].share())
+    }
+    for (j in 0u64 until s.calls.len) {
+      for (k in 0u64 until s.calls[j].len) {
+        val c = s.calls[j][k]
+        s.calls[j][k] = 4*(to[(c/4).toU64()]-1)+c%4
+      }
+    }
+  }
+  var externs = flowIndex(64)
+  for (j in 0u64 until m.funcs.len) {
+    for (k in 0u64 until s.externs[j].len) {
+      if (s.externs[j][k] == LS_NONE) { return Err("a foreign function without a declaration in ${String(m.funcs[j].name.share())}") }
+      externs.add(m.imports[s.externs[j][k].toU64()].name)
+    }
+  }
+  Ok(LlvmProgram(m,s,externs,par))
+}

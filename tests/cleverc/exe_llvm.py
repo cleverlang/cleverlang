@@ -74,14 +74,32 @@ def edits():
     clean=d/'clean'; clean.mkdir(); x=Built(src,clean/'p','--backend=llvm','--jobs','1','--dev','--cgu','17')
     check(x.ok and (clean/'p').read_bytes()==first,'the same file without a cache and with one job',x.err)
     build('other level',most=17,flags=('-O2','--cgu','17'))
+    # what the edits left in the cache: the keys tell all of it apart
+    for why,text in (('signature',lambda s: s.replace('step9(xs: &mut Buf<U64>,n: U64)','step9(xs: &mut Buf<U64>,n: U64,m: U64)').replace('step9(xs,n/2)','step9(xs,n/2,n)')),
+                     ('recursion',lambda s: s.replace('= if (n == 0) true else odd(n-1)','= n % 2 == 0')),('lines',lambda s: '\n// moved\n'+s)):
+        src.write_text(text(source()))
+        for f in (('--dev','--cgu','17'),('-O2','--cgu','17'),('-O2','--cgu','1')):
+            b=Built(src,out,'--backend=llvm','--cache',cache,*f); x=Built(src,clean/'p','--backend=llvm',*f)
+            check(b.ok and x.ok and out.read_bytes()==(clean/'p').read_bytes(),f'{why} edit {" ".join(f)}: the same file without a cache',b.err)
+    # cleverlibc is kept as Flow: read back it gives the same objects; damaged, or of other sources, it is made again
+    build('back again',source()); kept=lambda: list(cache.glob('rt-llvm-*.bin')); check(len(kept())==1,'one runtime for all edits',kept())
+    def again(why,*flags):
+        for f in cache.glob('llvm-*.o'): f.unlink()
+        for f in cache.glob('ticket-*'): f.unlink()
+        b=Built(src,out,'--backend=llvm','--cache',cache,'--dev','--cgu','17',*flags); check(b.ok and b.compiled==b.units and out.read_bytes()==first,why,b.err)
+    again('objects from the kept runtime'); good=kept()[0].read_bytes()
+    kept()[0].write_bytes(good[:5000]+b'?'+good[5001:]); again('a damaged runtime'); check(kept()[0].read_bytes()==good,'the runtime repaired')
+    tc=d/'tc'; shutil.copytree('Clever/Prelude',tc/'Clever/Prelude'); shutil.copytree('lib/std',tc/'lib/std',ignore=shutil.ignore_patterns('out'))
+    f=tc/'lib/std/src/sys/cleverlibc/mem.clvr'; f.write_text(f.read_text()+'\n// edited\n')
+    again('a toolchain with other sources','--toolchain',tc); check(len(kept())==2,'another runtime',kept())
     # accounting
     st=lambda *a: dict((k,int(v)) for k,v in re.findall(r'(\S+)=(\d+)',run(c,*a).stdout))
     size=lambda g: sum(f.stat().st_size for f in cache.glob(g))
     s=st('cache-stats',cache)
-    check(s.get('llvm')==size('llvm-*.o')>0 and s.get('flow')==size('f-*.bin')>0 and s['total']==sum(v for k,v in s.items() if k!='total'),'cache-stats',s)
+    check(s.get('llvm')==size('llvm-*.o')>0 and s.get('runtime')==size('rt-llvm-*.bin')>0 and s.get('flow')==size('f-*.bin')>0 and s['total']==sum(v for k,v in s.items() if k!='total'),'cache-stats',s)
     (cache/'llvm-notes.o').write_text('mine'); (cache/'f-x.bin').write_text('mine')
     g=st('cache-gc',cache,'--max-mb','0')
-    check(g.get('total')==0 and not list(cache.glob('llvm-'+'?'*32+'.o')) and (cache/'llvm-notes.o').exists() and (cache/'f-x.bin').exists(),'cache-gc',g)
+    check(g.get('total')==0 and not list(cache.glob('llvm-'+'?'*32+'.o')) and not kept() and (cache/'llvm-notes.o').exists() and (cache/'f-x.bin').exists(),'cache-gc',g)
     b=build('after cache-gc',flags=('--dev','--cgu','17')); check(b.compiled==b.units and out.read_bytes()==first,'after cache-gc: compiled again, the same file')
 def errors():
     d=W/'errors'; d.mkdir(); src=d/'p.clvr'; src.write_text('fun main(io: Io) { io.out.println(b"x") }\n')
