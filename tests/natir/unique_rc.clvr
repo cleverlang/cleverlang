@@ -338,3 +338,268 @@ unsafe fun rawSum(x: U64): U64 {
   s
 }
 fun rawBoth(x: U64): U64 = unsafe { rawSum(x) }
+
+// ---- across calls (callFacts, @cold: the calls stay) ----
+// what a function returns is only its caller's
+@cold
+partial fun filled(n: U64, y: U64): Buf<U64> {
+  var b = Buf<U64>()
+  b.push(y)
+  for (i in 0u64 until n) { b.push(i *% y) }
+  b
+}
+@cold
+partial fun filledTwice(n: U64, y: U64): Buf<U64> {
+  var b = filled(n, y)
+  b[0u64] = b[0u64] + 1u64
+  b.push(y)
+  b
+}
+@cold
+fun peek(b: &Buf<U64>, i: U64): U64 {
+  var s = b.len
+  for (k in i until b.len) { s = s *% 31u64 +% b[k] }
+  s
+}
+partial fun ipFresh(n: U64, y: U64): U64 {
+  var b = filled(n, y)
+  b[0u64] = 3u64
+  b.push(4u64)
+  b[n] = b[0u64] + 5u64
+  var s = 0u64
+  for (i in 0u64 until b.len) { s = s *% 31u64 +% b[i] }
+  s
+}
+partial fun ipDeep(n: U64, y: U64): U64 {
+  var b = filledTwice(n, y)
+  b[0u64] = b[0u64] +% y
+  b.push(4u64)
+  var s = 0u64
+  for (i in 0u64 until b.len) { s = s *% 31u64 +% b[i] }
+  s
+}
+// a function that only looks at a buffer leaves it alone
+partial fun ipLook(n: U64, y: U64): U64 {
+  var b = Buf<U64>()
+  b.push(y)
+  for (i in 0u64 until n) { b.push(i) }
+  val s = peek(b, 0u64)
+  b[0u64] = s
+  val t = peek(b, 1u64)
+  b[n] = b[n] +% t
+  b.push(s)
+  s *% 31u64 +% peek(b, 0u64)
+}
+// it may be the literal
+@cold
+partial fun filledMaybe(n: U64): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(i) }
+  b
+}
+partial fun ipMaybe(n: U64, k: U64): U64 {
+  var b = filledMaybe(n)
+  b[k] = 7u64
+  sum(b)
+}
+partial fun ipMaybePush(n: U64, k: U64): U64 {
+  var b = filledMaybe(n)
+  for (i in 0u64 until k) { b.push(i) }
+  var s = b.len
+  for (i in 0u64 until b.len) { b[i] = b[i] + 1u64; s = s *% 31u64 +% b[i] }
+  s
+}
+// (nothing may be written to the literal, not even its length)
+partial fun ipMaybeClear(n: U64, k: U64): U64 {
+  var b = filledMaybe(n)
+  b.clear()
+  b.push(k)
+  var c = Buf<U64>()
+  c.push(b.len)
+  peek(b, 0u64) *% 31u64 +% peek(c, 0u64)
+}
+// lent as a variable: the function that borrows it may write to it and grow it, or put another in its place
+@cold
+partial fun more(b: &mut Buf<U64>, k: U64) {
+  b[0u64] = k
+  b.push(k)
+}
+@cold
+partial fun renew(b: &mut Buf<U64>, k: U64) {
+  if (k % 2u64 == 0u64) { b = filled(k, 3u64) }
+  b.push(k)
+}
+partial fun ipMore(n: U64, k: U64): U64 {
+  var b = filled(n, 5u64)
+  b[0u64] = 3u64
+  more(b, k)
+  val old = b[0u64]
+  b[0u64] = 4u64
+  renew(b, k)
+  val old2 = b[0u64]
+  b[0u64] = 5u64
+  b.push(old)
+  peek(b, 0u64) *% 31u64 +% old2
+}
+@cold
+partial fun renewWith(b: &mut Buf<U64>, c: &Buf<U64>) { b = c.share() }
+partial fun ipRenewWith(n: U64, k: U64): U64 {
+  var a = filled(n, 5u64)
+  var b = filled(k, 7u64)
+  b[0u64] = 3u64
+  renewWith(b, a)
+  val old = b[0u64]
+  b[0u64] = 4u64
+  b.push(k)
+  (peek(a, 0u64) *% 31u64 +% peek(b, 0u64)) *% 31u64 +% old
+}
+// not fresh: a second handle of the argument, or on one side only
+@cold
+partial fun again(b: &Buf<U64>): Buf<U64> = b.share()
+partial fun ipShared(n: U64, k: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  var b = again(a)
+  val old = b[k]           // so it is not the empty literal
+  b[k] = 78u64
+  a[k] = 9u64
+  (peek(a, 0u64) *% 31u64 +% peek(b, 0u64)) *% 31u64 +% old
+}
+@cold
+partial fun someTimes(b: &Buf<U64>, c: Bool): Buf<U64> {
+  if (c) { return b.share() }
+  filled(b.len, 3u64)
+}
+partial fun ipEither(n: U64, c: Bool): U64 {
+  var a = Buf<U64>()
+  a.push(1u64)
+  for (i in 0u64 until n) { a.push(i) }
+  var b = someTimes(a, c)
+  val old = b[0u64]
+  b[0u64] = 78u64
+  (peek(a, 0u64) *% 31u64 +% peek(b, 0u64)) *% 31u64 +% old
+}
+// fresh, but also kept somewhere else
+@cold
+partial fun keptToo(n: U64, t: &mut Two): Buf<U64> {
+  var b = Buf<U64>()
+  b.push(n)
+  for (i in 0u64 until n) { b.push(i) }
+  t.a = b.share()
+  b
+}
+partial fun ipKept(n: U64): U64 {
+  var t = Two(Buf<U64>(), Buf<U64>(), 1u64)
+  var b = keptToo(n, t)
+  val old = b[0u64]
+  b[0u64] = 78u64
+  b.push(5u64)
+  (peek(b, 0u64) *% 31u64 +% peek(t.a, 0u64)) *% 31u64 +% old
+}
+// the function that is given the handle keeps one
+@cold
+partial fun stash(b: &Buf<U64>, t: &mut Two): U64 {
+  t.b = b.share()
+  b.len
+}
+@cold
+partial fun stashFar(b: &Buf<U64>, t: &mut Two): U64 = stash(b, t) + 1u64
+partial fun ipStash(n: U64): U64 {
+  var t = Two(Buf<U64>(), Buf<U64>(), 1u64)
+  var b = Buf<U64>()
+  b.push(n)
+  for (i in 0u64 until n) { b.push(i) }
+  b[0u64] = 77u64
+  val l = stashFar(b, t)
+  val old = b[0u64]
+  b[0u64] = 78u64
+  b.push(l)
+  (peek(b, 0u64) *% 31u64 +% peek(t.b, 0u64)) *% 31u64 +% old
+}
+// in a circle of calls
+@cold
+partial fun roundA(b: &Buf<U64>, t: &mut Two, n: U64): U64 {
+  if (n == 0u64) { t.a = b.share(); return b.len }
+  roundB(b, t, n - 1u64) + 1u64
+}
+@cold
+partial fun roundB(b: &Buf<U64>, t: &mut Two, n: U64): U64 = if (n == 0u64) b.len else roundA(b, t, n - 1u64) + 2u64
+partial fun ipRound(n: U64): U64 {
+  var t = Two(Buf<U64>(), Buf<U64>(), 1u64)
+  var b = Buf<U64>()
+  b.push(n)
+  b[0u64] = 77u64
+  val l = roundA(b, t, n)
+  val old = b[0u64]
+  b[0u64] = 78u64
+  ((b[0u64] *% 31u64 +% l) *% 31u64 +% peek(t.a, 0u64)) *% 31u64 +% old
+}
+// a value that was loaded stays good over a call that writes nothing, and not over one that does
+@cold
+partial fun bump(t: &mut Two, k: U64): U64 {
+  t.n = t.n + k
+  t.a.push(k)
+  t.n
+}
+@cold
+fun total(t: &Two): U64 = t.n *% 3u64 +% t.a.len
+@cold
+partial fun ipReloadIn(t: &mut Two, k: U64): U64 {
+  val a = t.n
+  val x = total(t)
+  val b = t.n +% t.a.len
+  val y = bump(t, k)
+  val c = t.n +% t.a.len
+  (((a *% 31u64 +% x) *% 31u64 +% b) *% 31u64 +% y) *% 31u64 +% c
+}
+partial fun ipReload(n: U64, k: U64): U64 {
+  var t = Two(Buf<U64>.zeros(n), Buf<U64>(), n)
+  ipReloadIn(t, k) *% 31u64 +% ipReloadIn(t, k + 1u64)
+}
+// in a loop: the call traps before the pointer is used, so the load has to stay behind it
+@cold
+fun mustHave(b: &Buf<U64>, i: U64): U64 = b[i]
+@cold
+unsafe partial fun rawWalk(b: &Buf<U64>, p: RawPtr, n: U64): U64 {
+  val perm = Perm()
+  var s = 0u64
+  var i = 0u64
+  while (mustHave(b, i) +% load<U64>(p, 40u64, perm) != 99u64) {
+    s = s *% 31u64 +% i
+    i = i + 1u64
+    if (i >= n) { return s }
+  }
+  s
+}
+unsafe partial fun walkSum(n: U64, m: U64): U64 {
+  val (p, perm) = alloc(64u64)
+  store<U64>(p, 40u64, 5u64, perm)
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(i) }
+  val s = rawWalk(b, if (n == 0u64) offset(p, 0x400000000000u64) else p, m)
+  free(p, perm)
+  s
+}
+partial fun ipGuard(n: U64, m: U64): U64 = unsafe { walkSum(n, m) }
+// lent, and then the handle of something else is in it
+@cold
+partial fun renewFrom(b: &mut Buf<U64>, t: &Two) {
+  b.push(9u64)
+  b = t.b.share()
+}
+partial fun ipRenewFrom(n: U64, k: U64): U64 {
+  val t = Two(Buf<U64>(), filled(n, 5u64), 1u64)
+  var b = filled(k, 7u64)
+  renewFrom(b, t)
+  val old = b[0u64]
+  b[0u64] = 4u64
+  b.push(k)
+  (peek(t.b, 0u64) *% 31u64 +% peek(b, 0u64)) *% 31u64 +% old
+}
+// nothing to be cut off, and nothing to be written
+partial fun ipMaybeCut(n: U64, k: U64): U64 {
+  var b = filledMaybe(n)
+  b.truncate(k)
+  val c = filledMaybe(k)
+  b.len *% 31u64 +% c.len
+}
