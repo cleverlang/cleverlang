@@ -1,5 +1,7 @@
 package cleverc
 
+import self.pkg.hexBytes
+
 // Parallel LLVM Codegen Units (--cgu N, N > 1).
 //
 // Keeps the single-module emitLLVM / emitExecutable paths untouched so --cgu 1
@@ -9,6 +11,16 @@ package cleverc
 // and entry stubs. Cross-shard internal symbols use `hidden` linkage so the
 // linker resolves them cleanly without exporting them to the dynamic table.
 // Each shard is printed by its own task; the result does not depend on their order.
+//
+// `exe --backend=llvm` caches the object of each shard by the shard's text (llvm_link.clvr), so
+// there an edit must change few texts. emitExecutableUnits prints such shards, as
+// Clever/Backend/LLVM/CGU.lean does; `bundle`, `llvm` and `both` keep the partition above:
+// - shard 0 is the runtime and the entry alone;
+// - a function goes to the shard that a hash of its name picks (a @musttail cycle together);
+// - functions and data are named by content, not by their place in the module, and every shard
+//   has its own copy of the data it reads, of which the linker keeps one;
+// - with `mirror`, small functions are also printed where they are called (available_externally),
+//   so that LLVM inlines them across shards.
 
 partial fun cguCountBody(m: &FModule, body: U64): U64 {
   var total = m.bodies[body].len
@@ -134,9 +146,25 @@ partial fun cguFuncParams(f: &FFunc): Bytes {
   ll3(b"(", r, b")")
 }
 
+// Is this a shard of emitExecutableUnits? cguShard adds a register to its printer to say so.
+partial fun LL.cguStable(&this): Bool = this.reg.len > 4u64
+// Declare a function of the runtime; the attributes are only in stable shards.
+partial fun LL.cguDeclareSys(&mut this, own: &Bytes, sig: &Bytes, attrs: &Bytes) {
+  if (this.cguStable()) { this.declare(ll5(b"declare hidden ", own, sig, b" nounwind", attrs)) }
+  else { this.declare(ll2(b"declare hidden ", sig)) }
+}
+
 partial fun LL.cguDeclareFunc(&mut this, m: &FModule, u: &LUnit, target: U64) {
   val sym = lcopy(u.symbols[target])
   val ret = lresult(m.funcs[target].results)
+  if (this.cguStable()) {
+    // what the definition says of its result (LL.function)
+    val own = if (u.fresh[target] != 0u8) b"noalias noundef nonnull align 16 " else if (lblockFn(m.funcs[target].name)) b"align 16 " else b""
+    val ps = cguFuncParams(m.funcs[target])
+    this.declare(ll8(b"declare hidden ", u.cc[target], own, ret, b" ", sym, ps, if (u.cold[target] != 0u8) b" cold nounwind" else b" nounwind"))
+    if (u.leaves[target] != 0u8) { this.declare(ll7(b"declare hidden fastcc ", ret, b" ", sym, b".hw", ps, b" nounwind")) }
+    return
+  }
   var params = cguFuncParams(m.funcs[target])
   if (u.limited[target] != 0u8) {
     params.truncate(params.len-1u64)
@@ -184,7 +212,7 @@ partial fun LL.cguScanOne(&mut this, m: &FModule, u: &LUnit, shardOf: &Buf<U64>,
         }
       }
       if (k > 0u64 && this.bare) {
-        this.declare(b"declare hidden void @sysio_parallel(i64, i64, i64)")
+        this.cguDeclareSys(b"",b"void @sysio_parallel(i64, i64, i64)",b"")
       }
     }
     is FI.DataAddr -> {
@@ -211,27 +239,27 @@ partial fun LL.cguScanOne(&mut this, m: &FModule, u: &LUnit, shardOf: &Buf<U64>,
     }
     is FI.Halloc -> {
       if (k > 0u64 && this.bare) {
-        this.declare(b"declare hidden ptr @sysio_alloc(i64, i32)")
+        this.cguDeclareSys(b"noalias noundef nonnull align 16 ",b"ptr @sysio_alloc(i64, i32)",b" allocsize(0)")
       }
     }
     is FI.Hfree -> {
       if (k > 0u64 && this.bare) {
-        this.declare(b"declare hidden void @sysio_free(ptr)")
+        this.cguDeclareSys(b"",b"void @sysio_free(ptr)",b"")
       }
     }
     is FI.Hrealloc -> {
       if (k > 0u64 && this.bare) {
-        this.declare(b"declare hidden ptr @sysio_resize(ptr, i64)")
+        this.cguDeclareSys(b"align 16 ",b"ptr @sysio_resize(ptr, i64)",b"")
       }
     }
     is FI.ArenaEnter -> {
       if (k > 0u64 && this.bare) {
-        this.declare(b"declare hidden i32 @sysio_enter()")
+        this.cguDeclareSys(b"",b"i32 @sysio_enter()",b"")
       }
     }
     is FI.ArenaExit -> {
       if (k > 0u64 && this.bare) {
-        this.declare(b"declare hidden void @sysio_leave(i32)")
+        this.cguDeclareSys(b"",b"void @sysio_leave(i32)",b"")
       }
     }
     is FI.Block -> { this.cguScanBody(m, u, shardOf, k, seenFunc, seenData, hasSys, sys, sysExports, sysExportIdx, i.body) }
@@ -254,18 +282,18 @@ partial fun LL.cguScanRuntimeHooks(&mut this, m: &FModule, u: &LUnit, shardOf: &
     seenFunc: &mut Bytes, f: &FFunc) {
   if (!this.bare || k == 0u64) { return }
   val name = lcopy(f.name)
-  if (feq(name, b"clv$locked$lock")) { this.declare(b"declare hidden void @sysio_lock(ptr)") }
-  else if (feq(name, b"clv$locked$unlock")) { this.declare(b"declare hidden void @sysio_unlock(ptr)") }
-  else if (feq(name, b"clv$sched$lock")) { this.declare(b"declare hidden void @sysio_taskLock(ptr)") }
-  else if (feq(name, b"clv$sched$unlock")) { this.declare(b"declare hidden void @sysio_taskUnlock(ptr)") }
+  if (feq(name, b"clv$locked$lock")) { this.cguDeclareSys(b"",b"void @sysio_lock(ptr)",b"") }
+  else if (feq(name, b"clv$locked$unlock")) { this.cguDeclareSys(b"",b"void @sysio_unlock(ptr)",b"") }
+  else if (feq(name, b"clv$sched$lock")) { this.cguDeclareSys(b"",b"void @sysio_taskLock(ptr)",b"") }
+  else if (feq(name, b"clv$sched$unlock")) { this.cguDeclareSys(b"",b"void @sysio_taskUnlock(ptr)",b"") }
   else if (feq(name, b"clv$sched$waitid") || feq(name, b"clv$sched$waitptr")) {
-    this.declare(b"declare hidden void @sysio_waitKey(i64)")
+    this.cguDeclareSys(b"",b"void @sysio_waitKey(i64)",b"")
   } else if (feq(name, b"clv$sched$sigid") || feq(name, b"clv$sched$sigptr")) {
-    this.declare(b"declare hidden void @sysio_signal(i64)")
+    this.cguDeclareSys(b"",b"void @sysio_signal(i64)",b"")
   } else if (feq(name, b"clv$sched$iokey")) {
-    this.declare(b"declare hidden i64 @sysio_ioKey(i64, i64, i64)")
+    this.cguDeclareSys(b"",b"i64 @sysio_ioKey(i64, i64, i64)",b"")
   } else if (feq(name, b"clv$sched$run")) {
-    this.declare(b"declare hidden void @sysio_tasks(ptr, i64)")
+    this.cguDeclareSys(b"",b"void @sysio_tasks(ptr, i64)",b"")
     val fn = u.names.find(b"clv$dispatch")
     if (fn > 0u64) {
       val d = fn - 1u64
@@ -285,14 +313,122 @@ partial fun LL.cguEmitDatas(&mut this, m: &FModule, tag: &Bytes) {
   }
 }
 
+// ---- shards that an edit leaves alone (emitExecutableUnits) ----
+
+// How many shards a program gets: Clever/Backend/LLVM/CGU.lean, autoShards. One for a small
+// program, else the runtime's and a power of two of others, about 24 functions each and at most
+// 64; past 1024 functions, 128. A power of two, so that the number, which decides where every
+// function goes, rarely changes.
+partial fun cguAutoShards(m: &FModule): U64 {
+  var weight = 0u64
+  for (j in 0u64 until m.funcs.len) { weight = weight + cguWeight(m, m.funcs[j]) }
+  if (weight < 4000u64) { return 1u64 }
+  val n = m.funcs.len
+  if (n > 1024u64) { return 129u64 }
+  var k = 4u64
+  while (k < 64u64 && k * 24u64 < n) { k = 2u64 * k }
+  k + 1u64
+}
+partial fun cguWeight(m: &FModule, f: &FFunc): U64 {
+  val w = cguCountBody(m, f.body)
+  if (w == 0u64) 1u64 else w
+}
+
+partial fun cguNameHash(s: &Bytes): U64 {
+  var h = 0xcbf29ce484222325u64
+  for (j in 0u64 until s.len) { h = (h ^ s[j].toU64()) *% 0x100000001b3u64 }
+  h
+}
+
+// The shard, from 1 on, of every function: by its name, or by the least name of its @musttail cycle.
+partial fun cguPartitionByName(m: &FModule, u: &LUnit, numShards: U64): Buf<U64> {
+  val n = m.funcs.len
+  // by group, the least member plus one (group ids are 1-based)
+  var least = Buf<U64>.zeros(n + 1u64)
+  for (j in 0u64 until n) {
+    val g = u.graph.group[j]
+    if (m.funcs[j].musttail && (least[g] == 0u64 || lless(m.funcs[j].name, m.funcs[least[g] - 1u64].name))) { least[g] = j + 1u64 }
+  }
+  var shardOf = Buf<U64>.withCapacity(n)
+  for (j in 0u64 until n) {
+    val at = if (m.funcs[j].musttail) least[u.graph.group[j]] - 1u64 else j
+    shardOf.push(1u64 + cguNameHash(m.funcs[at].name) % (numShards - 1u64))
+  }
+  shardOf
+}
+
+// The symbol of a function without an exported name: readable, and unique by its hash.
+partial fun cguFuncSymbol(name: &Bytes): Bytes {
+  var r = lcopy(b"@app.f.")
+  for (j in 0u64 until mfMin64(name.len, 48u64)) {
+    val c = name[j]
+    r.push(if (lletter(c) || ldigit(c) || c == 95u8 || c == 46u8) c else 46u8)
+  }
+  r.push(46u8)
+  r.append(lpart(hexBytes(name).utf8, 0u64, 16u64))
+  r
+}
+// Of a data segment: its content, so that equal segments are one symbol.
+partial fun cguDataSymbol(d: &FData): Bytes {
+  var b = Buf<U8>.withCapacity(d.bytes.len + 8u64)
+  b.pushLe64(lalign(d.align))
+  b.append(d.bytes)
+  ll2(b"@app.d.", hexBytes(b).utf8)
+}
+
+// May other shards print a copy of function j? A small, plain one, whose text is one definition.
+partial fun cguMirrorable(m: &FModule, u: &LUnit, crypto: Bool, arm: Bool, j: U64): Bool {
+  val f = m.funcs[j].share()
+  if (f.exportName.present || f.musttail || f.noinlineHint || u.cold[j] != 0u8 || u.guarded[j] != 0u8 ||
+      u.callbacks[j] != 0u8 || u.fresh[j] != 0u8 || (crypto && lgroup(arm, f.hw.text) != 0u8) ||
+      lprefix(f.name, b"clv$sched$") || lprefix(f.name, b"clv$locked$")) { return false }
+  if (cguWeight(m, f) > (if (f.alwaysInline) 200u64 else 40u64) || lsecret(m, f.name)) { return false }
+  for (k in 0u64 until u.callees[j].len) { if (u.leaves[u.callees[j][k]] != 0u8) { return false } }
+  true
+}
+
+// The text of a shard with its data: the printer refers to segment N as @app.dN. Their contents
+// are escaped, so nothing else in the text looks like that.
+partial fun LL.cguNameDatas(&mut this, m: &FModule, p: &CguPlan, text: &Bytes): Bytes {
+  this.out.truncate(0u64)
+  var seen = flowIndex(16u64)
+  var used = Buf<U64>()
+  var from = 0u64
+  var j = 0u64
+  while (j + 6u64 < text.len) {
+    if (text[j] != 64u8 || text[j+1u64] != 97u8 || text[j+2u64] != 112u8 || text[j+3u64] != 112u8 ||
+        text[j+4u64] != 46u8 || text[j+5u64] != 100u8 || !ldigit(text[j+6u64])) { j = j + 1u64; continue }
+    this.out.append(text.sub(from, j - from))
+    j = j + 6u64
+    var d = 0u64
+    while (j < text.len && ldigit(text[j])) { d = d * 10u64 + (text[j] - 48u8).toU64(); j = j + 1u64 }
+    from = j
+    val count = seen.keys.len
+    seen.add(p.dataNames[d])
+    if (seen.keys.len > count) { used.push(d) }
+    this.out.append(p.dataNames[d])
+  }
+  this.out.append(text.sub(from, text.len - from))
+  for (k in 0u64 until used.len) {
+    val d = used[k]
+    this.out.append(ll4(p.dataNames[d], b" = linkonce_odr hidden unnamed_addr constant [", lnum(m.datas[d].bytes.len), b" x i8] c\""))
+    this.byteString(m.datas[d].bytes)
+    this.line(ll2(b"\", align ", lnum(lalign(m.datas[d].align))))
+  }
+  this.out.share()
+}
+
 // What every shard reads: the unit, the function partition and the exports of the runtime.
+// Of stable shards also the order in which functions are printed, the names of the data and, by
+// function, whether it may be mirrored.
 data CguPlan(val u: LUnit, val shardOf: Buf<U64>, val sysExports: FlowIndex, val sysExportIdx: Buf<U64>,
-  val crypto: Bool, val mainIdx: U64)
+  val crypto: Bool, val mainIdx: U64, val stable: Bool, val order: Buf<U64>, val dataNames: Buf<Bytes>, val small: Bytes)
 
 // The text of shard `k`. It depends on the inputs alone, so shards can be printed at the same time.
 partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime, p: &CguPlan,
     k: U64, capacity: U64, ok: &mut Bool): Bytes {
   var s = lprinter(m, capacity, hasSys, rt, p.crypto)
+  if (p.stable) { s.reg.push(1u64) }
   if (k == 0u64) {
     if (hasSys) {
       if (p.crypto && !s.darwin) { s.probe(b"hidden ") }
@@ -316,7 +452,7 @@ partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
         s.declare(ll4(b"declare hidden ", lresult(m.funcs[p.mainIdx].results), b" @clever_main", cguFuncParams(m.funcs[p.mainIdx])))
       }
     }
-    s.cguEmitDatas(m, p.u.tag)
+    if (!p.stable) { s.cguEmitDatas(m, p.u.tag) }
   }
   // Unused copies of the shims and declarations go away: the shims are internal.
   s.preamble(m, p.u)
@@ -329,6 +465,45 @@ partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
   }
   var seenFunc = Bytes.zeros(m.funcs.len)
   var seenData = Bytes.zeros(m.datas.len)
+  if (p.stable) {
+    // cguNameDatas defines the data
+    for (j in 0u64 until m.datas.len) { seenData[j] = 1u8 }
+    // small callees of other shards, and theirs: copied, not declared
+    var last = Buf<U64>()
+    for (j in 0u64 until p.order.len) { if (p.shardOf[p.order[j]] == k) { last.push(p.order[j]) } }
+    val own = last.share()
+    if (p.small.len != 0u64) {
+      for (round in 0u64 until 2u64) {
+        var more = Buf<U64>()
+        for (i in 0u64 until last.len) {
+          for (c in 0u64 until p.u.callees[last[i]].len) {
+            val d = p.u.callees[last[i]][c]
+            if (p.shardOf[d] != k && p.small[d] != 0u8 && seenFunc[d] == 0u8) { seenFunc[d] = 1u8; more.push(d) }
+          }
+        }
+        last = more
+      }
+    }
+    val copied = seenFunc.share()
+    for (i in 0u64 until p.order.len) {
+      if (s.reg[3] != 0u64) { break }
+      val j = p.order[i]
+      if (p.shardOf[j] != k && copied[j] == 0u8) { continue }
+      s.cguScanBody(m, p.u, p.shardOf, k, seenFunc, seenData, hasSys, system, p.sysExports, p.sysExportIdx, m.funcs[j].body)
+      s.cguScanRuntimeHooks(m, p.u, p.shardOf, k, seenFunc, m.funcs[j])
+      val start = s.out.len
+      s.function(m, p.u, j, m.funcs[j])
+      if (copied[j] != 0u8) {
+        val text = s.out.sub(start, s.out.len - start).toBuf()
+        if (!lprefix(text, b"define hidden ")) { s.fail(); break }
+        s.out.truncate(start)
+        s.out.append(b"define available_externally hidden ")
+        s.out.append(text.sub(14u64, text.len - 14u64))
+      }
+    }
+    val text = s.finish(ok)
+    return s.cguNameDatas(m, p, text)
+  }
   for (j in 0u64 until m.funcs.len) {
     if (s.reg[3] != 0u64) { break }
     if (p.shardOf[j] == k) {
@@ -364,7 +539,7 @@ suspend fun cguWorkers(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
 }
 
 suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
-    numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
+    numShards: U64, capacity: U64, stable: Bool, mirror: Bool, ok: &mut Bool): Buf<Bytes> {
   var shards = Buf<Bytes>()
   if (numShards == 0u64) { ok = false; return shards }
   val plain = lprinter(m, 0u64, hasSys, rt, laccelerated(m) && (hasSys || feq(m.triple, b"arm64-apple-macos15.0")))
@@ -381,9 +556,20 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
     if (!hasMain) { ok = false; return shards }
   }
   var unitOk = true
-  val u = lunit(m, plain, false, true, unitOk)
+  var u = lunit(m, plain, false, true, unitOk)
   if (!unitOk) { ok = false; return shards }
-  val shardOf = cguPartition(m, u, numShards)
+  val shardOf = if (stable) cguPartitionByName(m, u, numShards) else cguPartition(m, u, numShards)
+  var order = Buf<U64>()
+  var dataNames = Buf<Bytes>()
+  var small = Bytes()
+  if (stable) {
+    for (j in 0u64 until m.funcs.len) {
+      if (lprefix(u.symbols[j], b"@app.f")) { u.symbols[j] = cguFuncSymbol(m.funcs[j].name) }
+      if (mirror) { small.push(if (cguMirrorable(m, u, plain.crypto, plain.arm, j)) 1u8 else 0u8) }
+    }
+    order = lsorted(u.symbols)
+    for (j in 0u64 until m.datas.len) { dataNames.push(cguDataSymbol(m.datas[j])) }
+  }
   var sysExports = flowIndex(if (hasSys) system.funcs.len else 0u64)
   var sysExportIdx = Buf<U64>()
   if (hasSys) {
@@ -397,7 +583,7 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
       }
     }
   }
-  val plan = CguPlan(u, shardOf, sysExports, sysExportIdx, plain.crypto, mainIdx)
+  val plan = CguPlan(u, shardOf, sysExports, sysExportIdx, plain.crypto, mainIdx, stable, order, dataNames, small)
   val all = cguWorkers(m, hasSys, system, rt, plan, 0u64, numShards, capacity)
   var allOk = true
   var at = 0u64
@@ -416,10 +602,22 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
 suspend fun emitLLVMShards(m: &FModule, numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
   val emptySys = FModule(Bytes(), Buf<Bytes>(), Buf<FImport>(), Buf<FData>(), Buf<FSite>(), FLimits(0u64, 0u64, 0u64), Buf<Bytes>(), Buf<FFunc>(), Buf<Buf<FI>>())
   val rt = LRuntime(false, 0u8, Buf<LGlobal>(), Buf<Bytes>())
-  cguEmitAll(m, false, emptySys, rt, numShards, capacity, ok)
+  cguEmitAll(m, false, emptySys, rt, numShards, capacity, false, false, ok)
 }
 
 suspend fun emitExecutableShards(m: &FModule, system: &FModule, rt: &LRuntime,
     numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
-  cguEmitAll(m, true, system, rt, numShards, capacity, ok)
+  cguEmitAll(m, true, system, rt, numShards, capacity, false, false, ok)
+}
+
+// An executable as modules to compile and cache one by one: the runtime and `numShards - 1`
+// (but no more than there are functions) of the program; one module if `numShards` is 1.
+suspend fun emitExecutableUnits(m: &FModule, system: &FModule, rt: &LRuntime,
+    numShards: U64, mirror: Bool, capacity: U64, ok: &mut Bool): Buf<Bytes> {
+  if (numShards <= 1u64 || m.funcs.len == 0u64) {
+    var one = Buf<Bytes>()
+    one.push(emitExecutable(m, system, rt, capacity, ok))
+    return one
+  }
+  cguEmitAll(m, true, system, rt, 1u64 + mfMin64(numShards - 1u64, m.funcs.len), capacity, true, mirror, ok)
 }
