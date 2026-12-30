@@ -54,12 +54,16 @@ src = o.work / "ir.clvr"
 main = "\npartial fun main(io: Io) {\n  val n = io.args.len()\n"
 src.write_text(case.read_text() + main + "".join(f"  io.out.println(\"${{{c}}}\")\n" for c in (
     "local(n, 5u64)", "local(n + 1u64, 6u64)", "worklist(n)", "worklist(n + 1u64)", "shareThenSet(n)", "shareThenSet(n + 1u64)",
-    "shareInLoop(n)", "shareInLoop(n + 1u64)", "recordAlone(n)", "recordShared(n, 0u64)", "sameTwice(n, 0u64)")) + "}\n")
+    "shareInLoop(n)", "shareInLoop(n + 1u64)", "recordAlone(n)", "recordShared(n, 0u64)", "sameTwice(n, 0u64)",
+    "ipFresh(n, 5u64)", "ipDeep(n, 5u64)", "ipLook(n, 5u64)", "ipMaybePush(n, 2u64)", "ipMaybeClear(n, 2u64)", "ipMore(n, n)", "ipRenewWith(n, n)", "ipRenewFrom(n, n)", "ipMaybeCut(n, 0u64)", "ipShared(n, 0u64)", "ipEither(n, n == 1u64)", "ipKept(n)",
+    "ipStash(n)", "ipRound(n)", "ipReload(n, 3u64)", "ipGuard(n, 1u64)")) + "}\n")
 rel = o.work.relative_to(ROOT)
 sh(o.compiler, "exe", "lib/nat/src/main.clvr", "--backend=nat", "-O2", "-o", rel / "nat", "--toolchain", ".")
 sh(o.compiler, "natir", rel / "ir.clvr", "-o", rel / "ir.natir", "--toolchain", ".")
 ir = sh(o.work / "nat", "compile-ir", rel / "ir.natir", "-o", rel / "ir.out", "--opt", "--verify", "--no-rt-cache", "--rt", "lib/nat/rt/natrt.clvr")
-for f, low, high in (("local", 0, 1), ("worklist", 0, 0), ("shareThenSet", 1, 99), ("shareInLoop", 1, 99), ("put", 2, 4)):
+for f, low, high in (("local", 0, 1), ("worklist", 0, 0), ("shareThenSet", 1, 99), ("shareInLoop", 1, 99), ("put", 2, 4),
+                     ("ipFresh", 0, 0), ("ipDeep", 0, 0), ("ipLook", 0, 1), ("filledTwice", 0, 0), ("ipMaybePush", 0, 1),
+                     ("ipMore", 0, 0), ("ipRenewWith", 1, 99), ("ipRenewFrom", 1, 99), ("ipShared", 1, 99), ("ipEither", 1, 99), ("ipKept", 1, 99), ("ipStash", 1, 99), ("ipRound", 1, 99)):
     n = tests(ir, f)
     ok = low <= n <= high
     print(f"{'pass' if ok else 'fail'} {f}: {n} tests of a count (expected {low}..{high})")

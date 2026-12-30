@@ -257,8 +257,9 @@ partial fun <C: NatTime> postFn(m: &mut M, fu: U32, clk: &mut C, pt: &mut Buf<U6
   // Inlined code always looks like a loop to fnFlags (its blocks come after the one it returns to).
   // Most functions have none, and skip the loop passes.
   if ((m.fn_flags[f] & HAS_LOOPS) != 0u64 && !m.hasLoop(fu)) { m.fn_flags[f] = m.fn_flags[f] & ~HAS_LOOPS }
-  // At -O2, the scalar passes have nothing new to see in a function without loops that is as preFn left it.
-  var fresh = m.regs[R_OPT] != 2u64 || (m.fn_flags[f] & (HAS_LOOPS | HAS_INLINED)) != 0u64
+  // At -O2, the scalar passes have nothing new to see in a function without loops that is as preFn left it,
+  // unless something is known of its callees by now.
+  var fresh = m.regs[R_OPT] != 2u64 || (m.fn_flags[f] & (HAS_LOOPS | HAS_INLINED)) != 0u64 || ((m.fn_flags[f] & HAS_CALLS) != 0u64 && m.callsKnown(fu))
   if ((m.fn_flags[f] & HAS_ALLOCA) != 0u64 && (m.regs[R_PASSMASK] & 128u64) != 0u64) { if (m.sroa(fu) > 0u64) { fresh = true }; if (!m.verifyFn(fu, b"sroa")) { return false } }
   if ((m.fn_flags[f] & HAS_CALLS) != 0u64 && (m.fn_flags[f] & HAS_LOOPS) == 0u64) { if (smallMem(m, fu)) { fresh = true }; if (!m.verifyFn(fu, b"expandMem")) { return false } }
   t = tick(clk, pt, PT_SROA, t)
@@ -348,8 +349,21 @@ partial fun <C: NatTime> optimizeModule(m: &mut M, opt: U64, clk: &mut C, pt: &m
       if (!m.verifyModule(b"inline")) { return }
     }
     val t2 = tick(clk, pt, PT_INLINE, t)
+    // callees first: a function sees the facts of those it calls (M.callFacts)
+    val k = keepsStart(m, m.allCalls())
+    for (c in 0u64 until k.left.len) {
+      var facts = Buf<U32>()
+      for (j in k.start[c].toU64() until k.start[c + 1u64].toU64()) {
+        if (!postFn(m, k.member[j], clk, pt)) { return }
+        facts.push(m.callFacts(k.member[j]))
+      }
+      for (j in 0u64 until facts.len) {
+        val f = k.member[k.start[c].toU64() + j].toU64()
+        m.fFlags[f] = withFacts(m.fFlags[f], facts[j])
+      }
+    }
     for (f in 0u64 until nf) {
-      if (m.fDefined[f] == 1u8 && !postFn(m, f.truncU32(), clk, pt)) { return }
+      if (m.fDefined[f] == 1u8 && k.comp[f] == NONE && !postFn(m, f.truncU32(), clk, pt)) { return }
     }
   }
   markNoVec(m)
@@ -559,12 +573,18 @@ partial fun <C: NatTime> buildModuleEx(m: &mut M, target: U64, opt: U64, o: &mut
   true
 }
 
+// M.callsOf of every function with a body
+partial fun M.allCalls(&this): Buf<Buf<U32>> {
+  var mark = Buf<U32>.zeros(this.fName.len)
+  var calls = Buf<Buf<U32>>()
+  for (f in 0u64 until this.fName.len) { calls.push(if (this.fDefined[f] == 1u8) this.callsOf(f.truncU32(), mark) else Buf<U32>()) }
+  calls
+}
+
 // Machine code for every function, callees first, as codeRun (shard.clvr) does it on several threads
 partial fun <C: NatTime> emitUpwards(m: &mut M, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
   val nf = m.fName.len
-  var mark = Buf<U32>.zeros(nf)
-  var calls = Buf<Buf<U32>>()
-  for (f in 0u64 until nf) { calls.push(if (m.fDefined[f] == 1u8) m.callsOf(f.truncU32(), mark) else Buf<U32>()) }
+  val calls = m.allCalls()
   var k = keepsStart(m, calls)
   o.clob = Buf<U64>.zeros(nf)
   for (c in 0u64 until k.left.len) {
@@ -574,7 +594,7 @@ partial fun <C: NatTime> emitUpwards(m: &mut M, o: &mut Obj, errs: &mut Buf<U8>,
       if (!backendA64(m, f, o, errs, clk, pt)) { return false }
       var targets = Buf<U32>()
       for (q in fix until o.fixOff.len) { if (o.fixKind[q] == FX_BL || o.fixKind[q] == FX_B) { targets.push(o.fixTgt[q].truncU32()) } }
-      k.take(m, f.toU64(), keepOutside(o.clob[f.toU64()]).truncU32(), targets, calls[f.toU64()])
+      k.take(m, f.toU64(), keepOutside(o.clob[f.toU64()]).truncU32(), factsIn(m, f.toU64()), targets, calls[f.toU64()])
     }
     k.settle(m, c)
     for (j in k.start[c].toU64() until k.start[c + 1u64].toU64()) { k.publish(m, k.member[j].toU64()) }

@@ -297,6 +297,11 @@ partial fun M.users(&this, f: U32, uStart: &mut Buf<U32>, uList: &mut Buf<U32>) 
 // The words of the empty literal are constants too, where it goes to clv_buf_reserve: then it is a buffer,
 // not a table of the program with the same bytes (see isLiteral).
 //
+// Calls of the program's own functions stand for what is known of these (callFacts): one that returns a buffer
+// of its own is a place where a web begins, and one that only borrows a handle is a use like a load. The handle
+// may also be returned: nothing in this function comes after that. Most often a function borrows a buffer by the
+// address of its variable: such a variable is a member too (isCell).
+//
 // OB_MINE: in a private web. OB_ONE: and never the literal.
 const OB_MINE: U8 = 1u8
 const OB_ONE: U8 = 2u8
@@ -309,7 +314,8 @@ data Web(
   val bad: Buf<U8>,        // of a root: not private
   val uStart: Buf<U32>,
   val uList: Buf<U32>,
-  val core: U32            // M.reserveOf
+  val core: U32,           // M.reserveOf
+  val cells: Bool          // addresses of variables may be members too: M.isCell
 )
 partial fun Web.root(&this, k0: U32): U32 {
   var k = k0
@@ -414,12 +420,41 @@ partial fun M.insideOnly(&this, w: &Web, d: U32, depth: U64): Bool {
   true
 }
 
+// Is v the address of a variable that may hold a handle of a web? Those of the function itself and, for its
+// facts, parameters that may point to one of a caller. Such a variable is a member of the web like a join: all
+// that is stored in it are handles of the web or the literal, and all that is loaded from it are.
+partial fun M.isCell(&this, w: &Web, v: U32): Bool =
+  w.cells && w.num[this.li(v.toU64())] != 0u32 && (this.iOp[v.toU64()] == O_SLOTADDR || this.iOp[v.toU64()] == O_PARAM)
+// Does u, a use of a variable of 8 bytes, set it to zero? That is no handle: nothing is loaded before the next store.
+partial fun M.zeroes(&this, u: U32): Bool {
+  val ui = u.toU64()
+  if (this.iOp[ui] == O_STORE) { return this.isC(this.iA[ui]) && this.cv(this.iA[ui]) == 0u64 }
+  if (this.memCall(u) != 1u64) { return false }
+  val l = this.iX[ui]
+  this.isC(this.listAt(l, 1u64)) && this.cv(this.listAt(l, 1u64)) == 0u64 && this.isC(this.listAt(l, 2u64)) && this.cv(this.listAt(l, 2u64)) == 8u64
+}
+// is u a use of the variable at v that keeps it one? (What is stored there: privateBufs, backward.)
+partial fun M.cellUse(&this, w: &mut Web, v: U32, u: U32): Bool {
+  val ui = u.toU64()
+  if (this.iOp[ui] == O_STORE) { return this.iA[ui] != v && this.iImm[ui] == 0u64 && this.iTy[this.iA[ui].toU64()] == T_I64 }
+  if (this.iOp[ui] == O_LOAD) {
+    if (this.iImm[ui] != 0u64 || this.iTy[ui] != T_I64) { return false }
+    val j = this.webAdd(w, u)
+    w.join(w.num[this.li(v.toU64())] - 1u32, j)
+    return true
+  }
+  this.zeroes(u) || (this.iOp[ui] == O_CALL && this.lends(u, v, CF_CELL))
+}
+// is x, a value that goes into a web, a handle of one or the literal?
+partial fun M.fitsWeb(&this, w: &Web, x: U32): Bool = (w.num[this.li(x.toU64())] != 0u32 && !this.isCell(w, x)) || this.isEmptyLit(x)
+
 // is u a use of handle v that neither lets it out nor changes its count? (Joins v with what u makes of it.)
 partial fun M.webUse(&this, w: &mut Web, v: U32, u: U32): Bool {
   val ui = u.toU64()
   val op = this.iOp[ui]
   val k = w.num[this.li(v.toU64())] - 1u32
-  if (op == O_LOAD || op == O_ICMP) { return true }
+  if (this.isCell(w, v)) { return this.cellUse(w, v, u) }
+  if (op == O_LOAD || op == O_ICMP || op == O_RET) { return true }
   if (op == O_PHI) {
     if (this.iTy[ui] != T_I64) { return false }
     val j = this.webAdd(w, u)
@@ -427,6 +462,11 @@ partial fun M.webUse(&this, w: &mut Web, v: U32, u: U32): Bool {
     return true
   }
   if (op == O_STORE) {
+    val to = this.iB[ui]
+    if (this.iA[ui] == v && to != v && this.isCell(w, to)) {
+      w.join(k, w.num[this.li(to.toU64())] - 1u32)
+      return this.iImm[ui] == 0u64
+    }
     // (not to the count: the inlined end of a buffer makes it not private)
     return this.iA[ui] != v && this.iImm[ui] >= 8u64 && this.iImm[ui] < (1u64 << 40u64)
   }
@@ -437,6 +477,7 @@ partial fun M.webUse(&this, w: &mut Web, v: U32, u: U32): Bool {
     return this.insideOnly(w, u, 3u64)
   }
   if (op != O_CALL) { return false }
+  if (this.lends(u, v, CF_BORROW)) { return true }
   val l = this.iX[ui]
   if (this.listAt(l, 0u64) != v) { return false }
   for (q in 1u64 until this.listLen(l)) { if (this.listAt(l, q) == v) { return false } }
@@ -450,30 +491,41 @@ partial fun M.webUse(&this, w: &mut Web, v: U32, u: U32): Bool {
 }
 
 // what is known of each value of f as a private buffer (OB_*, by local number; empty: there is none).
-// Tests of a count that need the place they are at are folded here.
-partial fun M.privateBufs(&mut this, f: U32, folded: &mut Bool): Buf<U8> {
+// fold: tests of a count that need the place they are at are folded here. Without it nothing changes, and
+// `lent` gets the parameters (a bit for each) that are the address of a variable whose handle stays private.
+// us, ul: M.users, or empty for this to fill in.
+partial fun M.privateBufs(&mut this, f: U32, fold: Bool, folded: &mut Bool, lent: &mut U32, us: &mut Buf<U32>, ul: &mut Buf<U32>): Buf<U8> {
   var none = Buf<U8>()
   folded = false
-  if (this.isRtFn(f) || (this.fn_flags[f.toU64()] & HAS_CALLS) == 0u64) { return none }
+  lent = 0u32
+  if (this.isRtFn(f) || (fold && (this.fn_flags[f.toU64()] & HAS_CALLS) == 0u64)) { return none }
+  var cells = Buf<U32>()
   var seeds = Buf<U32>()
   val bs = this.liveBlocks(f)
   val core = this.reserveOf(f, bs)
-  if (core == NONE) { return none }
+  // (a function that never calls clv_buf_reserve has no test of a count to fold)
+  if (core == NONE && fold) { return none }
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
-      if (this.bufHelper(core, i) == BH_FRESH) { seeds.push(i) }
+      if (this.bufHelper(core, i) == BH_FRESH || (this.factsOf(i) & CF_FRESH) != 0u32) { seeds.push(i) }
+      else if (this.iOp[i.toU64()] == O_SLOTADDR || (!fold && this.iOp[i.toU64()] == O_PARAM && this.iTy[i.toU64()] == T_I64 && this.iImm[i.toU64()] < CF_PARAMS)) { cells.push(i) }
       i = this.iNext[i.toU64()]
     }
   }
-  var us = Buf<U32>()
-  var ul = Buf<U32>()
-  this.users(f, us, ul)
-  var w = Web(Buf<U32>(), Buf<U32>.zeros(this.nLoc(f)), Buf<U32>(), Buf<U8>(), us, ul, core)
+  if (cells.len > MAX_CELLS) { cells.clear() }
+  if (seeds.len == 0u64 && cells.len == 0u64) { return none }
+  if (us.len == 0u64) { this.users(f, us, ul) }
+  var w = Web(Buf<U32>(), Buf<U32>.zeros(this.nLoc(f)), Buf<U32>(), Buf<U8>(), us.share(), ul.share(), core, cells.len != 0u64)
   var c = newCfg()
   this.predLists(f, c)
   for (k in 0u64 until seeds.len) { val j = this.webAdd(w, seeds[k]) }
+  for (k in 0u64 until cells.len) {
+    val j = this.webAdd(w, cells[k])
+    for (q in 0u64 until k) { if (this.sameCell(cells[k], cells[q])) { w.join(j, w.num[this.li(cells[q].toU64())] - 1u32) } }
+  }
   // forward: all uses of all members
+  var rets = Buf<U32>()
   var k = 0u64
   while (k < w.mem.len) {
     val v = w.mem[k]
@@ -481,6 +533,7 @@ partial fun M.privateBufs(&mut this, f: U32, folded: &mut Bool): Buf<U8> {
     var ok = w.bad[w.root(k.truncU32()).toU64()] == 0u8
     for (q in w.uStart[l].toU64() until w.uStart[l + 1u64].toU64()) {
       if (!this.webUse(w, v, w.uList[q])) { ok = false }
+      else if (this.iOp[w.uList[q].toU64()] == O_RET) { rets.push(k.truncU32()) }
     }
     if (!ok) { val r = w.root(k.truncU32()); w.bad[r.toU64()] = 1u8 }
     k = k + 1u64
@@ -493,19 +546,35 @@ partial fun M.privateBufs(&mut this, f: U32, folded: &mut Bool): Buf<U8> {
     if (this.iOp[v] == O_PHI) {
       for (q in 0u64 until this.listLen(l) / 2u64) {
         val u = this.listAt(l, 2u64 * q + 1u64)
-        if (w.num[this.li(u.toU64())] == 0u32 && !this.isEmptyLit(u)) { ok = false }
+        if (!this.fitsWeb(w, u)) { ok = false }
+      }
+    } else if (this.isCell(w, w.mem[j])) {
+      val a = this.li(v)
+      for (q in w.uStart[a].toU64() until w.uStart[a + 1u64].toU64()) {
+        val u = w.uList[q]
+        if (this.iOp[u.toU64()] == O_STORE && !this.fitsWeb(w, this.iA[u.toU64()]) && !this.zeroes(u)) { ok = false }
       }
     } else if (this.grows(core, w.mem[j])) {
       val u = this.listAt(l, 0u64)
-      if (w.num[this.li(u.toU64())] == 0u32 && !this.isEmptyLit(u)) { ok = false }
+      if (!this.fitsWeb(w, u)) { ok = false }
     }
     if (!ok) { val r = w.root(j.truncU32()); w.bad[r.toU64()] = 1u8 }
+  }
+  // (a handle that is returned must not stay in a variable of the caller)
+  for (k in 0u64 until cells.len) {
+    val a = cells[k].toU64()
+    if (this.iOp[a] == O_PARAM) {
+      val z = w.root(w.num[this.li(a)] - 1u32)
+      for (q in 0u64 until rets.len) { if (w.root(rets[q]) == z) { w.bad[z.toU64()] = 1u8 } }
+      if (w.bad[z.toU64()] == 0u8) { lent = lent | (1u32 << this.iImm[a].truncU32()) }
+    }
   }
   var own = Buf<U8>.zeros(this.nLoc(f))
   var any = false
   for (j in 0u64 until seeds.len) {
+    if (!this.grows(core, seeds[j])) { continue }
     val u = this.listAt(this.iX[seeds[j].toU64()], 0u64)
-    if (this.grows(core, seeds[j]) && this.isEmptyLit(u)) { own[this.li(u.toU64())] = OB_EMPTY; any = true }
+    if (this.isEmptyLit(u)) { own[this.li(u.toU64())] = OB_EMPTY; any = true }
   }
   for (j in 0u64 until w.mem.len) {
     if (w.bad[w.root(j.truncU32()).toU64()] == 0u8) { own[this.li(w.mem[j].toU64())] = OB_ONE; any = true }
@@ -517,17 +586,38 @@ partial fun M.privateBufs(&mut this, f: U32, folded: &mut Bool): Buf<U8> {
     again = false
     for (j in 0u64 until w.mem.len) {
       val v = w.mem[j].toU64()
-      if (own[this.li(v)] == OB_ONE && !this.staysReal(c, w, own, w.mem[j])) { own[this.li(v)] = OB_MINE; again = true }
+      if (own[this.li(v)] == OB_ONE && !this.staysReal(c, w, own, cells, w.mem[j])) { own[this.li(v)] = OB_MINE; again = true }
     }
   }
+  for (k in 0u64 until cells.len) { own[this.li(cells[k].toU64())] = 0u8 }     // (an address, not a handle)
   for (j in 0u64 until w.mem.len) {
-    if (own[this.li(w.mem[j].toU64())] == OB_MINE && this.foldCounts(c, w, w.mem[j])) { folded = true }
+    if (fold && own[this.li(w.mem[j].toU64())] == OB_MINE && this.foldCounts(c, w, w.mem[j])) { folded = true }
   }
   own
 }
+partial fun M.sameCell(&this, a: U32, b: U32): Bool =
+  a == b || (this.iOp[a.toU64()] == O_SLOTADDR && this.iOp[b.toU64()] == O_SLOTADDR && this.iImm[a.toU64()] == this.iImm[b.toU64()])
 // is member v not the literal, given what `own` says of the others?
-partial fun M.staysReal(&this, c: &Cfg, w: &Web, own: &Buf<U8>, v: U32): Bool {
+partial fun M.staysReal(&this, c: &Cfg, w: &Web, own: &Buf<U8>, cells: &Buf<U32>, v: U32): Bool {
   val vi = v.toU64()
+  if (this.iOp[vi] == O_LOAD) {
+    for (k in 0u64 until cells.len) { if (this.sameCell(this.iA[vi], cells[k]) && own[this.li(cells[k].toU64())] != OB_ONE) { return false } }
+    return true
+  }
+  if (this.isCell(w, v)) {
+    if (this.iOp[vi] == O_PARAM) { return false }
+    val a = this.li(vi)
+    for (q in w.uStart[a].toU64() until w.uStart[a + 1u64].toU64()) {
+      val u = w.uList[q]
+      if (this.zeroes(u)) { continue }
+      if (this.iOp[u.toU64()] == O_CALL && (this.factsOf(u) & CF_READS) == 0u32) { return false }
+      if (this.iOp[u.toU64()] == O_STORE) {
+        val x = this.iA[u.toU64()]
+        if (own[this.li(x.toU64())] != OB_ONE && !this.realAt(c, x, this.iBlk[u.toU64()], NONE, u, true)) { return false }
+      }
+    }
+    return true
+  }
   val l = this.iX[vi]
   if (this.iOp[vi] == O_PHI) {
     for (q in 0u64 until this.listLen(l) / 2u64) {
@@ -536,6 +626,7 @@ partial fun M.staysReal(&this, c: &Cfg, w: &Web, own: &Buf<U8>, v: U32): Bool {
     }
     return true
   }
+  if ((this.factsOf(v) & CF_FRESH) != 0u32) { return (this.factsOf(v) & CF_REAL) != 0u32 }
   if (!this.grows(w.core, v)) { return this.notZero(this.listAt(l, 0u64)) }   // (the capacity)
   val h = this.listAt(l, 0u64)
   this.notZero(this.listAt(l, 1u64)) || own[this.li(h.toU64())] == OB_ONE || this.realAt(c, h, this.iBlk[vi], NONE, v, true)
@@ -587,9 +678,133 @@ partial fun M.foldCounts(&mut this, c: &Cfg, w: &Web, v: U32): Bool {
   did
 }
 
+// ---- what a function does, for its callers ----
+//
+// Facts of a function in its final form, found when all it calls have theirs (optimizeModule, and codeRun in
+// shard.clvr); of a callee in its own circle of calls it knows nothing. They are in the flags of a function.
+const CF_READS: U32 = 1u32       // writes no memory but its own frame, directly or in a call
+const CF_FRESH: U32 = 2u32       // returns the only handle of a buffer, or the empty literal
+const CF_REAL: U32 = 4u32        // and never the literal
+const CF_BORROW: U64 = 3u64      // from this bit up, for each of the first 8 parameters: as a handle it stays inside:
+const CF_PARAMS: U64 = 8u64      // not stored, returned, shared, or given to a function that might do so
+const CF_CELL: U64 = 11u64       // the same for the address of a variable with a handle: what is in it when the call
+                                 // ends is again a handle that nobody else has, or the literal
+const CF_BITS: U64 = 0x7FFFFu64
+const MAX_CELLS: U64 = 64u64
+const FF_FACTS_AT: U64 = 9u64    // between FF_SECRET and FF_SCRUB
+
+partial fun factsIn(m: &M, g: U64): U32 = ((m.fFlags[g] >> FF_FACTS_AT) & CF_BITS).truncU32()
+partial fun withFacts(flags: U64, facts: U32): U64 = (flags & ~(CF_BITS << FF_FACTS_AT)) | (facts.toU64() << FF_FACTS_AT)
+// of the function that instruction i calls
+partial fun M.factsOf(&this, i: U32): U32 {
+  if (this.iOp[i.toU64()] != O_CALL || this.iImm[i.toU64()] >= this.fFlags.len) { return 0u32 }
+  factsIn(this, this.iImm[i.toU64()])
+}
+// Does call u get v for one parameter only, and that has the fact at bit `what` (CF_BORROW, CF_CELL)?
+partial fun M.lends(&this, u: U32, v: U32, what: U64): Bool {
+  val facts = this.factsOf(u)
+  val l = this.iX[u.toU64()]
+  var at = NONE.toU64()
+  for (q in 0u64 until this.listLen(l)) {
+    if (this.listAt(l, q) == v) {
+      if (at != NONE.toU64()) { return false }
+      at = q
+    }
+  }
+  at < CF_PARAMS && ((facts >> (what + at).truncU32()) & 1u32) != 0u32
+}
+partial fun M.onlyReads(&this, f: U32): Bool {
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val op = this.iOp[i.toU64()]
+      if (op == O_STORE) { if (this.iOp[this.rootOf(this.iB[i.toU64()]).toU64()] != O_SLOTADDR) { return false } }
+      else if (wmemBarrier(op) && (this.factsOf(i) & CF_READS) == 0u32) { return false }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  true
+}
+// does parameter p (an instruction) stay inside f as a handle?
+partial fun M.staysInside(&this, f: U32, p: U32, core: U32, us: &Buf<U32>, ul: &Buf<U32>): Bool {
+  var w = Web(Buf<U32>(), Buf<U32>.zeros(this.nLoc(f)), Buf<U32>(), Buf<U8>(), us.share(), ul.share(), core, false)
+  val first = this.webAdd(w, p)
+  var k = 0u64
+  while (k < w.mem.len) {
+    val v = w.mem[k]
+    val l = this.li(v.toU64())
+    for (q in w.uStart[l].toU64() until w.uStart[l + 1u64].toU64()) {
+      if (this.iOp[w.uList[q].toU64()] == O_RET || !this.webUse(w, v, w.uList[q])) { return false }
+    }
+    k = k + 1u64
+  }
+  true
+}
+partial fun M.callFacts(&mut this, f: U32): U32 {
+  if (this.isRtFn(f) || this.regs[R_OPT] < 2u64) { return 0u32 }
+  var facts = if (this.onlyReads(f)) CF_READS else 0u32
+  val bs = this.liveBlocks(f)
+  // parameters: one without an instruction is not used
+  val np = this.fNPar[f.toU64()].toU64()
+  for (q in 0u64 until (if (np < CF_PARAMS) np else CF_PARAMS)) { if (this.parTy(f, q) == T_I64) { facts = facts | (0x101u32 << (CF_BORROW + q).truncU32()) } }
+  var ps = Buf<U32>()
+  var one = this.fRet[f.toU64()] == T_I64
+  var rets = Buf<U32>()
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      if (this.iOp[ii] == O_PARAM && this.iTy[ii] == T_I64 && this.iImm[ii] < CF_PARAMS) { ps.push(i) }
+      if (this.iOp[ii] == O_RET) {
+        if (this.iA[ii] == NONE || this.iB[ii] != NONE || this.listLen(this.iX[ii]) != 0u64) { one = false } else { rets.push(this.iA[ii]) }
+      }
+      i = this.iNext[ii]
+    }
+  }
+  one = one && rets.len != 0u64
+  if (!one && ps.len == 0u64) { return facts }
+  var us = Buf<U32>()
+  var ul = Buf<U32>()
+  this.users(f, us, ul)
+  var folded = false
+  var lent = 0u32
+  val own = this.privateBufs(f, false, folded, lent, us, ul)
+  val core = this.reserveOf(f, bs)
+  for (k in 0u64 until ps.len) {
+    val q = this.iImm[ps[k].toU64()]
+    if (!this.staysInside(f, ps[k], core, us, ul)) { facts = facts & ~(1u32 << (CF_BORROW + q).truncU32()) }
+    if (((lent >> q.truncU32()) & 1u32) == 0u32) { facts = facts & ~(1u32 << (CF_CELL + q).truncU32()) }
+  }
+  if (one && own.len != 0u64) {
+    var fresh = CF_FRESH | CF_REAL
+    for (k in 0u64 until rets.len) {
+      val o = own[this.li(rets[k].toU64())]
+      if (o == OB_MINE || (o != OB_ONE && this.isEmptyLit(rets[k]))) { fresh = fresh & ~CF_REAL } else if (o != OB_ONE) { fresh = 0u32 }
+    }
+    if ((fresh & CF_FRESH) != 0u32) { facts = facts | fresh }
+  }
+  facts
+}
+// does f call a function of which the scalar passes could use a fact?
+partial fun M.callsKnown(&this, f: U32): Bool {
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (this.factsOf(i) != 0u32) { return true }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  false
+}
+
 partial fun M.sccp(&mut this, f: U32): Bool {
   var folded = false
-  val own = this.privateBufs(f, folded)
+  var lent = 0u32
+  var us = Buf<U32>()
+  var ul = Buf<U32>()
+  val own = this.privateBufs(f, true, folded, lent, us, ul)
   // lattice per instruction and reachability per block, by local number (M.li / M.lb)
   val n = this.nLoc(f)
   val nb = this.nLocB(f)

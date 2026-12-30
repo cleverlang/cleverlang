@@ -24,7 +24,7 @@ import isa.*
 //
 // Code generation goes up the call graph, and a caller uses the registers that its callees leave alone
 // (Keeps, shard.clvr). So code is only used again when every callee still has the keep set that the record
-// names. If not, a real function is compiled; a virtual one needs its body.
+// names, and the facts (M.callFacts). If not, a real function is compiled; a virtual one needs its body.
 //
 // All numbers are little-endian words. `sid` is a symbol of `st`, whose table only grows, so an
 // unchanged record is copied as it is.
@@ -78,8 +78,8 @@ const IR_FINAL: U64 = 13u64            // V after inlining, 4 words
 const IR_LISTS: U64 = 17u64            // word of the lists that follow the front end's
 const IR_KEEPS: U64 = 18u64            // word of the keep sets, 0: none (see Incr.reuse)
 const IR_HEAD: U64 = 19u64             // the front end's lists
-// The keep sets follow the code: Keeps.base of the function, the number of its callees, and for each
-// its symbol and the keep set that the code relies on, with
+// The keep sets follow the code: Keeps.base and the facts (M.callFacts) of the function, the number of its
+// callees, and for each its symbol, the facts and the keep set that the code relies on, with
 const IK_SAME: U32 = 0x40000000u32     // it is in the component of the function
 const IK_CALLED: U32 = 0x80000000u32   // and the code calls it
 
@@ -412,10 +412,10 @@ partial fun Incr.recordOk(&this,r: U64,words: U64,lists: U64,inl: U64,code: U64)
   val keeps = this.rw(r,IR_KEEPS).toU64()
   if (sizeAt+1+(size+3)/4 != (if (keeps == 0) words else keeps)) { return false }
   if (keeps != 0) {
-    if (keeps+2 > words) { return false }
-    val callees = this.rw(r,keeps+1).toU64()
-    if (keeps+2+2*callees != words) { return false }
-    for (j in 0u64 until callees) { if (this.rw(r,keeps+2+2*j).toU64() >= this.rec.len) { return false } }
+    if (keeps+3 > words) { return false }
+    val callees = this.rw(r,keeps+2).toU64()
+    if (keeps+3+3*callees != words) { return false }
+    for (j in 0u64 until callees) { if (this.rw(r,keeps+3+3*j).toU64() >= this.rec.len) { return false } }
   }
   for (j in 0u64 until fixes) {
     val at = this.rw(r,p).toU64()
@@ -1184,10 +1184,12 @@ partial fun Incr.keeps(&this, f: U64): Bool {
 partial fun Incr.noteKeeps(&mut this, m: &M, k: &Keeps, f: U64, calls: &Buf<U32>) {
   var w = Buf<U32>()
   w.push(k.base[f])
+  w.push(k.facts[f])
   w.push((calls.len / 2u64).truncU32())
   for (q in 0u64 until calls.len / 2u64) {
     val g = calls[2u64 * q]
     w.push(this.fsid[g.toU64()])
+    w.push(k.seenFacts(f, g.toU64()))
     var x = k.seen(m, f, g.toU64())
     if (k.comp[g.toU64()] == k.comp[f]) { x = x | IK_SAME | (if (hasU32(k.inner[f], g)) IK_CALLED else 0u32) }
     w.push(x)
@@ -1205,20 +1207,22 @@ partial fun Incr.reuse(&mut this, m: &M, k: &mut Keeps, f: U64, calls: &Buf<U32>
   }
   val r = this.recOf(f)
   val at = this.rw(r, IR_KEEPS).toU64()
-  val n = if (at == 0u64) 0u64 else this.rw(r, at + 1u64).toU64()
+  val n = if (at == 0u64) 0u64 else this.rw(r, at + 2u64).toU64()
   var same = at != 0u64 && n == calls.len / 2u64
   k.inner[f] = Buf<U32>()
   for (q in 0u64 until n) {
-    val g = this.fnOf[this.rw(r, at + 2u64 + 2u64 * q).toU64()]
+    val g = this.fnOf[this.rw(r, at + 3u64 + 3u64 * q).toU64()]
     if (g == NONE) { same = false; continue }
-    val x = this.rw(r, at + 3u64 + 2u64 * q)
+    val x = this.rw(r, at + 5u64 + 3u64 * q)
     val near = k.comp[g.toU64()] != NONE && k.comp[g.toU64()] == k.comp[f]
     if ((x & ~IK_CALLED) != (k.seen(m, f, g.toU64()) | (if (near) IK_SAME else 0u32))) { same = false }
+    if (this.rw(r, at + 4u64 + 3u64 * q) != k.seenFacts(f, g.toU64())) { same = false }
     if (near && (x & IK_CALLED) != 0u32) { k.inner[f].push(g) }
   }
   if (!same && this.virt[f] == 0u8 && this.stale.len == 0u64) { return false }
   if (!same && this.virt[f] == 1u8) { this.stale.push(f.truncU32()) }
   k.base[f] = if (at == 0u64) 0u32 else this.rw(r, at)
+  k.facts[f] = if (at == 0u64) 0u32 else this.rw(r, at + 1u64)
   true
 }
 // f will not be compiled, for the build starts again: take what its last code changed
@@ -1226,6 +1230,7 @@ partial fun Incr.guess(&this, k: &mut Keeps, f: U64) {
   val r = this.recOf(f)
   val at = if (r == 0u64) 0u64 else this.rw(r, IR_KEEPS).toU64()
   k.base[f] = if (at == 0u64) 0u32 else this.rw(r, at)
+  k.facts[f] = if (at == 0u64) 0u32 else this.rw(r, at + 1u64)
   k.inner[f] = Buf<U32>()
 }
 // The build needs the bodies of the functions in `stale`. New code of theirs may again change what their
