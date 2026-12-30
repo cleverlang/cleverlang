@@ -1500,10 +1500,33 @@ private def cowPushKey (xs : List CowKey) (k : CowKey) : List CowKey :=
 
 private abbrev EntryMap := Std.HashMap String (List CowKey)
 
+private structure CowEntrySt where
+  /-- Reachable unique keys (`none` = unreachable after `break`, `return`, or `unreachable`). -/
+  cur : Option (List CowKey)
+  /-- Intersection of unique keys at every `break` targeting the innermost enclosing loop. -/
+  brk : Option (List CowKey)
+  entry : EntryMap
+  changed : Bool
+
+private def cowMeetOpt (a b : Option (List CowKey)) : Option (List CowKey) :=
+  match a, b with
+  | none, x => x
+  | x, none => x
+  | some xs, some ys => some (xs.filter ys.contains)
+
+private def cowKillOpt (k : CowKill) (x : Option (List CowKey)) : Option (List CowKey) :=
+  x.map (·.filter (!k.hits ·))
+
+private def cowBoundKill (ss : List Core.Stmt) : CowKill :=
+  { keys := ss.flatMap fun
+      | .let _ n .. => [[n]]
+      | .letTuple _ ns _ => ns.filterMap fun x => x.1.map ([·])
+      | _ => [] }
+
 mutual
 private partial def cowEntryWalkPl (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
-    (look : CowLook) (track : Bool) (p : Core.Place)
-    (st : List CowKey × EntryMap × Bool) : List CowKey × EntryMap × Bool :=
+    (look : CowLook) (track : Bool) (p : Core.Place) (st : CowEntrySt) : CowEntrySt :=
+  if st.cur.isNone then st else
   match p with
   | .index _ _ b i _ =>
     let st := cowEntryWalkPl env funcs look track b st
@@ -1516,168 +1539,197 @@ private partial def cowEntryWalkPl (env : Core.RecordEnv) (funcs : Std.HashMap S
   | _ => st
 
 private partial def cowEntryWalkE (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
-    (look : CowLook) (track : Bool) (e : Core.Expr)
-    (st : List CowKey × EntryMap × Bool) : List CowKey × EntryMap × Bool :=
+    (look : CowLook) (track : Bool) (e : Core.Expr) (st : CowEntrySt) : CowEntrySt :=
+  if st.cur.isNone then st else
   match e with
+  | .unreachable _ => { st with cur := none }
   | .call _ _ callee args =>
-    let (known, entry, changed) := args.foldl (fun st a => match a with
+    let st := args.foldl (fun st a => match a with
       | .val x | .refTemp x => cowEntryWalkE env funcs look track x st
       | .ref p | .refMut p => cowEntryWalkPl env funcs look track p st) st
-    let (entry, changed) := match funcs[callee]?, entry[callee]? with
-      | some cf, some cur =>
-        if cur.isEmpty then (entry, changed)
-        else
-          let (kept, ch) := cur.foldl (fun (kept, ch) ck =>
-            let ok := if !track then false else match ck with
-              | pName :: rest =>
-                (cf.params.zip args).zipIdx.any fun ((q, a), j) =>
-                  if q.mode == Core.BorrowMode.refMut && q.name == pName then
-                    match a with
-                    | Core.CallArg.refMut p => match cowChainP p with
-                      | some base =>
-                        let ckey := base ++ rest
-                        known.contains ckey && !cowEntryArgKills look args j ckey
-                      | none => false
-                    | _ => false
-                  else false
-              | [] => false
-            if ok then (kept ++ [ck], ch) else (kept, true)) ([], changed)
-          (entry.insert callee kept, ch)
-      | _, _ => (entry, changed)
-    let k := cowCall look {} callee args
-    let known := known.filter (!k.hits ·)
-    let known := if track then (cowAdds look (.expr {} e)).foldl cowPushKey known else known
-    (known, entry, changed)
+    match st.cur with
+    | none => st
+    | some known =>
+      let (entry, changed) := match funcs[callee]?, st.entry[callee]? with
+        | some cf, some cur =>
+          if cur.isEmpty then (st.entry, st.changed)
+          else
+            let (kept, ch) := cur.foldl (fun (kept, ch) ck =>
+              let ok := if !track then false else match ck with
+                | pName :: rest =>
+                  (cf.params.zip args).zipIdx.any fun ((q, a), j) =>
+                    if q.mode == Core.BorrowMode.refMut && q.name == pName then
+                      match a with
+                      | Core.CallArg.refMut p => match cowChainP p with
+                        | some base =>
+                          let ckey := base ++ rest
+                          known.contains ckey && !cowEntryArgKills look args j ckey
+                        | none => false
+                      | _ => false
+                    else false
+                | [] => false
+              if ok then (kept ++ [ck], ch) else (kept, true)) ([], st.changed)
+            (st.entry.insert callee kept, ch)
+        | _, _ => (st.entry, st.changed)
+      let k := cowCall look {} callee args
+      let known := known.filter (!k.hits ·)
+      let known := if track then (cowAdds look (.expr {} e)).foldl cowPushKey known else known
+      { st with cur := some known, entry, changed }
   | .block _ ss res =>
-    let (known, entry, changed) := cowEntryWalkStmts env funcs look track ss st
-    let (known, entry, changed) := cowEntryWalkE env funcs look track res (known, entry, changed)
-    let bound := ss.flatMap fun
-      | .let _ n .. => [[n]]
-      | .letTuple _ ns _ => ns.filterMap fun x => x.1.map ([·])
-      | _ => []
-    let k : CowKill := { keys := bound }
-    (known.filter (!k.hits ·), entry, changed)
+    let outerBrk := st.brk
+    let st := cowEntryWalkStmts env funcs look track ss { st with brk := none }
+    let st := cowEntryWalkE env funcs look track res st
+    let k := cowBoundKill ss
+    { st with
+      cur := cowKillOpt k st.cur
+      brk := cowMeetOpt outerBrk (cowKillOpt k st.brk) }
   | .ite _ c t f =>
-    let (known, entry, changed) := cowEntryWalkE env funcs look track c st
-    let (kt, entry, changed) := cowEntryWalkE env funcs look track t (known, entry, changed)
-    let (kf, entry, changed) := cowEntryWalkE env funcs look track f (known, entry, changed)
-    (kt.filter kf.contains, entry, changed)
+    let st := cowEntryWalkE env funcs look track c st
+    if st.cur.isNone then st else
+    let base := st.cur
+    let stT := cowEntryWalkE env funcs look track t st
+    let stF := cowEntryWalkE env funcs look track f { stT with cur := base }
+    { stF with cur := cowMeetOpt stT.cur stF.cur }
   | .cases _ scrut arms fb =>
-    let (base, entry, changed) := cowEntryWalkE env funcs look track scrut st
-    let (merged?, entry, changed) := arms.foldl (fun (acc, entry, changed) a =>
-      let (ka, entry, changed) := cowEntryWalkE env funcs look track a.body (base, entry, changed)
-      let acc' := match acc with
-        | none => some ka
-        | some prev => some (prev.filter ka.contains)
-      (acc', entry, changed)) (none, entry, changed)
-    let (merged?, entry, changed) := match fb with
+    let st := cowEntryWalkE env funcs look track scrut st
+    if st.cur.isNone then st else
+    let base := st.cur
+    let (hasArm, merged, st) := arms.foldl (fun (_, acc, st) a =>
+      let stA := cowEntryWalkE env funcs look track a.body { st with cur := base }
+      (true, cowMeetOpt acc stA.cur, stA)) (false, none, st)
+    let (hasArm, merged, st) := match fb with
       | some fbe =>
-        let (kf, entry, changed) := cowEntryWalkE env funcs look track fbe (base, entry, changed)
-        let acc' := match merged? with
-          | none => some kf
-          | some prev => some (prev.filter kf.contains)
-        (acc', entry, changed)
-      | none => (merged?, entry, changed)
-    (merged?.getD base, entry, changed)
+        let stF := cowEntryWalkE env funcs look track fbe { st with cur := base }
+        (true, cowMeetOpt merged stF.cur, stF)
+      | none => (hasArm, merged, st)
+    { st with cur := if hasArm then merged else base }
   | .binary _ _ op l r =>
-    let (known, entry, changed) := cowEntryWalkE env funcs look track l st
+    let st := cowEntryWalkE env funcs look track l st
+    if st.cur.isNone then st else
     if op matches .and | .or then
-      let (kr, entry, changed) := cowEntryWalkE env funcs look track r (known, entry, changed)
-      (known.filter kr.contains, entry, changed)
-    else cowEntryWalkE env funcs look track r (known, entry, changed)
+      let base := st.cur
+      let stR := cowEntryWalkE env funcs look track r st
+      { stR with cur := cowMeetOpt base stR.cur }
+    else cowEntryWalkE env funcs look track r st
   | .field _ x .. | .unary _ _ x | .cast _ _ x | .arrayRepeat _ x _ | .variantField _ x .. =>
-    let (known, entry, changed) := cowEntryWalkE env funcs look track x st
-    let k := cowE look {} e
-    (known.filter (!k.hits ·), entry, changed)
+    let st := cowEntryWalkE env funcs look track x st
+    { st with cur := cowKillOpt (cowE look {} e) st.cur }
   | .index _ _ a i _ =>
     let st := if (cowChainE a).isNone then cowEntryWalkE env funcs look track a st else st
-    let (known, entry, changed) := cowEntryWalkE env funcs look track i st
-    let k := cowE look {} e
-    (known.filter (!k.hits ·), entry, changed)
+    let st := cowEntryWalkE env funcs look track i st
+    { st with cur := cowKillOpt (cowE look {} e) st.cur }
   | .ofPlace _ p =>
-    let (known, entry, changed) := cowEntryWalkPl env funcs look track p st
-    let k := cowE look {} e
-    (known.filter (!k.hits ·), entry, changed)
+    let st := cowEntryWalkPl env funcs look track p st
+    { st with cur := cowKillOpt (cowE look {} e) st.cur }
   | .sliceOp _ _ _ ps as _ =>
     let st := ps.foldl (fun st p => cowEntryWalkPl env funcs look track p st) st
-    let (known, entry, changed) := as.foldl (fun st a => cowEntryWalkE env funcs look track a st) st
-    let k := cowE look {} e
-    (known.filter (!k.hits ·), entry, changed)
+    let st := as.foldl (fun st a => cowEntryWalkE env funcs look track a st) st
+    { st with cur := cowKillOpt (cowE look {} e) st.cur }
   | .intrinsic _ _ xs | .record _ _ xs | .arrayLit _ xs | .prim _ _ xs | .tuple _ xs | .construct _ _ xs =>
-    let (known, entry, changed) := xs.foldl (fun st a => cowEntryWalkE env funcs look track a st) st
-    let k := cowE look {} e
-    (known.filter (!k.hits ·), entry, changed)
+    let st := xs.foldl (fun st a => cowEntryWalkE env funcs look track a st) st
+    { st with cur := cowKillOpt (cowE look {} e) st.cur }
   | _ =>
-    let k := cowE look {} e
-    (st.1.filter (!k.hits ·), st.2.1, st.2.2)
+    { st with cur := cowKillOpt (cowE look {} e) st.cur }
 
 private partial def cowEntryWalkLoop (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
-    (look : CowLook) (track : Bool) (cond? : Option Core.Expr) (ss : List Core.Stmt)
-    (st : List CowKey × EntryMap × Bool) : List CowKey × EntryMap × Bool :=
-  let (before, entry, changed) := st
-  let st1 := match cond? with
-    | some c => cowEntryWalkE env funcs look track c (before, entry, changed)
-    | none => (before, entry, changed)
-  let (cur, entry, changed) := cowEntryWalkStmts env funcs look track ss st1
-  let next := before.filter cur.contains
-  if next.length == before.length then (next, entry, changed)
-  else cowEntryWalkLoop env funcs look track cond? ss (next, entry, changed)
+    (look : CowLook) (track : Bool) (cond? : Option Core.Expr) (measure? : Option Core.Expr)
+    (ss : List Core.Stmt) (st : CowEntrySt) : CowEntrySt :=
+  match st.cur with
+  | none => st
+  | some before =>
+    -- Condition and measure run under the enclosing loop's break target (`st.brk`).
+    let stCond := match cond? with
+      | some c => cowEntryWalkE env funcs look track c st
+      | none => st
+    let afterCond := stCond.cur
+    let stMeas := match measure? with
+      | some m => cowEntryWalkE env funcs look track m stCond
+      | none => stCond
+    let outerBrk := stMeas.brk
+    -- Body runs under this loop's own break target (`brk := none`).
+    let stBody := cowEntryWalkStmts env funcs look track ss { stMeas with brk := none }
+    let bk := cowBoundKill ss
+    let afterBody := cowKillOpt bk stBody.cur
+    let innerBrk := cowKillOpt bk stBody.brk
+    let next := match afterBody with
+      | some ks => before.filter ks.contains
+      | none => before
+    if next.length == before.length then
+      { stBody with cur := cowMeetOpt afterCond innerBrk, brk := outerBrk }
+    else
+      cowEntryWalkLoop env funcs look track cond? measure? ss
+        { stBody with cur := some next, brk := outerBrk }
 
 private partial def cowEntryWalkStmts (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
-    (look : CowLook) (track : Bool) (ss : List Core.Stmt)
-    (st : List CowKey × EntryMap × Bool) : List CowKey × EntryMap × Bool :=
-  ss.foldl (fun st s => match s with
-    | .let _ n _ _ init =>
-      let pre := st.1
-      let (known, entry, changed) := cowEntryWalkE env funcs look track init st
-      let k : CowKill := { keys := [[n]] }
-      let known := known.filter (!k.hits ·)
-      let known := if track then (freshAssignKeys env look s pre).foldl cowPushKey known else known
-      (known, entry, changed)
-    | .letTuple _ ns init =>
-      let (known, entry, changed) := cowEntryWalkE env funcs look track init st
-      let k : CowKill := { keys := ns.filterMap fun x => x.1.map ([·]) }
-      (known.filter (!k.hits ·), entry, changed)
-    | .assign _ p v =>
-      let pre := st.1
-      let (known, entry, changed) := match selfCopy? p v with
-        | some (_, news) => news.foldl (fun st (_, e) => cowEntryWalkE env funcs look track e st) st
-        | none =>
-          let st := cowEntryWalkPl env funcs look track p st
-          let (known, entry, changed) := cowEntryWalkE env funcs look track v st
-          let known := match cowChainP p with
-            | some path => known.filter (!({ keys := [path] } : CowKill).hits ·)
-            | none => known
-          (known, entry, changed)
-      let known := if track then
-        let known := match cowWriteChain p with
-          | some wc => cowPushKey known wc
-          | none => known
-        (freshAssignKeys env look s pre).foldl cowPushKey known
-      else known
-      (known, entry, changed)
-    | .forRange _ v _ lo hi body =>
-      let st := cowEntryWalkE env funcs look track lo st
-      let (known, entry, changed) := cowEntryWalkE env funcs look track hi st
-      let known := known.filter (!({ keys := [[v]] } : CowKill).hits ·)
-      cowEntryWalkLoop env funcs look track none body (known, entry, changed)
-    | .while _ cond _ body =>
-      cowEntryWalkLoop env funcs look track (some cond) body st
-    | .forChunks _ par idx srcs body =>
-      let (known, entry, changed) := srcs.foldl (fun st b => cowEntryWalkPl env funcs look track b.src st) st
-      let k : CowKill := { keys := [idx] :: srcs.map (fun b => [b.name]) }
-      let known := known.filter (!k.hits ·)
-      if par == .cpu then
-        let (_, entry, changed) := cowEntryWalkStmts env funcs look false body ([], entry, changed)
-        let pk : CowKill := body.foldl (cowS look) {}
-        (known.filter (!pk.hits ·), entry, changed)
-      else cowEntryWalkLoop env funcs look track none body (known, entry, changed)
-    | .ret _ v => cowEntryWalkE env funcs look track v st
-    | .expr _ e =>
-      let (known, entry, changed) := cowEntryWalkE env funcs look track e st
-      let known := if track then (cowAdds look s).foldl cowPushKey known else known
-      (known, entry, changed)
-    | .brk _ => st) st
+    (look : CowLook) (track : Bool) (ss : List Core.Stmt) (st : CowEntrySt) : CowEntrySt :=
+  ss.foldl (fun st s =>
+    match st.cur with
+    | none => st
+    | some pre =>
+      match s with
+      | .let _ n _ _ init =>
+        let st := cowEntryWalkE env funcs look track init st
+        match st.cur with
+        | none => st
+        | some known =>
+          let k : CowKill := { keys := [[n]] }
+          let known := known.filter (!k.hits ·)
+          let known := if track then (freshAssignKeys env look s pre).foldl cowPushKey known else known
+          { st with cur := some known }
+      | .letTuple _ ns init =>
+        let st := cowEntryWalkE env funcs look track init st
+        let k : CowKill := { keys := ns.filterMap fun x => x.1.map ([·]) }
+        { st with cur := cowKillOpt k st.cur }
+      | .assign _ p v =>
+        let st := match selfCopy? p v with
+          | some (_, news) => news.foldl (fun (st : CowEntrySt) (pe : Nat × Core.Expr) =>
+              cowEntryWalkE env funcs look track pe.2 st) st
+          | none =>
+            let st := cowEntryWalkPl env funcs look track p st
+            let st := cowEntryWalkE env funcs look track v st
+            match cowChainP p with
+            | some path => { st with cur := cowKillOpt { keys := [path] } st.cur }
+            | none => st
+        match st.cur with
+        | none => st
+        | some known =>
+          let known := if track then
+            let known := match cowWriteChain p with
+              | some wc => cowPushKey known wc
+              | none => known
+            (freshAssignKeys env look s pre).foldl cowPushKey known
+          else known
+          { st with cur := some known }
+      | .forRange _ v _ lo hi body =>
+        let st := cowEntryWalkE env funcs look track lo st
+        let st := cowEntryWalkE env funcs look track hi st
+        let st := { st with cur := cowKillOpt { keys := [[v]] } st.cur }
+        cowEntryWalkLoop env funcs look track none none body st
+      | .while _ cond measure body =>
+        cowEntryWalkLoop env funcs look track (some cond) measure body st
+      | .forChunks _ par idx srcs body =>
+        let st := srcs.foldl (fun st b => cowEntryWalkPl env funcs look track b.src st) st
+        let k : CowKill := { keys := [idx] :: srcs.map (fun b => [b.name]) }
+        let st := { st with cur := cowKillOpt k st.cur }
+        if par == .cpu then
+          if st.cur.isNone then st else
+          let stP := cowEntryWalkStmts env funcs look false body
+            { cur := some [], brk := none, entry := st.entry, changed := st.changed }
+          let pk : CowKill := body.foldl (cowS look) {}
+          { st with cur := cowKillOpt pk st.cur, entry := stP.entry, changed := stP.changed }
+        else cowEntryWalkLoop env funcs look track none none body st
+      | .ret _ v =>
+        let st := cowEntryWalkE env funcs look track v st
+        { st with cur := none }
+      | .expr _ e =>
+        let st := cowEntryWalkE env funcs look track e st
+        match st.cur with
+        | none => st
+        | some known =>
+          let known := if track then (cowAdds look s).foldl cowPushKey known else known
+          { st with cur := some known }
+      | .brk _ =>
+        { st with cur := none, brk := cowMeetOpt st.brk st.cur }) st
 end
 
 /-- Interprocedural entry-unique `&mut Buf` (and `&mut Record.<Buf field>`) propagation. -/
@@ -1707,9 +1759,10 @@ def cowEntryUnique (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
       if let some b := f.body then
         let track := !f.isSuspend
         let known := if track then entry.getD n [] else []
-        let (_, entry', ch) := cowEntryWalkE env funcs look track b (known, entry, changed)
-        entry := entry'
-        changed := ch
+        let st := cowEntryWalkE env funcs look track b
+          { cur := some known, brk := none, entry, changed }
+        entry := st.entry
+        changed := st.changed
   entry
 
 mutual
