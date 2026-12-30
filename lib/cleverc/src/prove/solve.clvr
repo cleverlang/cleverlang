@@ -1,0 +1,382 @@
+package cleverc
+
+import self.base.*
+import self.core.*
+import self.flow.feq
+import std.strings.*
+
+// A claim decided: gates, clauses, a refutation from the small solver or from CaDiCaL, and its check.
+
+const pvMaxGates: U64 = 4000000u64
+// conflicts before CaDiCaL is asked; and all that shrinking a counterexample may take (a number of
+// them, not a time, so that the same claim always gives the same one)
+const pvFirst: U64 = 200u64
+const pvShrink: U64 = 60000u64
+
+const PO_PROVEN: U64 = 0u64
+const PO_FALSE: U64 = 1u64
+const PO_LEAN: U64 = 2u64      // not decided here
+// witness: the least inputs at which the claim is false, or traps; found: the first ones
+data PvOutcome(val kind: U64,val traps: Bool,val witness: Buf<U128>,val why: Bytes,val found: Buf<U128>)
+
+// What a worker needs beside the claims. dir: for files, made when it is needed; files: how many a
+// worker made in it for claim `job`.
+data PvTools(val cadical: Bytes,val dir: Bytes,val cache: Bytes)
+data PvCount(val job: U64,val files: U64)
+
+fun pvOutcome(kind: U64,why: Bytes): PvOutcome = PvOutcome(kind,false,Buf<U128>(),why,Buf<U128>())
+
+// ---- CaDiCaL ----
+
+partial fun pvPath(dir: &Bytes,name: &Bytes): Bytes { var b = Buf<U8>(); b.append(dir); b.push(47); b.append(name); b }
+partial fun pvWrite(fs: &mut Fs,path: &Bytes,text: &Bytes): Bool {
+  val h = fs.open(path,1)
+  if (h == 0) { return false }
+  val n = fs.write(h,text)
+  fs.close(h) == 0 && n == text.len
+}
+partial fun pvRead(fs: &mut Fs,path: &Bytes): Bytes {
+  val n = fs.size(path)
+  if (n == fsFail || n == 0) { return Bytes() }
+  val h = fs.open(path,0)
+  if (h == 0) { return Bytes() }
+  var b = Bytes.zeros(n)
+  val got = fs.read(h,b)
+  fs.close(h)
+  if (got == n) b else Bytes()
+}
+// Asked for a refutation, or with `model` for inputs that make the claim false.
+partial fun pvCadical(fs: &mut Fs,proc: &mut Proc,clock: &mut Clock,k: &mut PvCount,t: &PvTools,c: &Cnf,seconds: U64,model: Bool): SatAnswer {
+  val none = SatAnswer(SAT_GAVE_UP,Bytes(),Buf<U8>())
+  fs.mkdir(t.dir)
+  k.files += 1
+  val stem = "${k.job}-${k.files}"
+  val cnf = pvPath(t.dir,"$stem.cnf".utf8)
+  val lrat = pvPath(t.dir,"$stem.lrat".utf8)
+  if (!pvWrite(fs,cnf,c.dimacs())) { fs.remove(cnf); return none }
+  var a = Buf<Bytes>()
+  a.push(cnf.share())
+  if (!model) {
+    a.push(lrat.share())
+    a.push(b"--lrat")
+    a.push(b"--binary=true")
+    a.push(b"--shrink=0")
+    a.push(b"--unsat")
+  }
+  a.push(b"--quiet")
+  a.push(b"-t")
+  a.push(coreNat(seconds))
+  val r = proc.run(t.cadical,a)
+  fs.remove(cnf)
+  if (r == null) { return none }
+  var answer = none
+  if (r.status == 20 && !model) {
+    // (its text form begins with a number)
+    val b = pvRead(fs,lrat)
+    val text = b.len != 0 && b[0] >= 48 && b[0] <= 57
+    answer = SatAnswer(SAT_REFUTED,if (text) lratOfText(b) else b,Buf<U8>())
+  }
+  else if (r.status == 20) { answer = SatAnswer(SAT_REFUTED,Bytes(),Buf<U8>()) }
+  else if (r.status == 10) { answer = SatAnswer(SAT_MODEL,Bytes(),if (model) pvModel(r.out,c.vars) else Buf<U8>()) }
+  if (!model) { fs.remove(lrat) }
+  answer
+}
+// `v 1 -2 .. 0` lines
+partial fun pvModel(out: &Bytes,vars: U64): Buf<U8> {
+  var m = Buf<U8>.zeros(2*vars+2)
+  var i = 0u64
+  while (i < out.len) {
+    val isV = out[i] == 118
+    while (i < out.len && out[i] != 10) {
+      if (isV && ((out[i] >= 48 && out[i] <= 57) || out[i] == 45)) {
+        var neg = 0u64
+        if (out[i] == 45) { neg = 1; i += 1 }
+        var v = 0u64
+        while (i < out.len && out[i] >= 48 && out[i] <= 57 && v < 1000000000) { v = v*10+(out[i]-48).toU64(); i += 1 }
+        if (v != 0 && v <= vars) { m[2*v+neg] = 1 }
+        continue
+      }
+      i += 1
+    }
+    i += 1
+  }
+  m
+}
+
+// ---- certificates kept ----
+
+// A refutation that took long is kept under the SHA-256 of its clauses. Fs has no way to a cache
+// outside this directory, so cat and cp do it. A file found is a certificate like any other.
+partial fun pvCacheFile(t: &PvTools,c: &Cnf): Bytes {
+  if (t.cache.len == 0) { return Bytes() }
+  var b = Buf<U8>.withCapacity(c.lits.len*4+c.at.len)
+  b.append(b"clever native lrat 1\n")
+  for (i in 0u64 until c.lits.len) { b.pushLe32(c.lits[i]) }
+  for (i in 1u64 until c.at.len) { b.push((c.at[i]-c.at[i-1]).truncU8()) }
+  var name = Buf<U8>()
+  name.append(sha256Hex(b))
+  name.append(b".lrat")
+  pvPath(t.cache,name)
+}
+partial fun pvTool(fs: &mut Fs,proc: &mut Proc,clock: &mut Clock,k: &mut PvCount,tool: &Bytes,x: &Bytes,y: &Bytes): ProcOutput? {
+  var a = Buf<Bytes>()
+  a.push(pvOwn(x))
+  if (y.len != 0) { a.push(pvOwn(y)) }
+  proc.run(tool,a)
+}
+partial fun pvKeep(fs: &mut Fs,proc: &mut Proc,clock: &mut Clock,k: &mut PvCount,t: &PvTools,file: &Bytes,proof: &Bytes) {
+  fs.mkdir(t.dir)
+  k.files += 1
+  val part = "${k.job}-${k.files}"
+  val here = pvPath(t.dir,part.utf8)
+  if (pvWrite(fs,here,proof)) {
+    pvTool(fs,proc,clock,k,b"/bin/mkdir",b"-p",t.cache)
+    // under its name in one step
+    val there = pvPath(t.cache,"tmp${clock.now()}-$part".utf8)
+    pvTool(fs,proc,clock,k,b"/bin/cp",here,there)
+    pvTool(fs,proc,clock,k,b"/bin/mv",there,file)
+  }
+  fs.remove(here)
+}
+
+// ---- counterexamples ----
+
+partial fun PvClaim.good(&this,at: &Buf<U128>,room: &mut Buf<U128>): Bool {
+  this.d.eval(at,room)
+  room[this.ok.toU64()] == 1 && room[this.holds.toU64()] == 1
+}
+// The first of a few fixed and pseudo-random inputs at which the claim is false or traps.
+partial fun PvClaim.quick(&this,room: &mut Buf<U128>): Buf<U128>? {
+  val n = this.inputs.len
+  var seed = 0x9e3779b97f4a7c15u64
+  for (k in 0u64 until (if (n == 0) 1u64 else 28u64)) {
+    var at = Buf<U128>()
+    for (j in 0u64 until n) {
+      val v = if (k == 0) 0u128 else if (k == 1) 1u128 else if (k == 2) ~0u128 else if (k == 3) j.toU128()
+        else if (k == 4) j.toU128()+1 else if (k == 5) 1u128 << 63 else if (k == 6) 1u128 << 31 else if (k == 7) 0xFFFFFFFFu128
+        else if (k == 8) 0xFFFFFFFFFFFFFFFFu128 else if (k == 9) 100u128 else {
+          val h = seed.toU128() *% (j+1).toU128() *% 0x5851f42d4c957f2du128 +% k.toU128() *% 0x14057b7ef767814fu128
+          if (k%3 == 0) h%8 else if (k%3 == 1) h%300 else h
+        }
+      at.push(v & wordMask(this.inputs[j].w))
+    }
+    seed = seed *% 6364136223846793005u64 +% 1442695040888963407u64
+    if (!this.good(at,room)) { return Some(at) }
+  }
+  null
+}
+// The inputs of a model of the clauses. (A bit that nothing depends on is 0.)
+partial fun PvClaim.inputsOf(&this,c: &Circuit,varOf: &Buf<U32>,model: &Buf<U8>): Buf<U128> {
+  var at = Buf<U128>.zeros(this.inputs.len)
+  for (k in 0u64 until this.d.op.len) {
+    if (this.d.op[k] != W_VAR) { continue }
+    var x = 0u128
+    for (i in 0u64 until this.d.w[k].toU64()) {
+      val v = varOf[(c.bits[c.at[k]+i] >> 1).toU64()].toU64()
+      if (v != 0 && model[2*v] == 1) { x = x | (1u128 << i.toU128()) }
+    }
+    at[this.d.a[k].toU64()] = x
+  }
+  at
+}
+// The value v made smaller, input by input, while the claim stays false: 0, 1, 2, half of it, and
+// it without one of its bits.
+partial fun PvClaim.descend(&this,start: Buf<U128>,room: &mut Buf<U128>,tries: &mut U64): Buf<U128> {
+  var at = start
+  var again = true
+  while (again) {
+    again = false
+    for (i in 0u64 until at.len) {
+      var more = true
+      while (more) {
+        more = false
+        val v = at[i]
+        for (c in 0u64 until 5u64+this.inputs[i].w) {
+          var x = v
+          if (c < 3) { x = c.toU128() } else if (c == 3) { x = v/2 } else if (c == 4) { x = if (v == 0) 0 else v-1 }
+          else {
+            val b = 1u128 << (this.inputs[i].w-1-(c-5)).toU128()
+            if ((v & b) != 0) { x = v-b }
+          }
+          if (x >= v) { continue }
+          if (tries == 0) { return at }
+          tries -= 1
+          at[i] = x
+          if (!this.good(at,room)) { more = true; again = true; break }
+          at[i] = v
+        }
+      }
+    }
+  }
+  at
+}
+// The clauses with those that say: the inputs before `i` are those of `at`, and input i is at most
+// `most`. wires[j]: the term of input j.
+partial fun PvClaim.bounded(&this,c: &Circuit,cnf: &Cnf,varOf: &Buf<U32>,wires: &Buf<U64>,at: &Buf<U128>,i: U64,most: U128): Cnf {
+  var r = Cnf(cnf.vars,cnf.lits.share(),cnf.at.share())
+  for (j in 0u64 until i+1) {
+    if (wires[j] == pvNone) { continue }
+    val from = c.at[wires[j]]
+    val w = this.inputs[j].w
+    for (b in 0u64 until w) {
+      val v = varOf[(c.bits[from+b] >> 1).toU64()]
+      if (v == 0) { continue }
+      if (j < i) {
+        r.lits.push(2*v | (if (((at[j] >> b.toU128()) & 1) == 1) 0u32 else 1u32))
+        r.end()
+      } else if (((most >> b.toU128()) & 1) == 0) {
+        // not this bit, unless one above it that `most` has is missing
+        var free = false
+        val start = r.lits.len
+        r.lits.push(2*v | 1)
+        for (h in b+1 until w) {
+          if (((most >> h.toU128()) & 1) == 0) { continue }
+          val u = varOf[(c.bits[from+h] >> 1).toU64()]
+          if (u == 0) { free = true } else { r.lits.push(2*u | 1) }
+        }
+        if (free) { r.lits.truncate(start) } else { r.end() }
+      }
+    }
+  }
+  r
+}
+// The least counterexample, input by input, from any; not the least when that takes too much.
+partial fun PvClaim.shrink(&this,start: Buf<U128>,c: &Circuit,cnf: &Cnf,varOf: &Buf<U32>): Buf<U128> {
+  var left = pvShrink
+  var room = Buf<U128>()
+  var tries = 20000u64
+  var at = this.descend(start,room,tries)
+  if (cnf.vars == 0) { return at }
+  var wires = Buf<U64>()
+  for (j in 0u64 until this.inputs.len) { wires.push(pvNone) }
+  for (j in 0u64 until this.d.op.len) { if (this.d.op[j] == W_VAR) { wires[this.d.a[j].toU64()] = j } }
+  for (i in 0u64 until at.len) {
+    var lo = 0u128
+    var first = true
+    while (lo < at[i]) {
+      val hi = at[i]
+      val mid = if (first) hi-1 else lo+(hi-lo)/2
+      first = false
+      val q = this.bounded(c,cnf,varOf,wires,at,i,mid)
+      val r = satSolve(q,left)
+      left -= coreMin(left,r.spent)
+      if (r.kind == SAT_GAVE_UP) { return at }
+      if (r.kind == SAT_REFUTED) { lo = mid+1; continue }
+      val x = this.inputsOf(c,varOf,r.model)
+      if (x[i] > mid || this.good(x,room)) { return at }
+      for (j in 0u64 until i) { if (x[j] != at[j]) { return at } }
+      at = x
+    }
+  }
+  at
+}
+partial fun PvClaim.refute(&this,start: Buf<U128>,c: &Circuit,cnf: &Cnf,varOf: &Buf<U32>): PvOutcome {
+  val at = this.shrink(start.share(),c,cnf,varOf)
+  var room = Buf<U128>()
+  this.d.eval(at,room)
+  val traps = room[this.ok.toU64()] == 0
+  wordMust(traps || room[this.holds.toU64()] == 0)
+  PvOutcome(PO_FALSE,traps,at,Bytes(),start)
+}
+
+// ---- the decision ----
+
+partial fun PvClaim.decide(&this,fs: &mut Fs,proc: &mut Proc,clock: &mut Clock,k: &mut PvCount,t: &PvTools,seconds: U64): PvOutcome {
+  if (this.d.gates() > pvMaxGates) { return pvOutcome(PO_LEAN,b"a circuit of too many gates") }
+  var room = Buf<U128>()
+  val quick = this.quick(room)
+  var c = blast(this.d)
+  val goal = c.g.and(c.bits[c.at[this.ok.toU64()]],c.bits[c.at[this.holds.toU64()]])
+  var varOf = Buf<U32>()
+  val cnf = c.g.cnf(goal,varOf)
+  if (quick != null) { return this.refute(quick,c,cnf,varOf) }
+  var r = satSolve(cnf,pvFirst)
+  if (r.kind == SAT_REFUTED && lratCheck(cnf,r.proof)) { return pvOutcome(PO_PROVEN,Bytes()) }
+  if (r.kind != SAT_MODEL) {
+    val file = pvCacheFile(t,cnf)
+    if (file.len != 0) {
+      val kept = pvTool(fs,proc,clock,k,b"/bin/cat",file,b"")
+      if (kept != null && kept.status == 0 && lratCheck(cnf,kept.out)) { return pvOutcome(PO_PROVEN,Bytes()) }
+    }
+    val begin = clock.now()
+    r = pvCadical(fs,proc,clock,k,t,cnf,seconds,false)
+    if (r.kind == SAT_REFUTED) {
+      if (!lratCheck(cnf,r.proof)) { return pvOutcome(PO_LEAN,b"the refutation is not one") }
+      if (file.len != 0 && clock.now()-begin >= 500000000) {
+        val short = lratTrim(cnf,r.proof.share())
+        if (short.len <= 33554432) { pvKeep(fs,proc,clock,k,t,file,short) }
+      }
+      return pvOutcome(PO_PROVEN,Bytes())
+    }
+    if (r.kind == SAT_MODEL) { r = pvCadical(fs,proc,clock,k,t,cnf,seconds,true) }
+    if (r.kind != SAT_MODEL) { return pvOutcome(PO_LEAN,b"the solver did not finish") }
+  }
+  val at = this.inputsOf(c,varOf,r.model)
+  if (this.good(at,room)) { return pvOutcome(PO_LEAN,b"the solver's inputs do not refute the claim") }
+  this.refute(at,c,cnf,varOf)
+}
+
+// Claims as `next` gives them, until none is left. A task returns numbers only: an outcome is its
+// claim, kind, traps, the length of the witness, its halves and those of `found`, the length of `why` and its bytes.
+partial fun pvWork(files: Fs,procs: Proc,time: Clock,t: &PvTools,claims: &Buf<PvClaim>,seconds: &Buf<U64>,next: &Atomic<U64>): Buf<U64> {
+  var fs = files
+  var proc = procs
+  var clock = time
+  var k = PvCount(0,0)
+  var out = Buf<U64>()
+  // (tasks may not share what they were not given)
+  val mine = PvTools(pvOwn(t.cadical),pvOwn(t.dir),pvOwn(t.cache))
+  while (true) {
+    val j = next.fetchAdd(1u64)
+    if (j >= claims.len) { return out }
+    k.job = j
+    val r = claims[j].decide(fs,proc,clock,k,mine,seconds[j])
+    out.push(j)
+    out.push(r.kind)
+    out.push(if (r.traps) 1 else 0)
+    out.push(r.witness.len)
+    for (i in 0u64 until r.witness.len) { out.push(r.witness[i].truncU64()); out.push((r.witness[i] >> 64).truncU64()) }
+    for (i in 0u64 until r.found.len) { out.push(r.found[i].truncU64()); out.push((r.found[i] >> 64).truncU64()) }
+    out.push(r.why.len)
+    for (i in 0u64 until r.why.len) { out.push(r.why[i].toU64()) }
+  }
+  out
+}
+partial fun pvOutcomes(b: &Buf<U64>,claims: U64): Buf<PvOutcome> {
+  var out = Buf<PvOutcome>()
+  for (i in 0u64 until claims) { out.push(pvOutcome(PO_LEAN,b"no answer")) }
+  var i = 0u64
+  while (i < b.len) {
+    var o = pvOutcome(b[i+1],Bytes())
+    val j = b[i]
+    o.traps = b[i+2] == 1
+    val n = b[i+3]
+    i += 4
+    for (k in 0u64 until n) { o.witness.push(b[i+2*k].toU128() | b[i+2*k+1].toU128() << 64) }
+    i += 2*n
+    if (o.kind == PO_FALSE) {
+      for (k in 0u64 until n) { o.found.push(b[i+2*k].toU128() | b[i+2*k+1].toU128() << 64) }
+      i += 2*n
+    }
+    val m = b[i]
+    i += 1
+    for (k in 0u64 until m) { o.why.push(b[i+k].truncU8()) }
+    i += m
+    out[j] = o
+  }
+  out
+}
+partial fun pvOwn(b: &Bytes): Bytes { var r = Buf<U8>.withCapacity(b.len); r.append(b); r }
+suspend fun pvWorkers(fs: Fs,proc: Proc,clock: Clock,t: &PvTools,claims: &Buf<PvClaim>,seconds: &Buf<U64>,next: &Atomic<U64>,width: U64): Buf<U64> {
+  if (width <= 1) { return pvWork(fs,proc,clock,t,claims,seconds,next) }
+  val (f1,f2) = fs.split()
+  val (p1,p2) = proc.split()
+  val (c1,c2) = clock.split()
+  scope {
+    val a = spawn { pvWorkers(f1,p1,c1,t,claims,seconds,next,width/2) }
+    val b = spawn { pvWorkers(f2,p2,c2,t,claims,seconds,next,width-width/2) }
+    var out = a.await()
+    out.append(b.await())
+    out
+  }
+}
