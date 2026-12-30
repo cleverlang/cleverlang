@@ -21,7 +21,7 @@ import isa.*
 const SH_DEF: U8 = 1u8     // def mD; uses mA, mB, mC
 const SH_USE: U8 = 2u8     // uses mA, mB, mC
 const SH_MOV: U8 = 3u8     // copy mD <- mA (same class)
-const SH_CALL: U8 = 4u8    // uses arg registers (aux: int count | float count << 8); defs every caller-saved register
+const SH_CALL: U8 = 4u8    // uses arg registers (aux: int count | float count << 8 | CALL_KEEP); defs the caller-saved registers
 const SH_RET: U8 = 5u8     // uses return registers (aux: int count | float count << 8)
 const SH_SYS: U8 = 6u8     // system call: uses tSys[0 .. aux]; defs tSysDef
 const SH_DU: U8 = 7u8      // mD is used and defined; uses mA, mB, mC
@@ -29,6 +29,10 @@ const SH_BR: U8 = 8u8      // a branch to block mImm (uses mA, mB if not NONE)
 const SH_DEF2: U8 = 9u8    // defs mD and mC (two results, e.g. x86 mul/div); uses mA, mB
 const SH_NONE: U8 = 10u8
 const SH_DEF2U: U8 = 11u8   // defs mD and mC; uses mA, mB and mC (x86 div: rdx is the dividend's high half)
+// SH_CALL of a function that keeps so many registers that values stay in them: the allocator does not cut
+// the ranges it splits here, as it does at a call that takes every caller-saved register
+const SH_KEEP: U8 = 12u8
+fun isCallShape(sh: U8): Bool = sh == SH_CALL || sh == SH_KEEP
 
 const RG_FIRSTV: U32 = 64u32
 
@@ -130,6 +134,37 @@ partial fun Mf.add(&mut this, op: U8, shape: U8, d: U32, a: U32, b: U32, c: U32,
   i
 }
 
+// ---- the caller-saved registers that a call leaves alone (arm64) ----
+// A keep set names registers that a function hands back as it got them, though the calling convention
+// lets it change them: bits 0..17 are x0..x17, 18..25 v0..v7, and 26..29 v16..v31, four in each. 0, the
+// convention, promises nothing. x30 has no bit: every bl writes it. A keep set is in the flags of a
+// function (FF_KEEP_AT) and in the aux word of a call (CALL_KEEP).
+const KEEP_BITS: U64 = 0x3FFFFFFFu64
+const KEEP_VECS: U64 = 0x3FFC0000u64
+const FF_KEEP_AT: U64 = 34u64       // above FF_SCRUB and FF_DIT
+const CALL_KEEP: U64 = 17u64        // above the argument counts and the bit of FF_PRESERVE
+// what FF_PRESERVE promises: x3..x15 and the vector registers
+const KEEP_MOST: U64 = 0x3FFCFFF8u64
+
+// the registers of keep set k, a bit each
+fun keepRegs(k: U64): U64 {
+  var s = (k & 0x3FFFFu64) | (((k >> 18u64) & 0xFFu64) << 32u64)
+  for (q in 0u64 until 4u64) { if (((k >> (26u64 +% q)) & 1u64) == 1u64) { s = s | (0xFu64 << ((48u64 +% 4u64 *% q) & 63u64)) } }
+  s
+}
+// the keep set of a function that may change the registers `clob`
+fun keepOutside(clob: U64): U64 {
+  var k = (~clob & 0x3FFFFu64) | (((~clob >> 32u64) & 0xFFu64) << 18u64)
+  for (q in 0u64 until 4u64) { if (((clob >> ((48u64 +% 4u64 *% q) & 63u64)) & 0xFu64) == 0u64) { k = k | (1u64 << (26u64 +% q)) } }
+  k
+}
+// the shape of a call with keep set k: do at least four of x3..x15 stay?
+fun callShape(k: U64): U8 {
+  var n = 0u64
+  for (r in 3u64 until 16u64) { n = n +% ((k >> r) & 1u64) }
+  if (n >= 4u64) SH_KEEP else SH_CALL
+}
+
 partial fun Mf.beginBlock(&mut this, depth: U32): U32 {
   val b = this.bStart.len.truncU32()
   this.bStart.push(this.mOp.len.truncU32())
@@ -148,13 +183,17 @@ partial fun Mf.defsOf(&this, i: U64, out: &mut Buf<U32>) {
   } else if (sh == SH_DEF2 || sh == SH_DEF2U) {
     if (this.mD[i] != NONE) { out.push(this.mD[i]) }
     if (this.mC[i] != NONE) { out.push(this.mC[i]) }
-  } else if (sh == SH_CALL) {
+  } else if (isCallShape(sh)) {
     if ((this.mAux[i] & (1u64 << 16u64)) != 0u64) {
       // preserve_most cold arm64 runtime call: only x0..x2, x16, x17, x30 are clobbered
       out.push(0u32); out.push(1u32); out.push(2u32)
       out.push(16u32); out.push(17u32); out.push(30u32)
     } else {
-      for (k in 0u64 until this.tCaller.len) { out.push(this.tCaller[k]) }
+      val kept = keepRegs((this.mAux[i] >> CALL_KEEP) & KEEP_BITS)
+      for (k in 0u64 until this.tCaller.len) {
+        val r = this.tCaller[k]
+        if (((kept >> r.toU64()) & 1u64) == 0u64) { out.push(r) }
+      }
     }
   } else if (sh == SH_SYS) {
     for (k in 0u64 until this.tSysDef.len) { out.push(this.tSysDef[k]) }
@@ -164,13 +203,13 @@ partial fun Mf.defsOf(&this, i: U64, out: &mut Buf<U32>) {
 partial fun Mf.usesOf(&this, i: U64, out: &mut Buf<U32>) {
   out.clear()
   val sh = this.mShape[i]
-  if (sh == SH_CALL && this.mA[i] != NONE) { out.push(this.mA[i]) }
-  if (sh == SH_CALL || sh == SH_RET) {
+  val call = isCallShape(sh)
+  if (call && this.mA[i] != NONE) { out.push(this.mA[i]) }
+  if (call || sh == SH_RET) {
     val ni = this.mAux[i] & 255u64
     val nf = (this.mAux[i] >> 8u64) & 255u64
-    val gs = if (sh == SH_CALL) ni else ni
-    for (k in 0u64 until gs) { out.push(if (sh == SH_CALL) this.tArgG[k] else this.tRetG[k]) }
-    for (k in 0u64 until nf) { out.push(if (sh == SH_CALL) this.tArgF[k] else this.tRetF[k]) }
+    for (k in 0u64 until ni) { out.push(if (call) this.tArgG[k] else this.tRetG[k]) }
+    for (k in 0u64 until nf) { out.push(if (call) this.tArgF[k] else this.tRetF[k]) }
     return
   }
   if (sh == SH_SYS) {
@@ -342,7 +381,7 @@ partial fun Mf.buildGraph(&this, g: &mut Ig) {
         g.mvB.push(this.mA[i])
         g.mvW.push(wgt)
       }
-      if (this.mShape[i] == SH_CALL && (this.mAux[i] & (1u64 << 16u64)) == 0u64) {
+      if (this.mShape[i] == SH_CALL && (this.mAux[i] >> 16u64) == 0u64) {
         for (w in 0u64 until words) {
           var x = live[w]
           while (x != 0u64) {

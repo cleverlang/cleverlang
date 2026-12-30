@@ -20,6 +20,7 @@ data Obj(
   val fixTgt: Buf<U64>,
   val stats: Buf<U64>,
   val gMOff: Buf<U64>,      // per global: offset in the writable data segment (mutable globals)
+  val clob: Buf<U64>,       // per IR function, when it is wanted: what its own instructions change (clobbersA64)
   val fnObj: Buf<U64>       // per IR function: its stack slots, as bytes below the entry SP (top, bottom)
 )
 
@@ -40,7 +41,7 @@ const FX_RIPFN: U8 = 6u8     // rip-relative lea of a function's address (x86-64
 const FX_B: U8 = 7u8         // tail-call b (arm64)
 const FX_SCRUB: U8 = 8u8     // the scrub size of the function it is in (scrub.clvr)
 
-partial fun newObj(): Obj = Obj(Bytes(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>.zeros(16u64), Buf<U64>(), Buf<U64>())
+partial fun newObj(): Obj = Obj(Bytes(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>.zeros(16u64), Buf<U64>(), Buf<U64>(), Buf<U64>())
 
 partial fun Obj.w32(&mut this, x: U32) { put32(this.text, x.toU64()) }
 
@@ -63,6 +64,7 @@ const FR_SPILLOFF: U64 = 10u64 // per-spill-slot SP byte offsets follow at 10 + 
 // callee-saved registers the function uses (general x19..x28, vector v8..v15; FF_PRESERVE cold
 // runtime helpers additionally save x3..x15 and all vector registers v0..v31 so hot loops keep them live;
 // leaf/tail-only FF_PRESERVE helpers only save the registers they actually touch)
+// (a function with a keep set saves those of its registers that it, or what it calls, changes)
 partial fun savedRegs(m: &M, f: U32, mf: &Mf, g: &mut Buf<U32>, fl: &mut Buf<U32>) {
   val pres = (m.fFlags[f.toU64()] & FF_PRESERVE) != 0u64
   var slim = pres && mf.regs[MR_HASCALL] == 0u64
@@ -74,12 +76,38 @@ partial fun savedRegs(m: &M, f: U32, mf: &Mf, g: &mut Buf<U32>, fl: &mut Buf<U32
   if (pres) {
     for (r in 3u64 until 16u64) { if (!slim || mf.usedPhys[r] == 1u8) { g.push(r.truncU32()) } }
   }
+  val keep = if (pres) 0u64 else promiseOf(m, f.toU64())
+  val lost = if (keep == 0u64) 0u64 else keepRegs(keep) & clobbersA64(m, mf, true)
+  for (r in 0u64 until 18u64) { if (((lost >> r) & 1u64) == 1u64) { g.push(r.truncU32()) } }
   for (r in 19u64 until 29u64) { if (mf.usedPhys[r] == 1u8) { g.push(r.truncU32()) } }
   if (pres && (m.fFlags[f.toU64()] & FF_NOVEC) == 0u64) {
     for (r in 0u64 until 32u64) { if (!slim || mf.usedPhys[32u64 + r] == 1u8) { fl.push((32u64 + r).truncU32()) } }
   } else {
     for (r in 8u64 until 16u64) { if (mf.usedPhys[32u64 + r] == 1u8) { fl.push((32u64 + r).truncU32()) } }
   }
+  for (r in 32u64 until 64u64) { if (((lost >> r) & 1u64) == 1u64) { fl.push(r.truncU32()) } }
+}
+
+// The registers that the instructions of mf write (all 64: a bit each). With calls: and what the
+// functions it calls may change. A tail call is not one of them: it runs behind the epilogue.
+partial fun clobbersA64(m: &M, mf: &Mf, calls: Bool): U64 {
+  var s = (1u64 << 16u64) | (1u64 << 17u64)     // scratch registers of the emitter
+  var all = 0u64
+  for (k in 0u64 until mf.tCaller.len) { all = all | (1u64 << mf.tCaller[k].toU64()) }
+  for (i in 0u64 until mf.mOp.len) {
+    val op = mf.mOp[i]
+    if (op == 0u8) { continue }
+    if (mf.mShape[i] == SH_SYS) { for (k in 0u64 until mf.tSysDef.len) { s = s | (1u64 << mf.tSysDef[k].toU64()) } }
+    else if (op == A_BL) { if (calls) { s = s | (all & ~keepRegs(keepOf(m, mf.mImm[i]))) } }
+    else if (isCallShape(mf.mShape[i])) { s = s | all }
+    else if (mf.mShape[i] != SH_USE && mf.mShape[i] != SH_BR && mf.mShape[i] != SH_RET) {
+      if (mf.mD[i] < 64u32) { s = s | (1u64 << mf.mD[i].toU64()) }
+      if ((mf.mShape[i] == SH_DEF2 || mf.mShape[i] == SH_DEF2U) && mf.mC[i] < 64u32) { s = s | (1u64 << mf.mC[i].toU64()) }
+    }
+  }
+  // v31 is the emitter's scratch register between vector instructions
+  if ((s >> 32u64) != 0u64) { s = s | (1u64 << 63u64) }
+  s
 }
 
 partial fun layoutFrame(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
@@ -399,7 +427,7 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   // the blocks that run with the frame, when not all do
   var inF = Buf<U8>()
   val sw = post && fr.v[FR_HAS] != 0u64 && mf.shrinkFrameA64(m, f, g, fl, inF)
-  if (!sw && fr.v[FR_HAS] != 0u64 && fl.len > 0u64 && (m.fFlags[f.toU64()] & FF_PRESERVE) == 0u64) {
+  if (!sw && fr.v[FR_HAS] != 0u64 && fl.len > 0u64 && promiseOf(m, f.toU64()) == 0u64) {
     if (!findFpShrinkWrap(mf, fl, swSave, swInD, swExitPos)) { swSave = NONE }
   }
   // the body; conditional branches reach +-1 MiB: when one does not, emit again with every
@@ -416,6 +444,7 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
       o.fixTgt.pop()
     }
   }
+  if (f.toU64() < o.clob.len) { o.clob[f.toU64()] = clobbersA64(m, mf, false) }
 }
 
 partial fun isCondA64(op: U8): Bool = op == A_BCC || op == A_CBZ || op == A_CBNZ || op == A_TBZ || op == A_TBNZ
@@ -1672,7 +1701,7 @@ partial fun Mf.pairA64(&mut this, m: &M, f: U32, fr: &Frame) {
   var taken = Buf<U8>.zeros(this.slotOff.len)
   for (i in 0u64 until this.mOp.len) { if (this.mOp[i] == A_SLOTADDR) { taken[m.sLoc[this.mImm[i]].toU64()] = 1u8 } }
   // (what a function that preserves the vector registers saves is settled by now)
-  val vecs = (m.fFlags[f.toU64()] & FF_PRESERVE) == 0u64
+  val vecs = promiseOf(m, f.toU64()) == 0u64
   var seen = Buf<U64>()       // the live instructions behind i
   for (b in 0u64 until this.bStart.len) {
     val first = this.bStart[b].toU64()
@@ -1921,15 +1950,16 @@ partial fun Mf.shrinkFrameA64(&mut this, m: &M, f: U32, g: &Buf<U32>, fl: &Buf<U
   val saved = regMask(g) | regMask(fl) | (1u64 << 29u64)
   // (one that preserves nearly all registers has none to spare)
   val pres = (m.fFlags[f.toU64()] & FF_PRESERVE) != 0u64
+  val avoid = keepRegs(promiseOf(m, f.toU64()))
   var c = flowA64(this)
-  if (this.wrapFlowA64(c, saved, pres, inF)) { return true }
+  if (this.wrapFlowA64(c, saved, avoid, pres, inF)) { return true }
   // again with a block between the entry and what it goes on to
   val at0 = this.bStart[0u64]
   val end0 = this.bEnd[0u64]
   val nOps = this.mOp.len
   if (!this.splitEntryA64(c)) { return false }
   c = flowA64(this)
-  if (this.wrapFlowA64(c, saved, pres, inF)) { return true }
+  if (this.wrapFlowA64(c, saved, avoid, pres, inF)) { return true }
   // as it was
   this.bStart[0u64] = at0
   this.bEnd[0u64] = end0
@@ -2039,7 +2069,8 @@ partial fun endsA64(mf: &Mf, c: &FlowA64, x: U64): Bool {
   c.sAt[y] == c.sAt[y + 1u64]
 }
 
-partial fun Mf.wrapFlowA64(&mut this, c: &FlowA64, saved: U64, pres: Bool, inF: &mut Buf<U8>): Bool {
+// (avoid: registers that the function keeps, and may not use without saving them)
+partial fun Mf.wrapFlowA64(&mut this, c: &FlowA64, saved: U64, avoid: U64, pres: Bool, inF: &mut Buf<U8>): Bool {
   val nb = this.bStart.len
   var tmp = Buf<U32>()
   // 1: needs the frame; 2: only reads callee-saved registers, which others may stand in for
@@ -2056,10 +2087,10 @@ partial fun Mf.wrapFlowA64(&mut this, c: &FlowA64, saved: U64, pres: Bool, inF: 
     }
     if (b > 0u64 && need[b] == 2u8) { reads = true }
   }
-  if (this.wrapA64(c, need, saved, pres, inF)) { return true }
+  if (this.wrapA64(c, need, saved, avoid, pres, inF)) { return true }
   if (!reads) { return false }
   for (b in 0u64 until nb) { if (need[b] == 2u8) { need[b] = 1u8 } }
-  this.wrapA64(c, need, saved, pres, inF)
+  this.wrapA64(c, need, saved, avoid, pres, inF)
 }
 
 // the short end that block x, which has no part in the frame, only leads to (NONE: there is none)
@@ -2112,7 +2143,7 @@ partial fun liveAtA64(mf: &Mf, c: &FlowA64, bs: &Buf<U32>): U64 {
 }
 
 // shrinkFrameA64 for one choice of the blocks that need the frame. Changes nothing when it returns false.
-partial fun Mf.wrapA64(&mut this, c: &FlowA64, need: &Buf<U8>, saved: U64, pres: Bool, inF: &mut Buf<U8>): Bool {
+partial fun Mf.wrapA64(&mut this, c: &FlowA64, need: &Buf<U8>, saved: U64, avoid: U64, pres: Bool, inF: &mut Buf<U8>): Bool {
   val nb = c.live.len
   // the region, and the ends that both sides reach; end[x]: the end that x is joined with
   var inR = Buf<U8>.zeros(nb)
@@ -2240,7 +2271,7 @@ partial fun Mf.wrapA64(&mut this, c: &FlowA64, need: &Buf<U8>, saved: U64, pres:
       if (!passableA64(this, i) || this.mShape[i] == SH_DU || this.mD[i] >= 32u32) { return false }
       if (defs.len == 0u64) {
         // x1 .. x15 that nothing here uses, and no head expects
-        spare = 0xFFFEu64 & ~(wrO | rdO | saved | liveAtA64(this, c, heads))
+        spare = 0xFFFEu64 & ~(wrO | rdO | saved | avoid | liveAtA64(this, c, heads))
         for (j in this.bStart[0u64].toU64() until this.bEnd[0u64].toU64()) {
           if (this.mOp[j] == 0u8) { continue }
           var w2 = 0u64; var r2 = 0u64

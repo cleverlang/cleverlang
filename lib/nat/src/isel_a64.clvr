@@ -269,6 +269,25 @@ partial fun setupA64(mf: &mut Mf, target: U64) {
   mf.regs[MR_FMOVOP] = A_FMOV.toU64()
 }
 
+// The keep set that function g promised (FF_PRESERVE, keepContracts), or that the build of a precompiled
+// runtime found it to have (recordKeeps). Its own code answers for it: savedRegs.
+partial fun promiseOf(m: &M, g: U64): U64 {
+  if ((m.fFlags[g] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { return 0u64 }
+  if ((m.fFlags[g] & FF_PRESERVE) != 0u64) { return KEEP_MOST }
+  (m.fFlags[g] >> FF_KEEP_AT) & KEEP_BITS
+}
+// and all that is known to stay: a function under FF_NOVEC has no vector register in its reach
+partial fun keepOf(m: &M, g: U64): U64 {
+  if ((m.fFlags[g] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { return 0u64 }
+  promiseOf(m, g) | (if ((m.fFlags[g] & FF_NOVEC) != 0u64) KEEP_VECS else 0u64)
+}
+// The keep set that function f relies on when it calls g. A function with secrets relies on none, and
+// neither does the runtime: Weave checks its code against the convention (weave_check.clvr).
+partial fun callKeepA64(m: &M, f: U64, g: U64): U64 {
+  if ((m.fFlags[f] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64 || (m.fFlags[g] & FF_PRESERVE) != 0u64 || m.isRtFn(f.truncU32())) { return 0u64 }
+  keepOf(m, g)
+}
+
 partial fun clsOf(t: U8): U8 = if (isFltTy(t) || isVecTy(t)) 1u8 else 0u8
 
 const ARG_STACK: U64 = 0x8000000000000000u64
@@ -1079,7 +1098,10 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val nx = m.iNext[ii]
     val fcurPres = (m.fFlags[fcur.toU64()] & FF_PRESERVE) != 0u64
     val calPres = (m.fFlags[m.iImm[ii]] & FF_PRESERVE) != 0u64
-    val tailRet = op == O_CALL && stk == 0u64 && !isSecretEntry(m, fcur.toU64()) && m.fDefined[m.iImm[ii]] == 1u8 &&
+    val own = promiseOf(m, fcur.toU64())
+    // (behind the epilogue nothing restores a register that this function keeps)
+    val keeps = own == 0u64 || fcurPres || (ng <= 3u64 && nf == 0u64 && op == O_CALL && (own & ~keepOf(m, m.iImm[ii])) == 0u64)
+    val tailRet = op == O_CALL && keeps && stk == 0u64 && !isSecretEntry(m, fcur.toU64()) && m.fDefined[m.iImm[ii]] == 1u8 &&
       fcurPres == calPres && (!fcurPres || (ng <= 3u64 && nf == 0u64)) &&
       m.fSlot0[fcur.toU64()] == NONE && nx != NONE && m.iOp[nx.toU64()] == O_RET &&
       m.iB[nx.toU64()] == NONE && m.listLen(m.iX[nx.toU64()]) == 0u64 &&
@@ -1090,7 +1112,10 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       return
     }
     val pres = if (op == O_CALL && (m.fFlags[m.iImm[ii]] & FF_PRESERVE) != 0u64) (1u64 << 16u64) else 0u64
-    val z = mf.add(if (op == O_CALLI) A_BLR else A_BL, SH_CALL, NONE, tgt, NONE, NONE, m.iImm[ii], ng | (nf << 8u64) | pres)
+    val kept = if (op == O_CALL) callKeepA64(m, fcur.toU64(), m.iImm[ii]) else 0u64
+    val keep = kept << CALL_KEEP
+    val shape = callShape(if (pres != 0u64) KEEP_MOST else kept)
+    val z = mf.add(if (op == O_CALLI) A_BLR else A_BL, shape, NONE, tgt, NONE, NONE, m.iImm[ii], ng | (nf << 8u64) | pres | keep)
     mf.regs[MR_HASCALL] = 1u64
     this.regs[IS_FLAGS] = NONE.toU64()
     this.regs[IS_CMP] = NONE.toU64()
