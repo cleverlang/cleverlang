@@ -14,11 +14,13 @@
 //   16 .. 47  free-list heads of the 32 size classes
 //   14, 15    the heap limit and the limit of the Flow heap while threads run
 //   48 .. 127 one thread's state (see "threads"); 128 .. 299 what threads share
+//   336       word 10 while threads run, in a cache line of its own
 //   384 .. 447  addresses that dyld binds (src/macho_import.clvr)
 //
 // While threads run (`__rt_threaded`), word 6 holds RT_THREADED. Every allocation tests that word
 // anyway, so a program with one thread pays nothing for the others. In the same way word 11, the
-// limit of the Flow heap, is 0 then.
+// limit of the Flow heap, is 0 then. Every thread reads words 0 .. 15 for each block, so while threads
+// run nobody writes there on a usual path: the words that change move (RT_MT_STATE, RT_MT_USED).
 
 // ---- memory: size-class free lists over 64 MiB arenas; > 64 MiB: direct mmap / munmap ---------
 
@@ -74,6 +76,16 @@ fun __rt_wipe_big(p: U64, n: U64): U64 {
   __rt_wipe_big(p, a -% p)
   __rt_wipe_big(e, p +% n -% e)
   p
+}
+
+// Give the pages of block p of sz bytes back, but for the first, which keeps the links of the free
+// lists. (Not for every large block that is freed: a loop that fills one again would only pay for it.)
+fun __rt_loosen(p: U64, sz: U64) {
+  val a = (p +% 65599) & 0xFFFFFFFFFFFF0000u64
+  val e = (p +% sz) & 0xFFFFFFFFFFFF0000u64
+  if (TARGET_OS == 0) {
+    if (__syscall(SYS_MMAP, a, e -% a, 3, MAP_FLAGS | 16, 0xFFFFFFFFFFFFFFFFu64, 0) != a) { __rt_trap(10) }
+  } else if (TARGET_OS == 1) { __syscall(28, a, e -% a, 4) } else { __syscall(233, a, e -% a, 4) }
 }
 
 fun __rt_carve(sz: U64): U64 = __rt_carve_from(__global(0), sz)
@@ -202,11 +214,15 @@ fun __rt_free(p: U64, n: U64) {
 //   112   Flow bytes charged in advance           113  2 inside a parallel range, else 0
 //   114 .. 116  key, generation and deadline of the wait that the running task announced
 //   117   signal stack
+//   120 .. 122  current Flow arena and the arena cursor / end while threads run, for words 12, 0, 1
 // Shared: 128, 129 the region and its size; 130 the team; 131 who trapped first; 132 the word
 // where main's functions look for the region; 160 .. 223 {lock, batches} for each size class.
 const RT_THREADED: U64 = 0x8000000000000000u64
 const RT_SLOT: U64 = 0x1000000u64
 const RT_POOLS: U64 = 1280u64
+const RT_MT_STATE: U64 = 960u64     // of a thread's state
+const RT_MT_CARVE: U64 = 968u64
+const RT_MT_USED: U64 = 2688u64     // of the globals: a multiple of 128
 fun __rt_threaded(): Bool = __peek64(__global(6)) == RT_THREADED
 // the calling thread's state
 fun __rt_self(): U64 {
@@ -313,22 +329,27 @@ fun __rt_pool_take(c: U64): U64 {
 // that a loop at the edge of a batch does not go back and forth, then the shared batches, then its
 // own arena. No lock and no atomic operation on the usual path.
 fun __rt_mt_alloc(t: U64, c: U64, zero: U64): U64 {
-  val sz = __rt_class_size(c)
   val head = t +% 128 +% (c << 3)
-  var p = __peek64(head)
-  if (p == 0) {
-    p = __rt_mt_refill(t, c)
-    if (p == 0) {
-      if (c < 22) { return __rt_carve_from(t, sz) }
-      return __rt_carve_from(t, sz +% 4096) +% ((__atadd(__global(9), 1) *% 832) & 4032)
-    }
-  }
+  val p = __peek64(head)
+  if (p == 0) { return __rt_mt_alloc_slow(t, c, zero) }
   __poke64(head, __peek64(p))
   val count = __peek64(head +% 256)
   if (count != 0) { __poke64(head +% 256, count -% 1) }
-  if (zero != 0) { return __rt_wipe(p, zero) }
+  if (zero >= RT_REMAP) { return __rt_wipe_big(p, zero) }
+  if (zero != 0) { return __rt_zeroed(p, zero) }
   __poke64(p, 0)
   p
+}
+// the same when the list of the thread is empty
+fun __rt_mt_alloc_slow(t: U64, c: U64, zero: U64): U64 {
+  val p = __rt_mt_refill(t, c)
+  if (p != 0) {
+    __poke64(t +% 128 +% (c << 3), p)
+    return __rt_mt_alloc(t, c, zero)
+  }
+  val sz = __rt_class_size(c)
+  if (c < 22) { return __rt_carve_from(t +% RT_MT_CARVE, sz) }
+  __rt_carve_from(t +% RT_MT_CARVE, sz +% 4096) +% ((__atadd(__global(9), 1) *% 832) & 4032)
 }
 fun __rt_mt_refill(t: U64, c: U64): U64 {
   val spare = t +% 640 +% (c << 3)
@@ -366,6 +387,10 @@ fun __rt_mt_begin() {
   __poke64(g +% 112, __peek64(g +% 48))
   __poke64(g +% 120, __peek64(g +% 88))
   __poke64(g +% 88, 0)
+  __poke64(g +% RT_MT_USED, __peek64(g +% 80))
+  __poke64(g +% RT_MT_STATE, __peek64(g +% 96))
+  __poke64(g +% RT_MT_CARVE, __peek64(g))
+  __poke64(g +% RT_MT_CARVE +% 8, __peek64(g +% 8))
   __atst(g +% 48, RT_THREADED)
 }
 fun __rt_mt_end() {
@@ -375,7 +400,10 @@ fun __rt_mt_end() {
     val spare = g +% 640 +% (c << 3)
     if (__peek64(spare) != 0) { __rt_pool_put(c, __peek64(spare), __rt_batch(c)); __poke64(spare, 0) }
   }
-  __poke64(g +% 80, __peek64(g +% 80) -% __peek64(g +% 896))
+  __poke64(g +% 80, __atld(g +% RT_MT_USED) -% __peek64(g +% 896))
+  __poke64(g +% 96, __peek64(g +% RT_MT_STATE))
+  __poke64(g, __peek64(g +% RT_MT_CARVE))
+  __poke64(g +% 8, __peek64(g +% RT_MT_CARVE +% 8))
   __poke64(g +% 896, 0)
   __poke64(g +% 88, __peek64(g +% 120))
   __atst(g +% 48, __peek64(g +% 112))
@@ -512,6 +540,30 @@ fun __rt_zeroed(dst: U64, n: U64): U64 {
       return dst
     }
     if (n != 0) { __poke8(dst, 0u8) }
+    return dst
+  }
+  if (n <= 128) {
+    // most blocks: 64 or 128 bytes, the two halves may overlap
+    if (n > 64) {
+      __poke64(dst +% 32, 0)
+      __poke64(dst +% 40, 0)
+      __poke64(dst +% 48, 0)
+      __poke64(dst +% 56, 0)
+      val m = dst +% n -% 64
+      __poke64(m, 0)
+      __poke64(m +% 8, 0)
+      __poke64(m +% 16, 0)
+      __poke64(m +% 24, 0)
+    }
+    __poke64(dst, 0)
+    __poke64(dst +% 8, 0)
+    __poke64(dst +% 16, 0)
+    __poke64(dst +% 24, 0)
+    val e = dst +% n -% 32
+    __poke64(e, 0)
+    __poke64(e +% 8, 0)
+    __poke64(e +% 16, 0)
+    __poke64(e +% 24, 0)
     return dst
   }
   var d = dst
@@ -2617,7 +2669,7 @@ fun __rt_dit_init() {
     p = p + 16
   }
 }
-fun __rt_flow_used(): U64 = __peek64(__global(10))
+fun __rt_flow_used(): U64 = if (__rt_threaded()) __atld(__global(0) +% RT_MT_USED) else __peek64(__global(10))
 fun __rt_flow_cost(n: U64): U64 = (n +% 31) & 0xFFFFFFFFFFFFFFF0u64
 
 // Whether a block of n bytes needs more than a step of the counter: too much, or threads run.
@@ -2626,7 +2678,7 @@ fun __rt_flow_hard(n: U64): Bool {
   n > 0xFFFFFFFFFFFFu64 || __peek64(g +% 80) +% __rt_flow_cost(n) > __peek64(g +% 88)
 }
 fun __rt_flow_new(n: U64, owner: U64): U64 {
-  if (__rt_flow_hard(n)) { return __rt_flow_new_mt(n, owner) }
+  if (__rt_flow_hard(n)) { return __rt_flow_new_mt(n, owner, n +% 32) }
   __rt_flow_take(n, owner, n)
 }
 // One thread, within the limit. The first `zero` bytes (n, or 0) are zero.
@@ -2672,10 +2724,17 @@ fun __rt_flow_fresh(n: U64, owner: U64, zero: U64, b: U64): U64 {
 // allocation is counted exactly, by an atomic operation.
 const RT_CREDIT: U64 = 262144u64
 fun __rt_flow_charge(t: U64, n: U64) {
+  // credit is 0 under a small limit
+  val credit = __peek64(t +% 896)
+  val cost = __rt_flow_cost(n)
+  if (n <= RT_CREDIT && credit >= cost) { __poke64(t +% 896, credit -% cost); return }
+  __rt_flow_charge_slow(t, n)
+}
+fun __rt_flow_charge_slow(t: U64, n: U64) {
   val limit = __peek64(__global(15))
   if (n > 0xFFFFFFFFFFFFFFBFu64 || n > limit) { __rt_trap(10) }
   val cost = __rt_flow_cost(n)
-  val used = __global(10)
+  val used = __global(0) +% RT_MT_USED
   if (limit < 1073741824) {
     if (__atadd(used, cost) +% cost > limit) { __rt_trap(10) }
     return
@@ -2691,28 +2750,37 @@ fun __rt_flow_charge(t: U64, n: U64) {
   }
 }
 fun __rt_flow_uncharge(t: U64, cost: U64) {
-  if (__peek64(__global(15)) < 1073741824) { __atadd(__global(10), 0u64 -% cost); return }
+  val credit = __peek64(t +% 896)
+  if (credit != 0 && credit +% cost <= 2 *% RT_CREDIT) { __poke64(t +% 896, credit +% cost); return }
+  __rt_flow_uncharge_slow(t, cost)
+}
+fun __rt_flow_uncharge_slow(t: U64, cost: U64) {
+  val used = __global(0) +% RT_MT_USED
+  if (__peek64(__global(15)) < 1073741824) { __atadd(used, 0u64 -% cost); return }
   val credit = __peek64(t +% 896) +% cost
   if (credit <= 2 *% RT_CREDIT) { __poke64(t +% 896, credit); return }
-  __atadd(__global(10), RT_CREDIT -% credit)
+  __atadd(used, RT_CREDIT -% credit)
   __poke64(t +% 896, RT_CREDIT)
 }
 // a thread with nothing to do keeps no credit
 fun __rt_flow_settle(t: U64) {
   val credit = __peek64(t +% 896)
-  if (credit != 0) { __atadd(__global(10), 0u64 -% credit); __poke64(t +% 896, 0) }
+  if (credit != 0) { __atadd(__global(0) +% RT_MT_USED, 0u64 -% credit); __poke64(t +% 896, 0) }
 }
 // whose: an arena, 0, or RT_MINE for the current one of this thread
 const RT_MINE: U64 = 1u64
-fun __rt_flow_new_mt(n: U64, whose: U64): U64 {
+// zero: n + 32, or 0 when the caller fills the block
+fun __rt_flow_new_mt(n: U64, whose: U64, zero: U64): U64 {
   if (!__rt_threaded()) { __rt_trap(10) }
   val t = __rt_self()
-  val owner = if (whose == RT_MINE) __peek64(t +% 96) else whose
+  val owner = if (whose == RT_MINE) __peek64(t +% RT_MT_STATE) else whose
   __rt_flow_charge(t, n)
   val c = __rt_class(n +% 32)
-  val b = if (c == RT_DIRECT) __rt_alloc_direct(n +% 32) else __rt_mt_alloc(t, c, n +% 32)
+  val b = if (c == RT_DIRECT) __rt_alloc_direct(n +% 32) else __rt_mt_alloc(t, c, zero)
   __poke64(b, n)
   __poke64(b +% 8, owner)
+  __poke64(b +% 16, 0)
+  __poke64(b +% 24, 0)
   if (owner != 0) {
     // a task may grow a block that belongs to an arena of the thread that waits for it
     __rt_lock(owner +% 24)
@@ -2724,14 +2792,14 @@ fun __rt_flow_new_mt(n: U64, whose: U64): U64 {
 }
 
 fun __rt_flow_alloc(n: U64): U64 {
-  if (__rt_flow_hard(n)) { return __rt_flow_new_mt(n, RT_MINE) }
+  if (__rt_flow_hard(n)) { return __rt_flow_new_mt(n, RT_MINE, n +% 32) }
   __rt_flow_take(n, __peek64(__global(0) +% 96), n)
 }
 fun __rt_flow_release(b: U64) {
   val n = __peek64(b)
   val c = __rt_class(n +% 32)
   val g = __global(0)
-  if (c == RT_DIRECT) { __rt_flow_release_mt(b, n, c); return }
+  if (c >= RT_HUGE) { __rt_flow_release_mt(b, n, c); return }
   if (__peek64(g +% 48) == RT_THREADED) { __rt_flow_release_mt(b, n, c); return }
   __poke64(g +% 80, __peek64(g +% 80) -% __rt_flow_cost(n))
   __poke64(g +% 40, __peek64(g +% 40) -% __rt_class_size(c))
@@ -2740,6 +2808,9 @@ fun __rt_flow_release(b: U64) {
   __poke64(head, b)
 }
 fun __rt_flow_release_mt(b: U64, n: U64, c: U64) {
+  if (c >= RT_HUGE && c != RT_DIRECT) {
+    if (__rt_flow_used() >= RT_LARGE_HEAP) { __rt_loosen(b, __rt_class_size(c)) }
+  }
   if (!__rt_threaded()) {
     __poke64(__global(10), __rt_flow_used() -% __rt_flow_cost(n))
     __rt_free(b, n +% 32)
@@ -2753,15 +2824,25 @@ fun __rt_flow_free(p: U64) {
   if (__peek64(p -% 24) != 0) { return }
   __rt_flow_release(p -% 32)
 }
+// Free block b of old bytes, whose contents have moved. Tables that double leave a block of each size
+// behind, which together are as large as the last one. In a program with a large heap those of 4 MiB
+// or more give their pages back. In a small one they stay as they are, for the next table that grows:
+// to touch new pages takes longer than to copy. A block of more than 16 MiB (RT_HUGE) does the same
+// whenever it is freed (__rt_flow_release_mt): a next use that wants zeros drops them anyway (__rt_wipe).
+const RT_OUTGROWN: U64 = 27u64
+const RT_HUGE: U64 = 30u64
+const RT_LARGE_HEAP: U64 = 134217728u64
+fun __rt_flow_outgrown(b: U64, old: U64) {
+  val c = __rt_class(old +% 32)
+  if (c >= RT_OUTGROWN && c < RT_HUGE) {
+    if (__rt_flow_used() >= RT_LARGE_HEAP) { __rt_loosen(b, __rt_class_size(c)) }
+  }
+  __rt_flow_release(b)
+}
 fun __rt_flow_resize(p: U64, n: U64): U64 {
   val old = __peek64(p -% 32)
   val owner = __peek64(p -% 24)
-  if (__rt_flow_hard(n)) {
-    val q = __rt_flow_new_mt(n, owner)
-    __rt_memcpy(q, p, if (n < old) n else old)
-    __rt_flow_free(p)
-    return q
-  }
+  if (__rt_flow_hard(n)) { return __rt_flow_resize_mt(p, n, old, owner) }
   val c = __rt_class(n +% 32)
   if (owner == 0 && c != RT_DIRECT && c == __rt_class(old +% 32)) {
     // The block has the room. Old and new were within the limit together, as for a copy.
@@ -2776,9 +2857,36 @@ fun __rt_flow_resize(p: U64, n: U64): U64 {
   var used = false
   if (c != RT_DIRECT) { used = __peek64(__global(16) +% (c << 3)) != 0 }
   val q = __rt_flow_take(n, owner, if (used) 0u64 else n)
-  __rt_memcpy(q, p, if (n < old) n else old)
+  if (old != 0) { __rt_memcpy(q, p, if (n < old) n else old) }
   if (used && n > old) { __rt_wipe(q +% old, n -% old) }
-  __rt_flow_free(p)
+  if (owner == 0) { __rt_flow_outgrown(p -% 32, old) }
+  q
+}
+
+// The same while threads run. The limit counts old and new together here too, also when the block
+// stays where it is, so that a program does not run out of memory in one case and not in the other.
+fun __rt_flow_resize_mt(p: U64, n: U64, old: U64, owner: U64): U64 {
+  if (!__rt_threaded()) { __rt_trap(10) }
+  val t = __rt_self()
+  val c = __rt_class(n +% 32)
+  if (owner == 0 && c != RT_DIRECT && c == __rt_class(old +% 32)) {
+    __rt_flow_charge(t, n)
+    __rt_flow_uncharge(t, __rt_flow_cost(old))
+    __poke64(p -% 32, n)
+    if (n > old) { __rt_zeroed(p +% old, n -% old) }
+    return p
+  }
+  // a recycled block, if there is one, is in front of the list of this thread: __rt_mt_alloc takes it
+  var used = false
+  if (c != RT_DIRECT) {
+    val head = t +% 128 +% (c << 3)
+    if (__peek64(head) == 0) { __poke64(head, __rt_mt_refill(t, c)) }
+    used = __peek64(head) != 0
+  }
+  val q = __rt_flow_new_mt(n, owner, if (used) 0u64 else n +% 32)
+  if (old != 0) { __rt_memcpy(q, p, if (n < old) n else old) }
+  if (used && n > old) { __rt_wipe(q +% old, n -% old) }
+  if (owner == 0) { __rt_flow_outgrown(p -% 32, old) }
   q
 }
 
@@ -2804,7 +2912,7 @@ fun __rt_flow_enter(): U32 {
   depth.truncU32()
 }
 fun __rt_flow_enter_slow(): U32 {
-  val current = __rt_self() +% 96
+  val current = if (__rt_threaded()) __rt_self() +% RT_MT_STATE else __global(12)
   val parent = __peek64(current)
   val a = __rt_alloc_cls(0, 32)
   val depth = if (parent == 0) 1u64 else __peek64(parent +% 8) +% 1
@@ -2824,7 +2932,7 @@ fun __rt_flow_exit(depth: U32) {
     val next = __peek64(b +% 16)
     val n = __peek64(b)
     val c = __rt_class(n +% 32)
-    if (c == RT_DIRECT) { __rt_flow_release_mt(b, n, c) }
+    if (c >= RT_HUGE) { __rt_flow_release_mt(b, n, c) }
     else {
       __poke64(g +% 80, __peek64(g +% 80) -% __rt_flow_cost(n))
       __poke64(g +% 40, __peek64(g +% 40) -% __rt_class_size(c))
@@ -2840,7 +2948,7 @@ fun __rt_flow_exit(depth: U32) {
   __poke64(g +% 128, a)
 }
 fun __rt_flow_exit_mt(depth: U32) {
-  val current = __rt_self() +% 96
+  val current = __rt_self() +% RT_MT_STATE
   val a = __peek64(current)
   if (a == 0 || __peek64(a +% 8) != depth.toU64()) { __rt_trap(5) }
   var b = __peek64(a +% 16)
