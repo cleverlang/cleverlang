@@ -13,7 +13,12 @@ cache, and
 1. removes what is garbage whatever the size: snapshots of the front end whose project has one by
    a newer compiler (`elab/.projects`), temporary files older than a day;
 2. if more than the budget is left, removes entries until three quarters of it are: first
-   the snapshots of compilers that did not say whose they are, then what was used longest ago.
+   the snapshots of compilers that did not say whose they are and those in forms that no compiler
+   writes any more (`legacy`), then what was used longest ago.
+
+A build looks after `build/` and a check after `units/`; each then looks after the other too, where the
+two are beside each other (`sibling`): a cache that only one of them still uses does not stay as the other
+left it. Each has a budget, a stamp and a rate of its own.
 
 An **entry** is all the files of one key, or a whole directory of `out/`, `work/`, ... It is never
 removed while
@@ -113,6 +118,13 @@ private structure Entry where
   dead  : Bool := false
   deriving Inhabited
 
+/-- Is the file `name` of a form that was written before: parsed files as mapped objects (`.ast`, now
+the compressed `.src`), Flow snapshots as such (`.reg`, now `.csnap`)? They are ten to a hundred times
+as large as what replaced them. -/
+private def legacy (part name : String) : Bool :=
+  let is (ext : String) := name.endsWith ext || name.endsWith (ext ++ ".sum")
+  (part == "ast" && is ".ast") || (part == "flow/snap" && is ".reg")
+
 private def isTmp (name : String) : Bool := name.contains ".tmp"
 
 private def Entry.add (u : Entry) (name : String) (m : IO.FS.Metadata) : Entry :=
@@ -120,12 +132,13 @@ private def Entry.add (u : Entry) (name : String) (m : IO.FS.Metadata) : Entry :
            used := max u.used (max m.accessed.sec m.modified.sec), wrote := max u.wrote m.modified.sec
            tmp := if isTmp name then some (max (u.tmp.getD m.modified.sec) m.modified.sec) else u.tmp }
 
-/-- `u` with every file below `d`. Links are not followed. -/
-private partial def addTree (u : Entry) (d : FilePath) : IO Entry := do
+/-- `u` with every file below `d`. Links are not followed. `part`: the directory of the cache. -/
+private partial def addTree (part : String) (u : Entry) (d : FilePath) : IO Entry := do
   let mut u := u
   for e in (← attempt d.readDir).getD #[] do
     let some m ← attempt e.path.symlinkMetadata | continue
-    u ← if m.type == .dir then addTree u e.path else pure (u.add e.fileName m)
+    u ← if m.type == .dir then addTree part u e.path
+      else pure { u.add e.fileName m with old := u.old || legacy part e.fileName }
   return u
 
 private def isShard (n : String) : Bool :=
@@ -134,7 +147,7 @@ private def isShard (n : String) : Bool :=
 /-- The entries in `d` with their keys: a directory, or the files whose names are the same up to the
 first `.`; a temporary file is one for itself. `top`: directories named by a key's first two digits
 hold entries themselves. Other names with a dot in front are not entries. -/
-private partial def entriesIn (d : FilePath) (top : Bool) : IO (Array (String × Entry)) := do
+private partial def entriesIn (part : String) (d : FilePath) (top : Bool) : IO (Array (String × Entry)) := do
   let mut out := #[]
   let mut byKey : Std.HashMap String Entry := {}
   let mut tasks := #[]
@@ -144,18 +157,18 @@ private partial def entriesIn (d : FilePath) (top : Bool) : IO (Array (String ×
     if top && isShard name then
       -- (a link by such a name has no entries: below, what is no file or directory is left alone)
       if (← attempt e.path.symlinkMetadata).any (·.type == .dir) then
-        tasks := tasks.push (← IO.asTask (entriesIn e.path false))
+        tasks := tasks.push (← IO.asTask (entriesIn part e.path false))
       continue
     let some m ← attempt e.path.symlinkMetadata | continue
     match m.type with
     | .dir =>
-      let u ← addTree { paths := #[e.path], isDir := true, wrote := m.modified.sec, used := m.modified.sec } e.path
+      let u ← addTree part { paths := #[e.path], isDir := true, wrote := m.modified.sec, used := m.modified.sec } e.path
       out := out.push (name, if isTmp name then { u with tmp := some u.wrote } else u)
     | .file =>
       let key := if isTmp name then name else (name.takeWhile (· != '.')).toString
       byKey := byKey.alter key fun u =>
         let u := (u.getD {}).add name m
-        some { u with paths := u.paths.push e.path }
+        some { u with paths := u.paths.push e.path, old := u.old || legacy part name }
     | _ => pure ()
   for t in tasks do out := out ++ (← IO.ofExcept (← IO.wait t))
   return out ++ byKey.toArray
@@ -220,14 +233,16 @@ private def scan (root : FilePath) (currentCompiler : String) : IO (Array Entry)
     -- (not what a link names)
     unless (← attempt d.symlinkMetadata).any (·.type == .dir) do return none
     return some (p, ← IO.asTask do
-      let us ← entriesIn d true
+      let us ← entriesIn p.name d true
       let us := if p.name == "flow" then us.filter (·.1 != "snap") else us
       if p.name == "elab" then markElab d us else pure us)
   let others ← othersBuild root (← now)
   let mut out := #[]
   for (p, t) in tasks do
     for (n, u) in ← IO.ofExcept (← IO.wait t) do
-      out := out.push { u with held := (p.held && others) || (p.name == "nat" && n == currentCompiler) }
+      out := out.push { u with held := (p.held && others) ||
+        -- (a check does not know the hash of the native backend's compiler)
+        (p.name == "nat" && (n == currentCompiler || currentCompiler.isEmpty)) }
   return out
 
 private def remove (u : Entry) : IO Bool := do
@@ -277,20 +292,35 @@ private def sweep (root : FilePath) (currentCompiler : String) (keep : Array Fil
       gone := gone.push u
   removeAll gone 3000
 
-/-- Look after the cache at `buildRoot` if that was not done for a while (see above). `keep`: files
-in it that the caller still needs. Whatever goes wrong here, the build that calls it went well. -/
-def maybeRun (buildRoot : FilePath) (currentCompiler : String) (keep : Array FilePath := #[]) :
-    IO Unit := do
-  unless ← due buildRoot do return
+/-- The other one of `build/` and `units/`, where both are in one directory (`CLEVER_CACHE`). -/
+private def sibling (root : FilePath) : Option FilePath :=
+  match root.fileName, root.parent with
+  | some "build", some d => some (d / "units")
+  | some "units", some d => some (d / "build")
+  | _, _ => none
+
+private def runOne (root : FilePath) (currentCompiler : String) (keep : Array FilePath) : IO Unit := do
+  unless ← due root do return
   try
-    unless ← buildRoot.isDir do return
+    unless ← root.isDir do return
     -- one process sweeps: it has the lock (which ends with it), and says so before it starts
-    let h ← IO.FS.Handle.mk (stampOf buildRoot) .append
+    let h ← IO.FS.Handle.mk (stampOf root) .append
     unless ← h.tryLock do return
-    unless ← stale buildRoot do return
-    IO.FS.writeFile (stampOf buildRoot) "the last sweep of this cache (Clever.Build.AutoGc)\n"
-    sweep buildRoot currentCompiler keep
+    unless ← stale root do return
+    IO.FS.writeFile (stampOf root) "the last sweep of this cache (Clever.Build.AutoGc)\n"
+    sweep root currentCompiler keep
     h.unlock
   catch _ => pure ()
+
+/-- Look after the cache at `root`, and its `sibling`, if that was not done for a while (see above).
+`keep`: files in it that the caller still needs. Whatever goes wrong here, the build that calls it
+went well. -/
+def maybeRun (root : FilePath) (currentCompiler : String) (keep : Array FilePath := #[]) :
+    IO Unit := do
+  runOne root currentCompiler keep
+  if let some other := sibling root then
+    -- (not what a link names, nor a directory that only has the name: the compiler wrote a snapshot there)
+    if (← attempt other.symlinkMetadata).any (·.type == .dir) && (← (projectsDir (other / "elab")).isDir) then
+      runOne other currentCompiler keep
 
 end Clever.Build.AutoGc
