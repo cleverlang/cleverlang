@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """`cleverc exe --backend=llvm`: exe_llvm.py COMPILER, from the repository root. Native programs that
 do what those of --backend=nat do, the objects of an edited program that are compiled again, tickets,
-cache-stats and cache-gc, and links for Linux. Needs LLVM 18 or newer."""
-import concurrent.futures as cf, os, pathlib, platform, re, shutil, subprocess, sys, time
+cache-stats and cache-gc, libLLVM in process against the tools, and links for Linux. Needs LLVM 18
+or newer."""
+import concurrent.futures as cf, os, pathlib, platform, re, shutil, subprocess, sys, threading, time
 c=os.path.abspath(sys.argv[1]); root=pathlib.Path('lib/cleverc/out'); W=root/f'llvm-{os.getpid()}'; W.mkdir(parents=True)
 bad=[]
 def check(ok,why,more=''):
@@ -74,14 +75,32 @@ def edits():
     clean=d/'clean'; clean.mkdir(); x=Built(src,clean/'p','--backend=llvm','--jobs','1','--dev','--cgu','17')
     check(x.ok and (clean/'p').read_bytes()==first,'the same file without a cache and with one job',x.err)
     build('other level',most=17,flags=('-O2','--cgu','17'))
+    # what the edits left in the cache: the keys tell all of it apart
+    for why,text in (('signature',lambda s: s.replace('step9(xs: &mut Buf<U64>,n: U64)','step9(xs: &mut Buf<U64>,n: U64,m: U64)').replace('step9(xs,n/2)','step9(xs,n/2,n)')),
+                     ('recursion',lambda s: s.replace('= if (n == 0) true else odd(n-1)','= n % 2 == 0')),('lines',lambda s: '\n// moved\n'+s)):
+        src.write_text(text(source()))
+        for f in (('--dev','--cgu','17'),('-O2','--cgu','17'),('-O2','--cgu','1')):
+            b=Built(src,out,'--backend=llvm','--cache',cache,*f); x=Built(src,clean/'p','--backend=llvm',*f)
+            check(b.ok and x.ok and out.read_bytes()==(clean/'p').read_bytes(),f'{why} edit {" ".join(f)}: the same file without a cache',b.err)
+    # cleverlibc is kept as Flow: read back it gives the same objects; damaged, or of other sources, it is made again
+    build('back again',source()); kept=lambda: list(cache.glob('rt-llvm-*.bin')); check(len(kept())==1,'one runtime for all edits',kept())
+    def again(why,*flags):
+        for f in cache.glob('llvm-*.o'): f.unlink()
+        for f in cache.glob('ticket-*'): f.unlink()
+        b=Built(src,out,'--backend=llvm','--cache',cache,'--dev','--cgu','17',*flags); check(b.ok and b.compiled==b.units and out.read_bytes()==first,why,b.err)
+    again('objects from the kept runtime'); good=kept()[0].read_bytes()
+    kept()[0].write_bytes(good[:5000]+b'?'+good[5001:]); again('a damaged runtime'); check(kept()[0].read_bytes()==good,'the runtime repaired')
+    tc=d/'tc'; shutil.copytree('Clever/Prelude',tc/'Clever/Prelude'); shutil.copytree('lib/std',tc/'lib/std',ignore=shutil.ignore_patterns('out'))
+    f=tc/'lib/std/src/sys/cleverlibc/mem.clvr'; f.write_text(f.read_text()+'\n// edited\n')
+    again('a toolchain with other sources','--toolchain',tc); check(len(kept())==2,'another runtime',kept())
     # accounting
     st=lambda *a: dict((k,int(v)) for k,v in re.findall(r'(\S+)=(\d+)',run(c,*a).stdout))
     size=lambda g: sum(f.stat().st_size for f in cache.glob(g))
     s=st('cache-stats',cache)
-    check(s.get('llvm')==size('llvm-*.o')>0 and s.get('flow')==size('f-*.bin')>0 and s['total']==sum(v for k,v in s.items() if k!='total'),'cache-stats',s)
+    check(s.get('llvm')==size('llvm-*.o')>0 and s.get('runtime')==size('rt-llvm-*.bin')>0 and s.get('flow')==size('f-*.bin')>0 and s['total']==sum(v for k,v in s.items() if k!='total'),'cache-stats',s)
     (cache/'llvm-notes.o').write_text('mine'); (cache/'f-x.bin').write_text('mine')
     g=st('cache-gc',cache,'--max-mb','0')
-    check(g.get('total')==0 and not list(cache.glob('llvm-'+'?'*32+'.o')) and (cache/'llvm-notes.o').exists() and (cache/'f-x.bin').exists(),'cache-gc',g)
+    check(g.get('total')==0 and not list(cache.glob('llvm-'+'?'*32+'.o')) and not kept() and (cache/'llvm-notes.o').exists() and (cache/'f-x.bin').exists(),'cache-gc',g)
     b=build('after cache-gc',flags=('--dev','--cgu','17')); check(b.compiled==b.units and out.read_bytes()==first,'after cache-gc: compiled again, the same file')
 def errors():
     d=W/'errors'; d.mkdir(); src=d/'p.clvr'; src.write_text('fun main(io: Io) { io.out.println(b"x") }\n')
@@ -97,6 +116,25 @@ def errors():
     tool('ld.lld',f'if [ ! -f {shim.resolve()}/once ]; then : > {shim.resolve()}/once; rm -f {(d/"c").resolve()}/llvm-*.o; fi\nexec {lld} "$@"\n')
     b=Built(src,d/'o','--backend=llvm','--dev','--cache',d/'c','--platform','linux-arm64',env=env); check(b.ok and (d/'o').read_bytes()[:4]==b'\x7fELF','an object evicted during the build',b.err)
     check(not [x for x in d.iterdir() if '.tmp' in x.name],'nothing left after errors')
+# libLLVM in the compiler's process against `opt` and `llc`: who compiled, the files on the way, the
+# program, and the tools in place of a library that does not load
+def inside():
+    d=W/'inside'; d.mkdir(); src=d/'p.clvr'; src.write_text(source())
+    tools=dict(os.environ,CLEVER_LLVM_INPROC='0'); junk=d/'junk.dylib'; junk.write_text('no library')
+    def one(name,flags,env):
+        o=d/name/'p'; o.parent.mkdir(); seen=set(); done=threading.Event()
+        def look():
+            while not done.is_set():
+                seen.update(f.suffix for f in o.parent.glob('p.tmp*/*')); time.sleep(.001)
+        t=threading.Thread(target=look); t.start(); b=Built(src,o,'--backend=llvm','--cgu','17',*flags,env=env); done.set(); t.join()
+        return b,(re.search(r' by=(\w+)',b.err) or [0,''])[1],seen&{'.ll','.bc'},says(o,'a') if b.ok else b.err
+    llc=shutil.which('llc',path=os.environ['PATH']+':/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin')
+    lib=platform.system()=='Darwin' and llc and (pathlib.Path(llc).resolve().parent.parent/'lib/libLLVM.dylib').exists()
+    for f in ('--dev','-O2'):
+        want=one('tools'+f,(f,),tools); check(want[0].ok and want[1]=='tools' and '.ll' in want[2],f'opt and llc {f}',want[1:3])
+        if lib:
+            got=one('inside'+f,(f,),None); check(got[0].ok and got[1]=='libLLVM' and not got[2] and got[3]==want[3],f'libLLVM in this process {f}: no .ll or .bc',got[1:])
+        got=one('junk'+f,(f,),dict(os.environ,CLEVER_LIBLLVM=str(junk.resolve()))); check(got[0].ok and got[1]=='tools' and got[3]==want[3],f'a library that does not load {f}: the tools',got[1:])
 def linux():
     d=W/'linux'; d.mkdir(); src=d/'p.clvr'; src.write_text(source())
     if not shutil.which('ld.lld',path=os.environ['PATH']+':/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin'): print('skip: no ld.lld'); return
@@ -110,8 +148,8 @@ def linux():
                 r=run(o) if here else run('docker','run','--rm','--platform','linux/'+('arm64' if arch=='arm64' else 'amd64'),'-v',f'{d.resolve()}:/w:ro','alpine','/w/'+o.name)
                 check(r.returncode==7 and r.stderr=='tail\n',f'runs on linux-{arch} '+' '.join(f),r)
             elif b.ok: print('skip: cannot run linux-'+arch)
-parts=[parity,edits,errors,linux]
-with cf.ThreadPoolExecutor(4) as ex:
+parts=[parity,edits,errors,inside,linux]
+with cf.ThreadPoolExecutor(5) as ex:
     for f in [ex.submit(p) for p in parts]:
         e=f.exception()
         if e: check(False,'exception',repr(e))
