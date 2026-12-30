@@ -1,0 +1,455 @@
+package cleverc
+
+import self.core.coreMin
+
+// A small solver for the many claims that need no large one: clause learning with two watched
+// literals, a move-to-front decision queue, saved phases and restarts. It gives up after a number of
+// conflicts, and CaDiCaL takes over (solve.clvr).
+//
+// Nothing rests on it. A refutation is written down in LRAT for `lratCheck`, a model is evaluated
+// in the claim.
+
+const SAT_GAVE_UP: U64 = 0u64
+const SAT_MODEL: U64 = 1u64
+const SAT_REFUTED: U64 = 2u64
+// model: by literal, 1 when true; spent: conflicts
+data SatAnswer(val kind: U64,val proof: Bytes,val model: Buf<U8>,val spent: U64 = 0u64)
+
+// A clause in `mem`: its length, its number in the proof, its level count when it was learned (0:
+// given), and its literals.
+const SC_HEAD: U64 = 3u64
+const SV_NONE: U32 = 0xFFFFFFFFu32
+
+data Sat(
+  val mem: Buf<U32>,val live: U64,        // live: where the learned clauses begin
+  val watch: Buf<U64>,                    // clause << 32 | another literal of it
+  val wat: Buf<U64>,val wlen: Buf<U32>,val wcap: Buf<U32>,
+  val value: Buf<U8>,                     // by literal: 1 true, 2 false
+  val level: Buf<U32>,val reason: Buf<U32>,val place: Buf<U32>,val phase: Buf<U8>,
+  val unitId: Buf<U32>,                   // the proof's number of a variable's unit clause
+  val trail: Buf<U32>,val head: U64,val levels: Buf<U64>,
+  val prev: Buf<U32>,val next: Buf<U32>,val time: Buf<U32>,val last: U32,val search: U32,val clock: U32,
+  val seen: Buf<U32>,val stamp: U32,
+  val id: U64,val proof: Buf<U8>,val learned: U64)
+
+partial fun newSat(c: &Cnf): Sat {
+  val n = c.vars+1
+  var s = Sat(Buf<U32>.withCapacity(c.lits.len+SC_HEAD*c.count()),0,Buf<U64>(),
+    Buf<U64>.zeros(2*n),Buf<U32>.zeros(2*n),Buf<U32>.zeros(2*n),Buf<U8>.zeros(2*n),
+    Buf<U32>.zeros(n),Buf<U32>.zeros(n),Buf<U32>.zeros(n),Buf<U8>.zeros(n),Buf<U32>.zeros(n),
+    Buf<U32>(),0,Buf<U64>(),
+    Buf<U32>.zeros(n),Buf<U32>.zeros(n),Buf<U32>.zeros(n),0,0,0,
+    Buf<U32>.zeros(n),0,c.count(),Buf<U8>(),0)
+  for (v in 1u64 until n) {
+    s.prev[v] = (v-1).truncU32()
+    s.next[v] = if (v+1 < n) (v+1).truncU32() else 0
+    s.time[v] = v.truncU32()
+    s.phase[v] = 1
+  }
+  s.last = (n-1).truncU32()
+  s.search = s.last
+  s.clock = s.last
+  s
+}
+partial fun Sat.addWatch(&mut this,l: U32,w: U64) {
+  val i = l.toU64()
+  val n = this.wlen[i]
+  if (n == this.wcap[i]) {
+    val cap = if (n == 0) 4u32 else 2*n
+    val from = this.wat[i]
+    val to = this.watch.len
+    for (k in 0u64 until n.toU64()) { val x = this.watch[from+k]; this.watch.push(x) }
+    for (k in n.toU64() until cap.toU64()) { this.watch.push(0) }
+    this.wat[i] = to
+    this.wcap[i] = cap
+  }
+  this.watch[this.wat[i]+n.toU64()] = w
+  this.wlen[i] = n+1
+}
+partial fun Sat.attach(&mut this,c: U64) {
+  val a = this.mem[c+SC_HEAD]
+  val b = this.mem[c+SC_HEAD+1]
+  this.addWatch(a,c << 32 | b.toU64())
+  this.addWatch(b,c << 32 | a.toU64())
+}
+partial fun Sat.assign(&mut this,l: U32,why: U32) {
+  val v = (l >> 1).toU64()
+  this.value[l.toU64()] = 1
+  this.value[(l ^ 1).toU64()] = 2
+  this.level[v] = this.levels.len.truncU32()
+  this.reason[v] = why
+  this.place[v] = this.trail.len.truncU32()
+  this.trail.push(l)
+  if (this.levels.len == 0 && this.unitId[v] == 0) {
+    // it holds everywhere, so it gets a clause of its own
+    val c = why.toU64()
+    this.id += 1
+    this.proof.push(97)
+    lratNumber(this.proof,2*this.id)
+    lratNumber(this.proof,l.toU64())
+    this.proof.push(0)
+    for (k in 0u64 until this.mem[c].toU64()) {
+      val o = this.mem[c+SC_HEAD+k]
+      if (o != l) { lratNumber(this.proof,2*this.unitId[(o >> 1).toU64()].toU64()) }
+    }
+    lratNumber(this.proof,2*this.mem[c+1].toU64())
+    this.proof.push(0)
+    this.unitId[v] = this.id.truncU32()
+  }
+}
+
+// Every consequence of what is assigned, by single clauses. The clause that is false, or SV_NONE.
+partial fun Sat.propagate(&mut this): U32 {
+  while (this.head < this.trail.len) {
+    val no = this.trail[this.head] ^ 1
+    this.head += 1
+    val w = this.wat[no.toU64()]
+    val n = this.wlen[no.toU64()].toU64()
+    var i = 0u64
+    var j = 0u64
+    while (i < n) {
+      val x = this.watch[w+i]
+      i += 1
+      val other = x.truncU32()
+      if (this.value[other.toU64()] == 1) { this.watch[w+j] = x; j += 1; continue }
+      val c = x >> 32
+      val len = this.mem[c].toU64()
+      // the false literal second
+      var first = this.mem[c+SC_HEAD]
+      if (first == no) {
+        first = this.mem[c+SC_HEAD+1]
+        this.mem[c+SC_HEAD] = first
+        this.mem[c+SC_HEAD+1] = no
+      }
+      val again = c << 32 | first.toU64()
+      val vf = this.value[first.toU64()]
+      if (vf == 1) { this.watch[w+j] = again; j += 1; continue }
+      var k = 2u64
+      while (k < len && this.value[this.mem[c+SC_HEAD+k].toU64()] == 2) { k += 1 }
+      if (k < len) {
+        val l = this.mem[c+SC_HEAD+k]
+        this.mem[c+SC_HEAD+1] = l
+        this.mem[c+SC_HEAD+k] = no
+        this.addWatch(l,again)
+        continue
+      }
+      this.watch[w+j] = again
+      j += 1
+      if (vf == 2) {
+        while (i < n) { val y = this.watch[w+i]; this.watch[w+j] = y; i += 1; j += 1 }
+        this.wlen[no.toU64()] = j.truncU32()
+        return c.truncU32()
+      }
+      this.assign(first,c.truncU32())
+    }
+    this.wlen[no.toU64()] = j.truncU32()
+  }
+  SV_NONE
+}
+
+partial fun Sat.undo(&mut this,to: U64) {
+  if (this.levels.len <= to) { return }
+  val keep = this.levels[to]
+  var i = this.trail.len
+  while (i > keep) {
+    i -= 1
+    val l = this.trail[i]
+    val v = (l >> 1).toU64()
+    this.value[l.toU64()] = 0
+    this.value[(l ^ 1).toU64()] = 0
+    this.phase[v] = (l & 1).truncU8()
+    if (this.time[v] > this.time[this.search.toU64()]) { this.search = v.truncU32() }
+  }
+  this.trail.truncate(keep)
+  this.levels.truncate(to)
+  this.head = keep
+}
+partial fun Sat.toFront(&mut this,v: U64) {
+  if (this.last.toU64() == v) { return }
+  val p = this.prev[v]
+  val n = this.next[v]
+  this.next[p.toU64()] = n
+  this.prev[n.toU64()] = p
+  this.prev[v] = this.last
+  this.next[v] = 0
+  this.next[this.last.toU64()] = v.truncU32()
+  this.last = v.truncU32()
+  this.clock += 1
+  this.time[v] = this.clock
+  if (this.value[2*v] == 0) { this.search = v.truncU32() }
+}
+partial fun satSort(a: &mut Buf<U64>) {
+  // insertion for the short, a heap for the rest
+  val n = a.len
+  if (n < 24) {
+    for (i in 1u64 until n) {
+      val x = a[i]
+      var j = i
+      while (j != 0 && a[j-1] > x) { a[j] = a[j-1]; j -= 1 }
+      a[j] = x
+    }
+    return
+  }
+  var i = n/2
+  while (i != 0) { i -= 1; satSift(a,i,n) }
+  var m = n
+  while (m > 1) {
+    m -= 1
+    val x = a[m]
+    a[m] = a[0]
+    a[0] = x
+    satSift(a,0,m)
+  }
+}
+partial fun satSift(a: &mut Buf<U64>,at: U64,n: U64) {
+  val x = a[at]
+  var i = at
+  while (2*i+1 < n) {
+    var c = 2*i+1
+    if (c+1 < n && a[c+1] > a[c]) { c += 1 }
+    if (a[c] <= x) { break }
+    a[i] = a[c]
+    i = c
+  }
+  a[i] = x
+}
+
+// For the proof: the clauses that make every literal of clause `c` false, given that those of the
+// variables marked `stamp` are, in the order in which they do it; then `c`.
+partial fun Sat.hints(&mut this,c: U64,stamp: U32) {
+  var todo = Buf<U64>()
+  todo.push(c)
+  var out = Buf<U64>()
+  while (todo.len != 0) {
+    val d = todo[todo.len-1]
+    todo.truncate(todo.len-1)
+    for (k in 0u64 until this.mem[d].toU64()) {
+      val v = (this.mem[d+SC_HEAD+k] >> 1).toU64()
+      if (this.seen[v] >= stamp) { continue }
+      this.seen[v] = stamp
+      if (this.level[v] == 0) { out.push(this.unitId[v].toU64()); continue }
+      val r = this.reason[v].toU64()
+      out.push((this.place[v].toU64()+1) << 32 | this.mem[r+1].toU64())
+      todo.push(r)
+    }
+  }
+  satSort(out)
+  for (k in 0u64 until out.len) { lratNumber(this.proof,2*(out[k] & 0xFFFFFFFF)) }
+  lratNumber(this.proof,2*this.mem[c+1].toU64())
+}
+
+// Is every reason of literal `l` a literal of the clause being learned (marked `stamp`), or implied
+// by them in turn? `yes` and `no` are the marks of what was found out.
+partial fun Sat.implied(&mut this,l: U32,stamp: U32,depth: U64): Bool {
+  val v = (l >> 1).toU64()
+  val r = this.reason[v]
+  if (r == SV_NONE || depth > 40) { return false }
+  for (k in 0u64 until this.mem[r.toU64()].toU64()) {
+    val o = this.mem[r.toU64()+SC_HEAD+k]
+    val u = (o >> 1).toU64()
+    if (u == v || this.level[u] == 0 || this.seen[u] == stamp || this.seen[u] == stamp+1) { continue }
+    if (this.seen[u] == stamp+2 || !this.implied(o,stamp,depth+1)) {
+      this.seen[u] = stamp+2
+      return false
+    }
+    this.seen[u] = stamp+1
+  }
+  true
+}
+
+// Clause `c` is false at level 0.
+partial fun Sat.refuted(this,c: U64): SatAnswer {
+  var s = this
+  s.id += 1
+  s.proof.push(97)
+  lratNumber(s.proof,2*s.id)
+  s.proof.push(0)
+  s.stamp += 8
+  s.hints(c,s.stamp)
+  s.proof.push(0)
+  SatAnswer(SAT_REFUTED,s.proof.share(),Buf<U8>())
+}
+// Learn from the false clause `c`: the clause that forbids what led to it is added to the proof and
+// the solver, and its literal of the last level made true. The number of levels in the clause.
+partial fun Sat.learn(&mut this,c: U64): U64 {
+  this.stamp += 8
+  val mark = this.stamp
+  val now = this.levels.len.truncU32()
+  var out = Buf<U32>()
+  out.push(0)
+  var bumped = Buf<U64>()
+  var open = 0u64
+  var i = this.trail.len
+  var d = c
+  var l = 0u32
+  while (true) {
+    for (k in 0u64 until this.mem[d].toU64()) {
+      val o = this.mem[d+SC_HEAD+k]
+      val v = (o >> 1).toU64()
+      if (o == l || this.seen[v] == mark || this.level[v] == 0) { continue }
+      this.seen[v] = mark
+      bumped.push(this.time[v].toU64() << 32 | v)
+      if (this.level[v] == now) { open += 1 } else { out.push(o) }
+    }
+    i -= 1
+    while (this.seen[(this.trail[i] >> 1).toU64()] != mark) { i -= 1 }
+    l = this.trail[i]
+    open -= 1
+    if (open == 0) { break }
+    // (not a literal of the clause: resolved away)
+    this.seen[(l >> 1).toU64()] = mark+3
+    d = this.reason[(l >> 1).toU64()].toU64()
+  }
+  out[0] = l ^ 1
+  // literals that the others imply are left out
+  var n = 1u64
+  for (k in 1u64 until out.len) {
+    val o = out[k]
+    if (!this.implied(o,mark,0)) { out[n] = o; n += 1 }
+  }
+  out.truncate(n)
+  // the one of the highest level second
+  var back = 0u32
+  for (k in 1u64 until n) {
+    val lv = this.level[(out[k] >> 1).toU64()]
+    if (lv > back) { back = lv; val t = out[1]; out[1] = out[k]; out[k] = t }
+  }
+  // proof
+  this.stamp += 8
+  val given = this.stamp
+  this.id += 1
+  this.proof.push(97)
+  lratNumber(this.proof,2*this.id)
+  var levels = Buf<U64>()
+  for (k in 0u64 until n) {
+    lratNumber(this.proof,out[k].toU64())
+    this.seen[(out[k] >> 1).toU64()] = given
+    levels.push(this.level[(out[k] >> 1).toU64()].toU64())
+  }
+  this.proof.push(0)
+  this.hints(c,given)
+  this.proof.push(0)
+  satSort(levels)
+  var g = 1u64
+  for (k in 1u64 until n) { if (levels[k] != levels[k-1]) { g += 1 } }
+  this.undo(back.toU64())
+  satSort(bumped)
+  for (k in 0u64 until bumped.len) { this.toFront(bumped[k] & 0xFFFFFFFF) }
+  val at = this.mem.len
+  this.mem.push(n.truncU32())
+  this.mem.push(this.id.truncU32())
+  this.mem.push(g.truncU32())
+  for (k in 0u64 until n) { this.mem.push(out[k]) }
+  if (n == 1) { this.unitId[(out[0] >> 1).toU64()] = this.id.truncU32() } else { this.attach(at); this.learned += 1 }
+  this.assign(out[0],at.truncU32())
+  g
+}
+
+// The worse half of the learned clauses thrown away. At level 0 only.
+partial fun Sat.reduce(&mut this) {
+  var order = Buf<U64>()
+  var c = this.live
+  while (c < this.mem.len) {
+    val n = this.mem[c].toU64()
+    if (n > 1 && this.mem[c+2] > 2) { order.push(coreMin(this.mem[c+2].toU64(),4095) << 52 | coreMin(n,4095) << 40 | c) }
+    c += SC_HEAD+n
+  }
+  satSort(order)
+  for (k in order.len/2 until order.len) { this.mem[(order[k] & 0xFFFFFFFFFF)+2] = SV_NONE }
+  var gone = Buf<U8>()
+  gone.push(100)
+  var to = this.live
+  c = this.live
+  this.learned = 0
+  while (c < this.mem.len) {
+    val n = this.mem[c].toU64()
+    if (this.mem[c+2] == SV_NONE) { lratNumber(gone,2*this.mem[c+1].toU64()) }
+    else if (n > 1) {
+      for (k in 0u64 until n+SC_HEAD) { val x = this.mem[c+k]; this.mem[to+k] = x }
+      to += SC_HEAD+n
+      this.learned += 1
+    }
+    c += SC_HEAD+n
+  }
+  gone.push(0)
+  this.proof.append(gone)
+  this.mem.truncate(to)
+  // the reasons of level 0 are not asked for any more: each has its unit clause
+  for (l in 0u64 until this.wlen.len) { this.wlen[l] = 0; this.wcap[l] = 0 }
+  this.watch.clear()
+  c = 0
+  while (c < this.mem.len) {
+    val n = this.mem[c].toU64()
+    if (n > 1) { this.rewatch(c,n) }
+    c += SC_HEAD+n
+  }
+}
+// Watch two literals that are not false, if the clause has them.
+partial fun Sat.rewatch(&mut this,c: U64,n: U64) {
+  var to = 0u64
+  for (k in 0u64 until n) {
+    val l = this.mem[c+SC_HEAD+k]
+    if (to < 2 && this.value[l.toU64()] != 2) {
+      val o = this.mem[c+SC_HEAD+to]
+      this.mem[c+SC_HEAD+to] = l
+      this.mem[c+SC_HEAD+k] = o
+      to += 1
+    }
+  }
+  this.attach(c)
+}
+
+// Restarts when the last glues are worse than all: both means are times 2^20.
+partial fun satSolve(c: &Cnf,conflicts: U64): SatAnswer {
+  val gaveUp = SatAnswer(SAT_GAVE_UP,Bytes(),Buf<U8>())
+  var s = newSat(c)
+  var units = Buf<U32>()
+  for (i in 0u64 until c.count()) {
+    val n = c.at[i+1]-c.at[i]
+    val at = s.mem.len
+    s.mem.push(n.truncU32())
+    s.mem.push((i+1).truncU32())
+    s.mem.push(0)
+    for (j in c.at[i] until c.at[i+1]) { s.mem.push(c.lits[j]) }
+    if (n == 0) { return gaveUp }
+    if (n == 1) { units.push(at.truncU32()) } else { s.attach(at) }
+  }
+  s.live = s.mem.len
+  for (i in 0u64 until units.len) {
+    val at = units[i].toU64()
+    val l = s.mem[at+SC_HEAD]
+    val v = s.value[l.toU64()]
+    if (v == 1) { continue }
+    if (v == 2) { return s.refuted(at) }
+    s.unitId[(l >> 1).toU64()] = s.mem[at+1]
+    s.assign(l,at.truncU32())
+  }
+  var count = 0u64
+  var total = 0u64
+  var fast = 0u64
+  var slow = 0u64
+  var since = 0u64
+  var room = 2000u64
+  while (true) {
+    val bad = s.propagate()
+    if (bad != SV_NONE) {
+      if (s.levels.len == 0) { var r = s.refuted(bad.toU64()); r.spent = count; return r }
+      val glue = s.learn(bad.toU64())
+      count += 1
+      since += 1
+      total += glue
+      fast = fast - fast/32 + (glue << 15)
+      slow = if (count < 4096) (total << 20)/count else slow - slow/4096 + (glue << 8)
+      if (count >= conflicts) { return SatAnswer(SAT_GAVE_UP,Bytes(),Buf<U8>(),count) }
+      continue
+    }
+    if (s.levels.len != 0 && ((since > 20 && fast > slow+slow/8) || s.learned > room)) { since = 0; s.undo(0); continue }
+    if (s.learned > room) { s.reduce(); room += 500 }
+    while (s.search != 0 && s.value[2*s.search.toU64()] != 0) { s.search = s.prev[s.search.toU64()] }
+    if (s.search == 0) { return SatAnswer(SAT_MODEL,Bytes(),s.value.share(),count) }
+    s.levels.push(s.trail.len)
+    val v = s.search
+    s.assign(2*v | s.phase[v.toU64()].toU32(),SV_NONE)
+  }
+  gaveUp
+}

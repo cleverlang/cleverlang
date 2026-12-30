@@ -1,0 +1,583 @@
+package cleverc
+
+import self.base.*
+import self.core.*
+import self.flow.*
+import self.pkg.*
+import self.prove.*
+import self.syntax.{quoteString,StringPair}
+import self.wire.*
+import std.strings.*
+
+// `clever prove FILE`: every law proven here (src/prove), or the whole file left to Lean.
+//
+// The answer, the manifest and the exit code are those of Lean's `clever prove`
+// (Clever/Proof/Prove.lean). What is not certain to be decided as Lean's kernel decides it is not
+// decided: nothing has been printed by then, and Lean takes the command over as it was given.
+//
+// `clever laws FILE --cex` the same way, for a file whose laws are all about unsigned scalars.
+
+// The Lean that a manifest is bound to (`lean-toolchain`; tests/prove_native checks that).
+const pvLeanVersion: Bytes = b"4.34.0"
+const pvStatus: Bytes = b"proven (clever kernel)"
+
+// ---- options ----
+
+// rest: the arguments without --jobs, for Lean, which does not have it, and with --audit-lean by
+// its Lean name.
+data ProveRequest(val file: String,val out: String,val cache: String,val strict: Bool,val jobs: U64,val lean: Bool,val rest: Buf<Bytes>,val plain: Bool,
+  // `laws --cex`: how many random inputs, their seed, and the seconds for the solver
+  val cex: Bool = false,val n: U64 = 1000u64,val seed: U64 = 1u64,val seconds: U64 = 10u64)
+// Is it one of the commands of this file?
+partial fun proveAsked(args: &Args): Bool = feq(args.bytes(0),b"prove") || feq(args.bytes(0),b"laws")
+partial fun proveNumber(b: &Bytes,ok: &mut Bool): U64 {
+  var n = 0u64
+  if (b.len == 0 || b.len > 18) { ok = false; return 0 }
+  for (i in 0u64 until b.len) { if (b[i] < 48 || b[i] > 57) { ok = false; return 0 }; n = n*10+(b[i]-48).toU64() }
+  n
+}
+partial fun proveRequest(args: &Args): ProveRequest {
+  var r = ProveRequest("","","",false,0,false,Buf<Bytes>(),true)
+  val laws = args.len() != 0 && feq(args.bytes(0),b"laws")
+  var i = 0u64
+  while (i < args.len()) {
+    val b = args.bytes(i)
+    val a = String(b.share())
+    i += 1
+    if (a == "--jobs" && i < args.len()) {
+      r.jobs = parseCgu(String(args.bytes(i)))
+      if (r.jobs == 0) { r.lean = true }
+      i += 1
+      r.plain = false
+      continue
+    }
+    if (a == "--audit-lean") { r.lean = true; r.plain = false; r.rest.push(b"--via"); r.rest.push(b"lean"); continue }
+    r.rest.push(b)
+    if (i == 1) { continue }
+    if (laws) {
+      if (i == 2 && !a.startsWith("-")) { r.file = a; continue }
+      if (a == "--cex") { r.cex = true; continue }
+      if ((a != "-n" && a != "--seed" && a != "--bv-timeout") || i == args.len()) { r.lean = true; continue }
+      var ok = true
+      val v = proveNumber(args.bytes(i),ok)
+      r.rest.push(args.bytes(i))
+      i += 1
+      if (a == "-n") { r.n = v } else if (a == "--seed") { r.seed = v } else { r.seconds = v }
+      if (!ok || (a == "--bv-timeout" && v == 0) || r.n > 1000000) { r.lean = true }
+      continue
+    }
+    if (a == "-o" || a == "--cache" || a == "--verify" || a == "--via") {
+      if (i == args.len()) { r.lean = true; break }
+      val v = String(args.bytes(i))
+      r.rest.push(args.bytes(i))
+      i += 1
+      if (a == "-o") { r.out = v } else if (a == "--cache") { r.cache = v } else { r.lean = true }
+    } else if (a == "--strict") { r.strict = true }
+    else if (a.startsWith("-") || r.file != "") { r.lean = true }
+    else { r.file = a }
+  }
+  if (r.file == "" || (laws && !r.cex)) { r.lean = true }
+  r
+}
+// Is this command one that only Lean can answer, by its arguments alone?
+partial fun proveOutside(args: &Args): Bool {
+  val r = proveRequest(args)
+  if (r.lean && r.plain) { return true }
+  val o = cliPath(args,r.out)
+  cliOutside(args) && (r.file == "" || cliPath(args,r.file).startsWith("/") || cliPath(args,r.file).startsWith("..") || o.startsWith("/") || o.startsWith(".."))
+}
+// Lean in place of this process, or, when it needs other arguments, below it.
+partial fun proveByLean(args: &Args,r: &ProveRequest,proc: &mut Proc,out: &mut Out,err: &mut Out): U8 {
+  if (r.plain) { return delegateToLean(args,proc,err) }
+  if ((envString(args,"CLEVER_ENGINE") ?: "") == "nat") { return delegateToLean(args,proc,err) }
+  proveChild(args,r.rest,r.jobs,proc,out,err)
+}
+partial fun proveChild(args: &Args,rest: &Buf<Bytes>,jobs: U64,proc: &mut Proc,out: &mut Out,err: &mut Out): U8 {
+  val bin = findLeanBinary(args,proc)
+  var a = Buf<Bytes>()
+  if (jobs != 0) { a.push("CLEVER_PROVE_JOBS=$jobs".utf8) }
+  a.push(bin.utf8)
+  a.append(rest)
+  val p = proc.run(b"/usr/bin/env",a)
+  if (p == null || (p.status == 127 && p.out.len == 0)) {
+    err.println("clever: cannot execute $bin. Install libexec/clever-lean or set CLEVER_LEAN_BIN.".utf8)
+    return 127
+  }
+  out.write(p.out)
+  err.write(p.err)
+  p.status.truncU8()
+}
+
+// ---- entries ----
+
+// A law or an `ensures` clause. script: how it is proven here; claim: its number among the claims
+// handed to the workers.
+const PS_NONE: U64 = 0u64
+const PS_BV: U64 = 1u64
+const PS_DECIDE: U64 = 2u64
+data ProveEntry(val name: Bytes,val fn: Bytes,val kind: Bytes,val key: Bytes,val script: U64,val claim: U64,val status: Bytes,val message: Bytes,val witness: Bytes,val traps: Bool)
+data ProveScript(val kind: U64,val seconds: U64,val known: Bool)
+
+// The script of a proof (Clever/Kernel/Script.lean), when it is one that is run here: `bv`,
+// `bv(timeout = N)` or `decide` on one line. Tactics are separated by line ends, `//` begins a
+// comment, and spaces in a line do not count.
+partial fun proveScript(proof: Bytes?): ProveScript {
+  val none = ProveScript(PS_NONE,0,true)
+  val no = ProveScript(PS_NONE,0,false)
+  if (proof == null) { return none }
+  var b = Buf<U8>()
+  var blank = true
+  var ended = false
+  var i = 0u64
+  while (i < proof.len) {
+    val c = proof[i]
+    i += 1
+    if (c == 10 && b.len != 0) { ended = true }
+    if (c == 32 || c == 9 || c == 10 || c == 13) { continue }
+    blank = false
+    if (c == 47 && i < proof.len && proof[i] == 47) { while (i < proof.len && proof[i] != 10) { i += 1 }; continue }
+    if (ended) { return no }
+    b.push(c)
+  }
+  if (blank) { return none }
+  if (feq(b,b"bv")) { return ProveScript(PS_BV,60,true) }
+  if (feq(b,b"decide")) { return ProveScript(PS_DECIDE,60,true) }
+  if (b.len > 12 && b.len < 18 && corePrefix(b,b"bv(timeout=") && b[b.len-1] == 41) {
+    var n = 0u64
+    for (k in 11u64 until b.len-1) { if (b[k] < 48 || b[k] > 57) { return no }; n = n*10+(b[k]-48).toU64() }
+    if (n > 0) { return ProveScript(PS_BV,n,true) }
+  }
+  no
+}
+
+// Kernel.kernelEntryKey: the parts with a zero byte between them.
+partial fun proveKey(name: &Bytes,kind: &Bytes,fn: &Bytes,proof: Bytes?,src: &Bytes): Bytes {
+  var b = Buf<U8>()
+  b.append(b"clever-kernel-key-v1")
+  b.push(0); b.append(pvLeanVersion)
+  b.push(0); b.append(name)
+  b.push(0); b.append(kind)
+  b.push(0); b.append(fn)
+  b.push(0); if (proof != null) { b.append(proof) }
+  b.push(0); b.append(src)
+  coreCat(b"sha256:",sha256Hex(b))
+}
+
+// What a file has to prove. why: the reason to leave it to Lean, if there is one.
+data ProvePlan(val entries: Buf<ProveEntry>,val claims: Buf<PvClaim>,val seconds: Buf<U64>,val why: Bytes)
+partial fun ProvePlan.add(&mut this,name: Bytes,fn: Bytes,kind: Bytes,proof: Bytes?,src: &Bytes,cx: &PvProgram,at: U64,f: U64) {
+  val key = proveKey(name,kind,fn,proof.share(),src)
+  val s = proveScript(proof.share())
+  if (!s.known) { this.why = coreCat(name,b": its proof"); return }
+  var e = ProveEntry(name,fn.share(),kind,key,s.kind,0,b"unproven",Bytes(),Bytes(),false)
+  if (s.kind != PS_NONE) {
+    val c = if (fn.len == 0) pvLaw(cx,cx.p.laws[at]) else pvEnsures(cx,f,at)
+    if (c is Err) { this.why = coreEnclose(e.name,b": ",c.error); return }
+    val claim = c!!
+    if (s.kind == PS_DECIDE) {
+      // Lean's: scalars, 16 bits of them at most
+      var bits = 0u64
+      for (i in 0u64 until claim.inputs.len) { bits += claim.inputs[i].w }
+      if (bits > 16 || claim.aggs) { this.why = coreCat(e.name,b": `decide` of this claim"); return }
+    }
+    e.claim = this.claims.len
+    this.claims.push(claim)
+    this.seconds.push(s.seconds)
+  }
+  this.entries.push(e)
+}
+partial fun provePlan(core: &ElabOutput,src: &Bytes,shared: &Buf<String>): ProvePlan {
+  var p = ProvePlan(Buf<ProveEntry>(),Buf<PvClaim>(),Buf<U64>(),Bytes())
+  val cx = pvProgram(core)
+  if (!cx.plain()) { p.why = b"two definitions of one name"; return p }
+  for (i in 0u64 until cx.p.funcs.len) {
+    val f = cx.p.funcs[i].share()
+    if (f.loopInvs.len != 0) { p.why = coreCat(f.name,b": a loop invariant"); return p }
+    val exists = f.existsProof.share()
+    if (f.isExtern && exists != null) { p.why = coreCat(f.name,b": `exists by`"); return p }
+  }
+  val none = Bytes()
+  for (i in 0u64 until cx.p.laws.len) {
+    val l = cx.p.laws[i].share()
+    // the laws of impls: which of them are asked for, and a proof nobody wrote
+    for (j in 0u64 until l.name.len) { if (l.name[j] == 60) { p.why = coreCat(l.name,b": the law of an impl"); return p } }
+    p.add(l.name.share(),none.share(),b"law",l.proof.share(),src,cx,i,0)
+    if (p.why.len != 0) { return p }
+  }
+  for (i in 0u64 until cx.p.funcs.len) {
+    val f = cx.p.funcs[i].share()
+    if (f.isExtern || f.isSuspend || f.postconditions.len == 0) { continue }
+    for (j in 0u64 until shared.len) { if (feq(shared[j].utf8,f.name)) { p.why = coreCat(f.name,b": shared state"); return p } }
+    for (k in 0u64 until f.postconditions.len) {
+      p.add(coreCat(coreCat(f.name,b".ensures."),coreNat(k)),f.name.share(),b"ensures",f.postconditions[k].proof.share(),src,cx,k,i)
+      if (p.why.len != 0) { return p }
+    }
+  }
+  p
+}
+
+// ---- the answer ----
+
+partial fun ProveEntry.describe(&this): Bytes {
+  if (feq(this.status,b"unproven")) { return coreCat(b"unproven       ",this.name) }
+  if (feq(this.status,b"failed")) { return coreCat(coreEnclose(b"FAILED         ",this.name,b"  "),this.message) }
+  var b = coreEnclose(this.status,b"  ",this.name)
+  b.append(b"  [")
+  b.append(lpart(this.key,0,19))
+  b.append("…; ".utf8)
+  b.append(this.message)
+  b.push(93)
+  b
+}
+partial fun proveJson(out: &mut Buf<U8>,s: &Bytes) {
+  out.push(34)
+  for (i in 0u64 until s.len) {
+    val c = s[i]
+    if (c == 34) { out.append(b"\\\"") } else if (c == 92) { out.append(b"\\\\") } else if (c == 10) { out.append(b"\\n") }
+    else { out.push(if (c < 32) 32u8 else c) }
+  }
+  out.push(34)
+}
+partial fun proveField(out: &mut Buf<U8>,name: &Bytes,v: &Bytes) {
+  proveJson(out,name)
+  out.append(b": ")
+  proveJson(out,v)
+}
+partial fun proveManifest(file: &String,entries: &Buf<ProveEntry>,src: &Bytes): Bytes {
+  var b = Buf<U8>()
+  b.append(b"{ \"version\": 1, ")
+  proveField(b,b"lean",pvLeanVersion)
+  b.append(b", ")
+  proveField(b,b"source",file.utf8)
+  b.append(b", ")
+  proveField(b,b"source_sha256",src)
+  b.append(b",\n  \"laws\": [\n    ")
+  for (i in 0u64 until entries.len) {
+    val e = entries[i].share()
+    b.append(if (i == 0) b"{ " else b",\n    { ")
+    proveField(b,b"name",e.name)
+    b.append(b", ")
+    proveField(b,b"kind",e.kind)
+    if (e.fn.len != 0) { b.append(b", "); proveField(b,b"function",e.fn) }
+    b.append(b", ")
+    proveField(b,b"key",e.key)
+    b.append(b", ")
+    proveField(b,b"status",e.status)
+    if (e.message.len != 0) { b.append(b", "); proveField(b,b"message",e.message) }
+    if (e.witness.len != 0) {
+      b.append(b", \"witness\": ")
+      b.append(e.witness)
+      b.append(b", ")
+      proveField(b,b"witness_kind",if (e.traps) b"trap" else b"false")
+    }
+    b.append(b" }")
+  }
+  b.append(b" ] }\n")
+  b
+}
+partial fun proveScalar(w: U64,v: U128): Bytes = if (w == 1) (if (v == 1) b"true" else b"false") else coreNum(v)
+// `x = 3, b = true`
+partial fun proveInputs(inputs: &Buf<PvInput>,at: &Buf<U128>): Bytes {
+  var b = Buf<U8>()
+  for (i in 0u64 until inputs.len) {
+    if (i != 0) { b.append(b", ") }
+    b.append(inputs[i].name)
+    b.append(b" = ")
+    b.append(proveScalar(inputs[i].w,at[i]))
+  }
+  b
+}
+partial fun ProveEntry.refuted(&mut this,inputs: &Buf<PvInput>,r: &PvOutcome) {
+  this.status = b"failed"
+  this.traps = r.traps
+  this.message = if (r.traps) b"traps" else b"false"
+  this.message.append(if (inputs.len == 0) b" (the law has no inputs)" else b" at ")
+  this.message.append(proveInputs(inputs,r.witness))
+  var w = b"{"
+  for (i in 0u64 until inputs.len) {
+    if (i != 0) { w.append(b", ") }
+    val v = proveScalar(inputs[i].w,r.witness[i])
+    proveJson(w,inputs[i].name)
+    w.append(b": ")
+    if (inputs[i].w > 64) { proveJson(w,v) } else { w.append(v) }
+  }
+  w.push(125)
+  this.witness = w
+}
+
+// ---- one file ----
+
+// What `prove` found out of a file; why: that it is left to Lean.
+data ProveAnswer(val entries: Buf<ProveEntry>,val inputs: Buf<Buf<PvInput>>,val lines: Buf<Bytes>,val ok: Bool,val src: Bytes,val why: Bytes)
+partial fun proveLeft(why: Bytes): ProveAnswer = ProveAnswer(Buf<ProveEntry>(),Buf<Buf<PvInput>>(),Buf<Bytes>(),true,Bytes(),why)
+
+partial fun proveCadical(args: &Args,proc: &mut Proc): Bytes {
+  val set = envString(args,"CLEVER_CADICAL") ?: ""
+  if (set != "") { return set.utf8 }
+  val dir = selfDir(proc)
+  val home = envString(args,"HOME") ?: ""
+  var at = Buf<String>()
+  at.push("$dir/cadical")
+  at.push("${findToolchainRoot(args,proc)}/bin/cadical")
+  at.push("$home/.elan/toolchains/leanprover--lean4---v${String(pvLeanVersion)}/bin/cadical")
+  for (i in 0u64 until at.len) { if (frontExists(proc,at[i])) { return at[i].utf8 } }
+  b"cadical"
+}
+partial fun proveCache(args: &Args,r: &ProveRequest): Bytes {
+  if (r.cache != "") { return "${r.cache}/native".utf8 }
+  val own = envString(args,"CLEVER_PROVE_CACHE") ?: ""
+  if (own != "") { return "$own/native".utf8 }
+  val all = envString(args,"CLEVER_CACHE") ?: ""
+  if (all != "") { return "$all/proofs/native".utf8 }
+  val home = envString(args,"HOME") ?: ""
+  if (home == "") Bytes() else "$home/.clever/cache/proofs/native".utf8
+}
+partial fun proveJobs(args: &Args,r: &ProveRequest): U64 {
+  if (r.jobs != 0) { return r.jobs }
+  val n = parseCgu(envString(args,"CLEVER_PROVE_JOBS") ?: "")
+  if (n == 0) 8 else n
+}
+
+// The text of a file with what it imports.
+partial fun proveText(fs: &mut Fs,args: &Args,opts: &MirrorOptions,file: &String): Result<String,Bytes> {
+  val path = cliPath(args,file)
+  if (cliRead(fs,args,file) is Err) { return Err(b"the file") }
+  val raw = loadSource(fs,path,cliLoad(args,opts))
+  if (raw is Err) { return Err(b"the file's imports") }
+  val whole = wireExpand(fs,path,raw!!)
+  if (whole is Err) { return Err(b"the file's imports") }
+  Ok(whole!!)
+}
+// `laws --cex` of a file: its lines, and ok = false when a law has a counterexample.
+suspend fun proveCex(givenFs: Fs,givenProc: Proc,givenClock: Clock,args: &Args,r: &ProveRequest,dir: Bytes): ProveAnswer {
+  val (fs,ours) = givenFs.split()
+  val (proc,theirs) = givenProc.split()
+  val (c,clock) = givenClock.split()
+  val jobs = proveJobs(args,r)
+  val opts = cliOptions(args,proc,"","",jobs)
+  var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
+  var facts = PassFacts(true)
+  val text = proveText(fs,args,opts,r.file)
+  if (text is Err) { return proveLeft(text.error.share()) }
+  val checked = mirrorFrontend(fs,text!!,opts,c,t,facts)
+  if (checked is Err) { return proveLeft(coreCat(b"an error in the program: ",checked.error.utf8)) }
+  val cx = pvProgram(checked!!)
+  if (!cx.plain()) { return proveLeft(b"two definitions of one name") }
+  for (i in 0u64 until cx.p.funcs.len) { if (cx.p.funcs[i].postconditions.len != 0) { return proveLeft(b"an `ensures` clause") } }
+  var claims = Buf<PvClaim>()
+  var seconds = Buf<U64>()
+  for (i in 0u64 until cx.p.laws.len) {
+    val l = cx.p.laws[i].share()
+    for (j in 0u64 until l.name.len) { if (l.name[j] == 60) { return proveLeft(coreCat(l.name,b": the law of an impl")) } }
+    for (j in 0u64 until l.params.len) {
+      if (cx.scalarWidth(l.params[j].ty) == 0) { return proveLeft(coreCat(l.name,b": a parameter that is not an unsigned scalar")) }
+    }
+    val k = pvLaw(cx,l)
+    if (k is Err) { return proveLeft(coreEnclose(l.name,b": ",k.error)) }
+    claims.push(k!!)
+    seconds.push(r.seconds)
+  }
+  val nats = cx.nats()
+  var a = ProveAnswer(Buf<ProveEntry>(),Buf<Buf<PvInput>>(),Buf<Bytes>(),true,Bytes(),Bytes())
+  for (i in 0u64 until claims.len) {
+    val name = cx.p.laws[i].name.share()
+    val o = claims[i].tested(nats,r.n,r.seed)
+    val bad = o.bad.share()
+    if (bad == null) { a.lines.push("ok law ${String(name.share())} (${o.ran} inputs)".utf8); continue }
+    a.ok = false
+    var room = Buf<U128>()
+    claims[i].d.eval(bad,room)
+    var what = b"claim is false"
+    if (room[claims[i].ok.toU64()] == 0) {
+      val kind = pvTrapName(claims[i].traps)
+      if (kind.len == 0) { return proveLeft(coreCat(name,b": which trap it is")) }
+      what = coreEnclose(b"evaluating the claim traps (",kind,b")")
+    }
+    a.lines.push("FAIL law ${String(name.share())}: ${String(what)}".utf8)
+    for (j in 0u64 until bad.len) {
+      a.lines.push(coreCat(coreEnclose(b"  ",claims[i].inputs[j].name,b" = "),proveScalar(claims[i].inputs[j].w,bad[j])))
+    }
+    a.lines.push("  rerun: clever test ${r.file} --law ${String(name.share())} --seed ${r.seed} --n ${r.n}".utf8)
+  }
+  val tools = PvTools(proveCadical(args,proc),dir,proveCache(args,r))
+  val next = Atomic<U64>(0u64)
+  val width = coreMin(coreMin(jobs,64),claims.len)
+  val done = pvOutcomes(pvWorkers(ours,theirs,clock,tools,claims,seconds,next,width),claims.len)
+  for (i in 0u64 until claims.len) {
+    val name = cx.p.laws[i].name.share()
+    val o = done[i].share()
+    if (o.kind == PO_LEAN) { return proveLeft(coreEnclose(name.share(),b": ",o.why)) }
+    if (o.kind == PO_PROVEN) {
+      a.lines.push("bv ok law ${String(name.share())}: no counterexample (the solver's refutation checked by the Clever kernel)".utf8)
+      continue
+    }
+    a.ok = false
+    var b = coreEnclose(b"bv FAIL law ",name,if (o.traps) b": the claim traps at " else b": the claim is false at ")
+    val at = if (claims[i].inputs.len == 0) b"no inputs" else proveInputs(claims[i].inputs,o.witness)
+    val from = proveInputs(claims[i].inputs,o.found)
+    b.append(at)
+    if (claims[i].inputs.len != 0 && !feq(at,from)) { b.append(coreEnclose(b" (shrunk from ",from,b")")) }
+    a.lines.push(b)
+  }
+  a
+}
+
+suspend fun proveFile(givenFs: Fs,givenProc: Proc,givenClock: Clock,args: &Args,r: &ProveRequest,file: &String,dir: Bytes): ProveAnswer {
+  val (fs,ours) = givenFs.split()
+  val (proc,theirs) = givenProc.split()
+  val (c,clock) = givenClock.split()
+  val jobs = proveJobs(args,r)
+  val opts = cliOptions(args,proc,"","",jobs)
+  var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
+  var facts = PassFacts(true)
+  val loaded = proveText(fs,args,opts,file)
+  if (loaded is Err) { return proveLeft(loaded.error.share()) }
+  val text = loaded!!
+  val checked = mirrorFrontend(fs,text,opts,c,t,facts)
+  if (checked is Err) { return proveLeft(coreCat(b"an error in the program: ",checked.error.utf8)) }
+  val core = checked!!
+  if (mirrorProfile(fs,core,opts,c,t) is Err) { return proveLeft(b"an error in the program") }
+  val src = coreCat(b"sha256:",sha256Hex(text.utf8))
+  val plan = provePlan(core,src,facts.shared)
+  if (plan.why.len != 0) { return proveLeft(plan.why.share()) }
+  var entries = plan.entries.share()
+  val tools = PvTools(proveCadical(args,proc),dir,proveCache(args,r))
+  val next = Atomic<U64>(0u64)
+  val width = coreMin(coreMin(jobs,64),plan.claims.len)
+  val done = pvOutcomes(pvWorkers(ours,theirs,clock,tools,plan.claims,plan.seconds,next,width),plan.claims.len)
+  var facts2 = false
+  var inputs = Buf<Buf<PvInput>>()
+  for (i in 0u64 until entries.len) {
+    inputs.push(Buf<PvInput>())
+    if (entries[i].script == PS_NONE) { continue }
+    val k = entries[i].claim
+    val o = done[k].share()
+    if (o.kind == PO_LEAN) { return proveLeft(coreEnclose(entries[i].name,b": ",o.why)) }
+    inputs[i] = plan.claims[k].inputs.share()
+    if (o.kind == PO_PROVEN) {
+      entries[i].status = pvStatus.share()
+      entries[i].message = if (entries[i].script == PS_BV) b"bv" else b"script"
+      if (entries[i].fn.len != 0) { facts2 = true }
+    } else {
+      if (entries[i].script != PS_BV) { return proveLeft(coreCat(entries[i].name,b": a false claim by `decide`")) }
+      entries[i].refuted(inputs[i],o)
+    }
+  }
+  var a = ProveAnswer(entries,inputs,Buf<Bytes>(),true,src,Bytes())
+  for (i in 0u64 until core.program.funcs.len) {
+    if (!core.program.funcs[i].noabort) { continue }
+    // (what is proven of a function helps this report in Lean's `prove`)
+    if (facts2) { return proveLeft(b"`@noabort` with proven `ensures`") }
+    var o = cliOptions(args,proc,"","",jobs)
+    o.optimize = true
+    val env = wireEnv(core.arena,core.program)
+    val mf = env.core.share()
+    val m = mirrorFlowOf(fs,core,env,o,c,t)
+    if (m is Err) { return proveLeft(b"an error in the program") }
+    val report = mfReport(mf,m!!,true)
+    a.lines = report.lines.share()
+    a.ok = report.ok
+    break
+  }
+  a
+}
+// What `prove` says of a file it decided, and its exit code.
+partial fun proveReport(fs: &mut Fs,args: &Args,r: &ProveRequest,file: &String,to: &String,a: &ProveAnswer,out: &mut Out,err: &mut Out): U8 {
+  var open = Buf<Bytes>()
+  var failed = !a.ok
+  for (i in 0u64 until a.entries.len) {
+    val e = a.entries[i].share()
+    out.println(e.describe())
+    if (feq(e.status,b"failed")) { failed = true }
+    if (!feq(e.status,pvStatus)) { open.push(coreCat(coreEnclose(e.name,b" (",e.status),b")")) }
+  }
+  out.println("${a.entries.len} laws; Lean ${String(pvLeanVersion)} was not started (all keys cached)".utf8)
+  for (i in 0u64 until a.lines.len) { out.println(a.lines[i]) }
+  if (r.strict && open.len != 0) {
+    val names = String(coreJoin(open,b", "))
+    err.println("clever prove --strict: ${open.len} of ${a.entries.len} laws are not proven: $names".utf8)
+    failed = true
+  }
+  if (!pvWrite(fs,cliPath(args,to).utf8,proveManifest(file,a.entries,a.src))) {
+    err.println("clever prove: cannot write $to".utf8)
+    return 1
+  }
+  out.println("wrote $to".utf8)
+  if (failed) 4 else 0
+}
+partial fun proveTo(r: &ProveRequest,file: &String): String =
+  if (r.out != "") r.out.share() else if (file.endsWith(".clvr")) "${file.slice(0,file.len-5)!!}.proofs.json"
+    else if (file.endsWith(".clv")) "${file.slice(0,file.len-4)!!}.proofs.json" else "$file.proofs.json"
+
+partial fun proveStates(text: &String): Bool = text.contains("law ") || text.contains("ensures") || text.contains("invariant")
+
+suspend fun proveCommand(allFs: Fs,allProc: Proc,allClock: Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+  val r = proveRequest(args)
+  val (fs,f0) = allFs.split()
+  val (proc,p0) = allProc.split()
+  val (clock,c0) = allClock.split()
+  if (r.lean) { return proveByLean(args,r,proc,out,err) }
+  val trace = envString(args,"CLEVER_PROVE_STATS") != null
+  val path = cliPath(args,r.file)
+  if (r.cex) {
+    val dir = "${cliPath(args,r.file)}.tmp${clock.now()}".utf8
+    val a = proveCex(f0,p0,c0,args,r,dir.share())
+    fs.remove(dir)
+    if (a.why.len != 0) {
+      if (trace) { err.println(coreCat(b"laws: left to Lean: ",a.why)) }
+      return proveByLean(args,r,proc,out,err)
+    }
+    for (i in 0u64 until a.lines.len) { out.println(a.lines[i]) }
+    return if (a.ok) 0 else 4
+  }
+  if (fs.isDir(path.utf8) == 0) {
+    val to = proveTo(r,r.file)
+    val dir = "${cliPath(args,to)}.tmp${clock.now()}".utf8
+    val a = proveFile(f0,p0,c0,args,r,r.file,dir.share())
+    fs.remove(dir)
+    if (a.why.len == 0) { return proveReport(fs,args,r,r.file,to,a,out,err) }
+    if (trace) { err.println(coreCat(b"prove: left to Lean: ",a.why)) }
+    return proveByLean(args,r,proc,out,err)
+  }
+  // every source file of the package that has something to prove
+  if (r.out != "" || !exists(fs,"$path/clever.toml")) { return proveByLean(args,r,proc,out,err) }
+  val files = sourcesOf(fs,path)
+  if (files is Err) { return proveByLean(args,r,proc,out,err) }
+  val fsv = files!!
+  var f = f0
+  var p = p0
+  var c = c0
+  var code = 0u8
+  var n = 0u64
+  for (i in 0u64 until fsv.len) {
+    val file = fsv[i].first.share()
+    val text = cliRead(fs,args,file)
+    if (text is Err) { err.println(text.error.utf8); return 1 }
+    if (!proveStates(text!!)) { continue }
+    n += 1
+    out.println("== $file".utf8)
+    val to = proveTo(r,file)
+    val dir = "${cliPath(args,to)}.tmp${clock.now()}".utf8
+    val (f1,f2) = f.split()
+    val (p1,p2) = p.split()
+    val (c1,c2) = c.split()
+    f = f2
+    p = p2
+    c = c2
+    val a = proveFile(f1,p1,c1,args,r,file,dir.share())
+    fs.remove(dir)
+    var done = 0u8
+    if (a.why.len == 0) { done = proveReport(fs,args,r,file,to,a,out,err) } else {
+      if (trace) { err.println(coreCat(b"prove: left to Lean: ",a.why)) }
+      var rest = Buf<Bytes>()
+      rest.push(b"prove")
+      rest.push(file.utf8)
+      if (r.strict) { rest.push(b"--strict") }
+      if (r.cache != "") { rest.push(b"--cache"); rest.push(r.cache.utf8) }
+      done = proveChild(args,rest,r.jobs,proc,out,err)
+    }
+    if (done > code) { code = done }
+  }
+  if (n == 0) { out.println("no source file of ${r.file} states a law".utf8) }
+  code
+}

@@ -1,0 +1,331 @@
+package cleverc
+
+import self.core.*
+
+// Terms (word.clvr) to gates, and gates to clauses.
+//
+// A signal is 2*gate, +1 when negated. Gate 0 is the constant false. Equal gates are one gate, and
+// a gate that is constant or one of its operands is not made.
+
+const G_INPUT: U8 = 0u8
+const G_AND: U8 = 1u8
+const G_XOR: U8 = 2u8
+const G_MUX: U8 = 3u8      // if x then y else z
+const S_FALSE: U32 = 0u32
+const S_TRUE: U32 = 1u32
+
+data Gates(val kind: Buf<U8>,val x: Buf<U32>,val y: Buf<U32>,val z: Buf<U32>,val slots: Buf<U32>)
+partial fun newGates(): Gates {
+  var g = Gates(Buf<U8>(),Buf<U32>(),Buf<U32>(),Buf<U32>(),Buf<U32>.zeros(4096))
+  g.input()
+  g
+}
+partial fun Gates.push(&mut this,kind: U8,x: U32,y: U32,z: U32): U32 {
+  val n = this.kind.len
+  this.kind.push(kind)
+  this.x.push(x)
+  this.y.push(y)
+  this.z.push(z)
+  (2*n).truncU32()
+}
+partial fun Gates.input(&mut this): U32 = this.push(G_INPUT,0,0,0)
+partial fun gateHash(kind: U8,x: U32,y: U32,z: U32): U64 {
+  var h = (x.toU64() << 32 | y.toU64()) *% 0x9E3779B97F4A7C15u64
+  h = (h ^ (h >> 32) ^ (z.toU64() << 2 | kind.toU64())) *% 0xD6E8FEB86659FD93u64
+  h ^ (h >> 32)
+}
+partial fun Gates.gate(&mut this,kind: U8,x: U32,y: U32,z: U32): U32 {
+  val m = this.slots.len-1
+  var i = gateHash(kind,x,y,z) & m
+  while (this.slots[i] != 0) {
+    val k = this.slots[i].toU64()
+    if (this.x[k] == x && this.y[k] == y && this.z[k] == z && this.kind[k] == kind) { return (2*k).truncU32() }
+    i = (i+1) & m
+  }
+  val s = this.push(kind,x,y,z)
+  this.slots[i] = s >> 1
+  if (this.kind.len*2 > this.slots.len) {
+    val top = this.slots.len*4-1
+    var t = Buf<U32>.zeros(top+1)
+    for (k in 1u64 until this.kind.len) {
+      if (this.kind[k] == G_INPUT) { continue }
+      var j = gateHash(this.kind[k],this.x[k],this.y[k],this.z[k]) & top
+      while (t[j] != 0) { j = (j+1) & top }
+      t[j] = k.truncU32()
+    }
+    this.slots = t
+  }
+  s
+}
+partial fun Gates.and(&mut this,x: U32,y: U32): U32 {
+  if (x == S_FALSE || y == S_FALSE || (x ^ 1) == y) { return S_FALSE }
+  if (x == S_TRUE || x == y) { return y }
+  if (y == S_TRUE) { return x }
+  if (x < y) this.gate(G_AND,x,y,0) else this.gate(G_AND,y,x,0)
+}
+partial fun Gates.or(&mut this,x: U32,y: U32): U32 = this.and(x ^ 1,y ^ 1) ^ 1
+partial fun Gates.xor(&mut this,x: U32,y: U32): U32 {
+  val n = (x ^ y) & 1
+  val a = x & ~1u32
+  val b = y & ~1u32
+  if (a == b) { return n }
+  if (a == 0) { return b | n }
+  if (b == 0) { return a | n }
+  (if (a < b) this.gate(G_XOR,a,b,0) else this.gate(G_XOR,b,a,0)) ^ n
+}
+partial fun Gates.mux(&mut this,c: U32,x: U32,y: U32): U32 {
+  if (c == S_TRUE || x == y) { return x }
+  if (c == S_FALSE) { return y }
+  if ((c & 1) == 1) { return this.mux(c ^ 1,y,x) }
+  if (x == S_FALSE || x == (c ^ 1)) { return this.and(c ^ 1,y) }
+  if (x == S_TRUE || x == c) { return this.or(c,y) }
+  if (y == S_FALSE || y == c) { return this.and(c,x) }
+  if (y == S_TRUE || y == (c ^ 1)) { return this.or(c ^ 1,x) }
+  if (x == (y ^ 1)) { return this.xor(c,y) }
+  // a negated first choice is taken out
+  val n = x & 1
+  this.gate(G_MUX,c,x ^ n,y ^ n) ^ n
+}
+
+// ---- words ----
+
+// The signals of the terms: those of term k from at[k] on, bit 0 first.
+data Circuit(val g: Gates,val bits: Buf<U32>,val at: Buf<U64>)
+
+// About as many gates as Lean's kernel counts for a term (Clever/Proof/Tactic/BV.lean).
+partial fun WordDag.gates(&this): U64 {
+  var n = 0u64
+  for (k in 0u64 until this.op.len) {
+    val op = this.op[k]
+    val w = this.w[k].toU64()
+    n += if (op == W_MUL) 14*w*w else if (op == W_MULHI) 56*w*w else if (op == W_DIV || op == W_REM) 20*w*w
+      else if (op == W_SHL || op == W_SHR) 24*w else 14*w
+  }
+  n
+}
+
+// x + y over n bits from `x` and `y` in `bits`, appended there
+partial fun Circuit.adder(&mut this,x: U64,y: U64,n: U64) {
+  var c = S_FALSE
+  for (i in 0u64 until n) {
+    val a = this.bits[x+i]
+    val b = this.bits[y+i]
+    val t = this.g.xor(a,b)
+    val s = this.g.xor(t,c)
+    this.bits.push(s)
+    c = this.g.mux(t,c,a)
+  }
+}
+// The borrow of x - y over n bits: x < y. With `out`, the difference is appended.
+partial fun Circuit.borrow(&mut this,x: U64,y: U64,n: U64,out: Bool): U32 {
+  var c = S_FALSE
+  for (i in 0u64 until n) {
+    val a = this.bits[x+i]
+    val b = this.bits[y+i]
+    val t = this.g.xor(a,b)
+    if (out) { val s = this.g.xor(t,c); this.bits.push(s) }
+    c = this.g.mux(t,b,c)
+  }
+  c
+}
+// The low `n` bits of the product of two words of w bits, one row of additions for each bit of y.
+partial fun Circuit.product(&mut this,x: U64,y: U64,w: U64,n: U64): Buf<U32> {
+  var r = Buf<U32>.zeros(n)
+  for (i in 0u64 until coreMin(w,n)) {
+    val m = this.bits[y+i]
+    if (m == S_FALSE) { continue }
+    var c = S_FALSE
+    for (j in i until n) {
+      val b = if (j-i < w) this.g.and(this.bits[x+j-i],m) else S_FALSE
+      val a = r[j]
+      val t = this.g.xor(a,b)
+      r[j] = this.g.xor(t,c)
+      c = this.g.mux(t,c,a)
+    }
+  }
+  r
+}
+// Quotient and remainder, a bit at a time from the top.
+partial fun Circuit.divide(&mut this,x: U64,y: U64,w: U64,rem: Bool) {
+  var q = Buf<U32>.zeros(w)
+  // the remainder so far: below y, so below 2^w; one bit more while it is doubled
+  var r = Buf<U32>.zeros(w+1)
+  var none = S_TRUE
+  for (i in 0u64 until w) { none = this.g.and(none,this.bits[y+i] ^ 1) }
+  var i = w
+  while (i != 0) {
+    i -= 1
+    var j = w
+    while (j != 0) { r[j] = r[j-1]; j -= 1 }
+    r[0] = this.bits[x+i]
+    var d = Buf<U32>.withCapacity(w+1)
+    var c = S_FALSE
+    for (k in 0u64 until w+1) {
+      val b = if (k < w) this.bits[y+k] else S_FALSE
+      val t = this.g.xor(r[k],b)
+      d.push(this.g.xor(t,c))
+      c = this.g.mux(t,b,c)
+    }
+    q[i] = c ^ 1
+    for (k in 0u64 until w+1) { r[k] = this.g.mux(c,r[k],d[k]) }
+  }
+  for (k in 0u64 until w) {
+    val s = if (rem) this.g.mux(none,this.bits[x+k],r[k]) else this.g.and(none ^ 1,q[k])
+    this.bits.push(s)
+  }
+}
+// The width is a power of two: one stage for each low bit of the amount, and 0 when a higher one
+// is set.
+partial fun Circuit.shift(&mut this,x: U64,y: U64,w: U64,left: Bool) {
+  wordMust(w >= 2 && (w & (w-1)) == 0)
+  var r = Buf<U32>.withCapacity(w)
+  for (i in 0u64 until w) { r.push(this.bits[x+i]) }
+  var by = 1u64
+  var k = 0u64
+  while (by < w) {
+    val s = this.bits[y+k]
+    var t = Buf<U32>.withCapacity(w)
+    for (i in 0u64 until w) {
+      val from = if (left) (if (i >= by) r[i-by] else S_FALSE) else (if (i+by < w) r[i+by] else S_FALSE)
+      t.push(this.g.mux(s,from,r[i]))
+    }
+    r = t
+    by = by*2
+    k += 1
+  }
+  var fits = S_TRUE
+  for (i in k until w) { fits = this.g.and(fits,this.bits[y+i] ^ 1) }
+  for (i in 0u64 until w) { val s = this.g.and(fits,r[i]); this.bits.push(s) }
+}
+partial fun Circuit.term(&mut this,d: &WordDag,k: U64) {
+  val op = d.op[k]
+  val w = d.w[k].toU64()
+  this.at.push(this.bits.len)
+  if (op == W_VAR) {
+    for (i in 0u64 until w) { val s = this.g.input(); this.bits.push(s) }
+    return
+  }
+  if (op == W_LIT) {
+    val v = d.lits[d.a[k].toU64()]
+    for (i in 0u64 until w) { this.bits.push(((v >> i.toU128()) & 1).truncU32()) }
+    return
+  }
+  val x = this.at[d.a[k].toU64()]
+  val xw = d.w[d.a[k].toU64()].toU64()
+  if (op == W_NOT) { for (i in 0u64 until w) { this.bits.push(this.bits[x+i] ^ 1) }; return }
+  if (op == W_CAST) { for (i in 0u64 until w) { this.bits.push(if (i < xw) this.bits[x+i] else S_FALSE) }; return }
+  if (op == W_BIT) { this.bits.push(this.bits[x+d.b[k].toU64()]); return }
+  val y = this.at[d.b[k].toU64()]
+  if (op == W_AND) { for (i in 0u64 until w) { val s = this.g.and(this.bits[x+i],this.bits[y+i]); this.bits.push(s) }; return }
+  if (op == W_OR) { for (i in 0u64 until w) { val s = this.g.or(this.bits[x+i],this.bits[y+i]); this.bits.push(s) }; return }
+  if (op == W_XOR) { for (i in 0u64 until w) { val s = this.g.xor(this.bits[x+i],this.bits[y+i]); this.bits.push(s) }; return }
+  if (op == W_ADD) { this.adder(x,y,w); return }
+  if (op == W_SUB) { this.borrow(x,y,w,true); return }
+  if (op == W_LT) { val s = this.borrow(x,y,xw,false); this.bits.push(s); return }
+  if (op == W_EQ) {
+    var e = S_TRUE
+    for (i in 0u64 until xw) { val same = this.g.xor(this.bits[x+i],this.bits[y+i]) ^ 1; e = this.g.and(e,same) }
+    this.bits.push(e)
+    return
+  }
+  if (op == W_MUL) { val p = this.product(x,y,w,w); this.bits.append(p); return }
+  if (op == W_MULHI) { val p = this.product(x,y,w,2*w); for (i in 0u64 until w) { this.bits.push(p[w+i]) }; return }
+  if (op == W_DIV) { this.divide(x,y,w,false); return }
+  if (op == W_REM) { this.divide(x,y,w,true); return }
+  if (op == W_SHL) { this.shift(x,y,w,true); return }
+  if (op == W_SHR) { this.shift(x,y,w,false); return }
+  wordMust(op == W_ITE)
+  val z = this.at[d.c[k].toU64()]
+  val c = this.bits[x]
+  for (i in 0u64 until w) { val s = this.g.mux(c,this.bits[y+i],this.bits[z+i]); this.bits.push(s) }
+}
+partial fun blast(d: &WordDag): Circuit {
+  var c = Circuit(newGates(),Buf<U32>(),Buf<U64>())
+  for (k in 0u64 until d.op.len) { c.term(d,k) }
+  c
+}
+
+// ---- clauses ----
+
+// Clause i (numbered from 1 in proofs, from 0 here): lits[at[i]] until lits[at[i+1]]. A literal is
+// 2*variable, +1 when negated; variables are 1 .. vars.
+data Cnf(val vars: U64,val lits: Buf<U32>,val at: Buf<U64>)
+partial fun Cnf.count(&this): U64 = this.at.len-1
+partial fun Cnf.end(&mut this) { this.at.push(this.lits.len) }
+partial fun Cnf.two(&mut this,a: U32,b: U32) { this.lits.push(a); this.lits.push(b); this.end() }
+partial fun Cnf.three(&mut this,a: U32,b: U32,c: U32) { this.lits.push(a); this.lits.push(b); this.lits.push(c); this.end() }
+
+// The clauses that say `goal` is false, over the gates it depends on: satisfiable exactly when some
+// inputs make it false. varOf: the variable of each gate, 0 for one it does not depend on.
+partial fun Gates.cnf(&this,goal: U32,varOf: &mut Buf<U32>): Cnf {
+  val n = this.kind.len
+  var need = Buf<U8>.zeros(n)
+  need[(goal >> 1).toU64()] = 1
+  var k = n
+  while (k != 0) {
+    k -= 1
+    if (need[k] == 0 || this.kind[k] == G_INPUT) { continue }
+    need[(this.x[k] >> 1).toU64()] = 1
+    need[(this.y[k] >> 1).toU64()] = 1
+    if (this.kind[k] == G_MUX) { need[(this.z[k] >> 1).toU64()] = 1 }
+  }
+  varOf.clear()
+  var c = Cnf(0,Buf<U32>(),Buf<U64>())
+  c.end()
+  for (j in 0u64 until n) {
+    if (need[j] == 0) { varOf.push(0); continue }
+    c.vars += 1
+    varOf.push(c.vars.truncU32())
+    val o = (2*c.vars).truncU32()
+    if (j == 0) { c.lits.push(o ^ 1); c.end(); continue }
+    if (this.kind[j] == G_INPUT) { continue }
+    val x = varOf[(this.x[j] >> 1).toU64()]*2 | (this.x[j] & 1)
+    val y = varOf[(this.y[j] >> 1).toU64()]*2 | (this.y[j] & 1)
+    if (this.kind[j] == G_AND) {
+      c.two(o ^ 1,x)
+      c.two(o ^ 1,y)
+      c.three(o,x ^ 1,y ^ 1)
+    } else if (this.kind[j] == G_XOR) {
+      c.three(o ^ 1,x,y)
+      c.three(o ^ 1,x ^ 1,y ^ 1)
+      c.three(o,x ^ 1,y)
+      c.three(o,x,y ^ 1)
+    } else {
+      val z = varOf[(this.z[j] >> 1).toU64()]*2 | (this.z[j] & 1)
+      c.three(o ^ 1,x ^ 1,y)
+      c.three(o,x ^ 1,y ^ 1)
+      c.three(o ^ 1,x,z)
+      c.three(o,x,z ^ 1)
+      // (these follow, and make more follow from less)
+      c.three(o ^ 1,y,z)
+      c.three(o,y ^ 1,z ^ 1)
+    }
+  }
+  c.lits.push((varOf[(goal >> 1).toU64()]*2 | (goal & 1)) ^ 1)
+  c.end()
+  c
+}
+partial fun Cnf.dimacs(&this): Bytes {
+  var b = Buf<U8>.withCapacity(this.lits.len*7+64)
+  b.append(b"p cnf ")
+  b.append(coreNat(this.vars))
+  b.push(32)
+  b.append(coreNat(this.count()))
+  b.push(10)
+  for (i in 0u64 until this.count()) {
+    for (j in this.at[i] until this.at[i+1]) {
+      val l = this.lits[j]
+      if ((l & 1) == 1) { b.push(45) }
+      pushDecimal(b,(l >> 1).toU64())
+      b.push(32)
+    }
+    b.push(48)
+    b.push(10)
+  }
+  b
+}
+partial fun pushDecimal(b: &mut Buf<U8>,n: U64) {
+  var p = 1u64
+  while (n/p >= 10) { p = p*10 }
+  while (p != 0) { b.push((48 + n/p%10).truncU8()); p = p/10 }
+}

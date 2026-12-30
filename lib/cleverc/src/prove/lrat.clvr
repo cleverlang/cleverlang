@@ -1,0 +1,192 @@
+package cleverc
+
+// The check that a claim's proof is one: `proven` is only ever said after `lratCheck` returned
+// true. It takes the clauses and a refutation of them, from whoever found it (sat.clvr, CaDiCaL,
+// a cache), and believes nothing in it: each step must follow from the clauses it names by unit
+// propagation, and the last one must be the empty clause.
+//
+// The binary form of LRAT, numbers in groups of 7 bits, low first:
+//   'a' id lit .. 0 hint .. 0      a clause, and the clauses it follows from in order
+//   'd' id .. 0                    clauses that are not needed any more
+// A literal is 2*variable, +1 when negated; an id or hint is 2*number. (An odd hint would be that
+// of a RAT step. Those are refused: such a step need not follow.)
+
+data LratReader(val at: U64,val bad: Bool)
+partial fun LratReader.number(&mut this,b: &Bytes): U64 {
+  var r = 0u64
+  var s = 0u64
+  while (this.at < b.len && s < 63) {
+    val c = b[this.at].toU64()
+    this.at += 1
+    r = r | ((c & 127) << s)
+    if (c < 128) { return r }
+    s += 7
+  }
+  this.bad = true
+  0
+}
+
+partial fun lratCheck(c: &Cnf,proof: &Bytes): Bool {
+  val n = c.count()
+  // the clauses, those learned after the given ones. Number id is at[id] until end[id]; a deleted
+  // one, or a number that no clause has, begins at `gone`
+  val gone = ~0u64
+  var lits = c.lits.share()
+  var at = Buf<U64>.withCapacity(n+1)
+  var end = Buf<U64>.withCapacity(n+1)
+  at.push(gone)
+  end.push(0)
+  for (i in 0u64 until n) { at.push(c.at[i]); end.push(c.at[i+1]) }
+  for (i in 0u64 until lits.len) { if (lits[i] < 2 || (lits[i] >> 1).toU64() > c.vars) { return false } }
+  // set[l] = step: literal l is true in the propagation of this step
+  var set = Buf<U32>.zeros(2*c.vars+2)
+  var step = 0u32
+  var r = LratReader(0,false)
+  while (r.at < proof.len) {
+    val kind = proof[r.at]
+    r.at += 1
+    if (kind == 100) {
+      while (true) {
+        val k = r.number(proof)
+        if (r.bad || (k & 1) == 1) { return false }
+        if (k == 0) { break }
+        if (k/2 >= at.len) { return false }
+        at[k/2] = gone
+      }
+      continue
+    }
+    if (kind != 97) { return false }
+    val id = r.number(proof)
+    if (r.bad || (id & 1) == 1 || id/2 < at.len || id/2 > at.len+100000000) { return false }
+    while (at.len < id/2) { at.push(gone); end.push(0) }
+    step += 1
+    // the clause, whose literals are taken to be false
+    val from = lits.len
+    while (true) {
+      val l = r.number(proof)
+      if (r.bad || l == 1 || l >= set.len) { return false }
+      if (l == 0) { break }
+      lits.push(l.truncU32())
+      set[l ^ 1] = step
+    }
+    var conflict = false
+    while (true) {
+      val h = r.number(proof)
+      if (r.bad || (h & 1) == 1) { return false }
+      if (h == 0) { break }
+      if (h/2 >= at.len || at[h/2] == gone) { return false }
+      if (conflict) { continue }
+      // every literal of the named clause but at most one must be false
+      var unit = 0u32
+      for (j in at[h/2] until end[h/2]) {
+        val l = lits[j]
+        if (set[(l ^ 1).toU64()] != step) {
+          if (unit != 0 && unit != l) { return false }
+          unit = l
+        }
+      }
+      if (unit == 0) { conflict = true } else { set[unit.toU64()] = step }
+    }
+    if (!conflict) { return false }
+    if (lits.len == from) { return true }
+    at.push(from)
+    end.push(lits.len)
+  }
+  false
+}
+
+// ---- writing ----
+
+partial fun lratNumber(b: &mut Buf<U8>,n: U64) {
+  var x = n
+  while (x >= 128) { b.push(((x & 127) | 128).truncU8()); x = x >> 7 }
+  b.push(x.truncU8())
+}
+
+// The text form of a refutation in the binary one; empty when it is not one.
+partial fun lratOfText(t: &Bytes): Bytes {
+  var out = Buf<U8>()
+  var i = 0u64
+  while (i < t.len) {
+    var nums = Buf<U64>()      // 2*n, +1 for -n
+    var del = false
+    while (i < t.len && t[i] != 10) {
+      val c = t[i]
+      if (c == 32 || c == 13) { i += 1; continue }
+      if (c == 100 && nums.len == 1 && !del) { del = true; i += 1; continue }
+      var neg = 0u64
+      if (c == 45) { neg = 1; i += 1 }
+      var v = 0u64
+      val from = i
+      while (i < t.len && t[i] >= 48 && t[i] <= 57) {
+        if (v > 1000000000000) { return Bytes() }
+        v = v*10+(t[i]-48).toU64()
+        i += 1
+      }
+      if (i == from) { return Bytes() }
+      nums.push(2*v+neg)
+    }
+    i += 1
+    if (nums.len == 0) { continue }
+    if (nums[nums.len-1] != 0) { return Bytes() }
+    if (del) { out.push(100); for (k in 1u64 until nums.len) { lratNumber(out,nums[k]) }; continue }
+    out.push(97)
+    var ends = 0u64
+    for (k in 0u64 until nums.len) { if (nums[k] == 0) { ends += 1 }; lratNumber(out,nums[k]) }
+    if (ends != 2 || nums[0] == 0) { return Bytes() }
+  }
+  out
+}
+
+// The refutation without the steps that its empty clause does not rest on; as it was when it
+// is not of the plain form. What is left is checked like any other.
+partial fun lratTrim(c: &Cnf,proof: Bytes): Bytes {
+  var from = Buf<U64>()
+  var upto = Buf<U64>()
+  var hints = Buf<U64>()
+  var ids = Buf<U64>()
+  var r = LratReader(0,false)
+  var done = false
+  while (r.at < proof.len && !done) {
+    val start = r.at
+    val kind = proof[r.at]
+    r.at += 1
+    if (kind != 97) { while (r.number(proof) != 0) { }; if (r.bad) { return proof }; continue }
+    ids.push(r.number(proof))
+    var n = 0u64
+    while (r.number(proof) != 0) { n += 1 }
+    from.push(start)
+    hints.push(r.at)
+    while (r.number(proof) != 0) { }
+    upto.push(r.at)
+    if (r.bad) { return proof }
+    done = n == 0
+  }
+  if (!done) { return proof }
+  val base = 2*(c.count()+1)
+  // step number of each learned clause, + 1
+  var stepOf = Buf<U32>.zeros((ids[ids.len-1]-base)/2+1)
+  for (k in 0u64 until ids.len) {
+    if (ids[k] < base || (ids[k]-base)/2 >= stepOf.len) { return proof }
+    stepOf[(ids[k]-base)/2] = (k+1).truncU32()
+  }
+  var need = Buf<U8>.zeros(ids.len)
+  need[ids.len-1] = 1
+  var k = ids.len
+  while (k != 0) {
+    k -= 1
+    if (need[k] == 0) { continue }
+    var h = LratReader(hints[k],false)
+    while (true) {
+      val x = h.number(proof)
+      if (x == 0) { break }
+      if (x >= base) {
+        if ((x-base)/2 >= stepOf.len || stepOf[(x-base)/2] == 0) { return proof }
+        need[stepOf[(x-base)/2].toU64()-1] = 1
+      }
+    }
+  }
+  var out = Buf<U8>()
+  for (j in 0u64 until ids.len) { if (need[j] == 1) { out.append(proof.sub(from[j],upto[j]-from[j])) } }
+  out
+}
