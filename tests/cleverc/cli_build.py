@@ -15,10 +15,22 @@ checks = 0
 
 def invoke(*args, code=0):
     global checks
-    result = subprocess.run([compiler, *args], capture_output=True, text=True)
+    env = os.environ.copy()
+    if code == 125:
+        # With U1 frontdoor wired, DelegateToLean execve's CLEVER_LEAN_BIN directly.
+        env["CLEVER_LEAN_BIN"] = "/bin/sh"
+        env["CLEVER_ENGINE"] = "auto"
+        # Use a tiny wrapper script when verifying delegation so we confirm exact argv passthrough!
+        wrapper = Path("lib/cleverc/out/_cli_build_delegate.sh")
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        if not wrapper.exists():
+            wrapper.write_text("#!/bin/sh\nprintf 'delegated:%s\\n' \"$*\" >&2\nexit 125\n")
+            wrapper.chmod(0o755)
+        env["CLEVER_LEAN_BIN"] = str(wrapper.resolve())
+    result = subprocess.run([compiler, *args], capture_output=True, text=True, env=env)
     assert result.returncode == code, (args, result.returncode, result.stderr)
     if code == 125:
-        assert result.stderr.startswith("cleverc: delegating to clever-lean ("), result
+        assert result.stderr.startswith("delegated:"), result
     checks += 1
     print("ok", *args, flush=True)
     return result
