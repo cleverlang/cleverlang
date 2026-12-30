@@ -177,26 +177,54 @@ partial fun mfNatDivRemBig(a: &MfNat, d: &MfNat): MfNatQR {
     qn.trim()
     return MfNatQR(qn, mfNat(rem))
   }
-  val nb = a.bits()
-  val db = d.bits()
-  var rem = a.share()
-  var q = MfNat(Buf<U64>())
-  var shift = nb - db
-  while (true) {
-    val shifted = d.shl(shift)
-    if (!rem.less(shifted)) {
-      rem = rem.sub(shifted)
-      val wi = shift / 64u64
-      val bi = shift % 64u64
-      while (q.a.len <= wi) { q.a.push(0u64) }
-      q.a[wi] = q.a[wi] | (1u64 << bi)
+  if (a.a.len <= 2u64) { return MfNatQR(mfNat(a.low() / d.low()), mfNat(a.low() % d.low())) }
+  // long division by words (Knuth, TAOCP 2, 4.3.1, algorithm D): the divisor's top bit is set, so the
+  // digit guessed from its first two words is right or one too large
+  val n = d.a.len
+  val s = clz(d.a[n - 1u64])
+  val v = d.shl(s)
+  var u = a.shl(s)
+  while (u.a.len <= a.a.len) { u.a.push(0u64) }
+  val v1 = v.a[n - 1u64].toU128()
+  val v2 = v.a[n - 2u64].toU128()
+  var j = a.a.len - n + 1u64
+  var q = Buf<U64>.zeros(j)
+  while (j > 0u64) {
+    j = j - 1u64
+    val top = (u.a[j + n].toU128() << 64) | u.a[j + n - 1u64].toU128()
+    var g = top / v1
+    var r = top % v1
+    while (g > 0xffffffffffffffffu128 || g * v2 > ((r << 64) | u.a[j + n - 2u64].toU128())) {
+      g = g - 1u128
+      r = r + v1
+      if (r > 0xffffffffffffffffu128) { break }
     }
-    if (shift == 0u64) { break }
-    shift = shift - 1u64
+    // u := u - g * v, from word j on
+    var carry = 0u128
+    for (i in 0u64 until n + 1u64) {
+      val t = (if (i < n) g * v.a[i].toU128() else 0u128) + carry
+      val lo = t.truncU64()
+      val x = u.a[i + j]
+      u.a[i + j] = x -% lo
+      carry = (t >> 64) + (if (x < lo) 1u128 else 0u128)
+    }
+    if (carry != 0u128) {
+      // one too large: v once back
+      g = g - 1u128
+      var c = 0u128
+      for (i in 0u64 until n) {
+        val t = u.a[i + j].toU128() + v.a[i].toU128() + c
+        u.a[i + j] = t.truncU64()
+        c = t >> 64
+      }
+      u.a[j + n] = u.a[j + n] +% c.truncU64()
+    }
+    q[j] = g.truncU64()
   }
-  q.trim()
-  rem.trim()
-  MfNatQR(q, rem)
+  var qn = MfNat(q)
+  qn.trim()
+  u.trim()
+  MfNatQR(qn, u.shr(s))
 }
 
 partial fun mfNatGcd(a: &MfNat, b: &MfNat): MfNat {
@@ -210,6 +238,12 @@ partial fun mfNatGcd(a: &MfNat, b: &MfNat): MfNat {
       var v = y.a[0]
       while (v != 0u64) { val t = u % v; u = v; v = t }
       return mfNat(u.toU128())
+    }
+    if (x.a.len <= 2u64 && y.a.len <= 2u64) {
+      val t = x.low() % y.low()
+      x = y
+      y = mfNat(t)
+      continue
     }
     val qr = mfNatDivRemBig(x, y)
     x = y

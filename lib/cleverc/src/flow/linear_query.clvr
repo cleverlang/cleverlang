@@ -349,9 +349,10 @@ data MfLinEnv(val widths: Buf<U64>, val kinds: Buf<U8>, val paramNames: Buf<Byte
   // atoms whose users were left out because the axioms were at the cap
   val sliceUnexp: Buf<U64>, val sliceChosen: Buf<MfLFact>, val sliceAxs: Buf<MfLFact>,
   val wins: Buf<MfLinWin>, val prods: Buf<MfLinProd>, val headAt: Buf<MfHeadAt>,
-  // queries on branches, conditions no fact decided and candidate invariants that failed:
+  // queries on branches and on the order of factors, searches that came to their row limit
+  // (`mfLinProblemKey`), conditions no fact decided and candidate invariants that failed:
   // kept when a walk is undone
-  val branchQueries: U64, val openConds: Bytes, val failedInv: FlowIndex, val decided: U64,
+  val branchQueries: U64, val orderQueries: U64, val hopeless: FlowIndex, val openConds: Bytes, val failedInv: FlowIndex, val decided: U64,
   val wsScratch: Buf<U64>, val wsUniqScratch: Buf<U64>)
 
 partial fun mfLinEnv(nLocals: U64): MfLinEnv {
@@ -379,7 +380,7 @@ partial fun mfLinEnv(nLocals: U64): MfLinEnv {
     Buf<U64>(), Buf<U64>(), Buf<U64>(),
     Buf<U64>(), Buf<MfLFact>(), Buf<MfLFact>(),
     wins, Buf<MfLinProd>(), Buf<MfHeadAt>(),
-    0u64, Bytes.zeros(nLocals), flowIndex(16u64), 0u64,
+    0u64, 0u64, flowIndex(16u64), Bytes.zeros(nLocals), flowIndex(16u64), 0u64,
     Buf<U64>(), Buf<U64>())
 }
 
@@ -1363,11 +1364,40 @@ partial fun MfLinEnv.toFacts(&this, goal: &Buf<MfLFact>, st: &MfSlice, upper: Bo
 
 data MfOptU64(val ok: Bool, val v: U64)
 
+// What a refutation problem is called wherever it is met: its rows, with the atoms numbered by their
+// order. A loop's body is walked several times, with new atoms each time.
+partial fun mfLinProblemKey(hyps: &Buf<MfLFact>): Bytes {
+  var dense = mfU64Map(hyps.len * 2u64 + 32u64)
+  val ids = mfLinDenseIds(hyps, dense)
+  // (two hashes: a problem that is taken for another keeps a check that might have gone)
+  var h = 14695981039346656037u64
+  var g = ids.len
+  for (k in 0u64 until hyps.len) {
+    for (j in 0u64 until hyps[k].lin.terms.len) {
+      val x = dense.get(hyps[k].lin.terms[j].atom)
+      val c = mfLHash(hyps[k].lin.terms[j].coeff)
+      h = (((h ^ x) *% 1099511628211u64) ^ c) *% 1099511628211u64
+      g = (rotl(g, 23u64) ^ x ^ rotl(c, 31u64)) *% 0x9E3779B97F4A7C15u64
+    }
+    val c = mfLHash(hyps[k].lin.k)
+    h = (h ^ ~c) *% 1099511628211u64
+    g = (rotl(g, 29u64) ^ c) *% 0xC2B2AE3D27D4EB4Fu64
+  }
+  var b = Bytes()
+  putNat(b, h)
+  putNat(b, g)
+  b
+}
+
 partial fun MfLinEnv.refuteSlice(&mut this, hyps: &Buf<MfLFact>): MfOptU64 {
+  if (this.hopeless.keys.len != 0u64 && this.hopeless.find(mfLinProblemKey(hyps)) != 0u64) {
+    this.budgetHit = true
+    return MfOptU64(false, 0u64)
+  }
   val r = mfLinRefute(hyps, MfLinLimits(64u64, 4096u64))
   if (r.status == 2u8) { return MfOptU64(true, r.used) }
   if (r.status == 3u8) { this.errors.push(r.err.share()); return MfOptU64(false, 0u64) }
-  if (r.status == 1u8) { this.budgetHit = true }
+  if (r.status == 1u8) { this.budgetHit = true; this.hopeless.add(mfLinProblemKey(hyps)) }
   MfOptU64(false, 0u64)
 }
 
@@ -1787,6 +1817,26 @@ partial fun MfLinEnv.mcCormick(&this, p: MfLinPath, x: &MfLin, la: &MfLin, lb: &
 partial fun mfLinPlane(a: &MfLInt, lb: &MfLin, b: &MfLInt, la: &MfLin): MfLin =
   mfLinAddConst(mfLinAdd(mfLinScale(a, lb), mfLinScale(b, la)), mfLMul(a, b).negate())
 
+// Does `f`, an order between factors, hold on every path? As `branchRefuted`: most do not, in field
+// arithmetic none does, and each pair of products that share a factor asks. So one small slice, few
+// rows, and it stops at the first path that does not say so. A fact not found here only leaves
+// `exactProduct` without a hint. `queries` is for the checks: these have a budget of their own.
+partial fun MfLinEnv.ordered(&mut this, ctx: &MfLinCtx, s: &MfLinS, f: &MfLFact): Bool {
+  if (mfLFactTrivial(f)) { return true }
+  var goal = Buf<MfLFact>.withCapacity(1u64)
+  goal.push(mfLFactNeg(f))
+  for (j in 0u64 until s.paths.len) {
+    if (this.orderQueries >= 2000u64) { return false }
+    this.orderQueries = this.orderQueries + 1u64
+    this.sliceInit(ctx, s.paths[j], goal, ctx.sliceFacts / 12u64)
+    val st = this.sliced()
+    val r = mfLinRefuteQuick(this.toFacts(goal, st, false))
+    if (r.status == 3u8) { this.errors.push(r.err.share()) }
+    if (r.status != 2u8) { return false }
+  }
+  true
+}
+
 // d := la * lb for a product proven to fit: exact, with McCormick's bounds on each path and
 // the gaps to recorded products sharing a factor (u < u' => x + v <= y).
 partial fun MfLinEnv.exactProduct(&mut this, ctx: &MfLinCtx, s: &mut MfLinS, d: U64, la: &MfLin, lb: &MfLin, w: U64) {
@@ -1819,10 +1869,13 @@ partial fun MfLinEnv.exactProduct(&mut this, ctx: &MfLinCtx, s: &mut MfLinS, d: 
       val u = if (k == 0u64 || k == 2u64) la.share() else lb.share()
       val v = if (k == 0u64 || k == 2u64) lb.share() else la.share()
       val u2 = if (k < 2u64) pr.a.share() else pr.b.share()
-      if (this.implies(ctx, s, mfLFactLe(mfLinAddConst(u, one), u2), false)) { gaps.push(mfLFactLe(mfLinAdd(lx, v), ly)) }
-      else if (this.implies(ctx, s, mfLFactLe(u, u2), false)) { gaps.push(mfLFactLe(lx, ly)) }
-      if (this.implies(ctx, s, mfLFactLe(mfLinAddConst(u2, one), u), false)) { gaps.push(mfLFactLe(mfLinAdd(ly, v), lx)) }
-      else if (this.implies(ctx, s, mfLFactLe(u2, u), false)) { gaps.push(mfLFactLe(ly, lx)) }
+      // (`<=` first: without it there is no `<`)
+      if (this.ordered(ctx, s, mfLFactLe(u, u2))) {
+        gaps.push(if (this.ordered(ctx, s, mfLFactLe(mfLinAddConst(u, one), u2))) mfLFactLe(mfLinAdd(lx, v), ly) else mfLFactLe(lx, ly))
+      }
+      if (this.ordered(ctx, s, mfLFactLe(u2, u))) {
+        gaps.push(if (this.ordered(ctx, s, mfLFactLe(mfLinAddConst(u2, one), u))) mfLFactLe(mfLinAdd(ly, v), lx) else mfLFactLe(ly, lx))
+      }
     }
   }
   if (!known) { this.prods.push(MfLinProd(x, la.share(), lb.share(), w)) }

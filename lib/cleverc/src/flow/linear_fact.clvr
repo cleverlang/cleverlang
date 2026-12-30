@@ -119,6 +119,71 @@ partial fun mfLScaleAddSmall(a: U64, c1: &MfLInt, b: U64, c2: &MfLInt): MfLInt {
   MfLInt(0u64, if (n2) 3u8 else 2u8, mfNat(d))
 }
 
+// |a| * |c| in words, with room for one more bit above.
+partial fun mfLMagMul(a: &MfLInt, c: &MfLInt): Buf<U64> {
+  val n = if (a.tag <= 1u8) 1u64 else a.big.a.len
+  val m = if (c.tag <= 1u8) 1u64 else c.big.a.len
+  var out = Buf<U64>.zeros(n + m + 1u64)
+  for (i in 0u64 until n) {
+    val x = (if (a.tag <= 1u8) a.lo else a.big.a[i]).toU128()
+    var carry = 0u64
+    for (j in 0u64 until m) {
+      val y = (if (c.tag <= 1u8) c.lo else c.big.a[j]).toU128()
+      val t = x * y + out[i + j].toU128() + carry.toU128()
+      out[i + j] = t.truncU64()
+      carry = (t >> 64).truncU64()
+    }
+    out[i + m] = carry
+  }
+  out
+}
+// The integer of magnitude `p`, which may have zeros at its top.
+partial fun mfLOfWords(p: Buf<U64>, neg: Bool): MfLInt {
+  var m = MfNat(p)
+  m.trim()
+  if (m.a.len == 0u64) { return mfLZero() }
+  if (m.a.len == 1u64) { return MfLInt(m.a[0], if (neg) 1u8 else 0u8, MfNat(Buf<U64>())) }
+  MfLInt(0u64, if (neg) 3u8 else 2u8, m)
+}
+// a * c1 + b * c2, without a number for each step on the way (a > 0, b > 0).
+partial fun mfLScaleAdd(a: &MfLInt, c1: &MfLInt, b: &MfLInt, c2: &MfLInt): MfLInt {
+  var p = mfLMagMul(a, c1)
+  var q = mfLMagMul(b, c2)
+  val n1 = c1.isNeg()
+  val n2 = c2.isNeg()
+  while (p.len < q.len) { p.push(0u64) }
+  while (q.len < p.len) { q.push(0u64) }
+  if (n1 == n2) {
+    var carry = 0u128
+    for (i in 0u64 until p.len) {
+      val t = p[i].toU128() + q[i].toU128() + carry
+      p[i] = t.truncU64()
+      carry = t >> 64
+    }
+    return mfLOfWords(p, n1)
+  }
+  var less = false
+  var i = p.len
+  while (i > 0u64) {
+    i = i - 1u64
+    if (p[i] != q[i]) { less = p[i] < q[i]; break }
+  }
+  if (less) { mfLWordsSub(q, p); return mfLOfWords(q, n2) }
+  mfLWordsSub(p, q)
+  mfLOfWords(p, n1)
+}
+// p := p - q, for q <= p of the same length
+partial fun mfLWordsSub(p: &mut Buf<U64>, q: &Buf<U64>) {
+  var borrow = 0u64
+  for (i in 0u64 until p.len) {
+    val x = p[i]
+    val y = q[i]
+    val d = x -% y
+    p[i] = d -% borrow
+    borrow = if (x < y || d < borrow) 1u64 else 0u64
+  }
+}
+
 partial fun mfLScaleSmall(a: U64, c: &MfLInt): MfLInt {
   if (a == 1u64) { return c.share() }
   if (c.isZero()) { return mfLZero() }
@@ -149,7 +214,7 @@ partial fun mfLinCombine(a: &MfLInt, p: &MfLin, b: &MfLInt, n: &MfLin): MfLinCom
     val kk = if (bothSmall && p.k.tag <= 1u8 && n.k.tag <= 1u8) {
       mfLScaleAddSmall(a.lo, p.k, b.lo, n.k)
     } else {
-      mfLAdd(mfLMul(a, p.k), mfLMul(b, n.k))
+      mfLScaleAdd(a, p.k, b, n.k)
     }
     return MfLinCombRes(MfLin(Buf<MfLinTerm>(), kk), 1u64)
   }
@@ -245,7 +310,7 @@ partial fun mfLinCombine(a: &MfLInt, p: &MfLin, b: &MfLInt, n: &MfLin): MfLinCom
       val s = if (bothSmall && p.terms[i].coeff.tag <= 1u8 && n.terms[j].coeff.tag <= 1u8) {
         mfLScaleAddSmall(a.lo, p.terms[i].coeff, b.lo, n.terms[j].coeff)
       } else {
-        mfLAdd(mfLMul(a, p.terms[i].coeff), mfLMul(b, n.terms[j].coeff))
+        mfLScaleAdd(a, p.terms[i].coeff, b, n.terms[j].coeff)
       }
       if (!s.isZero()) {
         if (gOk && g != 1u64) {
@@ -283,7 +348,7 @@ partial fun mfLinCombine(a: &MfLInt, p: &MfLin, b: &MfLInt, n: &MfLin): MfLinCom
   val kk = if (bothSmall && p.k.tag <= 1u8 && n.k.tag <= 1u8) {
     mfLScaleAddSmall(a.lo, p.k, b.lo, n.k)
   } else {
-    mfLAdd(mfLMul(a, p.k), mfLMul(b, n.k))
+    mfLScaleAdd(a, p.k, b, n.k)
   }
   val gu = if (!gOk) 0u64 else if (g == 0u64) 1u64 else g
   MfLinCombRes(MfLin(out, kk), gu)
@@ -326,11 +391,15 @@ partial fun mfLinGcdCoeffsU64(a: &MfLin): U64 {
 }
 
 partial fun mfLinGcdCoeffs(a: &MfLin): MfNat {
-  var g = mfNat(0u128)
+  // the words first: most often they leave nothing for the long ones to divide
+  var u = 0u64
   for (j in 0u64 until a.terms.len) {
-    val gm = mfLOfNat(g, false)
-    g = mfLGcd(gm, a.terms[j].coeff)
+    if (a.terms[j].coeff.tag <= 1u8) { u = mfGcdStepU64(u, a.terms[j].coeff.lo) }
+  }
+  var g = mfNat(u.toU128())
+  for (j in 0u64 until a.terms.len) {
     if (mfNatIsOne(g)) { return g }
+    if (a.terms[j].coeff.tag > 1u8) { g = mfNatGcd(a.terms[j].coeff.big, g) }
   }
   g
 }

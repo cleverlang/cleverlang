@@ -144,8 +144,9 @@ suspend fun wireMonoJobs(input: MpProgram,jobs: U64): Result<MpProgram,String> {
   Ok(mpShareBorrowedReads(mpResolvePlain(p,asks)))
 }
 partial fun wireCheck(msg: String): Result<Bool,String> = if (msg == "") Ok(true) else Err(msg)
-suspend fun wireRunCaps(p: MpProgram,caps: Buf<String>,jobs: U64,models: &mut Buf<MpPair>,outCaps: &mut Buf<String>): Result<MpProgram,String> {
-  val world = mpCapsRun(McWorld(p,caps,Buf<MpPair>()),false,jobs)?
+suspend fun wireRunCaps(p: MpProgram,caps: Buf<String>,jobs: U64,models: &mut Buf<MpPair>,outCaps: &mut Buf<String>,facts: &mut PassFacts): Result<MpProgram,String> {
+  val world = mpCapsRun(McWorld(p,caps,Buf<MpPair>(),facts.audit),false,jobs)?
+  if (facts.audit) { facts.uses = world.uses.share() }
   models = world.worldModels.share()
   outCaps = world.worldCaps.share()
   Ok(world.prog.share())
@@ -158,10 +159,11 @@ partial fun wireRunStack(p: MpProgram,limit: U64?,points: &mut Buf<MpStackPoint>
 // What the passes find out about functions through the functions they call, apart from Func.eff.
 // moves: what they do with references to what they borrow. names, edges: the calls, contracts included, before
 // `par` and `@native`, as in MrGraph. whole: functions whose callees have to meet further rules. known: of the
-// functions of a slice that have a stub for a body.
+// functions of a slice that have a stub for a body. audit: fill `uses` (mcUses).
 data PassFacts(val want: Bool,val shared: Buf<String> = Buf<String>(),val heap: Buf<String> = Buf<String>(),val evaluated: Buf<Bytes> = Buf<Bytes>(),
   val moves: MvShares = mvNoShares(),val names: Buf<String> = Buf<String>(),val edges: Buf<Buf<U64>> = Buf<Buf<U64>>(),val whole: Buf<U64> = Buf<U64>(),
-  val stubs: Buf<String> = Buf<String>(),val known: Buf<MpKnown> = Buf<MpKnown>())
+  val stubs: Buf<String> = Buf<String>(),val known: Buf<MpKnown> = Buf<MpKnown>(),
+  val audit: Bool = false,val uses: Buf<McUse> = Buf<McUse>())
 partial fun PassFacts.mark(&this,p: &mut MpProgram) {
   if (this.stubs.len == 0) { return }
   val at = mpNameMap(this.stubs.share())
@@ -245,7 +247,7 @@ suspend fun wirePasses(input: ElabOutput,opt: Bool,jobs: U64,facts: &mut PassFac
   p = mpHintsEraseClaims(p)
   var worldModels = Buf<MpPair>()
   var worldCaps = Buf<String>()
-  p = wireRunCaps(p,passNames(raw.worldCaps),jobs,worldModels,worldCaps)?
+  p = wireRunCaps(p,passNames(raw.worldCaps),jobs,worldModels,worldCaps,facts)?
   var has = MpHas(false,false)
   p = mpEffectsRun(p,jobs,has)?
   val nativeCheck = wireCheck(mpNativeCheck(p,w.meta.labels,has,jobs))?
