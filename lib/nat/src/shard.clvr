@@ -14,7 +14,7 @@ package nat
 // the image is the same for every number of jobs.
 //
 //   level 0, 1:  [ SSA, scalar passes, selection, allocation, emission ]          one round
-//   level 2, 3:  [ SSA, scalar passes ]  inlining (in waves)  [ the rest, emission ]  two rounds
+//   level 2, 3:  [ SSA, scalar passes ]  inlining (in rounds)  [ the rest, emission ]  two rounds
 //
 // On arm64 the second round of levels 2 and 3 goes up the call graph (codeRun): a function is compiled
 // when the registers that its callees change are known, and keeps values in the others across the calls.
@@ -596,12 +596,12 @@ partial fun packCode(m: &M, f: U32, gBase: U64, o: &mut Obj, vec: Bool, callees:
 const PC_VEC: U32 = 0x40000000u32
 
 // what a worker needs besides its module
-data ShardTools(val mp: PackMaps, val o: Obj, val gBase: U64, val heads: U64, val zero: U32)
+data ShardTools(val mp: PackMaps, val mark: Buf<U32>, val o: Obj, val gBase: U64, val heads: U64, val zero: U32)
 partial fun shardTools(m: &M, w: &M, clob: Bool): ShardTools {
   var o = newObj()
   o.fnOff = Buf<U64>.zeros(m.fName.len)
   if (clob) { o.clob = Buf<U64>.zeros(m.fName.len) }
-  ShardTools(PackMaps(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>.zeros(1u64)), o,
+  ShardTools(PackMaps(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>.zeros(1u64)), Buf<U32>.zeros(m.fName.len), o,
     m.gOff.len, w.gData.len, m.findFn(b"__rt_memset"))
 }
 
@@ -644,7 +644,17 @@ partial fun shardOne(m: &M, bodies: &Bodies, f: U32, mode: U64, w: &mut M, s: &m
   if (ok) {
     if ((mode & SH_PRE) != 0u64) { ok = preFn(w, f, opt, s.zero, clk, pt) }
     if (ok && (mode & SH_POST) != 0u64) { ok = postFn(w, f, clk, pt) }
-    if (ok && (mode & SH_CODE) == 0u64) { ok = w.packFn(f, gBase, s.mp, out) }
+    if (ok && (mode & SH_CODE) == 0u64) {
+      val start = out.len
+      ok = w.packFn(f, gBase, s.mp, out)
+      // behind the code, what the inliner reads of f (M.inlineNote), and the length of that
+      if (ok && opt >= 2u64) {
+        val note = w.inlineNote(f.toU64(), m.inlineCost(w.instCount(f)), false, s.mark, out)
+        out[note + 1u64] = (out.len - note).truncU32()
+        out.push((out.len - note).truncU32())
+        out[start + SR_WORDS] = (out.len - start).truncU32()
+      }
+    }
     else if (ok) {
       var callees = Buf<U32>()
       val vec = w.usesVec(f, callees)
@@ -1247,9 +1257,17 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
       }
     }
     dropBodies(m)
+    var notes = Buf<U32>()
+    for (f in 0u64 until nf) {
+      if (ix.part[f] != 0u32) {
+        val p = ix.part[f].toU64() - 1u64
+        val end = ix.at[f] + parts[p][ix.at[f] + SR_WORDS].toU64() - 1u64
+        for (k in end - parts[p][end].toU64() until end) { notes.push(parts[p][k]) }
+      }
+    }
     bodies = takeBodies(m, ix, parts)
     t = tick(clk, wall, SW_OPT, t)
-    if ((m.regs[R_PASSMASK] & 64u64) != 0u64 && !inlineModuleJobs(m, jobs, keep, bodies, calls)) {
+    if ((m.regs[R_PASSMASK] & 64u64) != 0u64 && !inlineModuleJobs(m, jobs, keep, bodies, notes, calls)) {
       errs.append(b"internal error: dangling reference after inlining\n")
       return false
     }
