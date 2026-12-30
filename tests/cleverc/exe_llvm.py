@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """`cleverc exe --backend=llvm`: exe_llvm.py COMPILER, from the repository root. Native programs that
 do what those of --backend=nat do, the objects of an edited program that are compiled again, tickets,
-cache-stats and cache-gc, and links for Linux. Needs LLVM 18 or newer."""
-import concurrent.futures as cf, os, pathlib, platform, re, shutil, subprocess, sys, time
+cache-stats and cache-gc, libLLVM in process against the tools, and links for Linux. Needs LLVM 18
+or newer."""
+import concurrent.futures as cf, os, pathlib, platform, re, shutil, subprocess, sys, threading, time
 c=os.path.abspath(sys.argv[1]); root=pathlib.Path('lib/cleverc/out'); W=root/f'llvm-{os.getpid()}'; W.mkdir(parents=True)
 bad=[]
 def check(ok,why,more=''):
@@ -115,6 +116,25 @@ def errors():
     tool('ld.lld',f'if [ ! -f {shim.resolve()}/once ]; then : > {shim.resolve()}/once; rm -f {(d/"c").resolve()}/llvm-*.o; fi\nexec {lld} "$@"\n')
     b=Built(src,d/'o','--backend=llvm','--dev','--cache',d/'c','--platform','linux-arm64',env=env); check(b.ok and (d/'o').read_bytes()[:4]==b'\x7fELF','an object evicted during the build',b.err)
     check(not [x for x in d.iterdir() if '.tmp' in x.name],'nothing left after errors')
+# libLLVM in the compiler's process against `opt` and `llc`: who compiled, the files on the way, the
+# program, and the tools in place of a library that does not load
+def inside():
+    d=W/'inside'; d.mkdir(); src=d/'p.clvr'; src.write_text(source())
+    tools=dict(os.environ,CLEVER_LLVM_INPROC='0'); junk=d/'junk.dylib'; junk.write_text('no library')
+    def one(name,flags,env):
+        o=d/name/'p'; o.parent.mkdir(); seen=set(); done=threading.Event()
+        def look():
+            while not done.is_set():
+                seen.update(f.suffix for f in o.parent.glob('p.tmp*/*')); time.sleep(.001)
+        t=threading.Thread(target=look); t.start(); b=Built(src,o,'--backend=llvm','--cgu','17',*flags,env=env); done.set(); t.join()
+        return b,(re.search(r' by=(\w+)',b.err) or [0,''])[1],seen&{'.ll','.bc'},says(o,'a') if b.ok else b.err
+    llc=shutil.which('llc',path=os.environ['PATH']+':/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin')
+    lib=platform.system()=='Darwin' and llc and (pathlib.Path(llc).resolve().parent.parent/'lib/libLLVM.dylib').exists()
+    for f in ('--dev','-O2'):
+        want=one('tools'+f,(f,),tools); check(want[0].ok and want[1]=='tools' and '.ll' in want[2],f'opt and llc {f}',want[1:3])
+        if lib:
+            got=one('inside'+f,(f,),None); check(got[0].ok and got[1]=='libLLVM' and not got[2] and got[3]==want[3],f'libLLVM in this process {f}: no .ll or .bc',got[1:])
+        got=one('junk'+f,(f,),dict(os.environ,CLEVER_LIBLLVM=str(junk.resolve()))); check(got[0].ok and got[1]=='tools' and got[3]==want[3],f'a library that does not load {f}: the tools',got[1:])
 def linux():
     d=W/'linux'; d.mkdir(); src=d/'p.clvr'; src.write_text(source())
     if not shutil.which('ld.lld',path=os.environ['PATH']+':/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin'): print('skip: no ld.lld'); return
@@ -128,8 +148,8 @@ def linux():
                 r=run(o) if here else run('docker','run','--rm','--platform','linux/'+('arm64' if arch=='arm64' else 'amd64'),'-v',f'{d.resolve()}:/w:ro','alpine','/w/'+o.name)
                 check(r.returncode==7 and r.stderr=='tail\n',f'runs on linux-{arch} '+' '.join(f),r)
             elif b.ok: print('skip: cannot run linux-'+arch)
-parts=[parity,edits,errors,linux]
-with cf.ThreadPoolExecutor(4) as ex:
+parts=[parity,edits,errors,inside,linux]
+with cf.ThreadPoolExecutor(5) as ex:
     for f in [ex.submit(p) for p in parts]:
         e=f.exception()
         if e: check(False,'exception',repr(e))

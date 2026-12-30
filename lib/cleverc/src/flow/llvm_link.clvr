@@ -14,10 +14,17 @@ import std.strings.*
 // Fs reaches only the files below its directory, and the tools are elsewhere: a shell script finds
 // and identifies them. They get the names of our files relative to that directory. The linker
 // writes beside the output, and Fs moves the result there: a path that Fs refuses is not written.
+//
+// On a Mac the libLLVM that the tools load does their work in this process, as it does for the Lean
+// compiler: no process and no file for a module but its object. The runtime loads it
+// (rt/flow_llvm.clvr) and Proc asks for it as for a program, llvmInside. A runtime without that has no
+// such program; then, or when the library is not usable, the tools run. CLEVER_LLVM_INPROC=0 runs
+// them in any case, and CLEVER_LIBLLVM names another library.
 
-data LlvmTools(val opt: String,val llc: String,val linker: String,val sdk: String,val version: String,val stamp: String)
+// lib: the libLLVM of the tools, or empty
+data LlvmTools(val opt: String,val llc: String,val linker: String,val sdk: String,val version: String,val lib: String,val stamp: String)
 
-// Prints `opt`, `llc`, the linker, the SDK and its version, a line for each and empty if missing,
+// Prints `opt`, `llc`, the linker, the SDK, its version and libLLVM, a line for each and empty if missing,
 // then what tells these files from others: number, size and time of each, and of the libLLVM that
 // the tools load.
 partial fun llvmProbeScript(): Bytes {
@@ -40,14 +47,25 @@ partial fun llvmProbeScript(): Bytes {
   s.append(b"    [ -n \"$version\" ] && { sdk=$s; break; }\n")
   s.append(b"  done\n")
   s.append(b"else ld=$(find ld.lld); fi\n")
-  s.append(b"printf '%s\\n' \"$opt\" \"$llc\" \"$ld\" \"$sdk\" \"$version\"\n")
   s.append(b"unset IFS\n")
+  // the library beside both tools: another `opt` or `llc` is there to be run
+  s.append(b"real() { readlink -f \"$1\" 2>/dev/null || echo \"$1\"; }\n")
+  s.append(b"lib=\n")
+  s.append(b"if [ \"${CLEVER_LLVM_INPROC:-1}\" != 0 ]; then\n")
+  s.append(b"  lib=${CLEVER_LIBLLVM:-}\n")
+  s.append(b"  if [ -z \"$lib\" ] && [ -n \"$opt\" ] && [ -n \"$llc\" ]; then\n")
+  s.append(b"    bin=$(dirname \"$(real \"$opt\")\")\n")
+  s.append(b"    [ \"$bin\" = \"$(dirname \"$(real \"$llc\")\")\" ] && [ -f \"$bin/../lib/libLLVM.dylib\" ] && lib=$bin/../lib/libLLVM.dylib\n")
+  s.append(b"  fi\n")
+  s.append(b"fi\n")
+  s.append(b"printf '%s\\n' \"$opt\" \"$llc\" \"$ld\" \"$sdk\" \"$version\" \"$lib\"\n")
   s.append(b"for t in \"$opt\" \"$llc\"; do\n")
   s.append(b"  [ -n \"$t\" ] || continue\n")
-  s.append(b"  real=$(readlink -f \"$t\" 2>/dev/null) || real=$t\n")
+  s.append(b"  real=$(real \"$t\")\n")
   s.append(b"  bin=$(dirname \"$real\")\n")
   s.append(b"  ls -lLin \"$real\" \"$bin\"/../lib/libLLVM*.dylib \"$bin\"/../lib/libLLVM*.so* \"$bin\"/../lib64/libLLVM*.so* /usr/lib/*-linux-gnu/libLLVM*.so* 2>/dev/null\n")
   s.append(b"done\n")
+  s.append(b"[ -z \"$lib\" ] || ls -lLin \"$lib\" 2>/dev/null\n")
   s.append(b"exit 0\n")
   s
 }
@@ -65,13 +83,13 @@ partial fun llvmProbe(proc: Proc,darwin: Bool): Bytes {
 partial fun llvmTools(probe: Bytes,darwin: Bool): Result<LlvmTools,String> {
   val text = String.fromUtf8(probe) ?: return Err("--backend=llvm: a tool has a name that is not UTF-8")
   val ls = text.split("\n")
-  if (ls.size() < 6) { return Err("--backend=llvm: cannot run /bin/sh to look for LLVM") }
+  if (ls.size() < 7) { return Err("--backend=llvm: cannot run /bin/sh to look for LLVM") }
   val need = "--backend=llvm needs LLVM 18 or newer"
   if (ls.at(0) == "") { return Err("$need: no `opt` in PATH or Homebrew's llvm") }
   if (ls.at(1) == "") { return Err("$need: no `llc` in PATH or Homebrew's llvm") }
   if (ls.at(2) == "") { return Err(if (darwin) "--platform darwin-arm64 needs /usr/bin/ld, which only a Mac has" else "$need: no `ld.lld` in PATH or Homebrew's lld") }
   if (darwin && ls.at(3) == "") { return Err("no macOS SDK with libSystem.tbd: set SDKROOT") }
-  Ok(LlvmTools(String(ls.at(0).utf8),String(ls.at(1).utf8),String(ls.at(2).utf8),String(ls.at(3).utf8),String(ls.at(4).utf8),hexBytes(text.utf8)))
+  Ok(LlvmTools(String(ls.at(0).utf8),String(ls.at(1).utf8),String(ls.at(2).utf8),String(ls.at(3).utf8),String(ls.at(4).utf8),String(ls.at(5).utf8),hexBytes(text.utf8)))
 }
 
 // How to build: the level 0 to 3 and the target's triple. The oldest arm64 Mac has an M1; without a
@@ -102,14 +120,28 @@ partial fun LlvmTarget.llcArgs(&this): Buf<Bytes> {
   if (this.arm) { a.push(b"-mattr=-outline-atomics") }
   a
 }
+// The same for llvmInside, after the name of the object: triple, CPU, features, passes, level, and
+// whether each definition gets a section, which only ELF needs.
+partial fun LlvmTarget.insideArgs(&this): Buf<Bytes> {
+  var a = Buf<Bytes>()
+  a.push(this.triple.utf8)
+  a.push(if (this.darwin) b"apple-m1" else b"")
+  a.push(if (this.arm) b"-outline-atomics" else b"")
+  a.push(if (this.level == 0) Bytes() else "default<O${this.level}>".utf8)
+  a.push("${this.level}".utf8)
+  a.push(if (this.darwin) b"" else b"1")
+  a
+}
 partial fun llvmJoin(xs: &Buf<Bytes>): Bytes {
   var r = Bytes()
   for (j in 0u64 until xs.len) { r.append(xs[j]); r.push(32u8) }
   r
 }
-// what an object depends on beside its module
-partial fun LlvmTarget.stamp(&this,tools: &LlvmTools): Bytes =
-  ll7(b"cleverc-llvm-obj v1\n",tools.stamp.utf8,b"\nopt ",llvmJoin(this.optArgs()),b"\nllc ",llvmJoin(this.llcArgs()),b"\n")
+// What an object depends on beside its module. inside: is it libLLVM or the tools that make it?
+partial fun LlvmTarget.stamp(&this,tools: &LlvmTools,inside: Bool): Bytes {
+  if (inside) { return ll4(b"cleverc-llvm-obj v2\n",tools.stamp.utf8,b"\nlibLLVM ",llvmJoin(this.insideArgs())) }
+  ll7(b"cleverc-llvm-obj v2\n",tools.stamp.utf8,b"\nopt ",llvmJoin(this.optArgs()),b"\nllc ",llvmJoin(this.llcArgs()),b"\n")
+}
 
 // ---- compiling ----
 
@@ -123,9 +155,24 @@ partial fun llvmRun(p: &mut Proc,cwd: &Bytes,tool: &Bytes,args: &Buf<Bytes>): By
   if (r.status == 0) { return Bytes() }
   ll4(tool," exited with ${r.status}\n".utf8,r.err,r.out)
 }
-// Modules to compile, `ll[j]` into `obj[j]`, and how. Tasks read it and may not share what is in
-// it, so it has only bytes, which they copy.
-data LlvmJobs(val opt: Bytes,val optArgs: Buf<Bytes>,val llc: Bytes,val llcArgs: Buf<Bytes>,val cwd: Bytes,val ll: Buf<Bytes>,val obj: Buf<Bytes>)
+// libLLVM in this process, for Proc (rt/flow_llvm.clvr says what its arguments are)
+const llvmInside: Bytes = b"/dev/null/libLLVM"
+// can this process do that? (It loads nothing yet.)
+partial fun llvmCan(p: &mut Proc): Bool {
+  val r = p.run(llvmInside,Buf<Bytes>())
+  r != null && r.status == 0
+}
+// Load the library, before any task compiles with it.
+partial fun llvmLoad(p: &mut Proc,lib: &String): Bool {
+  var a = Buf<Bytes>()
+  a.push(lcopy(lib.utf8))
+  val r = p.run(llvmInside,a)
+  r != null && r.status >= 18
+}
+// Modules to compile, and how: the text number `unit[j]` into `obj[j]`, in this process, or with the tools
+// from the file `ll[j]`. Tasks read it and may not share what is in it, so it has only bytes,
+// which they copy.
+data LlvmJobs(val inside: Bool,val insideArgs: Buf<Bytes>,val unit: Buf<U64>,val opt: Bytes,val optArgs: Buf<Bytes>,val llc: Bytes,val llcArgs: Buf<Bytes>,val cwd: Bytes,val ll: Buf<Bytes>,val obj: Buf<Bytes>)
 partial fun llvmArgs(flags: &Buf<Bytes>,from: &Bytes,to: &Bytes): Buf<Bytes> {
   var a = Buf<Bytes>()
   for (j in 0u64 until flags.len) { a.push(lcopy(flags[j])) }
@@ -134,7 +181,16 @@ partial fun llvmArgs(flags: &Buf<Bytes>,from: &Bytes,to: &Bytes): Buf<Bytes> {
   a.push(lcopy(to))
   a
 }
-partial fun LlvmJobs.compile(&this,p: &mut Proc,j: U64): Bytes {
+partial fun LlvmJobs.compile(&this,texts: &Buf<Bytes>,p: &mut Proc,j: U64): Bytes {
+  if (this.inside) {
+    var a = Buf<Bytes>()
+    a.push(lcopy(this.obj[j]))
+    for (k in 0u64 until this.insideArgs.len) { a.push(lcopy(this.insideArgs[k])) }
+    a.push(lcopy(texts[this.unit[j]]))
+    val r = p.runIn(llvmInside,a,this.cwd,procForever)
+    if (r == null) { return b"cannot run libLLVM" }
+    return if (r.status == 0) Bytes() else ll2(b"libLLVM: ",r.err)
+  }
   // at -O0 llc reads the text itself
   if (this.optArgs.len == 0) { return llvmRun(p,this.cwd,this.llc,llvmArgs(this.llcArgs,this.ll[j],this.obj[j])) }
   val bc = ll2(this.ll[j],b".bc")
@@ -144,25 +200,25 @@ partial fun LlvmJobs.compile(&this,p: &mut Proc,j: U64): Bytes {
 }
 // Compile what `next` gives until nothing is left. For each: its number and the length of the
 // error, 8 bytes each (low first), and the error.
-partial fun llvmWork(proc: Proc,jobs: &LlvmJobs,next: &Atomic<U64>): Bytes {
+partial fun llvmWork(proc: Proc,jobs: &LlvmJobs,texts: &Buf<Bytes>,next: &Atomic<U64>): Bytes {
   var p = proc
   var out = Bytes()
   while (true) {
     val j = next.fetchAdd(1)
-    if (j >= jobs.ll.len) { return out }
-    val bad = jobs.compile(p,j)
+    if (j >= jobs.obj.len) { return out }
+    val bad = jobs.compile(texts,p,j)
     out.pushLe64(j)
     out.pushLe64(bad.len)
     out.append(bad)
   }
   out
 }
-suspend fun llvmWorkers(proc: Proc,jobs: &LlvmJobs,next: &Atomic<U64>,width: U64): Bytes {
-  if (width <= 1) { return llvmWork(proc,jobs,next) }
+suspend fun llvmWorkers(proc: Proc,jobs: &LlvmJobs,texts: &Buf<Bytes>,next: &Atomic<U64>,width: U64): Bytes {
+  if (width <= 1) { return llvmWork(proc,jobs,texts,next) }
   val (p,q) = proc.split()
   scope {
-    val a = spawn { llvmWorkers(p,jobs,next,width/2) }
-    val b = spawn { llvmWorkers(q,jobs,next,width-width/2) }
+    val a = spawn { llvmWorkers(p,jobs,texts,next,width/2) }
+    val b = spawn { llvmWorkers(q,jobs,texts,next,width-width/2) }
     var out = a.await()
     out.append(b.await())
     out
@@ -171,13 +227,33 @@ suspend fun llvmWorkers(proc: Proc,jobs: &LlvmJobs,next: &Atomic<U64>,width: U64
 
 // ---- a build ----
 
-// What a build did, and what the linker printed.
-data LlvmStats(val units: U64 = 0,val cached: U64 = 0,val compiled: U64 = 0,val bytes: U64 = 0,val keys: U64 = 0,val print: U64 = 0,val codegen: U64 = 0,val link: U64 = 0,val note: Bytes = Bytes())
+// What a build did, and what the linker printed. bytes: of the modules that were printed. inside: with
+// libLLVM in this process
+data LlvmStats(val units: U64 = 0,val cached: U64 = 0,val compiled: U64 = 0,val bytes: U64 = 0,val keys: U64 = 0,val print: U64 = 0,val codegen: U64 = 0,val link: U64 = 0,val note: Bytes = Bytes(),val inside: Bool = false)
 partial fun llvmThere(fs: &mut Fs,path: &String): Bool { val n = fs.size(path.utf8); n != fsFail && n != 0 }
 
-// bytes: of the modules that were printed.
+// Where the objects of the modules are: in `cache` under their keys, or in `work`.
+partial fun llvmObjects(units: &LlvmUnits,stamp: &Bytes,cache: &String,work: &String): Buf<String> {
+  var objs = Buf<String>()
+  for (j in 0u64 until units.count) {
+    if (cache == "") { objs.push("$work/$j.o") }
+    else {
+      var b = Buf<U8>.withCapacity(stamp.len+units.keys[j].len)
+      b.append(stamp)
+      b.append(units.keys[j])
+      objs.push("$cache/llvm-${hexBytes(b)}.o")
+    }
+  }
+  objs
+}
+partial fun llvmMissing(fs: &mut Fs,objs: &Buf<String>,cache: &String): Buf<U64> {
+  var ids = Buf<U64>()
+  for (j in 0u64 until objs.len) { if (cache == "" || !llvmThere(fs,objs[j])) { ids.push(j) } }
+  ids
+}
+
 // Compile the modules that have no object in `cache` (empty: all of them) with at most `width`
-// processes at a time, and link the objects into `out`.
+// tasks at a time, and link the objects into `out`.
 suspend fun llvmBuild(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &LlvmUnits,out: &String,cache: &String,cwd: &Bytes,width: U64,n: &mut LlvmStats): Result<Bool,String> {
   val work = "$out.tmp${c.now()}"
   if (fs.mkdir(work.utf8) != 0) { return Err("cannot create $out") }
@@ -193,46 +269,53 @@ suspend fun llvmBuild(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,tar
 // files: everything that may be left in `work`
 suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &LlvmUnits,out: &String,cache: &String,cwd: &Bytes,width: U64,work: &String,files: &mut Buf<String>,n: &mut LlvmStats): Result<Bool,String> {
   var last = c.now()
-  val stamp = target.stamp(tools)
-  var objs = Buf<String>()
+  var rest = proc
+  n.inside = tools.lib != "" && llvmCan(rest)
+  var loaded = false
+  var objs = llvmObjects(units,target.stamp(tools,n.inside),cache,work)
   n.units = units.count
-  for (j in 0u64 until units.count) {
-    if (cache == "") { val o = "$work/$j.o"; files.push(o.share()); objs.push(o) }
-    else {
-      var b = Buf<U8>.withCapacity(stamp.len+units.keys[j].len)
-      b.append(stamp)
-      b.append(units.keys[j])
-      objs.push("$cache/llvm-${hexBytes(b)}.o")
-    }
-  }
+  if (cache == "") { for (j in 0u64 until objs.len) { files.push(objs[j].share()) } }
   val dtkeys = c.now(); n.keys += dtkeys-last; last = dtkeys
   // the linker's output has the name of the program: the signature of a Mach-O file holds it
   val image = "$work/out/${fileName(out)}"
   if (fs.mkdir("$work/out".utf8) != 0) { return Err("cannot create $out") }
   files.push(image.share())
-  var rest = proc
   var bad = Bytes()
   // `cache-gc` may take an object between the look and the link: then look again, once
   for (round in 0u64 until 2u64) {
+    var ids = llvmMissing(fs,objs,cache)
+    if (n.inside && !loaded && ids.len != 0) {
+      loaded = llvmLoad(rest,tools.lib)
+      if (!loaded) {
+        // the tools' objects have other keys
+        n.inside = false
+        objs = llvmObjects(units,target.stamp(tools,false),cache,work)
+        ids = llvmMissing(fs,objs,cache)
+      }
+    }
+    val dtload = c.now(); n.codegen += dtload-last; last = dtload
+    val texts = units.print(ids)?
+    val dtprint = c.now(); n.print += dtprint-last; last = dtprint
+    // the longest first: one that starts last keeps the link waiting
+    var sizes = Buf<U64>()
+    for (k in 0u64 until ids.len) { sizes.push(texts[k].len); n.bytes += texts[k].len }
+    val order = cguSortDesc(sizes)
     var from = Buf<Bytes>()
     var to = Buf<Bytes>()
     var made = Buf<String>()
     var into = Buf<String>()
-    var ids = Buf<U64>()
-    for (j in 0u64 until units.count) { if (cache == "" || !llvmThere(fs,objs[j])) { ids.push(j) } }
-    val texts = units.print(ids)?
-    val dtprint = c.now(); n.print += dtprint-last; last = dtprint
-    for (i in 0u64 until ids.len) {
-      val j = ids[i]
-      n.bytes += texts[i].len
-      val ll = "$work/$round-$j.ll"
-      files.push(ll.share())
-      files.push("$ll.bc")
-      val h = fs.create(ll.utf8,384)
-      if (h == 0) { return Err("cannot create $ll") }
-      val put = fs.write(h,texts[i])
-      if (fs.close(h) != 0 || put != texts[i].len) { return Err("cannot write $ll") }
-      from.push(llvmArg(ll))
+    for (k in 0u64 until ids.len) {
+      val j = ids[order[k]]
+      if (!n.inside) {
+        val ll = "$work/$round-$j.ll"
+        files.push(ll.share())
+        files.push("$ll.bc")
+        val h = fs.create(ll.utf8,384)
+        if (h == 0) { return Err("cannot create $ll") }
+        val put = fs.write(h,texts[order[k]])
+        if (fs.close(h) != 0 || put != texts[order[k]].len) { return Err("cannot write $ll") }
+        from.push(llvmArg(ll))
+      }
       val obj = if (cache == "") objs[j].share() else "${objs[j]}.tmp${last}-$j"
       to.push(llvmArg(obj))
       made.push(obj)
@@ -243,9 +326,9 @@ suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,t
     if (into.len != 0) {
       val (p,q) = rest.split()
       rest = q
-      val jobs = LlvmJobs(tools.opt.utf8,target.optArgs(),tools.llc.utf8,target.llcArgs(),lcopy(cwd),from,to)
+      val jobs = LlvmJobs(n.inside,target.insideArgs(),order,tools.opt.utf8,target.optArgs(),tools.llc.utf8,target.llcArgs(),lcopy(cwd),from,to)
       val next = Atomic<U64>(0u64)
-      val done = llvmWorkers(p,jobs,next,mfMin64(if (width == 0) 1u64 else width,into.len))
+      val done = llvmWorkers(p,jobs,texts,next,mfMin64(if (width == 0) 1u64 else width,into.len))
       var fault = Bytes()
       var at = 0u64
       while (at+16 <= done.len) {

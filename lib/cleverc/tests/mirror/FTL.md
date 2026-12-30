@@ -31,7 +31,7 @@ child process, no clang, linker or `codesign`.
 | --- | --- |
 | `--backend=nat` (default) | Mach-O for `darwin-arm64`, signed ad hoc, or static ELF for `linux-arm64` and `linux-x86_64` |
 | `--backend=wasm` (default for `OUT.wasm` and `--platform wasm32`) | A WebAssembly module |
-| `--backend=llvm` | As `bundle`: writes `OUT.ll` and `OUT.flow`. Linking them needs `scripts/link-llvm.sh`, that is LLVM and a linker. |
+| `--backend=llvm` | An executable through an installed LLVM (18 or newer) and a linker. On a Mac the `libLLVM.dylib` beside `opt` and `llc` compiles in this process, with no `.ll` or `.bc` file; elsewhere, or without a usable one, the tools run. `CLEVER_LLVM_INPROC=0` always runs the tools and `CLEVER_LIBLLVM` names another library. `--time` says which it was (`by=`). With `--dev`, LLVM runs at `-O0`, without `opt`. |
 | `-O0` | No optimizer |
 | `--dev`, `-O1` | No Flow passes, unless `--require-noabort` is given; `lib/nat` at level 1. |
 | `-O2` (default) | Flow runs only its semantic passes: Linear removes checks it proves redundant, zero fills and ghost code go, and borrow facts travel as NatIR attributes. `lib/nat` does the rest at its level 2. |
