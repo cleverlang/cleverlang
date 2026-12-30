@@ -52,6 +52,34 @@ partial fun LL.vbin(&mut this,op: &Bytes,w: U64,n: U64,a: &Bytes,b: &Bytes): Byt
     else if (feq(op,b"addSatS")) b"sadd.sat" else b"ssub.sat"
   this.pair(ll5(fn, b".v", lnum(n), b"i", lnum(w)),t,t,a,b)
 }
+// A comparison wider than a register, one register at a time with each result behind an empty
+// asm: LLVM keeps the whole as a vector of i1 and then takes it apart lane by lane.
+partial fun LL.wideCompare(&mut this,op: &Bytes,w: U64,n: U64,a: &Bytes,b: &Bytes): Bytes {
+  val c = 128u64 / w
+  val t = lvec(w,c)
+  val wide = lvec(w,n)
+  val reg = if (this.arm) b"w" else b"x"
+  var parts = Buf<Bytes>()
+  for (j in 0u64 until n/c) {
+    val x = this.shuffle(wide,a,b"poison",c,c*j,1u64)
+    val y = this.shuffle(wide,b,b"poison",c,c*j,1u64)
+    val r = this.vbin(op,w,c,x,y)
+    parts.push(this.bind(ll9(b"call ", t, b" asm \"\", \"=", reg, b",0\"(", t, b" ", r, b")")))
+  }
+  this.join(w,c,parts)
+}
+// Concatenate vectors of c lanes pairwise.
+partial fun LL.join(&mut this,w: U64,c: U64,xs: &Buf<Bytes>): Bytes {
+  var parts = xs.share()
+  var lanes = c
+  while (parts.len > 1u64) {
+    var next = Buf<Bytes>()
+    for (j in 0u64 until parts.len/2u64) { next.push(this.shuffle(lvec(w,lanes),parts[2u64*j],parts[2u64*j+1u64],2u64*lanes,0u64,1u64)) }
+    parts = next
+    lanes = 2u64*lanes
+  }
+  parts[0].share()
+}
 partial fun LL.vshift(&mut this,op: &Bytes,w: U64,n: U64,k: U64,a: &Bytes): Bytes {
   val t = lvec(w,n)
   val amt = lsplat(w,n,k.toU128())
@@ -70,25 +98,30 @@ partial fun LL.parts(&mut this,n: U64,x: &Bytes): Buf<Bytes> {
 partial fun lchunk(n: U64): Bool = n == 16u64 || n == 32u64 || n == 64u64
 partial fun LL.mask64(&mut this,n: U64,bits: &Bytes): Bytes {
   if (this.arm && lchunk(n)) {
-    val t = lvec(8u64,16u64)
     val x = this.cast(b"sext",lvec(1u64,n),lvec(8u64,n),bits)
-    val y = this.vbin(b"and",8u64,n,x,llanes(8u64,n,0u128,0u64,true))
-    var chunks = this.parts(n,y)
-    for (j in 0u64 until 3u64) {
-      var next = Buf<Bytes>()
-      for (k in 0u64 until (chunks.len+1u64)/2u64) {
-        val h = k*2u64
-        next.push(this.pair(b"aarch64.neon.addp.v16i8",t,t,chunks[h],chunks[if (h+1u64 < chunks.len) h+1u64 else h]))
-      }
-      chunks = next
-    }
-    val pair = this.cast(b"bitcast",t,b"<2 x i64>",chunks[0])
-    val lo = this.bind(ll3(b"extractelement <2 x i64> ", pair, b", i32 0"))
-    if (n == 64u64) { return lo }
-    return this.bind(ll4(b"and i64 ", lo, b", ", lwide(lmask(n))))
+    return this.packMask(n,x)
   }
   val v = this.cast(b"bitcast",lvec(1u64,n),lint(n),bits)
   this.resize(n,64u64,v)
+}
+// The mask of byte lanes that are 0 or all ones (arm64). Repeated pairwise sums pack a group of
+// eight disjoint bits per byte.
+partial fun LL.packMask(&mut this,n: U64,x: &Bytes): Bytes {
+  val t = lvec(8u64,16u64)
+  val y = this.vbin(b"and",8u64,n,x,llanes(8u64,n,0u128,0u64,true))
+  var chunks = this.parts(n,y)
+  for (j in 0u64 until 3u64) {
+    var next = Buf<Bytes>()
+    for (k in 0u64 until (chunks.len+1u64)/2u64) {
+      val h = k*2u64
+      next.push(this.pair(b"aarch64.neon.addp.v16i8",t,t,chunks[h],chunks[if (h+1u64 < chunks.len) h+1u64 else h]))
+    }
+    chunks = next
+  }
+  val pair = this.cast(b"bitcast",t,b"<2 x i64>",chunks[0])
+  val lo = this.bind(ll3(b"extractelement <2 x i64> ", pair, b", i32 0"))
+  if (n == 64u64) { return lo }
+  this.bind(ll4(b"and i64 ", lo, b", ", lwide(lmask(n))))
 }
 partial fun LL.table(&mut this,secret: Bool,tn: U64,n: U64,a: &Bytes,b: &Bytes): Bytes {
   val t = lvec(8u64,16u64)
@@ -182,7 +215,10 @@ partial fun LL.vector(&mut this,op: &LPrim,vs: &Buf<Bytes>,out: &mut Buf<Bytes>)
   } else if (op.op(b"splat")) {
     val x = this.bind(ll7(b"insertelement ", t, b" poison, i", lnum(w), b" ", a, b", i32 0"))
     out.push(this.shuffle(t,x,b"poison",n,0u64,0u64))
-  } else if (op.op(b"bin")) { out.push(this.vbin(op.words[2],w,n,a,b)) }
+  } else if (op.op(b"bin")) {
+    val cmp = op.sub(b"eq") || op.sub(b"lt") || op.sub(b"ltS")
+    out.push(if (cmp && (w*n == 256u64 || w*n == 512u64)) this.wideCompare(op.words[2],w,n,a,b) else this.vbin(op.words[2],w,n,a,b))
+  }
   else if (op.op(b"mulLane")) {
     val y = this.shuffle(t,b,b"poison",n,k,0u64)
     out.push(this.vbin(if (op.flag(0u64)) b"mulHiDblRound" else b"mul",w,n,a,y))

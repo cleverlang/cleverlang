@@ -1,8 +1,11 @@
 package nat
+import isa.*
 
 // Both backends supply their physical-register constraints through Mf.defsOf/usesOf.
 // Count virtual registers before rewriting spills, excluding the physical prefix.
 const LS_VREGS: U64 = 384u64
+// with a loop, where a spill costs more than the time to avoid it
+const LS_LOOP_VREGS: U64 = 1200u64
 const RA_AUTO: U64 = 0u64
 const RA_LINEAR: U64 = 1u64
 const RA_GRAPH: U64 = 2u64
@@ -11,13 +14,146 @@ partial fun Mf.allocate(&mut this, opt: U64): Bool {
   this.sanitizeRemat()
   val nvr = this.vClass.len - RG_FIRSTV.toU64()
   if (nvr > this.regs[MR_MAXV]) { this.regs[MR_MAXV] = nvr }
-  val lim = if (this.regs[MR_LSVREGS] != 0u64) this.regs[MR_LSVREGS] else LS_VREGS
+  val lim = if (this.regs[MR_LSVREGS] != 0u64) this.regs[MR_LSVREGS] else if (this.hasDepth()) LS_LOOP_VREGS else LS_VREGS
   val mode = this.regs[MR_FORCELS]
   if (mode == RA_LINEAR || (mode == RA_AUTO && (opt <= 1u64 || nvr > lim))) {
     this.regs[MR_LINEAR] = 1u64
-    return this.allocateLinear()
+    if (!this.allocateLinear()) { return false }
+  } else if (!this.colorAll()) { return false }
+  if (opt > 1u64 && this.regs[MR_NSPILL] > 0u64) { this.forwardSlots() }
+  true
+}
+
+partial fun Mf.hasDepth(&this): Bool {
+  for (b in 0u64 until this.bDepth.len) { if (this.bDepth[b] > 0u32) { return true } }
+  false
+}
+
+// allocateGraph, with shared slots for spilled copies
+partial fun Mf.colorAll(&mut this): Bool {
+  for (round in 1u64 until 13u64) {
+    var g = Ig(Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U8>())
+    this.buildGraph(g)
+    val merged = this.coalesce(g)
+    var spilled = Buf<U32>()
+    val ns = this.colorGraph(g, spilled)
+    this.regs[MR_ROUNDS] = round
+    if (ns == 0u64) {
+      this.applyColors()
+      return true
+    }
+    this.regs[MR_SPILLED] = this.regs[MR_SPILLED] + ns
+    this.shareSlots(g, spilled)
+    this.rewriteSpills(spilled, g.alias)
   }
-  this.allocateGraph()
+  false
+}
+
+// Two spilled registers that a copy joins and that do not interfere get one slot (any number of
+// neighbors is fine in memory); a copy from a slot to itself is dropped.
+partial fun Mf.shareSlots(&mut this, g: &mut Ig, spilled: &mut Buf<U32>) {
+  val w = g.n[1]
+  var sp = Buf<U8>.zeros(g.n[0])
+  for (k in 0u64 until spilled.len) { if (this.vRemat[spilled[k].toU64()] == 0u8) { sp[spilled[k].toU64()] = 1u8 } }
+  for (k in 0u64 until g.mvA.len) {
+    val a = g.find(g.mvA[k])
+    val b = g.find(g.mvB[k])
+    if (a != b && sp[a.toU64()] == 1u8 && sp[b.toU64()] == 1u8 && this.vClass[a.toU64()] == this.vClass[b.toU64()] && !g.has(a.toU64(), b.toU64())) {
+      g.alias[b.toU64()] = a
+      sp[b.toU64()] = 2u8
+      for (ww in 0u64 until w) {
+        var x = g.adj[b.toU64() * w + ww]
+        while (x != 0u64) {
+          val t = (ww * 64u64 + ctz(x)).truncU32()
+          x = dropLowest(x)
+          if (g.alias[t.toU64()] == t) { g.addEdge(a, t, this.vClass) }
+        }
+      }
+    }
+  }
+  var left = Buf<U32>()
+  for (k in 0u64 until spilled.len) { if (sp[spilled[k].toU64()] != 2u8) { left.push(spilled[k]) } }
+  spilled = left
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_MOV && this.mD[i] >= RG_FIRSTV && this.mA[i] >= RG_FIRSTV) {
+      val a = g.find(this.mA[i])
+      if (a == g.find(this.mD[i]) && sp[a.toU64()] == 1u8) { this.emptyInst(i) }
+    }
+  }
+}
+
+// a copy of a register to itself: neither emitter makes code for it
+partial fun Mf.emptyInst(&mut this, i: U64) {
+  this.mShape[i] = SH_NONE
+  this.mOp[i] = this.regs[MR_MOVOP].truncU8()
+  this.mD[i] = 0u32
+  this.mA[i] = 0u32
+  this.mB[i] = NONE
+  this.mC[i] = NONE
+  this.mAux[i] = 0u64
+}
+
+// After allocation: a reload of a slot whose value is still in a register becomes a copy or goes
+// away, and so do stores of a value the slot has, or to a slot that is never read. The knowledge
+// starts empty at a block unless the only way in is to fall through from the one before.
+partial fun Mf.forwardSlots(&mut this) {
+  val nb = this.bStart.len
+  var ways = Buf<U32>.zeros(nb + 1u64)
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_BR && this.mImm[i] < nb) { ways[this.mImm[i]] = ways[this.mImm[i]] + 1u32 }
+  }
+  var holds = Buf<U32>()
+  for (r in 0u64 until 64u64) { holds.push(NONE) }
+  var ds = Buf<U32>()
+  for (b in 0u64 until nb) {
+    if (ways[b] != 0u32) { for (r in 0u64 until 64u64) { holds[r] = NONE } }
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      val s = this.mShape[i]
+      if (s != SH_NONE) {
+        val slot = this.slotOf(i)
+        if (slot != NONE && s == SH_DEF) {
+          val r = this.mD[i].toU64()
+          if (holds[r] == slot) { this.emptyInst(i) }
+          else {
+            val fp = r >= 32u64
+            val from = if (fp) 32u64 else 0u64
+            var q = NONE
+            for (k in from until from + 32u64) { if (holds[k] == slot) { q = k.truncU32() } }
+            if (q != NONE) {
+              this.mOp[i] = (if (fp) this.regs[MR_FMOVOP] else this.regs[MR_MOVOP]).truncU8()
+              this.mShape[i] = SH_MOV
+              this.mA[i] = q
+              this.mImm[i] = 0u64
+              this.mAux[i] = 1u64
+            }
+            holds[r] = slot
+          }
+        } else if (slot != NONE) {
+          val r = this.mA[i].toU64()
+          if (holds[r] == slot) { this.emptyInst(i) }
+          else {
+            for (k in 0u64 until 64u64) { if (holds[k] == slot) { holds[k] = NONE } }
+            holds[r] = slot
+          }
+        } else if (s == SH_MOV) { holds[this.mD[i].toU64()] = holds[this.mA[i].toU64()] }
+        else {
+          this.defsOf(i, ds)
+          for (k in 0u64 until ds.len) { if (ds[k] < RG_FIRSTV) { holds[ds[k].toU64()] = NONE } }
+        }
+      }
+    }
+  }
+  var read = Buf<U8>.zeros(this.regs[MR_NSPILL])
+  for (i in 0u64 until this.mOp.len) { if (this.mShape[i] == SH_DEF && this.slotOf(i) != NONE) { read[this.mImm[i]] = 1u8 } }
+  for (i in 0u64 until this.mOp.len) { if (this.mShape[i] == SH_USE && this.slotOf(i) != NONE && read[this.mImm[i]] == 0u8) { this.emptyInst(i) } }
+}
+
+// the spill slot that instruction i loads or stores, or NONE
+partial fun Mf.slotOf(&this, i: U64): U32 {
+  if (this.mAux[i] != 0xFFFFu64 || this.mImm[i] >= this.regs[MR_NSPILL]) { return NONE }
+  val o = this.mOp[i].toU64()
+  val ld = this.mShape[i] == SH_DEF && (o == this.regs[MR_LOADOP] || o == this.regs[MR_FLOADOP])
+  if (ld || (this.mShape[i] == SH_USE && (o == this.regs[MR_STOREOP] || o == this.regs[MR_FSTOREOP]))) this.mImm[i].truncU32() else NONE
 }
 
 // Record classes when allocating slots so neither emitter has to rediscover

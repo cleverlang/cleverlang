@@ -6,7 +6,8 @@ import isa.*
 //   __PAGEZERO | __TEXT (header + load commands, __text, __const) | __DATA (__data: runtime
 //   globals) | __LINKEDIT (empty symbol table, embedded ad-hoc code signature)
 // The program is dynamically loaded by dyld (LC_LOAD_DYLINKER + libSystem, required by the
-// kernel on arm64) but imports nothing: all I/O is raw system calls. The ad-hoc signature is
+// kernel on arm64). All I/O is raw system calls: only programs that start threads import
+// functions (macho_import.clvr), bound by chained fixups. The ad-hoc signature is
 // a SuperBlob with one CodeDirectory (SHA-256 of every 16 KiB page), computed here.
 // =============================================================================================
 
@@ -83,6 +84,7 @@ partial fun putSect(b: &mut Buf<U8>, sname: &Bytes, segname: &Bytes, addr: U64, 
 // resolve the module's fixups for an image whose text starts at virtual address textVa, the
 // read-only globals at constVa and the runtime globals at dataVa
 partial fun resolveA64(m: &M, o: &mut Obj, textVa: U64, constVa: U64, dataVa: U64): Bool {
+  if (!scrubSizes(m, o)) { return false }
   for (k in 0u64 until o.fixOff.len) {
     val at = o.fixOff[k]
     val kind = o.fixKind[k]
@@ -115,7 +117,7 @@ partial fun resolveA64(m: &M, o: &mut Obj, textVa: U64, constVa: U64, dataVa: U6
 // the virtual address of text offset 0 in the image (for maps / disassembly)
 partial fun textBase(m: &M, o: &Obj, target: U64): U64 {
   if (target != 0u64) { return 0u64 }
-  val lcSize = 784u64
+  val lcSize = 784u64      // 800 with imports: the same after the alignment
   MO_BASE + alignUp(32u64 + lcSize, 64u64)
 }
 
@@ -126,8 +128,9 @@ partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
 }
 partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut DevMap): Bytes {
   // load commands first (sizes are fixed), to know where __text starts
-  val ncmds = 10u64
-  val lcSize = (72u64 + 0u64) + (72u64 + 160u64) + (72u64 + 80u64) + 72u64 + 32u64 + 56u64 + 24u64 + 24u64 + 80u64 + 24u64 + 16u64
+  val used = importsUsed(o)
+  val ncmds = if (used.len == 0u64) 10u64 else 11u64
+  val lcSize = (if (used.len == 0u64) 0u64 else 16u64) + (72u64 + 0u64) + (72u64 + 160u64) + (72u64 + 80u64) + 72u64 + 32u64 + 56u64 + 24u64 + 24u64 + 80u64 + 24u64 + 16u64
   val textOff = alignUp(32u64 + lcSize, 64u64)
   val codeLen = o.text.len
   val constOff = alignUp(textOff + codeLen, 16u64)
@@ -144,9 +147,11 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   val dataVa = MO_BASE + dataOff
   var img = Bytes()
   if (!resolveA64(m, o, textVa, constVa, dataVa)) { return img }
-  // __LINKEDIT: 16 bytes (an empty string table), then the signature at a 16-aligned offset
-  val strOff = linkOff
-  val sigOff = linkOff + 16u64
+  // __LINKEDIT: the fixups, 16 bytes (an empty string table), then the signature at a
+  // 16-aligned offset
+  val fixups = importFixups(used, dataOff)
+  val strOff = linkOff + fixups.len
+  val sigOff = strOff + 16u64
   val page = if (dev.enabled) 4096u64 else MO_PAGE
   val nPages = (sigOff + page - 1u64) / page
   val identLen = ident.len + 1u64
@@ -209,6 +214,13 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   put32(img, 0x000E0000u64)
   put32(img, 0x000E0000u64)
   put32(img, 0u64)
+  // LC_DYLD_CHAINED_FIXUPS
+  if (used.len != 0u64) {
+    put32(img, 0x80000034u64)
+    put32(img, 16u64)
+    put32(img, linkOff)
+    put32(img, fixups.len)
+  }
   // LC_CODE_SIGNATURE
   put32(img, 0x1Du64)
   put32(img, 16u64)
@@ -223,9 +235,12 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   padTo(img, constOff)
   img.append(m.gData)
   padTo(img, dataOff)
-  img.append(dataBytes(m, o))
+  var data0 = dataBytes(m, o)
+  importBinds(data0, used)
+  img.append(data0)
   padTo(img, dataOff + dataSize)
   // __LINKEDIT
+  img.append(fixups)
   for (k in 0u64 until 16u64) { img.push(0u8) }
   // code signature: SuperBlob { CodeDirectory }
   put32be(img, 0xFADE0CC0u64)

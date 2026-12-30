@@ -68,11 +68,17 @@ unchanged function is only declared, and the first build with `DIR` runs in para
   constants, checks, trait instances and callee signatures are all in the lowered code, so
   whatever changes them changes the digest. A caller also depends on the digests of what
   was inlined into it.
+  The file is a first part and a tail. An edit of a few functions looks them up in the tail's
+  index and replaces only the tail, so the other records are neither decoded nor written.
+  When the tail is about a quarter of the first part, the whole file is written again.
 - `incr-*.snap`, the front end (`src/slice.clvr`, `src/slice_build.clvr`): the last source and its
-  lowered functions. When the edit stays in the bodies of plain functions, the
-  front end compiles only a slice: those functions, what they call, and all
-  declarations. The slice of the old source must reproduce the recorded digests, and the new
-  one must differ from it in the edited functions alone.
+  lowered functions, also as a first part and a tail. When the edit stays in the bodies of
+  plain functions (those with `@noabort` too), the front end compiles only a slice: the bodies of
+  those functions and of what they call, and of the other declarations only those that these
+  need. Constants, types, traits, impls and operators are chosen one by one, and an impl or
+  operator comes with its type. A one-line edit of `cleverc` itself is a slice of 4 KB out of
+  6.5 MB. The slice of the old source must reproduce the recorded digests, and the new one
+  must differ from it in the edited functions alone.
 
 Everything else runs the whole front end and still reuses the machine code: an edit of a signature,
 type, constant, import, `inline`, generic or `suspend` function, contract or `main`; a function
@@ -91,6 +97,10 @@ secrets never does with one of public values.
 One run each, with `cleverc` built through LLVM at `-O2` as one module. The edit of `lib/nat` is in
 `alignUp`, which is inlined: at `-O2` 14 functions are compiled again, at `--dev` 3.
 
+With `--dev --page-patch`, one line changed in a function that is not inlined, and the output in
+a directory without sources (M5 Max, load average about 10, 13 edits, median): `lib/nat` 15 ms,
+`cleverc` 32 ms, and about 6 ms more for the start and end of the process.
+
 `run FILE [options] [-- ARGS]` is `exe --dev` into the cache (`--cache`, else
 `lib/cleverc/out/run`) and then the program, with its exit status. It goes
 through `Proc.run`, so the program's output arrives when it has ended and its
@@ -98,11 +108,19 @@ standard input is empty. Use `exe` for interactive programs.
 
 A native program can use the `Fs`, `Out`, `Err`, `In`, `Clock`, `Rng` and
 `Args` members that `rt/flow_fs.clvr` and `lib/nat/rt/natrt.clvr` define, and
-`Proc`. `Net`, `Jit`, `Threads`, mapped files and directory scans are not there yet:
-the compiler names the call and stops. Use `bundle` for them. A failed check
-prints `trap: <reason>` on standard output and exits with status 3, as every
-`clever-nat` program does. `par` and tasks run on one thread. Recursion may
-use the main thread's real stack (`RLIMIT_STACK`).
+`Proc`, `Net`, `Jit`, mapped files and directory scans. Domains
+(`clever_domain_*`) are not there: the compiler names the call and stops. A
+failed check on any thread prints one `trap: <reason>` on standard output and
+exits with status 3, as every `clever-nat` program does. Recursion may use the
+main thread's real stack (`RLIMIT_STACK`), and 15 MiB on other threads.
+
+`par` and tasks run on up to `CLEVER_THREADS` threads (default: the CPUs, at
+most 64), see `rt/flow_threads.clvr`. Threads start with the first work for
+them. While there is one, the allocator and the reference counts use no atomic
+operations. On Darwin threads come from `libSystem` through the import table in
+`lib/nat/src/macho_import.clvr`, where a new function is one line; only images
+that use an entry have `LC_DYLD_CHAINED_FIXUPS`. On Linux they come from
+`clone`. `tests/mirror/exe_multicore.py` tests all this.
 
 A wasm module has 32-bit memory, but pointers and lengths are `i64`. With a
 `main` it exports `main`; without one it exports the program's `export`

@@ -6,8 +6,38 @@ import self.flow.*
 
 data MirrorBundle(val system: FModule,val rt: LRuntime)
 partial fun mirrorArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
+  if (checked.program.netPolicy.share() != null) { return Err("cleverlibc does not support annotated sandbox policies") }
+  mainArgsBytes(checked)
+}
+// The same for lib/nat. Its --sandbox knows no ports or hosts, so a program with `@sandbox(..)` is
+// built only if it has nothing for the kernel to deny: none of the host calls that main reaches
+// needs a permission (Clever/Backend/Sandbox.lean: the standard descriptors, the arguments and the
+// environment, the clock and random numbers). Any other is an error, never an unenforced policy.
+partial fun natArgsBytes(checked: &ElabOutput,m: &FModule): Result<Buf<Bytes>,String> {
+  if (checked.program.netPolicy.share() != null) {
+    val ns = mfNames(m)
+    var calls = Buf<Bytes>()
+    calls.push(b"clever_main")
+    var seen = flowIndex(m.funcs.len)
+    var q = 0u64
+    while (q < calls.len) {
+      val n = calls[q].share()
+      q += 1
+      if (seen.find(n) != 0) { continue }
+      seen.add(n.share())
+      val at = ns.find(n)
+      if (at != 0) { snapScan(m,at-1,calls) }
+      else if (!unprivileged(n)) { return Err("lib/nat cannot enforce `@sandbox(..)`, and this program calls ${String(n)}") }
+    }
+  }
+  mainArgsBytes(checked)
+}
+partial fun unprivileged(n: &Bytes): Bool =
+  lprefix(n,b"ioArg") || lprefix(n,b"ioEnv") || lprefix(n,b"clever_io_read") || lprefix(n,b"clever_io_write") ||
+  lprefix(n,b"clever_io_print") || lprefix(n,b"clever_io_random") || lprefix(n,b"clever_io_clock") ||
+  feq(n,b"clever_io_wall_now") || feq(n,b"clever_io_out_error")
+partial fun mainArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
   val core = checked.program.share()
-  if (core.netPolicy.share() != null) { return Err("cleverlibc does not support annotated sandbox policies") }
   val id = core.findFunc(b"clever_main") ?: return Err("expected main(io: Io)")
   val f = core.funcs[id].share()
   var ts = checked.arena.types.share()
@@ -29,6 +59,22 @@ partial fun mirrorArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
   }
   Ok(args)
 }
+partial fun importPrefix(imports: &FlowIndex,p: &Bytes): Bool {
+  for (j in 0u64 until imports.keys.len) { if (lprefix(imports.keys[j],p)) { return true } }
+  false
+}
+// Do tasks of the module park on descriptors? It makes a wait key of that kind (coro.clvr).
+partial fun fdTasks(m: &FModule): Bool {
+  for (j in 0u64 until m.funcs.len) {
+    val at = mfAll(m.bodies,m.funcs[j].body)
+    for (k in 0u64 until at.len) {
+      val i = m.bodies[at[k].id][at[k].index].share()
+      if (i is FI.Bin) { if (i.op == 7 && (ioKey(i.a) || ioKey(i.b))) { return true } }
+    }
+  }
+  false
+}
+partial fun ioKey(o: FOp): Bool = o.w != 0 && o.w != 255 && (o.v == 5u128 << 60 || o.v == 6u128 << 60)
 suspend fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &FModule,opts: &MirrorOptions,c: &mut Clock): Result<MirrorBundle,String> {
   val args = mirrorArgsBytes(checked)?
   var shared = false
@@ -52,7 +98,15 @@ suspend fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &F
     }
   }
   val root = opts.root.share()
-  val sys = wireSystem(fs,root,opts.target != "linux-x86_64",opts.target == "darwin-arm64",full.limits.heap,shared,guarded,opts.store(c))?
+  val darwin = opts.target == "darwin-arm64"
+  val domains = importPrefix(imports,b"clever_domain_")
+  val addon = importPrefix(imports,b"clever_addon_")
+  // the LLVM printer does not end a domain at a failed check, nor link a program dynamically
+  if (domains) { return Err("not implemented yet: `Threads` in an executable") }
+  if (addon) { return Err("not implemented yet: `NativeAddon` in an executable") }
+  val ring = !darwin && imports.find(b"clever_net_poller") != 0 && !fdTasks(app)
+  val host = WireHost(opts.target != "linux-x86_64",darwin,full.limits.heap,shared || domains,guarded,ring,addon,domains)
+  val sys = wireSystem(fs,root,host,opts.store(c))?
   val options = MirrorOptions(opts.root.share(),opts.target.share(),true,false,opts.cache.share(),false,opts.jobs)
   var time = PhaseTimes(c.now(),MfStats(0,0,0,0))
   var none = PassFacts(false)

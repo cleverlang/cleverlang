@@ -1,0 +1,343 @@
+package cleverc
+
+import self.core.{alignUp,coreMax,corePart}
+
+// Flow/StackSlots.lean: stack buffers with disjoint lifetimes share memory. It runs last, on the
+// module that a back end prints.
+
+const MF_SLOTS_SAVED: U64 = 4096u64
+const MF_SLOTS_SMALL: U64 = 256u64
+const MF_NONE: U64 = 18446744073709551615u64
+
+data MfSlotUse(val node: U64,val u: MfPUse)
+// The instructions in program order, each nested one after its parent. ends: one past the last
+// instruction inside each. Of each list: its owner (or MF_NONE), one past its last instruction,
+// and whether it is inside a loop.
+data MfTree(val ends: Buf<U64>,val listOf: Buf<U64>,val insts: Buf<FI>,val owner: Buf<U64>,
+  val lends: Buf<U64>,val inLoop: Buf<Bool>,val uses: Buf<MfSlotUse>)
+// It lives in [first, last), if live. zeroAt: the instruction before which it must be zero.
+data MfBuffer(val id: U64,val size: U64,val align: U64,val live: Bool = false,val first: U64 = 0,
+  val last: U64 = 0,val zeroAt: U64 = MF_NONE)
+data MfPlaced(val buf: MfBuffer,val off: U64)
+data MfFill(val at: U64,val ins: FI)
+
+partial fun MfTree.scan(&mut this,names: &FlowIndex,bs: &Buf<Buf<FI>>,owner: U64,inLoop: Bool,id: U64) {
+  val l = this.owner.len
+  this.owner.push(owner)
+  this.lends.push(0)
+  this.inLoop.push(inLoop)
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    val n = this.insts.len
+    this.ends.push(n+1)
+    this.listOf.push(l)
+    var us = Buf<MfPUse>()
+    mfPtrUses(names,i,us)
+    for (k in 0u64 until us.len) { this.uses.push(MfSlotUse(n,us[k])) }
+    this.insts.push(i.share())
+    if (i is FI.Block) { this.scan(names,bs,n,inLoop,i.body) }
+    else if (i is FI.Loop) { this.scan(names,bs,n,true,i.body) }
+    else if (i is FI.Ite) {
+      this.scan(names,bs,n,inLoop,i.yes)
+      this.scan(names,bs,n,inLoop,i.no)
+    } else if (i is FI.Switch) {
+      for (k in 0u64 until i.arms.len) { this.scan(names,bs,n,inLoop,i.arms[k].body) }
+      this.scan(names,bs,n,inLoop,i.fallback)
+    }
+    this.ends[n] = this.insts.len
+  }
+  this.lends[l] = this.insts.len
+}
+// The statement of list l that instruction n is, or is inside of
+partial fun MfTree.stmtIn(&this,l: U64,n: U64): U64 {
+  var x = n
+  while (this.listOf[x] != l) {
+    val p = this.owner[this.listOf[x]]
+    if (p == MF_NONE) { return x }
+    x = p
+  }
+  x
+}
+// The innermost list that contains the instructions a <= b
+partial fun MfTree.home(&this,a: U64,b: U64): U64 {
+  var l = this.listOf[a]
+  while (b >= this.lends[l]) {
+    val p = this.owner[l]
+    if (p == MF_NONE) { return l }
+    l = this.listOf[p]
+  }
+  l
+}
+// Does it use an address with an index, or copy a number of bytes only known at run time?
+partial fun mfIndexed(i: &FI): Bool = when (i) {
+  is FI.Load -> i.addr.index.w != 255
+  is FI.Store -> i.addr.index.w != 255
+  is FI.Vload -> i.addr.index.w != 255
+  is FI.Vstore -> i.addr.index.w != 255
+  is FI.Memset -> i.dst.index.w != 255
+  is FI.Memcpy -> i.dst.index.w != 255 || i.src.index.w != 255
+  is FI.CopyBytes -> true
+  is FI.FillBytes -> true
+  else -> false
+}
+// n of the label inl_n_exit of an inlined body
+partial fun mfInlinedBase(label: &Bytes): U64 {
+  if (!lprefix(label,b"inl_") || label.len < 10 || !feq(corePart(label,label.len-5,label.len),b"_exit")) { return MF_NONE }
+  var n = 0u64
+  for (j in 4u64 until label.len-5) {
+    if (label[j] < 48 || label[j] > 57) { return MF_NONE }
+    n = n *% 10 +% (label[j]-48).toU64()
+  }
+  n
+}
+partial fun mfWholeOf(b: &MfBuffer,d: FAddr,n: U64): Bool =
+  lis(d.base,b.id) && d.index.w == 255 && d.offset == 0 && n == b.size
+partial fun mfSlotBuffers(sets: &MfParamSets,bs: &Buf<Buf<FI>>,f: &FFunc,cands: &Buf<MfBuffer>): Buf<MfBuffer> {
+  var t = MfTree(Buf<U64>(),Buf<U64>(),Buf<FI>(),Buf<U64>(),Buf<U64>(),Buf<Bool>(),Buf<MfSlotUse>())
+  t.scan(sets.names,bs,MF_NONE,false,f.body)
+  val locals = mfNext(f)
+  // the pointers into each buffer: everything derived from it, from it alone or not
+  var next = Buf<Buf<U64>>()
+  var into = Buf<Buf<U64>>()
+  for (j in 0u64 until locals) { next.push(Buf<U64>()); into.push(Buf<U64>()) }
+  for (j in 0u64 until t.uses.len) { if (t.uses[j].u.kind == 2) { next[t.uses[j].u.id].push(t.uses[j].u.target) } }
+  for (k in 0u64 until cands.len) {
+    var work = Buf<U64>()
+    work.push(cands[k].id)
+    while (work.len != 0) {
+      val x = work[work.len-1]
+      work.truncate(work.len-1)
+      if (into[x].len == 0 || into[x][into[x].len-1] != k) {
+        into[x].push(k)
+        for (j in 0u64 until next[x].len) { work.push(next[x][j]) }
+      }
+    }
+  }
+  var lo = Buf<U64>()
+  var hi = Buf<U64>()
+  var keeps = Buf<Bool>()
+  var memory = Buf<Bool>()
+  for (k in 0u64 until cands.len) {
+    lo.push(MF_NONE)
+    hi.push(0)
+    keeps.push(false)
+    memory.push(cands[k].size >= MF_SLOTS_SMALL)
+  }
+  for (j in 0u64 until t.uses.len) {
+    val n = t.uses[j].node
+    val u = t.uses[j].u
+    val ks = into[u.id].share()
+    if (ks.len != 0) {
+      val escapes = u.kind == 4 || (u.kind == 3 && mfMay(sets.kept,u.extra,u.target))
+      val inMemory = u.kind >= 3 || (u.kind == 2 && u.extra == 0) || (u.kind < 2 && mfIndexed(t.insts[n]))
+      for (q in 0u64 until ks.len) {
+        val k = ks[q]
+        if (lo[k] == MF_NONE || n < lo[k]) { lo[k] = n }
+        if (n > hi[k]) { hi[k] = n }
+        if (escapes) { keeps[k] = true }
+        if (inMemory) { memory[k] = true }
+      }
+    }
+  }
+  // inlined bodies: the first local id of their copy, and their instruction
+  var bases = Buf<U64>()
+  var nodes = Buf<U64>()
+  for (n in 0u64 until t.insts.len) {
+    val i = t.insts[n].share()
+    if (i is FI.Block) {
+      val b = mfInlinedBase(i.label)
+      if (b != MF_NONE) { bases.push(b); nodes.push(n) }
+    }
+  }
+  var out = cands.share()
+  for (k in 0u64 until cands.len) {
+    // one that is only read and written at fixed offsets becomes registers
+    if (lo[k] != MF_NONE && memory[k]) {
+      val a = lo[k]
+      val b = cands[k]
+      val home = t.home(a,hi[k])
+      val s = t.stmtIn(home,a)
+      var whole = false
+      if (s == a) {
+        val i = t.insts[a].share()
+        if (i is FI.Memset) { whole = mfWholeOf(b,i.dst,i.size) }
+        if (i is FI.Memcpy) {
+          whole = mfWholeOf(b,i.dst,i.size) &&
+            !(i.src.base.w == 0 && mfHas(into[i.src.base.v.truncU64()],k))
+        }
+      }
+      if (!t.inLoop[home] || whole) {
+        val at = if (whole) MF_NONE else s
+        if (!keeps[k]) { out[k] = MfBuffer(b.id,b.size,b.align,true,s,t.ends[t.stmtIn(home,hi[k])],at) }
+        else {
+          // the innermost inlined body whose locals start at or before this one's id
+          var best = MF_NONE
+          var count = 0u64
+          for (q in 0u64 until bases.len) {
+            if (bases[q] <= b.id) {
+              if (best == MF_NONE || bases[q] > bases[best]) { best = q; count = 1 }
+              else if (bases[q] == bases[best]) { count += 1 }
+            }
+          }
+          if (best != MF_NONE && count == 1) {
+            val n = nodes[best]
+            if (n < a && hi[k] < t.ends[n]) { out[k] = MfBuffer(b.id,b.size,b.align,true,n,t.ends[n],at) }
+          }
+        }
+      }
+    }
+  }
+  out
+}
+partial fun mfMeet(a: &MfBuffer,b: &MfBuffer): Bool =
+  !a.live || !b.live || (a.first < b.last && b.first < a.last)
+// The offset for b in a shared buffer of size bytes, or MF_NONE
+partial fun mfRoom(size: U64,slot: &Buf<MfPlaced>,b: &MfBuffer): U64 {
+  var busy = Buf<MfPlaced>()
+  for (j in 0u64 until slot.len) {
+    if (mfMeet(slot[j].buf,b)) {
+      var k = busy.len
+      busy.push(slot[j])
+      while (k > 0 && busy[k].off < busy[k-1].off) { busy.swap(k,k-1); k = k-1 }
+    }
+  }
+  var off = 0u64
+  for (j in 0u64 until busy.len) {
+    val p = busy[j]
+    if (off+b.size <= p.off) { break }
+    off = coreMax(off,alignUp(p.off+p.buf.size,coreMax(b.align,1)))
+  }
+  if (off+b.size <= size && (b.size >= MF_SLOTS_SMALL || (off == 0 && size < MF_SLOTS_SMALL))) off else MF_NONE
+}
+// Largest first, each into the first shared buffer with room for it
+partial fun mfPlace(bufs: &Buf<MfBuffer>): Buf<Buf<MfPlaced>> {
+  var xs = Buf<MfBuffer>()
+  for (j in 0u64 until bufs.len) {
+    var k = xs.len
+    xs.push(bufs[j])
+    while (k > 0 && xs[k].size > xs[k-1].size) { xs.swap(k,k-1); k = k-1 }
+  }
+  var slots = Buf<Buf<MfPlaced>>()
+  for (j in 0u64 until xs.len) {
+    val b = xs[j]
+    var done = false
+    if (b.live) {
+      for (k in 0u64 until slots.len) {
+        val off = mfRoom(slots[k][0].buf.size,slots[k],b)
+        if (off != MF_NONE) {
+          slots[k].push(MfPlaced(b,off))
+          done = true
+          break
+        }
+      }
+    }
+    if (!done) {
+      var one = Buf<MfPlaced>()
+      one.push(MfPlaced(b,0))
+      slots.push(one)
+    }
+  }
+  slots
+}
+// Insert the fills before their instructions, which are numbered as MfTree.scan does.
+partial fun mfInsertFills(bs: &mut Buf<Buf<FI>>,fills: &Buf<MfFill>,id: U64,n: &mut U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  for (j in 0u64 until xs.len) {
+    for (k in 0u64 until fills.len) {
+      val q = fills.len-1-k
+      if (fills[q].at == n) { out.push(fills[q].ins.share()) }
+    }
+    n += 1
+    val i = xs[j].share()
+    if (i is FI.Block) { out.push(FI.Block(i.label.share(),mfInsertFills(bs,fills,i.body,n))) }
+    else if (i is FI.Loop) { out.push(FI.Loop(i.label.share(),mfInsertFills(bs,fills,i.body,n))) }
+    else if (i is FI.Ite) {
+      val yes = mfInsertFills(bs,fills,i.yes,n)
+      out.push(FI.Ite(i.cond,yes,mfInsertFills(bs,fills,i.no,n)))
+    } else if (i is FI.Switch) {
+      var arms = Buf<FArm>()
+      for (k in 0u64 until i.arms.len) { arms.push(FArm(i.arms[k].keys.share(),mfInsertFills(bs,fills,i.arms[k].body,n))) }
+      out.push(FI.Switch(i.cond,i.w,arms,mfInsertFills(bs,fills,i.fallback,n)))
+    } else { out.push(i) }
+  }
+  mfBody(bs,out)
+}
+// The buffers of the prologue that nothing else writes the pointer of
+partial fun mfSlotCands(bs: &Buf<Buf<FI>>,f: &FFunc): Buf<MfBuffer> {
+  var found = Buf<MfBuffer>()
+  var total = 0u64
+  for (j in 0u64 until bs[f.body].len) {
+    val i = bs[f.body][j].share()
+    if (i is FI.Alloca && i.size > 0) { found.push(MfBuffer(i.d,i.size,i.align)); total += i.size }
+  }
+  var out = Buf<MfBuffer>()
+  if (found.len < 2 || total <= MF_SLOTS_SAVED) { return out }
+  var defs = Buf<U64>.zeros(mfNext(f))
+  val ps = mfAll(bs,f.body)
+  var ds = Buf<U64>()
+  for (j in 0u64 until ps.len) { mfWritesI(bs[ps[j].id][ps[j].index],ds) }
+  for (j in 0u64 until ds.len) { defs[ds[j]] += 1 }
+  for (j in 0u64 until found.len) { if (defs[found[j].id] == 1) { out.push(found[j]) } }
+  out
+}
+partial fun mfSlotsFn(sets: &MfParamSets,bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
+  val cands = mfSlotCands(bs,f)
+  if (cands.len < 2) { return }
+  val all = mfPlace(mfSlotBuffers(sets,bs,f,cands))
+  // what the buffers after the first of each shared one took
+  var saved = 0u64
+  for (j in 0u64 until all.len) { for (k in 1u64 until all[j].len) { saved += all[j][k].buf.size } }
+  if (saved < MF_SLOTS_SAVED) { return }
+  var body = Buf<FI>()
+  var tail = Buf<FI>()
+  var fills = Buf<MfFill>()
+  var moved = Buf<U64>()
+  for (j in 0u64 until all.len) {
+    val slot = all[j].share()
+    if (slot.len > 1) {
+      val lead = slot[0].buf
+      var align = 1u64
+      for (k in 0u64 until slot.len) { align = coreMax(align,slot[k].buf.align) }
+      body.push(FI.Alloca(lead.id,lead.size,align))
+      for (k in 0u64 until slot.len) {
+        val p = slot[k]
+        moved.push(p.buf.id)
+        if (k != 0) {
+          tail.push(if (p.off == 0) FI.Mov(p.buf.id,lloc(lead.id))
+            else FI.Addr(p.buf.id,FAddr(lloc(lead.id),FOp(255,0),0,p.off)))
+        }
+        if (p.buf.zeroAt != MF_NONE) {
+          // the shared buffer is zero in the prologue: whoever comes first needs no fill
+          var used = false
+          for (q in 0u64 until slot.len) {
+            val o = slot[q]
+            if (o.buf.id != p.buf.id && o.buf.first < p.buf.first && o.off < p.off+p.buf.size && p.off < o.off+o.buf.size) { used = true }
+          }
+          if (used) { fills.push(MfFill(p.buf.zeroAt,FI.Memset(FAddr(lloc(p.buf.id),FOp(255,0),0,0),0,p.buf.size))) }
+        }
+      }
+    }
+  }
+  body.append(tail)
+  var n = 0u64
+  val filled = mfInsertFills(bs,fills,f.body,n)
+  val rest = bs[filled].share()
+  for (j in 0u64 until rest.len) {
+    val i = rest[j].share()
+    val gone = if (i is FI.Alloca) mfHas(moved,i.d) else false
+    if (!gone) { body.push(i) }
+  }
+  f.body = mfBody(bs,body)
+}
+partial fun mfStackSlots(m: &mut FModule) {
+  var any = false
+  for (j in 0u64 until m.funcs.len) { any = any || mfSlotCands(m.bodies,m.funcs[j]).len >= 2 }
+  if (!any) { return }
+  val sets = mfParamSets(m)
+  for (j in 0u64 until m.funcs.len) {
+    var f = m.funcs[j].share()
+    mfSlotsFn(sets,m.bodies,f)
+    m.funcs[j] = f
+  }
+}

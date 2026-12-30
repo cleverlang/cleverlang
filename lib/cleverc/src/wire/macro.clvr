@@ -11,6 +11,33 @@ partial fun wireGenerateOf(line: &String): String? {
   if (!mpStarts(s,"generate ")) { return null }
   Some(mpPart(s.utf8,9,s.utf8.len))
 }
+// By line (from 0) of `b`: does it start inside a block comment? The scan knows line comments,
+// block comments (they nest) and string literals, which end with their line.
+partial fun wireCommentLines(b: &Bytes): Buf<Bool> {
+  var out = Buf<Bool>()
+  out.push(false)
+  var depth = 0u64
+  var skip = false
+  var str = false
+  var i = 0u64
+  while (i < b.len) {
+    val c = b[i]
+    val next = if (i+1 < b.len) b[i+1] else 0u8
+    if (c == 10) {
+      skip = false
+      str = false
+      out.push(depth > 0)
+    } else if (skip) {}
+    else if (str) {
+      if (c == 92 && next != 10) { i += 1 } else if (c == 34) { str = false }
+    } else if (c == 47 && next == 42) { depth += 1; i += 1 }
+    else if (depth > 0) { if (c == 42 && next == 47) { depth -= 1; i += 1 } }
+    else if (c == 47 && next == 47) { skip = true }
+    else if (c == 34) { str = true }
+    i += 1
+  }
+  out
+}
 partial fun wireExpandCall(p: &Parsed,call: &String): Result<String,String> {
   var input = p.share()
   val ds = wireAppend(input,tokenize("const generateProbe: Bytes = $call")?)?
@@ -66,9 +93,12 @@ partial fun wireExpand(fs: &mut Fs,file: &String,src: String): Result<String,Str
   val lines = src.split("\n")
   var calls = Buf<String>()
   var keep = Buf<String>()
+  var hidden = Buf<Bool>()
   for (i in 0u64 until lines.size()) {
     val line = lines.at(i)
-    val call = wireGenerateOf(line)
+    val gen = wireGenerateOf(line)
+    if (gen != null && hidden.len == 0) { hidden = wireCommentLines(src.utf8) }
+    val call = if (gen != null && hidden[i]) null else gen.share()
     if (call == null) { keep.push(line) }
     else { calls.push(call); keep.push("") }
   }

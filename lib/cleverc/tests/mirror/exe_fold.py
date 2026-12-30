@@ -37,7 +37,7 @@ CASES = [
     # the callers are the same but for what they call
     ("callers of a secret and a public function", 2,
      lambda k: mix("a0", f"x: {S}", S, 77) + mix("b0", f"x: {P}", P, 77)
-     + f"fun a(x: {S}): {S} = a0(x) ^ a0(x +% 1) ^ {k}\nfun b(x: {P}): {P} = b0(x) ^ b0(x +% 1) ^ {k}\n", "declassify(a(3))", "b(3)"),
+     + mix("a", f"x: {S}", S, k, "(a0(x) ^ a0(x +% 1))") + mix("b", f"x: {P}", P, k, "(b0(x) ^ b0(x +% 1))"), "declassify(a(3))", "b(3)"),
     # the same after their callees are
     ("callers of equal functions", 1,
      lambda k: mix("a0", f"x: {P}", P, 78) + mix("b0", f"x: {P}", P, 78) + mix("a", f"x: {P}", P, k, "a0(x)") + mix("b", f"x: {P}", P, k, "b0(x)"),

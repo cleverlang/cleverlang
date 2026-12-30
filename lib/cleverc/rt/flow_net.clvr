@@ -1,0 +1,836 @@
+// Net handles are fd+1. Keep them separate from files and validate the kind
+// before every syscall. 1 stream, 2 listener, 3 poller, 4 datagram.
+fun __net_op(net: U64) { __rt_bump(net+8,1) }
+fun __net_slot(h: U64): U64 {
+  __rt_table(__global(310),65536)+h
+}
+fun __net_kind(h: U64): U64 = if (h == 0 || h >= 65536) 0u64 else __peek8(__net_slot(h)).toU64()
+fun __net_ok(r: U64): U64 = if (r == 0) 0u64 else FS_FAIL
+fun __net_result(r: U64): U64 = if (!__rt_is_err(r)) r else if (r == 0u64 -% FS_EAGAIN) FS_FAIL-1 else FS_FAIL
+fun __net_opt(fd: U64,level: U64,opt: U64,x: U64): U64 {
+  val p = __rt_alloc(8)
+  __poke64(p,x)
+  val r = __rt_setsockopt(fd,level,opt,p,4)
+  __rt_free(p,8)
+  __net_ok(r)
+}
+fun __net_new(fd: U64,k: U64): U64 {
+  if (__rt_is_err(fd)) { return 0 }
+  if (fd >= 65535 || __syscall(SYS_FCNTL,fd,2,1) != 0 || (TARGET_OS == 0 && k == 1 && __net_opt(fd,SOL_SOCKET,0x1022,1) != 0)) {
+    __rt_close(fd)
+    return 0
+  }
+  __poke8(__net_slot(fd+1),k.truncU8())
+  fd+1
+}
+fun __net_nb(fd: U64,on: Bool): U64 {
+  val flags = __syscall(SYS_FCNTL,fd,3,0)
+  val bit = if (TARGET_OS == 0) 4u64 else 2048u64
+  __net_ok(__syscall(SYS_FCNTL,fd,4,if (on) flags | bit else flags & (FS_FAIL-bit)))
+}
+fun __rt_net_set_nonblock(net: U64,h: U64): U64 {
+  __net_op(net)
+  val k = __net_kind(h)
+  if (k == 0 || k == 3) FS_FAIL else __net_nb(h-1,true)
+}
+fun __net_drop(h: U64,udp: Bool): U64 {
+  val k = __net_kind(h)
+  if (k == 0 || (udp && k != 4)) { return FS_FAIL }
+  __poke8(__net_slot(h),0u8)
+  __sched_closed(h-1)
+  __net_ok(__rt_close(h-1))
+}
+// A call on descriptor fd that blocks would hold up its thread and every task that waits for one.
+// While threads run, wait for `events` first, giving up the thread's place in the team, unless the
+// socket does not block at all. False: the run is over.
+fun __net_await(fd: U64,events: U64): Bool {
+  if (__peek64(__rt_self()+T_RUN) == 0) { return true }
+  if (__rt_poll1(fd,events,0) != 0) { return true }
+  val bit = if (TARGET_OS == 0) 4u64 else 2048u64
+  if ((__syscall(SYS_FCNTL,fd,3,0) & bit) != 0) { return true }
+  __team_poll1(fd,events,0xffffffffu64) != 0
+}
+fun __rt_net_close(net: U64,h: U64): U64 { __net_op(net); __net_drop(h,false) }
+fun __rt_net_udp_close(net: U64,h: U64): U64 { __net_op(net); __net_drop(h,true) }
+fun __net_byte(p: U64,i: U64): U64 = __peek8(p+i).toU64()
+fun __net_put(p: U64,i: U64,x: U64) { __poke8(p+i,x.truncU8()) }
+fun __net_v6(): U64 = if (TARGET_OS == 0) 30u64 else 10u64
+fun __net_family(sa: U64): U64 = __net_byte(sa,if (TARGET_OS == 0) 1u64 else 0u64)
+
+// Literal address parser and formatter adapted from std/sys/cleverlibc/net.
+fun __net_ipv4(host: U64, n: U64): U64 {
+  if (n < 7 || n > 15) { return FS_FAIL }
+  var ip = 0u64
+  var part = 0u64
+  var digits = 0u64
+  var shift = 0u64
+  for (i in 0u64 until n +% 1) {
+    val c = if (i == n) 46u64 else __net_byte(host, i)
+    if (c == 46) {
+      if (digits == 0 || shift > 24 || part > 255) { return FS_FAIL }
+      ip = ip | (part << shift)
+      shift = shift +% 8
+      part = 0
+      digits = 0
+    } else {
+      if (c < 48 || c > 57 || digits == 3) { return FS_FAIL }
+      part = part *% 10 +% c -% 48
+      digits = digits +% 1
+    }
+  }
+  if (shift == 32) ip else FS_FAIL
+}
+
+fun __net_be16(p: U64, i: U64, x: U64) {
+  __net_put(p, i, x >> 8)
+  __net_put(p, i +% 1, x)
+}
+fun __net_readBE(p: U64, i: U64): U64 = (__net_byte(p, i) << 8) | __net_byte(p, i +% 1)
+// An IPv4 value fits in 32 bits. The IPv6 tag refers to the current
+// thread's 16-byte address until endpoint copies it into sockaddr_in6.
+const NET_IP6: U64 = 4294967296
+fun __net_addrSize(ip: U64): U64 = if (ip == NET_IP6) 28u64 else 16u64
+fun __net_literalIp(dst: U64, host: U64, n: U64): U64 {
+  val v4 = __net_ipv4(host, n)
+  if (v4 != FS_FAIL || n < 2 || n > 45) { return v4 }
+
+  var gap = FS_FAIL
+  var at = 0u64
+  var start = 0u64
+  if (__net_byte(host, 0) == 58) {
+    if (__net_byte(host, 1) != 58) { return FS_FAIL }
+    gap = 0
+    start = 2
+  }
+  var x = 0u64
+  for (i in start until n +% 1) {
+    val c = if (i == n) 58u64 else __net_byte(host, i)
+    if (c == 46) {
+      val tail = __net_ipv4(host+start, n -% start)
+      if (at > 12 || tail == FS_FAIL) { return FS_FAIL }
+      __poke32(dst+at,tail.truncU32())
+      at = at +% 4
+      break
+    }
+    if (c == 58) {
+      if (start == i) {
+        if (i == n && gap == at) { break }
+        if (gap != FS_FAIL || i == n) { return FS_FAIL }
+        gap = at
+      } else {
+        if (at >= 16) { return FS_FAIL }
+        __net_be16(dst, at, x)
+        at = at +% 2
+      }
+      start = i +% 1
+      x = 0
+    } else {
+      if (i -% start >= 4) { return FS_FAIL }
+      val lower = c | 32
+      if (c >= 48 && c <= 57) { x = x *% 16 +% c -% 48 }
+      else if (lower >= 97 && lower <= 102) { x = x *% 16 +% lower -% 87 }
+      else { return FS_FAIL }
+    }
+  }
+  if (gap == FS_FAIL) { return if (at == 16) NET_IP6 else FS_FAIL }
+  if (at >= 16) { return FS_FAIL }
+  __rt_memmove(dst+gap+16-at,dst+gap,at-gap)
+  __rt_zero(dst+gap,16-at)
+  NET_IP6
+}
+
+fun __net_textChar(dst: U64, cap: U64, at: U64, c: U64): U64 {
+  if (at < cap) { __net_put(dst, at, c) }
+  at +% 1
+}
+fun __net_dottedText(dst: U64, cap: U64, start: U64, p: U64, from: U64): U64 {
+  var at = start
+  for (i in 0u64 until 4u64) {
+    if (i != 0) { at = __net_textChar(dst, cap, at, 46) }
+    at = __net_decimalText(dst, cap, at, __net_byte(p, from +% i))
+  }
+  at
+}
+fun __net_decimalText(dst: U64, cap: U64, start: U64, x: U64): U64 {
+  var at = start
+  var div = 10000u64
+  for (j in 0u64 until 5u64) {
+    if (x >= div || div == 1) { at = __net_textChar(dst, cap, at, 48u64 +% x / div % 10) }
+    div = div / 10
+  }
+  at
+}
+// The peer's address and port. An IPv6 address reads as inet_ntop writes it (the C host's
+// text): `::` for the first longest run of two or more zero groups, and a dotted tail for an
+// IPv4-mapped or -compatible one (every IPv4 peer of a dual-stack listener).
+fun __net_peerText(peer: U64, dst: U64, cap: U64): U64 {
+
+  var at = 0u64
+  if (__net_family(peer) == __net_v6()) {
+    var from = 8u64
+    var len = 1u64
+    var run = 0u64
+    for (i in 0u64 until 8u64) {
+      run = if (__net_readBE(peer, 8u64 +% i *% 2) == 0) run +% 1 else 0u64
+      if (run > len) { len = run; from = i +% 1 -% run }
+    }
+    val dotted = from == 0 && (len == 6 || (len == 5 && __net_readBE(peer, 18) == 0xffff))
+    at = __net_textChar(dst, cap, at, 91)
+    for (i in 0u64 until (if (dotted) 6u64 else 8u64)) {
+      if (i >= from && i < from +% len) {
+        if (i == from) { at = __net_textChar(dst, cap, at, 58) }
+      } else {
+        if (i != 0) { at = __net_textChar(dst, cap, at, 58) }
+        val group = __net_readBE(peer, 8u64 +% i *% 2)
+        for (j in 0u64 until 4u64) {
+          val shift = 12u64 -% j *% 4
+          val v = (group >> shift) & 15
+          if (group >> shift != 0 || shift == 0) {
+            at = __net_textChar(dst, cap, at, v +% (if (v < 10) 48u64 else 87u64))
+          }
+        }
+      }
+    }
+    if (dotted || (from < 8 && from +% len == 8)) { at = __net_textChar(dst, cap, at, 58) }
+    if (dotted) { at = __net_dottedText(dst, cap, at, peer, 20) }
+    at = __net_textChar(dst, cap, at, 93)
+  } else {
+    at = __net_dottedText(dst, cap, at, peer, 4)
+  }
+  at = __net_textChar(dst, cap, at, 58)
+  __net_decimalText(dst, cap, at, __net_readBE(peer, 2))
+}
+fun __net_header(sa: U64,fam: U64,len: U64) {
+  __poke16(sa,(if (TARGET_OS == 0) (fam << 8) | len else fam).truncU16())
+}
+fun __net_addr(sa: U64,p: U64,n: U64,port: U64,dial: Bool,ms: U64): U64 {
+  if (port > 65535) { return 0 }
+  val local = b"localhost"
+  var ip = if (dial && n == 9 && __rt_cmp_bytes(p,n,__peek64(local),9) == 0) 0x0100007fu64 else __net_literalIp(sa+8,p,n)
+  if (dial && ip == FS_FAIL) { ip = __net_resolve(sa+8,p,n,ms) }
+  if (ip == FS_FAIL) { return 0 }
+  val len = __net_addrSize(ip)
+  __net_header(sa,if (ip == NET_IP6) __net_v6() else 2u64,len)
+  __net_be16(sa,2,port)
+  if (len == 16) { __poke32(sa+4,ip.truncU32()) }
+  len
+}
+fun __net_check(fd: U64,ms: U64): U64 {
+  val ready = __team_poll1(fd,4,ms)
+  if (ready == 0) { return FS_FAIL-1 }
+  if (__rt_is_err(ready)) { return FS_FAIL }
+  val p = __rt_calloc(16)
+  __poke64(p+8,4)
+  val r = if (TARGET_OS == 0) __syscall(118,fd,SOL_SOCKET,0x1007,p,p+8) else if (TARGET_OS == 1) __syscall(55,fd,1,4,p,p+8) else __syscall(209,fd,1,4,p,p+8)
+  val ok = r == 0 && __peek32(p) == 0
+  __rt_free(p,16)
+  if (ok) 0u64 else FS_FAIL
+}
+fun __rt_net_connect_check(net: U64,h: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 1) FS_FAIL else __net_check(h-1,0)
+}
+fun __net_inet(net: U64,p: U64,n: U64,port: U64,k: U64,option: Bool,ms: U64): U64 {
+  __net_op(net)
+  val sa = __rt_calloc(32)
+  val len = __net_addr(sa,p,n,port,k == 1,ms)
+  var h = 0u64
+  if (len != 0) {
+    val fd = __rt_socket(__net_family(sa),if (k == 4) 2u64 else 1u64,0)
+    if (!__rt_is_err(fd)) {
+      var ok = false
+      if (k == 1) {
+        if (__net_nb(fd,true) == 0) {
+          val r = __rt_connect(fd,sa,len)
+          val pending = if (TARGET_OS == 0) 36u64 else 115u64
+          ok = r == 0 || (r == 0u64 -% pending && (option || __net_check(fd,ms) == 0))
+          if (ok && !option) { ok = __net_nb(fd,false) == 0 }
+        }
+      } else {
+        ok = (k == 4 || __net_opt(fd,SOL_SOCKET,SO_REUSEADDR,1) == 0) &&
+          (!option || __net_opt(fd,SOL_SOCKET,if (TARGET_OS == 0) 512u64 else 15u64,1) == 0) &&
+          __syscall(SYS_BIND,fd,sa,len) == 0 && (k == 4 || __rt_listen(fd,4096) == 0)
+      }
+      if (ok) { h = __net_new(fd,k) } else { __rt_close(fd) }
+    }
+  }
+  __rt_free(sa,32)
+  h
+}
+fun __rt_net_listen(net: U64,port: U64): U64 {
+  val ip = b"127.0.0.1"
+  __net_inet(net,__peek64(ip),9,port,2,false,0)
+}
+fun __rt_net_listen_on(net: U64,p: U64,n: U64,port: U64): U64 = __net_inet(net,p,n,port,2,false,0)
+fun __rt_net_listen_reuseport(net: U64,p: U64,n: U64,port: U64): U64 = __net_inet(net,p,n,port,2,true,0)
+fun __rt_net_udp_bind(net: U64,p: U64,n: U64,port: U64): U64 = __net_inet(net,p,n,port,4,false,0)
+fun __rt_net_udp_bind_reuseport(net: U64,p: U64,n: U64,port: U64): U64 = __net_inet(net,p,n,port,4,true,0)
+fun __rt_net_connect(net: U64,p: U64,n: U64,port: U64): U64 = __net_inet(net,p,n,port,1,false,FS_FAIL)
+fun __rt_net_connect_timeout(net: U64,p: U64,n: U64,port: U64,ms: U64): U64 = __net_inet(net,p,n,port,1,false,ms)
+fun __rt_net_connect_start(net: U64,p: U64,n: U64,port: U64): U64 = __net_inet(net,p,n,port,1,true,0)
+fun __net_local(fd: U64): Bool {
+  val sa = __rt_calloc(136)
+  __poke64(sa+128,128)
+  val local = __syscall(SYS_GETSOCKNAME,fd,sa,sa+128) == 0 && __net_family(sa) == 1
+  __rt_free(sa,136)
+  local
+}
+fun __rt_net_port(net: U64,h: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) == 0 || __net_kind(h) == 3 || __net_local(h-1)) { return 0 }
+  val port = __rt_local_port(h-1)
+  if (port > 65535) 0u64 else port
+}
+fun __rt_net_udp_port(net: U64,h: U64): U64 {
+  if (__net_kind(h) != 4) { __net_op(net); return 0 }
+  __rt_net_port(net,h)
+}
+fun __net_accept(net: U64,h: U64,nb: Bool): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 2 || (nb && __net_nb(h-1,true) != 0)) { return 0 }
+  if (!__net_await(h-1,1)) { return 0 }
+  val fd = __rt_accept(h-1)
+  if (__rt_is_err(fd)) { return if (nb && fd == 0u64 -% FS_EAGAIN) FS_FAIL-1 else 0u64 }
+  val bit = if (TARGET_OS == 0) 4u64 else 2048u64
+  if ((__syscall(SYS_FCNTL,h-1,3,0) & bit) != 0 && __net_nb(fd,true) != 0) { __rt_close(fd); return 0 }
+  __net_opt(fd,6,1,1)
+  __net_new(fd,1)
+}
+fun __rt_net_accept(net: U64,h: U64): U64 = __net_accept(net,h,false)
+fun __rt_net_accept_nb(net: U64,h: U64): U64 = __net_accept(net,h,true)
+fun __rt_net_shutdown(net: U64,h: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 1) FS_FAIL else __net_ok(__rt_shutdown(h-1,1))
+}
+fun __rt_net_set_nodelay(net: U64,h: U64,on: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 1 || on > 1) FS_FAIL else __net_opt(h-1,6,1,on)
+}
+fun __rt_net_set_keepalive(net: U64,h: U64,idle: U64,interval: U64,count: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 1) { return FS_FAIL }
+  val fd = h-1
+  if (__net_local(fd)) { return FS_FAIL }
+  if (idle != 0) {
+    if (idle > 32767 || interval == 0 || interval > 32767 || count == 0 || count > 127) { return FS_FAIL }
+    if (__net_opt(fd,6,if (TARGET_OS == 0) 16u64 else 4u64,idle) != 0 ||
+        __net_opt(fd,6,if (TARGET_OS == 0) 257u64 else 5u64,interval) != 0 ||
+        __net_opt(fd,6,if (TARGET_OS == 0) 258u64 else 6u64,count) != 0) { return FS_FAIL }
+  }
+  __net_opt(fd,SOL_SOCKET,if (TARGET_OS == 0) 8u64 else 9u64,if (idle == 0) 0u64 else 1u64)
+}
+fun __rt_net_send(net: U64,h: U64,p: U64,n: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 1) { return FS_FAIL }
+  val flags = if (TARGET_OS == 0) 0u64 else 16384u64
+  if (!__net_await(h-1,4)) { return FS_FAIL }
+  var r = __syscall(SYS_SENDTO,h-1,p,n,flags,0,0)
+  while (r == RT_EINTR) { r = __syscall(SYS_SENDTO,h-1,p,n,flags,0,0) }
+  __net_result(r)
+}
+fun __rt_net_send2(net: U64,h: U64,p: U64,n: U64,q: U64,m: U64): U64 {
+  if (m == 0) { return __rt_net_send(net,h,p,n) }
+  if (n == 0) { return __rt_net_send(net,h,q,m) }
+  __net_op(net)
+  if (__net_kind(h) != 1) { return FS_FAIL }
+  val vec = __rt_alloc(32)
+  __poke64(vec,p)
+  __poke64(vec+8,n)
+  __poke64(vec+16,q)
+  __poke64(vec+24,m)
+  __io_ignore_pipe()
+  var r = RT_EINTR
+  while (r == RT_EINTR) {
+    r = if (TARGET_OS == 0) __syscall(121,h-1,vec,2) else if (TARGET_OS == 1) __syscall(20,h-1,vec,2) else __syscall(66,h-1,vec,2)
+  }
+  __rt_free(vec,32)
+  __net_result(r)
+}
+fun __rt_net_send_file(net: U64,h: U64,file: U64,off: U64,n: U64): U64 {
+  val s = __fs_find(file)
+  if (s == 0 || (__peek64(s) != 1 && __peek64(s) != 4) || __net_kind(h) != 1) { __net_op(net); return FS_FAIL }
+  if (off >= (1u64 << 63)) { __net_op(net); return FS_FAIL }
+  if (n == 0) { __net_op(net); return 0 }
+  __io_ignore_pipe()
+  val pos = __rt_alloc(8)
+  val size = if (n > 0x7ffff000) 0x7ffff000u64 else n
+  var sent = RT_EINTR
+  while (sent == RT_EINTR) {
+    __poke64(pos,if (TARGET_OS == 0) size else off)
+    if (TARGET_OS == 0) {
+      sent = __syscall(337,__fs_fd(file),h-1,off,pos,0,0)
+      if (sent == 0 || __peek64(pos) != 0) { sent = __peek64(pos) }
+    } else if (TARGET_OS == 1) { sent = __syscall(40,h-1,__fs_fd(file),pos,size) }
+    else { sent = __syscall(71,h-1,__fs_fd(file),pos,size) }
+  }
+  __rt_free(pos,8)
+  if (!__rt_is_err(sent) || sent == 0u64 -% FS_EAGAIN) { __net_op(net); return __net_result(sent) }
+  val buf = __rt_alloc(16384)
+  val got = __syscall(FS_PREAD,__fs_fd(file),buf,if (n < 16384) n else 16384u64,off)
+  var r = FS_FAIL
+  if (__rt_is_err(got)) { __net_op(net) } else { r = __rt_net_send(net,h,buf,got) }
+  __rt_free(buf,16384)
+  r
+}
+fun __rt_net_recv(net: U64,h: U64,p: U64,n: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 1 || !__net_await(h-1,1)) FS_FAIL else __net_result(__rt_recv(h-1,p,n))
+}
+fun __rt_net_recv_timeout(net: U64,h: U64,p: U64,n: U64,ms: U64): U64 {
+  if (__net_kind(h) != 1) { __net_op(net); return FS_FAIL }
+  val ready = __team_poll1(h-1,1,ms)
+  if (ready == 0 || __rt_is_err(ready)) { __net_op(net); return if (ready == 0) FS_FAIL-1 else FS_FAIL }
+  __rt_net_recv(net,h,p,n)
+}
+fun __rt_net_pair(net: U64): U64 {
+  __net_op(net)
+  val sv = __rt_alloc(8)
+  val r = if (TARGET_OS == 0) __syscall(135,1,1,0,sv) else if (TARGET_OS == 1) __syscall(53,1,1,0,sv) else __syscall(199,1,1,0,sv)
+  var pair = 0u64
+  if (r == 0) {
+    // A whole producer batch must fit before the consumer task runs.
+    for (i in 0u64 until 2u64) {
+      val fd = __peek32(sv+i*4)
+      __net_opt(fd,SOL_SOCKET,if (TARGET_OS == 0) 0x1001u64 else 7u64,4194304)
+      __net_opt(fd,SOL_SOCKET,if (TARGET_OS == 0) 0x1002u64 else 8u64,4194304)
+    }
+    val a = __net_new(__peek32(sv).toU64(),1)
+    val b = __net_new(__peek32(sv+4).toU64(),1)
+    if (a == 0 || b == 0) { __net_drop(a,false); __net_drop(b,false) } else { pair = (a << 32) | b }
+  }
+  __rt_free(sv,8)
+  pair
+}
+
+fun __rt_net_poller(net: U64): U64 {
+  __net_op(net)
+  val fd = if (TARGET_OS == 0) __syscall(362) else if (TARGET_OS == 1) __syscall(291,0x80000) else __syscall(20,0x80000)
+  __net_new(fd,3)
+}
+fun __net_ctl(ep: U64,op: U64,fd: U64,ev: U64): U64 =
+  if (TARGET_OS == 1) __syscall(233,ep,op,fd,ev) else __syscall(21,ep,op,fd,ev)
+fun __net_watch(p: U64,h: U64,bits: U64): U64 {
+  val kind = __net_kind(h)
+  if (bits > 7 || kind == 0 || kind == 3 || __net_kind(p) != 3 || __net_nb(h-1,true) != 0) { return FS_FAIL }
+  val ev = __rt_calloc(64)
+  var r = 0u64
+  if (TARGET_OS == 0) {
+    for (i in 0u64 until 2u64) {
+      val e = ev+i*32
+      __poke64(e,h-1)
+      __poke16(e+8,65535u64-i)
+      val enable = if ((bits & (1u64 << i)) == 0) 9u64 else 5u64
+      __poke16(e+10,enable | (if (bits >= 4) 32u64 else 0u64))
+      __poke64(e+24,h)
+    }
+    r = __syscall(363,p-1,ev,2,0,0,0)
+  } else if ((bits & 3) == 0) {
+    r = __net_ctl(p-1,2,h-1,0)
+    if (r == FS_FAIL-1) { r = 0 }
+  } else {
+    val rd = if ((bits & 1) != 0) 8193u64 else 0u64
+    __poke32(ev,rd | ((bits & 2) << 1) | ((bits & 4) << 29))
+    __poke64(ev+(if (TARGET_OS == 1) 4u64 else 8u64),h)
+    r = __net_ctl(p-1,1,h-1,ev)
+    if (r == 0u64 -% 17) { r = __net_ctl(p-1,3,h-1,ev) }
+  }
+  __rt_free(ev,64)
+  __net_ok(r)
+}
+fun __rt_net_watch(net: U64,p: U64,h: U64,bits: U64): U64 { __net_op(net); __net_watch(p,h,bits) }
+fun __rt_net_watch_batch(net: U64,p: U64,src: U64,n: U64): U64 {
+  __net_op(net)
+  if (__net_kind(p) != 3) { return FS_FAIL }
+  var count = 0u64
+  for (i in 0u64 until n/16) {
+    val e = src+i*16
+    if (__net_watch(p,__peek64(e),__peek64(e+8)) == 0) { count = count+1 }
+  }
+  count
+}
+// Block INT and TERM and observe pending signals without an async handler.
+fun __rt_net_trap_signals(net: U64): U64 {
+  __net_op(net)
+  if (__rt_is_err(__team_mask_main())) { return FS_FAIL }
+  __atst(__global(311),0x4002)
+  0
+}
+fun __net_stop(): Bool {
+  if (__peek64(__global(311)) == 0) { return false }
+  var room = [0u8; 8]
+  val set = room + 0
+  val r = if (TARGET_OS == 0) __syscall(52,set) else if (TARGET_OS == 1) __syscall(127,set,8) else __syscall(136,set,8)
+  !__rt_is_err(r) && (__peek64(set) & 0x4002) != 0
+}
+fun __rt_net_stopped(net: U64): U64 { __net_op(net); if (__net_stop()) 1u64 else 0u64 }
+fun __net_events(fd: U64,ev: U64,cap: U64,ms: U64): U64 {
+  if (TARGET_OS == 0) {
+    val ts = ev+cap*32
+    __poke64(ts,ms/1000)
+    __poke64(ts+8,ms%1000*1000000)
+    return __syscall(363,fd,0,0,ev,cap,if (ms == FS_FAIL) 0u64 else ts)
+  }
+  if (TARGET_OS == 1) __syscall(281,fd,ev,cap,ms,0,8) else __syscall(22,fd,ev,cap,ms,0,8)
+}
+fun __rt_net_wait(net: U64,p: U64,dst: U64,n: U64,ms: U64): U64 {
+  __net_op(net)
+  if (__net_kind(p) != 3) { return FS_FAIL }
+  val cap = if (n/16 < 1024) n/16 else 1024u64
+  if (cap == 0) { return 0 }
+  val ev = __rt_alloc(cap*32+16)
+  var left = ms
+  var got = 0u64
+  while (!__net_stop()) {
+    val slice = if ((__peek64(__global(311)) != 0 || __rt_threaded()) && left > 50) 50u64 else left
+    got = __net_events(p-1,ev,cap,0)
+    if (got == 0 && slice != 0) {
+      val on = __team_block()
+      got = __net_events(p-1,ev,cap,slice)
+      __team_unblock(on)
+      if (on) { if (__atld(__team()+TM_STOP) != 0) { break } }
+    }
+    if (got == RT_EINTR) { got = 0 }
+    if (got != 0 || slice == left) { break }
+    if (left != FS_FAIL) { left = left-slice }
+  }
+  if (got > cap) { got = FS_FAIL } else {
+    for (i in 0u64 until got) {
+      val e = ev+i*(if (TARGET_OS == 0) 32u64 else if (TARGET_OS == 1) 12u64 else 16u64)
+      var h = 0u64
+      var bits = 0u64
+      if (TARGET_OS == 0) {
+        h = __peek64(e+24)
+        bits = (65536u64-__peek16(e+8)) | ((__peek16(e+10) & 32768) >> 13) | ((__peek16(e+10) & 16384) >> 11)
+      } else {
+        h = __peek64(e+(if (TARGET_OS == 1) 4u64 else 8u64))
+        val b = __peek32(e)
+        bits = (b & 9) | ((b & 4) >> 1) | (if ((b & 0x2010) == 0) 0u64 else 4u64)
+      }
+      __poke64(dst+i*16,h)
+      __poke64(dst+i*16+8,bits)
+    }
+  }
+  __rt_free(ev,cap*32+16)
+  got
+}
+
+fun __rt_net_peer_addr(net: U64,h: U64,dst: U64,n: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 1) { return FS_FAIL }
+  val sa = __rt_calloc(136)
+  __poke64(sa+128,128)
+  val fd = h-1
+  val r = if (TARGET_OS == 0) __syscall(31,fd,sa,sa+128) else if (TARGET_OS == 1) __syscall(52,fd,sa,sa+128) else __syscall(205,fd,sa,sa+128)
+  var len = FS_FAIL
+  if (r == 0) {
+    if (__net_family(sa) == 1) {
+      val label = b"unix"
+      __rt_copy(dst,__peek64(label),if (n < 4) n else 4u64)
+      len = 4
+    } else { len = __net_peerText(sa,dst,n) }
+  }
+  __rt_free(sa,136)
+  len
+}
+fun __rt_net_udp_send_to(net: U64,h: U64,host: U64,len: U64,port: U64,p: U64,n: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 4) { return FS_FAIL }
+  val sa = __rt_calloc(32)
+  val size = __net_addr(sa,host,len,port,true,FS_FAIL)
+  val r = if (size == 0) FS_FAIL else __net_result(__syscall(SYS_SENDTO,h-1,p,n,0,sa,size))
+  __rt_free(sa,32)
+  r
+}
+fun __rt_net_udp_recv_from(net: U64,h: U64,p: U64,n: U64,peer: U64,cap: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 4) { return FS_FAIL }
+  val sa = __rt_calloc(40)
+  __poke64(sa+32,32)
+  val r = if (__net_await(h-1,1)) __net_result(__syscall(SYS_RECVFROM,h-1,p,n,0,sa,sa+32)) else FS_FAIL
+  if (r <= n) { __rt_zero(peer,cap); __net_peerText(sa,peer,cap) }
+  __rt_free(sa,40)
+  r
+}
+fun __rt_net_udp_recv_batch(net: U64,h: U64,msg: U64,m: U64,p: U64,n: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 4 || m < 32 || n < m/32) { return FS_FAIL }
+  val stride = n/(m/32)
+  val sa = __rt_calloc(40)
+  var done = 0u64
+  for (i in 0u64 until (if (m/32 < 64) m/32 else 64u64)) {
+    __poke64(sa+32,32)
+    val flag = if (i == 0) 0u64 else if (TARGET_OS == 0) 128u64 else 64u64
+    val r = __syscall(SYS_RECVFROM,h-1,p+i*stride,stride,flag,sa,sa+32)
+    if (__rt_is_err(r)) { if (i == 0) { done = __net_result(r) }; break }
+    val e = msg+i*32
+    val v4 = __net_family(sa) == 2
+    if (v4) { __poke64(e,0); __poke32(e+8,0xffff0000); __poke32(e+12,__peek32(sa+4)) }
+    else { __rt_copy(e,sa+8,16) }
+    __poke64(e+16,__net_readBE(sa,2) | (if (v4) 0u64 else __peek32(sa+24) << 16))
+    __poke64(e+24,(r << 32) | (i*stride))
+    done = done+1
+  }
+  __rt_free(sa,40)
+  done
+}
+fun __rt_net_udp_send_batch(net: U64,h: U64,msg: U64,m: U64,p: U64,n: U64): U64 {
+  __net_op(net)
+  if (__net_kind(h) != 4) { return FS_FAIL }
+  val sa = __rt_calloc(32)
+  var done = 0u64
+  for (i in 0u64 until m/32) {
+    val e = msg+i*32
+    val v4 = __peek64(e) == 0 && __peek32(e+8) == 0xffff0000
+    val len = if (v4) 16u64 else 28u64
+    __net_header(sa,if (v4) 2u64 else __net_v6(),len)
+    __net_be16(sa,2,__peek16(e+16))
+    if (v4) { __poke32(sa+4,__peek32(e+12)) }
+    else { __poke32(sa+4,0); __rt_copy(sa+8,e,16); __poke32(sa+24,__peek16(e+18)) }
+    val segment = __peek32(e+20)
+    var off = __peek32(e+24)
+    var left = __peek32(e+28)
+    if (off+left > n) { if (done == 0) { done = FS_FAIL }; break }
+    while (true) {
+      val size = if (segment != 0 && segment < left) segment else left
+      val r = __syscall(SYS_SENDTO,h-1,p+off,size,0,sa,len)
+      if (__rt_is_err(r)) { __rt_free(sa,32); return if (done == 0) __net_result(r) else done }
+      done = done+1
+      if (size == left) { break }
+      off = off+size
+      left = left-size
+    }
+  }
+  __rt_free(sa,32)
+  done
+}
+
+// Unix paths are rooted at a checked parent descriptor. On Linux pin
+// the final socket too. Darwin has a thread-local working directory.
+fun __net_local_at(fd: U64,dir: U64,name: U64,len: U64,serve: Bool): Bool {
+  val sa = __rt_calloc(384)
+  val st = sa+128
+  val size = if (TARGET_OS == 0) 106u64 else 110u64
+  __net_header(sa,1,size)
+  var pin = dir
+  var ok = false
+  if (TARGET_OS == 0) {
+    val kind = __fs_lstat(dir,name,st)
+    __rt_copy(sa+2,name,len)
+    val valid = if (serve) kind == FS_FAIL-1 else kind == 4 && (__peek16(st+FS_ST_MODE) >> 12) == 12
+    ok = valid && __syscall(349,dir) == 0
+  } else {
+    if (!serve) { pin = __fs_openat(dir,name,0x2a0000,0) }
+    if (!__rt_is_err(pin) && pin < 100000 && (serve || (__syscall(SYS_FSTAT,pin,st) == 0 && (__peek16(st+FS_ST_MODE) >> 12) == 12))) {
+      val prefix = b"/proc/self/fd/"
+      __rt_copy(sa+2,__peek64(prefix),14)
+      val end = __net_decimalText(sa,110,16,pin)
+      if (serve) { __poke8(sa+end,47u8); __rt_copy(sa+end+1,name,len) }
+      ok = true
+    }
+  }
+  if (ok) {
+    ok = if (serve) __syscall(SYS_BIND,fd,sa,size) == 0 else __rt_connect(fd,sa,size) == 0
+    if (TARGET_OS == 0 && __syscall(349,FS_FAIL) != 0) { __rt_exit(127) }
+  }
+  if (pin != dir && !__rt_is_err(pin)) { __rt_close(pin) }
+  __rt_free(sa,384)
+  ok
+}
+fun __net_unix(net: U64,fs: U64,p: U64,n: U64,serve: Bool): U64 {
+  __net_op(net)
+  val view = __fs_view(fs)
+  if (view == FS_FAIL || (serve && __peek64(fs+8) != 0)) { return 0 }
+  val c = __fs_path(p,n)
+  if (c == 0) { return 0 }
+  val at = __fs_leaf(c,n)
+  val dir = __fs_parent(view,c,at)
+  var h = 0u64
+  if (!__rt_is_err(dir)) {
+    val fd = __rt_socket(1,1,0)
+    if (!__rt_is_err(fd)) {
+      if (n-at <= 80 && __net_local_at(fd,dir,c+at,n-at,serve)) {
+        if (!serve || __rt_listen(fd,4096) == 0) { h = __net_new(fd,if (serve) 2u64 else 1u64) }
+        else { __rt_close(fd) }
+        if (serve && h == 0) { __syscall(FS_UNLINKAT,dir,c+at,0) }
+        if (serve) { __fs_forget() }
+      } else { __rt_close(fd) }
+    }
+    __rt_close(dir)
+  }
+  __rt_free(c,n+1)
+  h
+}
+fun __rt_net_listen_unix(net: U64,fs: U64,p: U64,n: U64): U64 = __net_unix(net,fs,p,n,true)
+fun __rt_net_connect_unix(net: U64,fs: U64,p: U64,n: U64): U64 = __net_unix(net,fs,p,n,false)
+
+// Wire codec adapted from std/sys/cleverlibc/dns. q owns 800 bytes
+// including two 256-byte scratch names for following CNAME records.
+fun __net_dnsQuery(q: U64, host: U64, n: U64): U64 {
+  if (n == 0 || n > 254) { return 0 }
+  if (__rt_getrandom(q,2) != 2) { return 0 }
+  __net_be16(q, 2, 256)
+  __poke64(q+4,256)
+  var start = 0u64
+  var at = 12u64
+  for (i in 0u64 until n +% 1) {
+    val c = if (i == n) 46u64 else __net_byte(host, i)
+    if (c == 0) { return 0 }
+    if (c == 46) {
+      if (i == n && i == start) { break }
+      val len = i -% start
+      if (len == 0 || len > 63 || at +% len > 265) { return 0 }
+      __net_put(q, at, len)
+      __rt_copy(q+at +% 1, host+start, len)
+      at = at +% 1 +% len
+      start = i +% 1
+    }
+  }
+  __net_put(q, at, 0)
+  __net_be16(q, at +% 1, 1)
+  __net_be16(q, at +% 3, 1)
+  at +% 5
+}
+
+// Expand names into canonical wire labels and return the next offset
+// in the original packet. Bound jumps, packet reads and output extent.
+fun __net_dnsName(pkt: U64, n: U64, start: U64, dst: U64): U64 {
+  var at = start
+  var end = 0u64
+  var j = 0u64
+  for (step in 0u64 until 256u64) {
+    if (at >= n) { return FS_FAIL }
+    val len = __net_byte(pkt, at)
+    if (len >= 192) {
+      if (n -% at < 2) { return FS_FAIL }
+      val to = __net_readBE(pkt, at) & 16383
+      if (to >= at || to < 12) { return FS_FAIL }
+      if (end == 0) { end = at +% 2 }
+      at = to
+    } else {
+      if (len > 63 || len >= n -% at || j +% len >= 255) { return FS_FAIL }
+      __rt_copy(dst+j, pkt+at, len +% 1)
+      at = at +% len +% 1
+      j = j +% len +% 1
+      if (len == 0) { return if (end == 0) at else end }
+    }
+  }
+  FS_FAIL
+}
+
+// Are two names from dnsName the same? By their lengths, not up to the first zero
+// byte: a label may hold one, and two names that differ after it are different.
+fun __net_sameName(a: U64, b: U64): Bool {
+  var n = 0u64
+  for (step in 0u64 until 128u64) {
+    val len = __net_byte(a, n)
+    n = n +% len +% 1
+    if (len == 0) { return __rt_cmp_bytes(a,n,b,n) == 0 }
+    if (n > 255) { return false }
+  }
+  false
+}
+
+fun __net_dnsAnswer(dst: U64,q: U64, qn: U64, pkt: U64, n: U64): U64 {
+  if (n < qn || n > 65535 || __peek16(pkt) != __peek16(q) ||
+      (__net_readBE(pkt, 2) & 0xfa0f) != 0x8000 || __net_readBE(pkt, 4) != 1 ||
+      __rt_cmp_bytes(q+12,qn-12,pkt+12,qn-12) != 0) { return FS_FAIL }
+  val wanted = q+288
+  val owner = q+544
+  __rt_copy(wanted, q+12, qn -% 16)
+  var at = qn
+  for (i in 0u64 until __net_readBE(pkt, 6)) {
+    at = __net_dnsName(pkt, n, at, owner)
+    if (at > n || n -% at < 10) { return FS_FAIL }
+    val typ = __net_readBE(pkt, at)
+    val cls = __net_readBE(pkt, at +% 2)
+    val len = __net_readBE(pkt, at +% 8)
+    at = at +% 10
+    if (n -% at < len) { return FS_FAIL }
+    if (cls == 1 && __net_sameName(wanted, owner)) {
+      val question = __net_readBE(q, qn -% 4)
+      if (typ == question && typ == 1 && len == 4) {
+        return __peek32(pkt+at)
+      }
+      if (typ == question && typ == 28 && len == 16) {
+        __rt_copy(dst, pkt+at, 16)
+        return NET_IP6
+      }
+      if (typ == 5) {
+        if (__net_dnsName(pkt, n, at, wanted) != at +% len) { return FS_FAIL }
+      }
+    }
+    at = at +% len
+  }
+  FS_FAIL
+}
+
+// Only read the two fixed system resolver files. Never treat a supplied
+// network name as a filesystem path.
+fun __net_config(dst: U64,host: U64,n: U64,hosts: Bool): U64 {
+  val a = b"/etc/hosts"
+  val b = b"/etc/resolv.conf"
+  val fd = if (hosts) __rt_open(__peek64(a),10,0,0) else __rt_open(__peek64(b),16,0,0)
+  if (__rt_is_err(fd)) { return FS_FAIL }
+  val buf = __rt_alloc(65536)
+  val size = __rt_read_full(fd,buf,65536)
+  __rt_close(fd)
+  var ip = FS_FAIL
+  var at = 0u64
+  var first = 0u64
+  var len = 0u64
+  while (size <= 65536 && at < size) {
+    val c = __net_byte(buf,at)
+    if (c == 35) {
+      while (at < size && __net_byte(buf,at) != 10) { at = at+1 }
+    } else if (c <= 32) {
+      if (c == 10) { len = 0 }
+      at = at+1
+    } else {
+      val start = at
+      while (at < size && __net_byte(buf,at) > 32 && __net_byte(buf,at) != 35) { at = at+1 }
+      if (len == 0) { first = start; len = at-start }
+      else if (hosts) {
+        if (at-start == n && __rt_cmp_bytes(buf+start,n,host,n) == 0) { ip = __net_literalIp(dst,buf+first,len); break }
+      } else if (__rt_cmp_bytes(buf+first,len,host,n) == 0) {
+        ip = __net_literalIp(dst,buf+start,at-start)
+        break
+      }
+    }
+  }
+  __rt_free(buf,65536)
+  ip
+}
+fun __net_resolve(dst: U64,host: U64,n: U64,ms: U64): U64 {
+  if (n == 0 || n > 254) { return FS_FAIL }
+  var ip = __net_config(dst,host,n,true)
+  if (ip != FS_FAIL) { return ip }
+  val key = b"nameserver"
+  val sa = __rt_calloc(32)
+  val server = __net_config(sa+8,__peek64(key),10,false)
+  if (server != FS_FAIL) {
+    __net_header(sa,if (server == NET_IP6) __net_v6() else 2u64,__net_addrSize(server))
+    __net_be16(sa,2,53)
+    if (server != NET_IP6) { __poke32(sa+4,server) }
+    val fd = __rt_socket(__net_family(sa),2,0)
+    if (!__rt_is_err(fd)) {
+      if (__rt_connect(fd,sa,__net_addrSize(server)) == 0) {
+        val q = __rt_calloc(800+4096)
+        for (k in 0u64 until 2u64) {
+          val size = __net_dnsQuery(q,host,n)
+          if (size == 0) { break }
+          if (k == 1) { __net_be16(q,size-4,28) }
+          if (__rt_send(fd,q,size) != size) { break }
+          val ready = __team_poll1(fd,1,if (ms < 2000) ms else 2000u64)
+          if (ready == 0 || __rt_is_err(ready)) { break }
+          val got = __rt_recv(fd,q+800,4096)
+          if (got <= 4096) { ip = __net_dnsAnswer(dst,q,size,q+800,got) }
+          if (ip != FS_FAIL) { break }
+        }
+        __rt_free(q,800+4096)
+      }
+      __rt_close(fd)
+    }
+  }
+  __rt_free(sa,32)
+  ip
+}

@@ -118,6 +118,7 @@ Unqualified line numbers refer to Elab.lean. Ranges overlap where a definition i
 | [elab_place_syntax.clvr](elab_place_syntax.clvr) | 186 | 6313–6419, 7474–7516 | `ok: 1336 functions, 81 laws` |
 | [elab_prim.clvr](elab_prim.clvr) | 130 | 7184–7253 + Prim.Base | `ok: 1336 functions, 81 laws` |
 | [elab_program.clvr](elab_program.clvr) | 519 | 3344–3361, 9949–10250 | `ok: 1345 functions, 81 laws` |
+| [elab_value_writes.clvr](elab_value_writes.clvr) | 145 | 0.5: `valueReqWrite?`, `zerosMsg`, `Ty.noZeroEnum?` | `ok: 7726 functions, 84 laws` |
 | [elab_range.clvr](elab_range.clvr) | 126 | 314–418 | `ok: 818 functions, 81 laws` |
 | [elab_raw.clvr](elab_raw.clvr) | 108 | 4810–4880 | `ok: 1336 functions, 81 laws` |
 | [elab_reduce.clvr](elab_reduce.clvr) | 356 | 6558–6779 | `ok: 1336 functions, 81 laws` |
@@ -502,7 +503,7 @@ The linked files contain the exact signatures, constructors and field order. The
 
 ### [elab_task.clvr](elab_task.clvr)
 
-`TypePool.hasTaskTyIn`, `TypePool.hasTaskTy`, `CoreArena.allStmtsOf`, `CoreArena.taskDeclared`, `CoreArena.taskEscapes`, `SyntaxArena.tailSpawn`, `ElabContext.elabScope`, `ElabContext.captureTypes`, `ElabContext.captureHeaps`, `captureModes`, `CoreArena.sharedIn`, `ElabContext.elabSpawn`
+`TypePool.hasTaskTyIn`, `TypePool.hasTaskTy`, `CoreArena.allStmtsOf`, `CoreArena.taskDeclared`, `CoreArena.taskEscapes`, `SyntaxArena.tailSpawn`, `ElabContext.elabScope`, `ElabContext.captureTypes`, `ElabContext.captureHeaps`, `captureModes`, `ElabContext.elabSpawn`
 
 ### [elab_templates.clvr](elab_templates.clvr)
 

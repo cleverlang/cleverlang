@@ -1,0 +1,207 @@
+package cleverc
+
+// The C boundary of library IR, as Clever.Backend.LLVM.Abi. Flow functions call each other with
+// first-class LLVM values. What crosses to a C host goes through a wrapper: narrow integers are
+// extended and a result of several words is the struct that `clever header` prints, in one or two
+// 64-bit registers or through sret above 16 bytes.
+// Flow does not say which words are signed or floats, and nothing hands that on to this printer:
+// all words count as unsigned, as in the reference without its Options.
+
+fun lzeroext(t: FTy): Bytes = if (t.w != 0u64 && t.w < 32u64 && t.lanes == 0u64) b"zeroext " else b""
+fun lbytesOf(t: FTy): U64 = if (t.w == 0u64) 8u64 else lalign(mfBytes(t.w)) * lalign(t.lanes)
+
+// AAPCS64 leaves the upper bits of a narrow value unspecified; Darwin and x86-64 do not.
+partial fun LL.received(&this,t: FTy): Bytes = if (this.darwin || !this.arm) lzeroext(t) else b""
+
+data LLayout(val offs: Buf<U64>,val size: U64,val align: U64)
+partial fun llayout(ts: &Buf<FTy>): LLayout {
+  var offs = Buf<U64>()
+  var size = 0u64
+  var align = 1u64
+  for (j in 0u64 until ts.len) {
+    val n = lbytesOf(ts[j])
+    size = (size+n-1u64)/n*n
+    offs.push(size)
+    size = size+n
+    if (n > align) { align = n }
+  }
+  LLayout(offs,(size+align-1u64)/align*align,align)
+}
+// How a result crosses: 0 as it is, 1 packed into registers, 2 in memory the caller owns.
+partial fun lreturnKind(arm: Bool,ts: &Buf<FTy>,size: U64): U8 {
+  if (ts.len < 2u64) { return 0u8 }
+  if (arm && ts.len <= 4u64 && ts[0].lanes != 0u64 && lbytesOf(ts[0]) <= 16u64) {
+    var same = true
+    for (j in 1u64 until ts.len) { if (!mfSame(ts[0],ts[j])) { same = false } }
+    // LLVM's own convention for a homogeneous vector aggregate is C's
+    if (same) { return 0u8 }
+  }
+  if (size > 16u64) 2u8 else 1u8
+}
+fun lpacked(size: U64): Bytes = if (size <= 8u64) b"i64" else b"[2 x i64]"
+partial fun LL.field(&mut this,base: &Bytes,off: U64): Bytes =
+  this.bind(ll4(b"getelementptr inbounds i8, ptr ", base, b", i64 ", lnum(off)))
+
+partial fun LL.exportWrapper(&mut this,m: &FModule,u: &LUnit,idx: U64,f: &FFunc,link: &Bytes,shared: &Bytes,params: &Buf<Bytes>) {
+  val lay = llayout(f.results)
+  val kind = lreturnKind(this.arm,f.results,lay.size)
+  val rt = lresult(f.results)
+  val packed = lpacked(lay.size)
+  var formals = Bytes()
+  var args = Bytes()
+  if (kind == 2u8) { formals.append(ll5(b"ptr noalias nonnull sret([", lnum(lay.size), b" x i8]) align ", lnum(lay.align), b" %ret")) }
+  val types = lparamTypes(f)
+  for (j in 0u64 until params.len) {
+    val x = ll2(b"%a", lnum(f.params[j]))
+    val ext = this.received(types[j])
+    lcomma(formals)
+    formals.append(if (ext.len == 0u64) params[j].share() else ll4(lty(types[j]), b" ", ext, x))
+    lcomma(args)
+    args.append(ll3(lty(types[j]), b" ", x))
+  }
+  val outer = if (kind == 1u8) packed.share() else if (kind == 2u8) b"void"
+    else if (f.results.len == 1u64) ll2(lzeroext(f.results[0]),rt) else rt.share()
+  this.line(ll10(b"define ", link, outer, b" @", f.exportName.text, b"(", formals, b") ", shared, b" nobuiltin \"no-builtins\" {"))
+  this.line(b"entry:")
+  this.reg[0] = 0u64
+  this.reg[2] = 0u64
+  var out = lcopy(b"%ret")
+  if (kind == 1u8) {
+    out = this.bind(ll3(b"alloca ", packed, b", align 16"))
+    // padding must not show the host what the stack held
+    this.emit(ll5(b"store ", packed, b" zeroinitializer, ptr ", out, b", align 16"))
+  }
+  if (u.limited[idx] != 0u8) {
+    val limit = this.bind(b"call i64 @clv.stack.limit()")
+    lcomma(args)
+    args.append(ll2(b"i64 ", limit))
+  }
+  val call = ll8(b"call ", u.cc[idx], rt, b" ", u.symbols[idx], b"(", args, b")")
+  if (f.results.len == 0u64) { this.emit(call); this.endBlock(b"ret void") }
+  else {
+    val r = this.bind(call)
+    if (kind == 0u8) { this.endBlock(ll4(b"ret ", rt, b" ", r)) }
+    else {
+      for (j in 0u64 until f.results.len) {
+        val t = f.results[j]
+        val v = this.bind(ll6(b"extractvalue ", rt, b" ", r, b", ", lnum(j)))
+        val p = this.field(out,lay.offs[j])
+        if (t.w == 1u64 && t.lanes == 0u64) {
+          val byte = this.cast(b"zext",b"i1",b"i8",v)
+          this.emit(ll5(b"store i8 ", byte, b", ptr ", p, b", align 1"))
+        } else { this.emit(ll8(b"store ", lty(t), b" ", v, b", ptr ", p, b", align ", lnum(lbytesOf(t)))) }
+      }
+      if (kind == 1u8) {
+        val v = this.bind(ll5(b"load ", packed, b", ptr ", out, b", align 16"))
+        this.endBlock(ll4(b"ret ", packed, b" ", v))
+      } else { this.endBlock(b"ret void") }
+    }
+  }
+  this.line(b"}\n")
+}
+partial fun lparamTypes(f: &FFunc): Buf<FTy> {
+  var types = Buf<FTy>()
+  for (j in 0u64 until mfNext(f)) { types.push(FTy(0u64,0u64)) }
+  for (j in 0u64 until f.locals.len) { types[f.locals[j].id] = f.locals[j].t }
+  var r = Buf<FTy>()
+  for (j in 0u64 until f.params.len) { r.push(types[f.params[j]]) }
+  r
+}
+
+// Declare the foreign function and print its shim, which has the Flow signature. Neither may be
+// taken for a C library function: the host decides what the name does.
+fun lshim(name: &Bytes): Bytes = ll2(b"@clv.import.", name)
+partial fun LL.importShim(&mut this,im: &FImport) {
+  val lay = llayout(im.results)
+  val kind = lreturnKind(this.arm,im.results,lay.size)
+  val rt = lresult(im.results)
+  val packed = lpacked(lay.size)
+  val outer = if (kind == 1u8) packed.share() else if (kind == 2u8) b"void"
+    else if (im.results.len == 1u64) ll2(this.received(im.results[0]),rt) else rt.share()
+  var protos = Bytes()
+  var args = Bytes()
+  var formals = Bytes()
+  if (kind == 2u8) {
+    val sret = ll4(b"ptr sret([", lnum(lay.size), b" x i8]) align ", lnum(lay.align))
+    protos.append(sret)
+    args.append(ll2(sret,b" %t0"))
+  }
+  for (j in 0u64 until im.params.len) {
+    val t = lty(im.params[j])
+    val ext = lzeroext(im.params[j])
+    val x = ll2(b"%a", lnum(j))
+    lcomma(protos)
+    protos.append(if (ext.len == 0u64) t.share() else ll2(t,b" zeroext"))
+    lcomma(args)
+    args.append(ll4(t, b" ", ext, x))
+    lcomma(formals)
+    formals.append(ll3(t, b" ", x))
+  }
+  this.declare(ll7(b"declare ", outer, b" @", im.name, b"(", protos, b") nobuiltin"))
+  this.line(ll7(b"define internal ", rt, b" ", lshim(im.name), b"(", formals, b") alwaysinline {"))
+  this.line(b"entry:")
+  this.reg[0] = 0u64
+  this.reg[2] = 0u64
+  // %t0 of the arguments above
+  val tmp = if (kind == 2u8) this.bind(ll5(b"alloca [", lnum(lay.size), b" x i8], align ", lnum(lay.align),b""))
+    else if (kind == 1u8) this.bind(ll3(b"alloca ", packed, b", align 16")) else Bytes()
+  val call = ll7(b"call ", outer, b" @", im.name, b"(", args, b") nobuiltin")
+  if (im.results.len == 0u64) { this.emit(call); this.endBlock(b"ret void") }
+  else if (kind == 0u8) { val r = this.bind(call); this.endBlock(ll4(b"ret ", rt, b" ", r)) }
+  else {
+    if (kind == 1u8) { val r = this.bind(call); this.emit(ll7(b"store ", packed, b" ", r, b", ptr ", tmp, b", align 16")) }
+    else { this.emit(call) }
+    var r = lcopy(b"poison")
+    for (j in 0u64 until im.results.len) {
+      val t = im.results[j]
+      val p = this.field(tmp,lay.offs[j])
+      var v = Bytes()
+      if (t.w == 1u64 && t.lanes == 0u64) {
+        val byte = this.bind(ll3(b"load i8, ptr ", p, b", align 1"))
+        v = this.cast(b"trunc",b"i8",b"i1",byte)
+      } else { v = this.bind(ll6(b"load ", lty(t), b", ptr ", p, b", align ", lnum(lbytesOf(t)))) }
+      r = this.bind(ll10(b"insertvalue ", rt, b" ", r, b", ", lty(t), b" ", v, b", ", lnum(j)))
+    }
+    this.endBlock(ll4(b"ret ", rt, b" ", r))
+  }
+  this.line(b"}\n")
+}
+
+// The recursive functions of a library compare their frame with the stack of the thread that
+// entered them. @clv.stack.limit finds that stack once per thread; inside a recursion the limit
+// travels as a parameter.
+partial fun LL.stackLimit(&mut this) {
+  this.line(b"@clv.stack.limit.tl = internal thread_local global i64 0, align 8")
+  this.line(b"@clv.stack.size.tl = internal thread_local global i64 0, align 8")
+  this.line(b"@clv.stack.low.tl = internal thread_local global i64 0, align 8")
+  this.declare(b"declare ptr @llvm.frameaddress.p0(i32)")
+  this.declare(b"declare i64 @llvm.umin.i64(i64, i64)")
+  this.declare(b"declare i64 @llvm.umax.i64(i64, i64)")
+  this.declare(b"declare i64 @llvm.usub.sat.i64(i64, i64)")
+  if (this.darwin) {
+    this.declare(b"declare ptr @pthread_self()")
+    this.declare(b"declare i64 @pthread_get_stacksize_np(ptr)")
+    this.declare(b"declare ptr @pthread_get_stackaddr_np(ptr)")
+  } else {
+    this.declare(b"declare i64 @pthread_self()")
+    this.declare(b"declare i32 @pthread_getattr_np(i64, ptr)")
+    this.declare(b"declare i32 @pthread_attr_getstack(ptr, ptr, ptr)")
+    this.declare(b"declare i32 @pthread_attr_destroy(ptr)")
+    this.declare(b"declare i64 @syscall(i64, ...)")
+    this.declare(b"declare i32 @getrlimit(i32, ptr)")
+  }
+  this.line(lstackLimitText(if (this.darwin) lstackProbeDarwin() else if (this.arm) lstackProbeArm() else lstackProbeX86(),262144u64))
+}
+partial fun LL.libraryStackCheck(&mut this,limit: &Bytes) {
+  val frame = this.unary(b"frameaddress.p0",b"ptr",b"i32",b"0")
+  val at = this.cast(b"ptrtoint",b"ptr",b"i64",frame)
+  val ok = this.bind(ll4(b"icmp uge i64 ", at, b", ", limit))
+  this.overflowUnless(ok)
+}
+partial fun LL.overflowUnless(&mut this,ok: &Bytes) {
+  this.declare(b"!1 = !{!\"branch_weights\", i32 2000, i32 1}")
+  this.endBlock(ll3(b"br i1 ", ok, b", label %body, label %overflow, !prof !1"))
+  this.label(b"overflow")
+  this.trap()
+  this.label(b"body")
+}

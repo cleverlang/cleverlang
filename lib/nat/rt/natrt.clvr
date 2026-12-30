@@ -12,6 +12,13 @@
 //   6     heap limit (0 = none)     7  peak heap bytes                 8  large mappings live
 //   9     cache colours handed out (blocks >= 128 KiB and direct mappings)
 //   16 .. 47  free-list heads of the 32 size classes
+//   14, 15    the heap limit and the limit of the Flow heap while threads run
+//   48 .. 127 one thread's state (see "threads"); 128 .. 299 what threads share
+//   384 .. 447  addresses that dyld binds (src/macho_import.clvr)
+//
+// While threads run (`__rt_threaded`), word 6 holds RT_THREADED. Every allocation tests that word
+// anyway, so a program with one thread pays nothing for the others. In the same way word 11, the
+// limit of the Flow heap, is 0 then.
 
 // ---- memory: size-class free lists over 64 MiB arenas; > 64 MiB: direct mmap / munmap ---------
 
@@ -24,12 +31,14 @@ fun __rt_class(n: U64): U64 {
   RT_DIRECT
 }
 
-fun __rt_class_size(c: U64): U64 = if (c < 16) (c +% 1) << 6 else (1u64 << (c -% 5))
+// (the mask only says that the shift is in range: a trap there would cost every caller a frame)
+fun __rt_class_size(c: U64): U64 = if (c < 16) (c +% 1) << 6 else (1u64 << ((c -% 5) & 63))
 
 fun __rt_big_size(n: U64): U64 = (n +% 16383) & 0xFFFFFFFFFFFFC000u64
 
 fun __rt_account(sz: U64) {
   val g = __global(0)
+  if (__rt_threaded()) { return }
   val used = __peek64(g +% 40) +% sz
   val lim = __peek64(g +% 48)
   if (lim != 0 && used > lim) { __rt_trap(10) }
@@ -42,8 +51,34 @@ fun __rt_account(sz: U64) {
 fun __rt_map_heap(n: U64): U64 = __syscall(SYS_MMAP, 0, n, 3, MAP_FLAGS, 0xFFFFFFFFFFFFFFFFu64, 0)
 fun __rt_unmap_heap(p: U64, n: U64): U64 = __syscall(SYS_MUNMAP, p, n)
 
-fun __rt_carve(sz: U64): U64 {
-  val st = __global(0)
+// Zero n bytes at p, part of a block of this heap; p. A large recycled block gives its pages back
+// instead: the next touch of each finds a zero one, and most big tables are only touched in part.
+const RT_REMAP: U64 = 16777216u64
+fun __rt_wipe(p: U64, n: U64): U64 {
+  if (n < RT_REMAP) { return __rt_zeroed(p, n) }
+  __rt_wipe_big(p, n)
+}
+fun __rt_wipe_big(p: U64, n: U64): U64 {
+  if (n < RT_REMAP) { return __rt_zeroed(p, n) }
+  // whole pages of 64 KiB, the largest page of any target
+  val a = (p +% 65535) & 0xFFFFFFFFFFFF0000u64
+  val e = (p +% n) & 0xFFFFFFFFFFFF0000u64
+  if (TARGET_OS == 0) {
+    // MAP_FIXED: fresh pages in place of the old ones, in one step
+    if (__syscall(SYS_MMAP, a, e -% a, 3, MAP_FLAGS | 16, 0xFFFFFFFFFFFFFFFFu64, 0) != a) { __rt_trap(10) }
+  } else {
+    // MADV_DONTNEED; where it is refused (locked pages) the old ones are still there
+    val r = if (TARGET_OS == 1) __syscall(28, a, e -% a, 4) else __syscall(233, a, e -% a, 4)
+    if (r != 0) { return __rt_zeroed(p, n) }
+  }
+  __rt_wipe_big(p, a -% p)
+  __rt_wipe_big(e, p +% n -% e)
+  p
+}
+
+fun __rt_carve(sz: U64): U64 = __rt_carve_from(__global(0), sz)
+// st: the state of the calling thread, whose first two words are its arena
+fun __rt_carve_from(st: U64, sz: U64): U64 {
   var p = __peek64(st)
   var e = __peek64(st +% 8)
   if (p +% sz > e) {
@@ -57,30 +92,50 @@ fun __rt_carve(sz: U64): U64 {
   p
 }
 
-// allocate a block from size class c (< RT_DIRECT), 64-byte aligned; zeroed when zero != 0
+// allocate a block from size class c (< RT_DIRECT), 64-byte aligned, whose first `zero` bytes are
+// zero (at most the size of the class). A class is up to twice as large as the request, so callers
+// pass what they asked for, not the class. The rest of a recycled block keeps old contents.
 fun __rt_alloc_cls(c: U64, zero: U64): U64 {
+  val g = __global(0)
+  if (__peek64(g +% 48) != 0) { return __rt_alloc_slow(c, zero) }
+  val head = g +% 128 +% (c << 3)
+  val p = __peek64(head)
+  if (p == 0) { return __rt_alloc_slow(c, zero) }
+  val used = __peek64(g +% 40) +% __rt_class_size(c)
+  __poke64(g +% 40, used)
+  if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
+  __poke64(head, __peek64(p))
+  if (zero >= RT_REMAP) { return __rt_wipe_big(p, zero) }
+  if (zero != 0) { return __rt_zeroed(p, zero) }
+  __poke64(p, 0)
+  p
+}
+// the same with a limit, while threads run, or when the free list is empty
+fun __rt_alloc_slow(c: U64, zero: U64): U64 {
   val g = __global(0)
   val sz = __rt_class_size(c)
   val used = __peek64(g +% 40) +% sz
   val lim = __peek64(g +% 48)
-  if (lim != 0 && used > lim) { __rt_trap(10) }
+  if (lim != 0) {
+    if (lim == RT_THREADED) { return __rt_mt_alloc(__rt_self(), c, zero) }
+    if (used > lim) { __rt_trap(10) }
+  }
   __poke64(g +% 40, used)
   if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
   val head = g +% 128 +% (c << 3)
   val p = __peek64(head)
   if (p != 0) {
     __poke64(head, __peek64(p))
-    if (zero != 0) {
-      if (sz == 64) {
-        __poke64(p, 0); __poke64(p +% 8, 0); __poke64(p +% 16, 0); __poke64(p +% 24, 0)
-        __poke64(p +% 32, 0); __poke64(p +% 40, 0); __poke64(p +% 48, 0); __poke64(p +% 56, 0)
-      } else {
-        __rt_zero(p, sz)
-      }
-    } else {
-      __poke64(p, 0)
-    }
+    if (zero != 0) { return __rt_wipe(p, zero) }
+    __poke64(p, 0)
     return p
+  }
+  // blocks that threads left behind
+  if (__peek64(g +% RT_POOLS +% (c << 4) +% 8) != 0) {
+    val q = __rt_pool_take(c)
+    __poke64(head, __peek64(q))
+    if (zero != 0) { return __rt_wipe(q, zero) }
+    return q
   }
   if (c >= 22) {
     // >= 128 KiB: a cache colour (a multiple of 64 below 4 KiB, different for consecutive
@@ -93,29 +148,29 @@ fun __rt_alloc_cls(c: U64, zero: U64): U64 {
   __rt_carve(sz)
 }
 
-// n bytes, 64-byte aligned; zeroed when zero != 0 (fresh memory already is)
+// n bytes, 64-byte aligned, the first `zero` (<= n) of them zero (fresh memory already is)
 fun __rt_alloc2(n: U64, zero: U64): U64 {
   val c = __rt_class(n)
-  if (c == RT_DIRECT) {
-    // a direct mapping, its start staggered by a cache colour (a multiple of 64 below 4 KiB,
-    // different for consecutive mappings) so that big arrays used together do not all share
-    // one offset modulo the page size (cache-set conflicts and 4K aliasing in streaming loops)
-    val g = __global(0)
-    val sz = __rt_big_size(n +% 4096)
-    __rt_account(sz)
-    val p = __rt_map_heap(sz)
-    if (p >= 0x8000000000000000u64) { __rt_trap(10) }
-    val k = __peek64(g +% 72)
-    __poke64(g +% 72, k +% 1)
-    __poke64(g +% 64, __peek64(g +% 64) +% 1)
-    return p +% ((k *% 832) & 4032)
-  }
+  if (c == RT_DIRECT) { return __rt_alloc_direct(n) }
   __rt_alloc_cls(c, zero)
+}
+// a direct mapping, its start staggered by a cache colour (a multiple of 64 below 4 KiB,
+// different for consecutive mappings) so that big arrays used together do not all share
+// one offset modulo the page size (cache-set conflicts and 4K aliasing in streaming loops)
+fun __rt_alloc_direct(n: U64): U64 {
+  val g = __global(0)
+  val sz = __rt_big_size(n +% 4096)
+  __rt_account(sz)
+  val p = __rt_map_heap(sz)
+  if (p >= 0x8000000000000000u64) { __rt_trap(10) }
+  val k = __rt_bump(g +% 72, 1)
+  __rt_bump(g +% 64, 1)
+  p +% ((k *% 832) & 4032)
 }
 
 fun __rt_alloc(n: U64): U64 = __rt_alloc2(n, 0)
 
-fun __rt_calloc(n: U64): U64 = __rt_alloc2(n, 1)
+fun __rt_calloc(n: U64): U64 = __rt_alloc2(n, n)
 
 // return block p of n bytes (the n it was allocated with)
 fun __rt_free(p: U64, n: U64) {
@@ -124,16 +179,206 @@ fun __rt_free(p: U64, n: U64) {
   val c = __rt_class(n)
   if (c == RT_DIRECT) {
     val sz = __rt_big_size(n +% 4096)
-    __poke64(g +% 40, __peek64(g +% 40) -% sz)
-    __poke64(g +% 64, __peek64(g +% 64) -% 1)
+    if (!__rt_threaded()) { __poke64(g +% 40, __peek64(g +% 40) -% sz) }
+    __rt_bump(g +% 64, 0xFFFFFFFFFFFFFFFFu64)
     val r = __rt_unmap_heap(p & 0xFFFFFFFFFFFFF000u64, sz)
     return
   }
+  if (__rt_threaded()) { __rt_mt_free(__rt_self(), c, p); return }
   val sz = __rt_class_size(c)
   __poke64(g +% 40, __peek64(g +% 40) -% sz)
   val head = g +% 128 +% (c << 3)
   __poke64(p, __peek64(head))
   __poke64(head, p)
+}
+
+// ---- threads: what every part of the runtime shares; rt/flow_threads.clvr starts them ----------
+//
+// A worker's stack is one RT_SLOT-aligned slot of a reserved region: guard, stack, and the
+// worker's state in the last 64 KiB. So the stack pointer names the thread, without a register or
+// a libc. The state has the layout of the runtime globals, which serve the main thread:
+//   0, 1  arena        12  current Flow arena     16 .. 47  free lists
+//   48 .. 79   blocks counted in each free list   80 .. 111  a second, full list for each class
+//   112   Flow bytes charged in advance           113  2 inside a parallel range, else 0
+//   114 .. 116  key, generation and deadline of the wait that the running task announced
+//   117   signal stack
+// Shared: 128, 129 the region and its size; 130 the team; 131 who trapped first; 132 the word
+// where main's functions look for the region; 160 .. 223 {lock, batches} for each size class.
+const RT_THREADED: U64 = 0x8000000000000000u64
+const RT_SLOT: U64 = 0x1000000u64
+const RT_POOLS: U64 = 1280u64
+fun __rt_threaded(): Bool = __peek64(__global(6)) == RT_THREADED
+// the calling thread's state
+fun __rt_self(): U64 {
+  val sp = __sp(0)
+  if (sp -% __peek64(__global(128)) < __peek64(__global(129))) { return (sp | (RT_SLOT -% 1)) -% 65535 }
+  __global(0)
+}
+// add n to a word; its old value
+fun __rt_bump(p: U64, n: U64): U64 {
+  if (__rt_threaded()) { return __atadd(p, n) }
+  val x = __peek64(p)
+  __poke64(p, x +% n)
+  x
+}
+
+// Sleep while the low 32 bits at p are v, for at most ns nanoseconds (0: no limit). It may return
+// early. Darwin: __ulock_wait / __ulock_wake; Linux: futex.
+fun __rt_park(p: U64, v: U64, ns: U64) {
+  if (TARGET_OS == 0) {
+    val us = if (ns == 0) 0u64 else if (ns > 4000000000000) 4000000000u64 else ns / 1000 +% 1
+    __syscall(515, 0x1000001u64, p, v & 0xffffffffu64, us)
+    return
+  }
+  var ts = [0u8; 16]
+  __poke64(ts, ns / 1000000000)
+  __poke64(ts + 8, ns % 1000000000)
+  val at = if (ns == 0) 0u64 else ts + 0
+  if (TARGET_OS == 1) { __syscall(202, p, 128, v & 0xffffffffu64, at, 0, 0) } else { __syscall(98, p, 128, v & 0xffffffffu64, at, 0, 0) }
+}
+// wake up to n threads that sleep on p
+fun __rt_wake(p: U64, n: U64) {
+  if (TARGET_OS == 0) {
+    if (n > 8) { __syscall(516, 0x1000101u64, p, 0); return }
+    var k = 0u64
+    // an error: nobody sleeps there any more
+    while (k < n) {
+      if (__rt_is_err(__syscall(516, 0x1000001u64, p, 0))) { return }
+      k = k +% 1
+    }
+    return
+  }
+  if (TARGET_OS == 1) { __syscall(202, p, 129, n, 0, 0, 0) } else { __syscall(98, p, 129, n, 0, 0, 0) }
+}
+
+// A lock word: 0 free, 1 held, 2 held and somebody may sleep.
+fun __rt_lock(p: U64) {
+  if (__atcas(p, 0, 1) == 0) { return }
+  __rt_lock_slow(p)
+}
+fun __rt_lock_slow(p: U64) {
+  var spin = 0u64
+  while (spin < 200) {
+    if (__atld(p) == 0) { if (__atcas(p, 0, 1) == 0) { return } }
+    spin = spin +% 1
+  }
+  while (__atxchg(p, 2) != 0) { __rt_park(p, 2, 0) }
+}
+fun __rt_unlock(p: U64) { if (__atxchg(p, 0) == 2) { __rt_wake(p, 1) } }
+// Lock word p unless the program has one thread. That cannot change between the two: only a
+// thread outside every guard starts others or outlives them.
+fun __rt_guard(p: U64) { if (__rt_threaded()) { __rt_lock(p) } }
+fun __rt_unguard(p: U64) { if (__rt_threaded()) { __rt_unlock(p) } }
+
+// Free blocks move between threads in batches: lists linked through word 0 whose first block has
+// the next batch in word 1 and, in word 2, how many blocks there are (0: not known, the list of a
+// time with one thread). Each class has its own lock, taken once for a whole batch.
+fun __rt_batch(c: U64): U64 = if (c < 16) 64u64 else if (c < 21) 32u64 >> (c -% 16) else 1u64
+fun __rt_pool_put(c: U64, list: U64, n: U64) {
+  val pool = __global(0) +% RT_POOLS +% (c << 4)
+  __poke64(list +% 16, n)
+  __rt_lock(pool)
+  __poke64(list +% 8, __peek64(pool +% 8))
+  __atst(pool +% 8, list)
+  __rt_unlock(pool)
+}
+// a batch, or 0
+fun __rt_pool_take(c: U64): U64 {
+  val pool = __global(0) +% RT_POOLS +% (c << 4)
+  if (__atld(pool +% 8) == 0) { return 0 }
+  __rt_lock(pool)
+  val list = __peek64(pool +% 8)
+  if (list != 0) {
+    var rest = 0u64
+    if (__peek64(list +% 16) == 0) {
+      // cut one batch off the front
+      var last = list
+      var k = 1u64
+      val most = __rt_batch(c)
+      while (k < most && __peek64(last) != 0) { last = __peek64(last); k = k +% 1 }
+      rest = __peek64(last)
+      __poke64(last, 0)
+    }
+    if (rest != 0) {
+      __poke64(rest +% 8, __peek64(list +% 8))
+      __poke64(rest +% 16, 0)
+      __atst(pool +% 8, rest)
+    } else { __atst(pool +% 8, __peek64(list +% 8)) }
+  }
+  __rt_unlock(pool)
+  list
+}
+
+// The allocator of thread t while several run: its own lists, a spare full list for each class so
+// that a loop at the edge of a batch does not go back and forth, then the shared batches, then its
+// own arena. No lock and no atomic operation on the usual path.
+fun __rt_mt_alloc(t: U64, c: U64, zero: U64): U64 {
+  val sz = __rt_class_size(c)
+  val head = t +% 128 +% (c << 3)
+  var p = __peek64(head)
+  if (p == 0) {
+    p = __rt_mt_refill(t, c)
+    if (p == 0) {
+      if (c < 22) { return __rt_carve_from(t, sz) }
+      return __rt_carve_from(t, sz +% 4096) +% ((__atadd(__global(9), 1) *% 832) & 4032)
+    }
+  }
+  __poke64(head, __peek64(p))
+  val count = __peek64(head +% 256)
+  if (count != 0) { __poke64(head +% 256, count -% 1) }
+  if (zero != 0) { return __rt_wipe(p, zero) }
+  __poke64(p, 0)
+  p
+}
+fun __rt_mt_refill(t: U64, c: U64): U64 {
+  val spare = t +% 640 +% (c << 3)
+  var p = __peek64(spare)
+  if (p != 0) { __poke64(spare, 0) } else { p = __rt_pool_take(c) }
+  if (p != 0) { __poke64(t +% 384 +% (c << 3), __rt_batch(c)) }
+  p
+}
+fun __rt_mt_free(t: U64, c: U64, p: U64) {
+  val head = t +% 128 +% (c << 3)
+  __poke64(p, __peek64(head))
+  __poke64(head, p)
+  val count = __peek64(head +% 256) +% 1
+  __poke64(head +% 256, count)
+  if (count >= __rt_batch(c)) {
+    val spare = t +% 640 +% (c << 3)
+    val old = __peek64(spare)
+    if (old != 0) { __rt_pool_put(c, old, __rt_batch(c)) }
+    __poke64(spare, p)
+    __poke64(head, 0)
+    __poke64(head +% 256, 0)
+  }
+}
+// The main thread is about to have company, and later has none left. Its free blocks go to the
+// shared batches, so that memory freed after one parallel phase serves the next.
+fun __rt_mt_begin() {
+  val g = __global(0)
+  if (__rt_threaded()) { return }
+  for (c in 0u64 until 32u64) {
+    val head = g +% 128 +% (c << 3)
+    val list = __peek64(head)
+    if (list != 0) { __poke64(head, 0); __rt_pool_put(c, list, 0) }
+    __poke64(head +% 256, 0)
+  }
+  __poke64(g +% 112, __peek64(g +% 48))
+  __poke64(g +% 120, __peek64(g +% 88))
+  __poke64(g +% 88, 0)
+  __atst(g +% 48, RT_THREADED)
+}
+fun __rt_mt_end() {
+  val g = __global(0)
+  // the spare lists go in front of the shared batches, where the paths for one thread look
+  for (c in 0u64 until 32u64) {
+    val spare = g +% 640 +% (c << 3)
+    if (__peek64(spare) != 0) { __rt_pool_put(c, __peek64(spare), __rt_batch(c)); __poke64(spare, 0) }
+  }
+  __poke64(g +% 80, __peek64(g +% 80) -% __peek64(g +% 896))
+  __poke64(g +% 896, 0)
+  __poke64(g +% 88, __peek64(g +% 120))
+  __atst(g +% 48, __peek64(g +% 112))
 }
 
 // block p of old bytes resized to n bytes (contents kept up to the smaller size)
@@ -152,7 +397,7 @@ fun __rt_realloc(p: U64, old: U64, n: U64): U64 {
 fun __rt_heap_used(): U64 = __peek64(__global(5))
 fun __rt_heap_peak(): U64 = __peek64(__global(7))
 // limit the heap to n bytes (0: no limit); exceeding it traps with "out of memory"
-fun __rt_heap_limit(n: U64) { __poke64(__global(6), n) }
+fun __rt_heap_limit(n: U64) { if (!__rt_threaded()) { __poke64(__global(6), n) } }
 
 fun __rt_copy(dst: U64, src: U64, n: U64) {
   if (n <= 32) {
@@ -196,52 +441,106 @@ fun __rt_copy(dst: U64, src: U64, n: U64) {
   var d = dst
   var s = src
   var rem = n
-  while (rem > 32) {
-    val a = __peek64(s)
-    val b = __peek64(s +% 8)
-    val c = __peek64(s +% 16)
-    val e = __peek64(s +% 24)
-    __poke64(d, a)
-    __poke64(d +% 8, b)
-    __poke64(d +% 16, c)
-    __poke64(d +% 24, e)
-    s = s +% 32
-    d = d +% 32
-    rem = rem -% 32
+  while (rem > 64) {
+    val a0 = __peek64(s)
+    val b0 = __peek64(s +% 8)
+    val c0 = __peek64(s +% 16)
+    val e0 = __peek64(s +% 24)
+    __poke64(d, a0)
+    __poke64(d +% 8, b0)
+    __poke64(d +% 16, c0)
+    __poke64(d +% 24, e0)
+    val a1 = __peek64(s +% 32)
+    val b1 = __peek64(s +% 40)
+    val c1 = __peek64(s +% 48)
+    val e1 = __peek64(s +% 56)
+    __poke64(d +% 32, a1)
+    __poke64(d +% 40, b1)
+    __poke64(d +% 48, c1)
+    __poke64(d +% 56, e1)
+    s = s +% 64
+    d = d +% 64
+    rem = rem -% 64
   }
+  if (rem > 32) {
+    val a0 = __peek64(s)
+    val b0 = __peek64(s +% 8)
+    val c0 = __peek64(s +% 16)
+    val e0 = __peek64(s +% 24)
+    __poke64(d, a0)
+    __poke64(d +% 8, b0)
+    __poke64(d +% 16, c0)
+    __poke64(d +% 24, e0)
+  }
+  // the last 32 bytes, which may overlap what is done
   val ts = src +% n -% 32
   val td = dst +% n -% 32
-  val a = __peek64(ts)
-  val b = __peek64(ts +% 8)
-  val c = __peek64(ts +% 16)
-  val e = __peek64(ts +% 24)
-  __poke64(td, a)
-  __poke64(td +% 8, b)
-  __poke64(td +% 16, c)
-  __poke64(td +% 24, e)
+  val a2 = __peek64(ts)
+  val b2 = __peek64(ts +% 8)
+  val c2 = __peek64(ts +% 16)
+  val e2 = __peek64(ts +% 24)
+  __poke64(td, a2)
+  __poke64(td +% 8, b2)
+  __poke64(td +% 16, c2)
+  __poke64(td +% 24, e2)
 }
 
-fun __rt_zero(dst: U64, n: U64) {
+fun __rt_zero(dst: U64, n: U64) { __rt_zeroed(dst, n) }
+// zero n bytes at dst; dst (so that an allocator can end in this call)
+fun __rt_zeroed(dst: U64, n: U64): U64 {
+  if (n < 32) {
+    if (n >= 16) {
+      __poke64(dst, 0)
+      __poke64(dst +% 8, 0)
+      __poke64(dst +% n -% 16, 0)
+      __poke64(dst +% n -% 8, 0)
+      return dst
+    }
+    if (n >= 8) {
+      __poke64(dst, 0)
+      __poke64(dst +% n -% 8, 0)
+      return dst
+    }
+    if (n >= 4) {
+      __poke32(dst, 0u32)
+      __poke32(dst +% n -% 4, 0u32)
+      return dst
+    }
+    if (n >= 2) {
+      __poke16(dst, 0u16)
+      __poke16(dst +% n -% 2, 0u16)
+      return dst
+    }
+    if (n != 0) { __poke8(dst, 0u8) }
+    return dst
+  }
   var d = dst
   var rem = n
-  while (rem >= 32) {
+  while (rem > 64) {
     __poke64(d, 0)
     __poke64(d +% 8, 0)
     __poke64(d +% 16, 0)
     __poke64(d +% 24, 0)
-    d = d +% 32
-    rem = rem -% 32
+    __poke64(d +% 32, 0)
+    __poke64(d +% 40, 0)
+    __poke64(d +% 48, 0)
+    __poke64(d +% 56, 0)
+    d = d +% 64
+    rem = rem -% 64
   }
-  while (rem >= 8) {
+  if (rem > 32) {
     __poke64(d, 0)
-    d = d +% 8
-    rem = rem -% 8
+    __poke64(d +% 8, 0)
+    __poke64(d +% 16, 0)
+    __poke64(d +% 24, 0)
   }
-  while (rem > 0) {
-    __poke8(d, 0u8)
-    d = d +% 1
-    rem = rem -% 1
-  }
+  // the last 32 bytes, which may overlap what is done
+  val e = dst +% n -% 32
+  __poke64(e, 0)
+  __poke64(e +% 8, 0)
+  __poke64(e +% 16, 0)
+  __poke64(e +% 24, 0)
+  dst
 }
 
 // ---- bulk memory (the NatIR intrinsics; leaf, zero-frame overlapping head+tail for <= 32 B) ----
@@ -287,29 +586,48 @@ fun __rt_memcpy(dst: U64, src: U64, n: U64): U64 {
   var d = dst
   var s = src
   var rem = n
-  while (rem > 32) {
-    val a = __peek64(s)
-    val b = __peek64(s +% 8)
-    val c = __peek64(s +% 16)
-    val e = __peek64(s +% 24)
-    __poke64(d, a)
-    __poke64(d +% 8, b)
-    __poke64(d +% 16, c)
-    __poke64(d +% 24, e)
-    s = s +% 32
-    d = d +% 32
-    rem = rem -% 32
+  while (rem > 64) {
+    val a0 = __peek64(s)
+    val b0 = __peek64(s +% 8)
+    val c0 = __peek64(s +% 16)
+    val e0 = __peek64(s +% 24)
+    __poke64(d, a0)
+    __poke64(d +% 8, b0)
+    __poke64(d +% 16, c0)
+    __poke64(d +% 24, e0)
+    val a1 = __peek64(s +% 32)
+    val b1 = __peek64(s +% 40)
+    val c1 = __peek64(s +% 48)
+    val e1 = __peek64(s +% 56)
+    __poke64(d +% 32, a1)
+    __poke64(d +% 40, b1)
+    __poke64(d +% 48, c1)
+    __poke64(d +% 56, e1)
+    s = s +% 64
+    d = d +% 64
+    rem = rem -% 64
   }
+  if (rem > 32) {
+    val a0 = __peek64(s)
+    val b0 = __peek64(s +% 8)
+    val c0 = __peek64(s +% 16)
+    val e0 = __peek64(s +% 24)
+    __poke64(d, a0)
+    __poke64(d +% 8, b0)
+    __poke64(d +% 16, c0)
+    __poke64(d +% 24, e0)
+  }
+  // the last 32 bytes, which may overlap what is done
   val ts = src +% n -% 32
   val td = dst +% n -% 32
-  val a = __peek64(ts)
-  val b = __peek64(ts +% 8)
-  val c = __peek64(ts +% 16)
-  val e = __peek64(ts +% 24)
-  __poke64(td, a)
-  __poke64(td +% 8, b)
-  __poke64(td +% 16, c)
-  __poke64(td +% 24, e)
+  val a2 = __peek64(ts)
+  val b2 = __peek64(ts +% 8)
+  val c2 = __peek64(ts +% 16)
+  val e2 = __peek64(ts +% 24)
+  __poke64(td, a2)
+  __poke64(td +% 8, b2)
+  __poke64(td +% 16, c2)
+  __poke64(td +% 24, e2)
   dst
 }
 
@@ -352,142 +670,230 @@ fun __rt_memmove(dst: U64, src: U64, n: U64): U64 {
     if (n != 0) { __poke8(dst, __peek8(src)) }
     return dst
   }
-  if (dst == src) { return dst }
-  if (dst +% n <= src || dst >= src +% n) {
-    // non-overlapping: 32B loop + overlapping 32B tail
-    var d = dst
-    var s = src
-    var rem = n
-    while (rem > 32) {
-      val a = __peek64(s)
-      val b = __peek64(s +% 8)
-      val c = __peek64(s +% 16)
-      val e = __peek64(s +% 24)
-      __poke64(d, a)
-      __poke64(d +% 8, b)
-      __poke64(d +% 16, c)
-      __poke64(d +% 24, e)
-      s = s +% 32
-      d = d +% 32
-      rem = rem -% 32
-    }
+  if (n <= 64) {
+    // everything is read before anything is written
+    val a0 = __peek64(src)
+    val a1 = __peek64(src +% 8)
+    val a2 = __peek64(src +% 16)
+    val a3 = __peek64(src +% 24)
     val ts = src +% n -% 32
+    val b0 = __peek64(ts)
+    val b1 = __peek64(ts +% 8)
+    val b2 = __peek64(ts +% 16)
+    val b3 = __peek64(ts +% 24)
+    __poke64(dst, a0)
+    __poke64(dst +% 8, a1)
+    __poke64(dst +% 16, a2)
+    __poke64(dst +% 24, a3)
     val td = dst +% n -% 32
-    val a = __peek64(ts)
-    val b = __peek64(ts +% 8)
-    val c = __peek64(ts +% 16)
-    val e = __peek64(ts +% 24)
-    __poke64(td, a)
-    __poke64(td +% 8, b)
-    __poke64(td +% 16, c)
-    __poke64(td +% 24, e)
+    __poke64(td, b0)
+    __poke64(td +% 8, b1)
+    __poke64(td +% 16, b2)
+    __poke64(td +% 24, b3)
     return dst
   }
+  // dst outside [src, src + n): front to back never overwrites what is still to be read, except
+  // for the overlapping last 32 bytes, which __rt_memcpy may only use on disjoint ranges
+  if (dst +% n <= src || dst >= src +% n) { return __rt_memcpy(dst, src, n) }
+  if (dst == src) { return dst }
   if (dst < src) {
-    // overlapping with dst below src: strict non-re-reading forward chunks
+    // 32 bytes at a time: a write ends below the next read
     var d = dst
     var s = src
     var rem = n
-    while (rem >= 32) {
-      val a = __peek64(s)
-      val b = __peek64(s +% 8)
-      val c = __peek64(s +% 16)
-      val e = __peek64(s +% 24)
-      __poke64(d, a)
-      __poke64(d +% 8, b)
-      __poke64(d +% 16, c)
-      __poke64(d +% 24, e)
-      s = s +% 32
-      d = d +% 32
-      rem = rem -% 32
+    while (rem > 64) {
+      val a0 = __peek64(s)
+      val b0 = __peek64(s +% 8)
+      val c0 = __peek64(s +% 16)
+      val e0 = __peek64(s +% 24)
+      __poke64(d, a0)
+      __poke64(d +% 8, b0)
+      __poke64(d +% 16, c0)
+      __poke64(d +% 24, e0)
+      val a1 = __peek64(s +% 32)
+      val b1 = __peek64(s +% 40)
+      val c1 = __peek64(s +% 48)
+      val e1 = __peek64(s +% 56)
+      __poke64(d +% 32, a1)
+      __poke64(d +% 40, b1)
+      __poke64(d +% 48, c1)
+      __poke64(d +% 56, e1)
+      s = s +% 64
+      d = d +% 64
+      rem = rem -% 64
     }
-    while (rem >= 8) {
-      __poke64(d, __peek64(s))
-      s = s +% 8
-      d = d +% 8
-      rem = rem -% 8
-    }
-    while (rem > 0) {
-      __poke8(d, __peek8(s))
-      s = s +% 1
-      d = d +% 1
-      rem = rem -% 1
-    }
-    return dst
+    // the rest (33 .. 64 or 1 .. 32 bytes) is not yet written over
+    return __rt_move_rest(d, s, rem, dst)
   }
-  // overlapping with dst above src: strict non-re-reading backward chunks
+  // overlapping with dst above src: back to front, then the first bytes, not yet written over
   var d = dst +% n
   var s = src +% n
   var rem = n
-  while (rem >= 32) {
-    s = s -% 32
-    d = d -% 32
-    val a = __peek64(s)
-    val b = __peek64(s +% 8)
-    val c = __peek64(s +% 16)
-    val e = __peek64(s +% 24)
-    __poke64(d, a)
-    __poke64(d +% 8, b)
-    __poke64(d +% 16, c)
-    __poke64(d +% 24, e)
-    rem = rem -% 32
+  while (rem > 64) {
+    s = s -% 64
+    d = d -% 64
+    val a0 = __peek64(s +% 32)
+    val b0 = __peek64(s +% 40)
+    val c0 = __peek64(s +% 48)
+    val e0 = __peek64(s +% 56)
+    __poke64(d +% 32, a0)
+    __poke64(d +% 40, b0)
+    __poke64(d +% 48, c0)
+    __poke64(d +% 56, e0)
+    val a1 = __peek64(s)
+    val b1 = __peek64(s +% 8)
+    val c1 = __peek64(s +% 16)
+    val e1 = __peek64(s +% 24)
+    __poke64(d, a1)
+    __poke64(d +% 8, b1)
+    __poke64(d +% 16, c1)
+    __poke64(d +% 24, e1)
+    rem = rem -% 64
   }
-  while (rem >= 8) {
-    s = s -% 8
-    d = d -% 8
-    __poke64(d, __peek64(s))
-    rem = rem -% 8
+  __rt_move_rest(dst, src, rem, dst)
+}
+
+// at most 64 bytes from src to dst, which may overlap; r (so that a move can end in this call)
+fun __rt_move_rest(dst: U64, src: U64, n: U64, r: U64): U64 {
+  if (n <= 32) {
+    if (n >= 16) {
+      val a0 = __peek64(src)
+      val a1 = __peek64(src +% 8)
+      val ts = src +% n -% 16
+      val b0 = __peek64(ts)
+      val b1 = __peek64(ts +% 8)
+      __poke64(dst, a0)
+      __poke64(dst +% 8, a1)
+      val td = dst +% n -% 16
+      __poke64(td, b0)
+      __poke64(td +% 8, b1)
+      return r
+    }
+    if (n >= 8) {
+      val a = __peek64(src)
+      val b = __peek64(src +% n -% 8)
+      __poke64(dst, a)
+      __poke64(dst +% n -% 8, b)
+      return r
+    }
+    if (n >= 4) {
+      val a = __peek32(src)
+      val b = __peek32(src +% n -% 4)
+      __poke32(dst, a)
+      __poke32(dst +% n -% 4, b)
+      return r
+    }
+    if (n >= 2) {
+      val a = __peek16(src)
+      val b = __peek16(src +% n -% 2)
+      __poke16(dst, a)
+      __poke16(dst +% n -% 2, b)
+      return r
+    }
+    if (n != 0) { __poke8(dst, __peek8(src)) }
+    return r
   }
-  while (rem > 0) {
-    s = s -% 1
-    d = d -% 1
-    __poke8(d, __peek8(s))
-    rem = rem -% 1
-  }
-  dst
+  // everything is read before anything is written
+  val a0 = __peek64(src)
+  val a1 = __peek64(src +% 8)
+  val a2 = __peek64(src +% 16)
+  val a3 = __peek64(src +% 24)
+  val ts = src +% n -% 32
+  val b0 = __peek64(ts)
+  val b1 = __peek64(ts +% 8)
+  val b2 = __peek64(ts +% 16)
+  val b3 = __peek64(ts +% 24)
+  __poke64(dst, a0)
+  __poke64(dst +% 8, a1)
+  __poke64(dst +% 16, a2)
+  __poke64(dst +% 24, a3)
+  val td = dst +% n -% 32
+  __poke64(td, b0)
+  __poke64(td +% 8, b1)
+  __poke64(td +% 16, b2)
+  __poke64(td +% 24, b3)
+  r
 }
 
 fun __rt_memset(dst: U64, b: U64, n: U64): U64 {
   val w = (b & 255) *% 0x0101010101010101u64
+  if (n < 32) {
+    if (n >= 16) {
+      __poke64(dst, w)
+      __poke64(dst +% 8, w)
+      __poke64(dst +% n -% 16, w)
+      __poke64(dst +% n -% 8, w)
+    } else if (n >= 8) {
+      __poke64(dst, w)
+      __poke64(dst +% n -% 8, w)
+    } else if (n >= 4) {
+      __poke32(dst, w.truncU32())
+      __poke32(dst +% n -% 4, w.truncU32())
+    } else if (n >= 2) {
+      __poke16(dst, w.truncU16())
+      __poke16(dst +% n -% 2, w.truncU16())
+    } else if (n != 0) { __poke8(dst, b.truncU8()) }
+    return dst
+  }
   var d = dst
   var rem = n
-  while (rem >= 32) {
+  while (rem > 64) {
     __poke64(d, w)
     __poke64(d +% 8, w)
     __poke64(d +% 16, w)
     __poke64(d +% 24, w)
-    d = d +% 32
-    rem = rem -% 32
+    __poke64(d +% 32, w)
+    __poke64(d +% 40, w)
+    __poke64(d +% 48, w)
+    __poke64(d +% 56, w)
+    d = d +% 64
+    rem = rem -% 64
   }
-  while (rem >= 8) {
+  if (rem > 32) {
     __poke64(d, w)
-    d = d +% 8
-    rem = rem -% 8
+    __poke64(d +% 8, w)
+    __poke64(d +% 16, w)
+    __poke64(d +% 24, w)
   }
-  while (rem > 0) {
-    __poke8(d, b.truncU8())
-    d = d +% 1
-    rem = rem -% 1
-  }
+  // the last 32 bytes, which may overlap what is done
+  val e = dst +% n -% 32
+  __poke64(e, w)
+  __poke64(e +% 8, w)
+  __poke64(e +% 16, w)
+  __poke64(e +% 24, w)
   dst
 }
 
 // -1 / 0 / 1 (as I64) by the first differing byte (unsigned)
 fun __rt_memcmp(a: U64, b: U64, n: U64): I64 {
-  var i = 0u64
-  if (n >= 8) {
-    val lim = n -% 8
-    while (i <= lim && __peek64(a +% i) == __peek64(b +% i)) {
-      i = i +% 8
+  if (n < 8) {
+    var i = 0u64
+    while (i < n) {
+      val x = __peek8(a +% i)
+      val y = __peek8(b +% i)
+      if (x != y) { return if (x < y) -1i64 else 1i64 }
+      i = i +% 1
     }
+    return 0i64
   }
-  while (i < n) {
-    val x = __peek8(a +% i)
-    val y = __peek8(b +% i)
-    if (x != y) { return if (x < y) -1i64 else 1i64 }
-    i = i +% 1
+  val last = n -% 8
+  var i = 0u64
+  while (i < last) {
+    val x = __peek64(a +% i)
+    val y = __peek64(b +% i)
+    if (x != y) { return __rt_byte_order(x, y) }
+    i = i +% 8
   }
+  // the last 8 bytes, which may overlap equal ones
+  val x = __peek64(a +% last)
+  val y = __peek64(b +% last)
+  if (x != y) { return __rt_byte_order(x, y) }
   0i64
+}
+// the order of two different little-endian words as byte strings
+fun __rt_byte_order(x: U64, y: U64): I64 {
+  val k = ctz(x ^ y) & 56
+  if (((x >> k) & 255) < ((y >> k) & 255)) -1i64 else 1i64
 }
 
 // ---- buffers: a 32-byte compact header {data, len, capw, rc} followed inline by the first
@@ -507,7 +913,7 @@ fun __rt_buf_cap0(n: U64, esz: U64): U64 {
 
 fun __rt_buf_new_slow(n: U64, cap: U64, icls: U64, esz: U64): U64 {
   if (icls < RT_DIRECT) {
-    val h = __rt_alloc_cls(icls, 1)
+    val h = __rt_alloc_cls(icls, 32 +% cap *% esz)
     __poke64(h, h +% 32)
     __poke64(h +% 8, n)
     __poke64(h +% 16, cap | (icls << BUF_ICLS_SHIFT))
@@ -632,7 +1038,7 @@ fun __rt_buf_free_direct(h: U64, esz: U64) {
 fun __rt_buf_free_slow(h: U64, esz: U64) {
   val capw = __peek64(h +% 16)
   val icls = (capw & BUF_ICLS_MASK) >> BUF_ICLS_SHIFT
-  if (icls == RT_DIRECT) {
+  if (icls == RT_DIRECT || __rt_threaded()) {
     __rt_buf_free_direct(h, esz)
     return
   }
@@ -661,7 +1067,7 @@ fun __rt_buf_free_slow(h: U64, esz: U64) {
 fun __rt_buf_free(h: U64, esz: U64) {
   if (h == 0) { return }
   val tag = __peek64(h +% 16) >> BUF_ICLS_SHIFT
-  if (tag >= RT_DIRECT) {
+  if (tag >= RT_DIRECT || __rt_threaded()) {
     __rt_buf_free_slow(h, esz)
     return
   }
@@ -678,15 +1084,29 @@ fun __rt_buf_free(h: U64, esz: U64) {
 fun __rt_buf_cow(h: U64, esz: U64): U64 {
   val rc = __peek64(h +% 24)
   if (rc <= 1) { return h }
+  if (__rt_threaded()) {
+    // copy first: once this reference is gone, another thread may write to h or free it
+    val q = __rt_buf_clone(h, esz)
+    __rt_buf_release(h, esz)
+    return q
+  }
   __poke64(h +% 24, rc -% 1)
   __rt_buf_clone(h, esz)
 }
 
-fun __rt_buf_retain(h: U64) { __poke64(h +% 24, __peek64(h +% 24) +% 1) }
+fun __rt_buf_retain(h: U64) {
+  if (__rt_threaded()) { __atadd(h +% 24, 1); return }
+  __poke64(h +% 24, __peek64(h +% 24) +% 1)
+}
 
 // one reference less; frees the buffer at zero (returns 1 then)
 fun __rt_buf_release(h: U64, esz: U64): U64 {
   val rc = __peek64(h +% 24)
+  if (rc > 1 && __rt_threaded()) {
+    if (__atadd(h +% 24, 0xFFFFFFFFFFFFFFFFu64) != 1) { return 0 }
+    __rt_buf_free(h, esz)
+    return 1
+  }
   if (rc <= 1) {
     __rt_buf_free(h, esz)
     return 1
@@ -702,11 +1122,18 @@ fun __rt_rc_alloc(n: U64): U64 {
   __poke64(p + 8, n)
   p + 64
 }
-fun __rt_rc_inc(q: U64) { __poke64(q - 64, __peek64(q - 64) + 1) }
+fun __rt_rc_inc(q: U64) {
+  if (__rt_threaded()) { __atadd(q - 64, 1); return }
+  __poke64(q - 64, __peek64(q - 64) + 1)
+}
 fun __rt_rc_count(q: U64): U64 = __peek64(q - 64)
 // one reference less; frees the block at zero (returns 1 then)
 fun __rt_rc_dec(q: U64): U64 {
-  val c = __peek64(q - 64)
+  var c = __peek64(q - 64)
+  if (c > 1 && __rt_threaded()) {
+    c = __atadd(q - 64, 0xFFFFFFFFFFFFFFFFu64)
+    if (c != 1) { return 0 }
+  }
   if (c <= 1) {
     __rt_free(q - 64, __peek64(q - 56) + 64)
     return 1
@@ -795,6 +1222,8 @@ fun __rt_print_bool(fd: U64, b: Bool) {
 }
 
 fun __rt_trap(code: U64) {
+  // one message and one status, however many threads trap
+  if (__rt_threaded()) { if (__atxchg(__global(131), 1) != 0) { while (true) { __rt_park(__global(131), 1, 0) } } }
   if (code == 1) { __rt_write_buf(1, b"trap: overflow", 1) }
   else if (code == 2) { __rt_write_buf(1, b"trap: division by zero", 1) }
   else if (code == 3) { __rt_write_buf(1, b"trap: shift amount out of range", 1) }
@@ -1024,13 +1453,8 @@ fun __rt_show_str(d: U64, n: U64) {
 }
 // the lexicographic order of two byte strings: -1, 0 or 1 as a signed word
 fun __rt_cmp_bytes(a: U64, n: U64, b: U64, k: U64): U64 {
-  val m = if (n < k) n else k
-  for (i in 0u64 until m) {
-    val x = __peek8(a + i)
-    val y = __peek8(b + i)
-    if (x < y) { return 0xFFFFFFFFFFFFFFFF }
-    if (x > y) { return 1 }
-  }
+  val r = __rt_memcmp(a, b, if (n < k) n else k)
+  if (r != 0) { return if (r < 0) 0xFFFFFFFFFFFFFFFFu64 else 1u64 }
   if (n < k) { return 0xFFFFFFFFFFFFFFFF }
   if (n > k) { 1u64 } else { 0u64 }
 }
@@ -2181,60 +2605,252 @@ fun __rt_pow(x: F64, y: F64): F64 {
 // Globals 10..12 hold bytes charged, limit, current arena. An arena stores parent,
 // depth and block list. Each block stores size, owner and next before its payload.
 fun __rt_flow_init(limit: U64) { __poke64(__global(11), limit) }
-fun __rt_flow_used(): U64 = __peek64(__global(10))
-fun __rt_flow_cost(n: U64): U64 = (n + 31) & 0xFFFFFFFFFFFFFFF0u64
-
-fun __rt_flow_new(n: U64, owner: U64): U64 {
-  val avail = __peek64(__global(11)) - __rt_flow_used()
-  if (n > avail || n > 0xFFFFFFFFFFFFFFBFu64 || __rt_flow_cost(n) > avail) { __rt_trap(10) }
-  __poke64(__global(10), __rt_flow_used() + __rt_flow_cost(n))
-  val b = __rt_calloc(n + 32)
-  __poke64(b, n)
-  __poke64(b + 8, owner)
-  if (owner != 0) {
-    __poke64(b + 16, __peek64(owner + 16))
-    __poke64(owner + 16, b)
+// A program built with --dit for linux-arm64: word 133 says whether the CPU has it (AT_HWCAP, after
+// the environment, bit 24). Secret entries read it (src/scrub.clvr).
+fun __rt_dit_init() {
+  var p = __rt_envp()
+  if (p == 0) { return }
+  while (__peek64(p) != 0) { p = p + 8 }
+  p = p + 8
+  while (__peek64(p) != 0) {
+    if (__peek64(p) == 16) { __poke64(__global(133), (__peek64(p + 8) >> 24) & 1) }
+    p = p + 16
   }
-  b + 32
+}
+fun __rt_flow_used(): U64 = __peek64(__global(10))
+fun __rt_flow_cost(n: U64): U64 = (n +% 31) & 0xFFFFFFFFFFFFFFF0u64
+
+// Whether a block of n bytes needs more than a step of the counter: too much, or threads run.
+fun __rt_flow_hard(n: U64): Bool {
+  val g = __global(0)
+  n > 0xFFFFFFFFFFFFu64 || __peek64(g +% 80) +% __rt_flow_cost(n) > __peek64(g +% 88)
+}
+fun __rt_flow_new(n: U64, owner: U64): U64 {
+  if (__rt_flow_hard(n)) { return __rt_flow_new_mt(n, owner) }
+  __rt_flow_take(n, owner, n)
+}
+// One thread, within the limit. The first `zero` bytes (n, or 0) are zero.
+fun __rt_flow_take(n: U64, owner: U64, zero: U64): U64 {
+  val g = __global(0)
+  __poke64(g +% 80, __peek64(g +% 80) +% __rt_flow_cost(n))
+  val c = __rt_class(n +% 32)
+  // word 6 is not 0: a limit of __rt_heap_limit
+  if (c == RT_DIRECT || __peek64(g +% 48) != 0) { return __rt_flow_fresh(n, owner, zero, 0) }
+  val head = g +% 128 +% (c << 3)
+  val b = __peek64(head)
+  if (b == 0) { return __rt_flow_fresh(n, owner, zero, 0) }
+  __poke64(head, __peek64(b))
+  val used = __peek64(g +% 40) +% __rt_class_size(c)
+  __poke64(g +% 40, used)
+  if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
+  __poke64(b, n)
+  __poke64(b +% 8, owner)
+  __poke64(b +% 16, 0)
+  __poke64(b +% 24, 0)
+  if (owner != 0) {
+    __poke64(b +% 16, __peek64(owner +% 16))
+    __poke64(owner +% 16, b)
+  }
+  if (zero >= RT_REMAP) { return __rt_wipe_big(b +% 32, zero) }
+  __rt_zeroed(b +% 32, zero)
+}
+// The same when the free list is empty; the counter is already moved. b: 0, or the new block. It
+// calls itself with the block, which also keeps it out of line: __rt_flow_take needs no frame.
+fun __rt_flow_fresh(n: U64, owner: U64, zero: U64, b: U64): U64 {
+  if (b == 0) { return __rt_flow_fresh(n, owner, zero, __rt_alloc2(n +% 32, if (zero == 0) 32u64 else n +% 32)) }
+  __poke64(b, n)
+  __poke64(b +% 8, owner)
+  if (owner != 0) {
+    __poke64(b +% 16, __peek64(owner +% 16))
+    __poke64(owner +% 16, b)
+  }
+  b +% 32
 }
 
-fun __rt_flow_alloc(n: U64): U64 = __rt_flow_new(n, __peek64(__global(12)))
+// While threads run, a program with a limit of 1 GiB or more charges it in advance, 256 KiB at a
+// time for each thread: at most 64 MiB of the limit are then out of reach. Below that every
+// allocation is counted exactly, by an atomic operation.
+const RT_CREDIT: U64 = 262144u64
+fun __rt_flow_charge(t: U64, n: U64) {
+  val limit = __peek64(__global(15))
+  if (n > 0xFFFFFFFFFFFFFFBFu64 || n > limit) { __rt_trap(10) }
+  val cost = __rt_flow_cost(n)
+  val used = __global(10)
+  if (limit < 1073741824) {
+    if (__atadd(used, cost) +% cost > limit) { __rt_trap(10) }
+    return
+  }
+  val credit = __peek64(t +% 896)
+  if (credit >= cost) { __poke64(t +% 896, credit -% cost); return }
+  while (true) {
+    val u = __atld(used)
+    val need = cost -% credit
+    if (need > limit -% u) { __rt_trap(10) }
+    val more = if (limit -% u -% need >= RT_CREDIT) RT_CREDIT else 0u64
+    if (__atcas(used, u, u +% need +% more) == u) { __poke64(t +% 896, more); return }
+  }
+}
+fun __rt_flow_uncharge(t: U64, cost: U64) {
+  if (__peek64(__global(15)) < 1073741824) { __atadd(__global(10), 0u64 -% cost); return }
+  val credit = __peek64(t +% 896) +% cost
+  if (credit <= 2 *% RT_CREDIT) { __poke64(t +% 896, credit); return }
+  __atadd(__global(10), RT_CREDIT -% credit)
+  __poke64(t +% 896, RT_CREDIT)
+}
+// a thread with nothing to do keeps no credit
+fun __rt_flow_settle(t: U64) {
+  val credit = __peek64(t +% 896)
+  if (credit != 0) { __atadd(__global(10), 0u64 -% credit); __poke64(t +% 896, 0) }
+}
+// whose: an arena, 0, or RT_MINE for the current one of this thread
+const RT_MINE: U64 = 1u64
+fun __rt_flow_new_mt(n: U64, whose: U64): U64 {
+  if (!__rt_threaded()) { __rt_trap(10) }
+  val t = __rt_self()
+  val owner = if (whose == RT_MINE) __peek64(t +% 96) else whose
+  __rt_flow_charge(t, n)
+  val c = __rt_class(n +% 32)
+  val b = if (c == RT_DIRECT) __rt_alloc_direct(n +% 32) else __rt_mt_alloc(t, c, n +% 32)
+  __poke64(b, n)
+  __poke64(b +% 8, owner)
+  if (owner != 0) {
+    // a task may grow a block that belongs to an arena of the thread that waits for it
+    __rt_lock(owner +% 24)
+    __poke64(b +% 16, __peek64(owner +% 16))
+    __poke64(owner +% 16, b)
+    __rt_unlock(owner +% 24)
+  }
+  b +% 32
+}
+
+fun __rt_flow_alloc(n: U64): U64 {
+  if (__rt_flow_hard(n)) { return __rt_flow_new_mt(n, RT_MINE) }
+  __rt_flow_take(n, __peek64(__global(0) +% 96), n)
+}
 fun __rt_flow_release(b: U64) {
   val n = __peek64(b)
-  __poke64(__global(10), __rt_flow_used() - __rt_flow_cost(n))
-  __rt_free(b, n + 32)
+  val c = __rt_class(n +% 32)
+  val g = __global(0)
+  if (c == RT_DIRECT) { __rt_flow_release_mt(b, n, c); return }
+  if (__peek64(g +% 48) == RT_THREADED) { __rt_flow_release_mt(b, n, c); return }
+  __poke64(g +% 80, __peek64(g +% 80) -% __rt_flow_cost(n))
+  __poke64(g +% 40, __peek64(g +% 40) -% __rt_class_size(c))
+  val head = g +% 128 +% (c << 3)
+  __poke64(b, __peek64(head))
+  __poke64(head, b)
+}
+fun __rt_flow_release_mt(b: U64, n: U64, c: U64) {
+  if (!__rt_threaded()) {
+    __poke64(__global(10), __rt_flow_used() -% __rt_flow_cost(n))
+    __rt_free(b, n +% 32)
+    return
+  }
+  val t = __rt_self()
+  __rt_flow_uncharge(t, __rt_flow_cost(n))
+  if (c == RT_DIRECT) { __rt_free(b, n +% 32) } else { __rt_mt_free(t, c, b) }
 }
 fun __rt_flow_free(p: U64) {
-  if (__peek64(p - 24) == 0) { __rt_flow_release(p - 32) }
+  if (__peek64(p -% 24) != 0) { return }
+  __rt_flow_release(p -% 32)
 }
 fun __rt_flow_resize(p: U64, n: U64): U64 {
-  val old = __peek64(p - 32)
-  val q = __rt_flow_new(n, __peek64(p - 24))
+  val old = __peek64(p -% 32)
+  val owner = __peek64(p -% 24)
+  if (__rt_flow_hard(n)) {
+    val q = __rt_flow_new_mt(n, owner)
+    __rt_memcpy(q, p, if (n < old) n else old)
+    __rt_flow_free(p)
+    return q
+  }
+  val c = __rt_class(n +% 32)
+  if (owner == 0 && c != RT_DIRECT && c == __rt_class(old +% 32)) {
+    // The block has the room. Old and new were within the limit together, as for a copy.
+    val g = __global(0)
+    __poke64(g +% 80, __peek64(g +% 80) +% __rt_flow_cost(n) -% __rt_flow_cost(old))
+    __poke64(p -% 32, n)
+    if (n > old) { __rt_zeroed(p +% old, n -% old) }
+    return p
+  }
+  // Of a block from the free list, only what the copy leaves needs to be zero. Any other is fresh,
+  // and zero already, or made so by the allocator.
+  var used = false
+  if (c != RT_DIRECT) { used = __peek64(__global(16) +% (c << 3)) != 0 }
+  val q = __rt_flow_take(n, owner, if (used) 0u64 else n)
   __rt_memcpy(q, p, if (n < old) n else old)
+  if (used && n > old) { __rt_wipe(q +% old, n -% old) }
   __rt_flow_free(p)
   q
 }
 
+// a new arena inside the current one; its depth
 fun __rt_flow_enter(): U32 {
-  val parent = __peek64(__global(12))
-  val a = __rt_calloc(24)
-  val depth = if (parent == 0) 1u64 else __peek64(parent + 8) + 1
+  val g = __global(0)
+  if (__peek64(g +% 48) != 0) { return __rt_flow_enter_slow() }
+  val a = __peek64(g +% 128)
+  if (a == 0) { return __rt_flow_enter_slow() }
+  // a block of class 0, as __rt_alloc_cls takes it
+  __poke64(g +% 128, __peek64(a))
+  val used = __peek64(g +% 40) +% 64
+  __poke64(g +% 40, used)
+  if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
+  val parent = __peek64(g +% 96)
+  var depth = 1u64
+  if (parent != 0) { depth = __peek64(parent +% 8) +% 1 }
   __poke64(a, parent)
-  __poke64(a + 8, depth)
-  __poke64(__global(12), a)
+  __poke64(a +% 8, depth)
+  __poke64(a +% 16, 0)
+  __poke64(a +% 24, 0)
+  __poke64(g +% 96, a)
+  depth.truncU32()
+}
+fun __rt_flow_enter_slow(): U32 {
+  val current = __rt_self() +% 96
+  val parent = __peek64(current)
+  val a = __rt_alloc_cls(0, 32)
+  val depth = if (parent == 0) 1u64 else __peek64(parent +% 8) +% 1
+  __poke64(a, parent)
+  __poke64(a +% 8, depth)
+  __poke64(current, a)
   depth.truncU32()
 }
 fun __rt_flow_exit(depth: U32) {
-  val a = __peek64(__global(12))
-  if (a == 0 || __peek64(a + 8) != depth.toU64()) { __rt_trap(5) }
-  var b = __peek64(a + 16)
+  val g = __global(0)
+  if (__peek64(g +% 48) == RT_THREADED) { __rt_flow_exit_mt(depth); return }
+  val a = __peek64(g +% 96)
+  if (a == 0 || __peek64(a +% 8) != depth.toU64()) { __rt_trap(5) }
+  var b = __peek64(a +% 16)
   while (b != 0) {
-    val next = __peek64(b + 16)
+    // __rt_flow_release, in place
+    val next = __peek64(b +% 16)
+    val n = __peek64(b)
+    val c = __rt_class(n +% 32)
+    if (c == RT_DIRECT) { __rt_flow_release_mt(b, n, c) }
+    else {
+      __poke64(g +% 80, __peek64(g +% 80) -% __rt_flow_cost(n))
+      __poke64(g +% 40, __peek64(g +% 40) -% __rt_class_size(c))
+      val head = g +% 128 +% (c << 3)
+      __poke64(b, __peek64(head))
+      __poke64(head, b)
+    }
+    b = next
+  }
+  __poke64(g +% 96, __peek64(a))
+  __poke64(g +% 40, __peek64(g +% 40) -% 64)
+  __poke64(a, __peek64(g +% 128))
+  __poke64(g +% 128, a)
+}
+fun __rt_flow_exit_mt(depth: U32) {
+  val current = __rt_self() +% 96
+  val a = __peek64(current)
+  if (a == 0 || __peek64(a +% 8) != depth.toU64()) { __rt_trap(5) }
+  var b = __peek64(a +% 16)
+  while (b != 0) {
+    val next = __peek64(b +% 16)
     __rt_flow_release(b)
     b = next
   }
-  __poke64(__global(12), __peek64(a))
-  __rt_free(a, 24)
+  __poke64(current, __peek64(a))
+  __rt_free(a, 32)
 }
 
 fun __rt_flow_args(): U64 = __rt_argc() - 1

@@ -1,0 +1,123 @@
+package cleverc
+
+import self.core.{zerosMsg,zerosEnumMsg}
+
+// Elab.lean, badZeros?: `Buf<T>.zeros` in generic code, at an instance whose element holds a value
+// class with `requires` or an enum with no discriminant 0. The program is monomorphic.
+
+// Does the type hold a value of a class of `req`?
+partial fun mzHasClass(ir: &MpIR,ds: &Buf<MpData>,req: &Buf<String>,id: U64,seen: &mut Buf<String>): Bool {
+  val t = ir.ty(id)
+  if (t.kind == "record" || t.kind == "adt") {
+    if (mpHas(req,t.name)) { return true }
+    if (!mpHas(seen,t.name)) {
+      seen.push(t.name.share())
+      val j = mpDataIdx(ds,t.name)
+      if (j != 0) {
+        if (mzFieldsClass(ir,ds,req,ds[j-1].fields,seen)) { return true }
+        for (i in 0u64 until ds[j-1].variants.len) { if (mzFieldsClass(ir,ds,req,ds[j-1].variants[i].fields,seen)) { return true } }
+      }
+    }
+  }
+  for (i in 0u64 until t.args.len) { if (mzHasClass(ir,ds,req,t.args[i],seen)) { return true } }
+  false
+}
+partial fun mzFieldsClass(ir: &MpIR,ds: &Buf<MpData>,req: &Buf<String>,fs: &Buf<MpField>,seen: &mut Buf<String>): Bool {
+  for (i in 0u64 until fs.len) { if (mzHasClass(ir,ds,req,fs[i].ty,seen)) { return true } }
+  false
+}
+// The first enum in a zero value of the type whose tag 0 is no variant, or 0
+partial fun mzNoZero(ir: &mut MpIR,ds: &Buf<MpData>,id: U64,seen: &mut Buf<U64>): U64 {
+  for (i in 0u64 until seen.len) { if (seen[i] == id) { return 0 } }
+  seen.push(id)
+  val t = ir.ty(id)
+  if (t.kind == "array" && t.n != 0) { return mzNoZero(ir,ds,t.args[0],seen) }
+  if (t.kind == "tuple") {
+    for (i in 0u64 until t.args.len) {
+      val r = mzNoZero(ir,ds,t.args[i],seen)
+      if (r != 0) { return r }
+    }
+  }
+  if (t.kind == "record") {
+    val j = mpDataIdx(ds,t.name)
+    if (j != 0) { return mzNoZeroFields(ir,ds,ds[j-1].fields,seen) }
+  }
+  if (t.kind == "adt") {
+    val d = mpEnum(ir,ds,t) ?: return 0
+    for (i in 0u64 until d.variants.len) {
+      if (d.variants[i].discr == 0) { return mzNoZeroFields(ir,ds,d.variants[i].fields,seen) }
+    }
+    return id
+  }
+  0
+}
+partial fun mzNoZeroFields(ir: &mut MpIR,ds: &Buf<MpData>,fs: &Buf<MpField>,seen: &mut Buf<U64>): U64 {
+  for (i in 0u64 until fs.len) {
+    val r = mzNoZero(ir,ds,fs[i].ty,seen)
+    if (r != 0) { return r }
+  }
+  0
+}
+partial fun mzBad(ir: &mut MpIR,ds: &Buf<MpData>,req: &Buf<String>,id: U64): String {
+  val x = ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.SliceOp) {
+    if (f.ops[0].kind != "bufZeros") { return "" }
+    val t = ir.ty(x.ty)
+    if (t.kind != "buf") { return "" }
+    val bt = mpTyText(ir,x.ty)
+    if (req.len != 0) {
+      var seen = Buf<String>()
+      if (mzHasClass(ir,ds,req,t.args[0],seen)) { return String(zerosMsg(bt.utf8)) }
+    }
+    var seen = Buf<U64>()
+    val en = mzNoZero(ir,ds,t.args[0],seen)
+    if (en != 0) { return String(zerosEnumMsg(bt.utf8,mpTyText(ir,en).utf8)) }
+  }
+  ""
+}
+partial fun mpZerosCheck(p: &mut MpProgram): Result<Bool,String> {
+  // a value class with `requires` is one that has a function `C$$ok`
+  var req = Buf<String>()
+  for (i in 0u64 until p.funcs.len) {
+    val n = p.funcs[i].name.share()
+    if (n.endsWith("\$\$ok")) {
+      var b = Bytes()
+      b.append(n.utf8)
+      b.truncate(b.len-4)
+      req.push(String(b))
+    }
+  }
+  var look = req.len != 0
+  for (i in 0u64 until p.datas.len) {
+    if (!look && p.datas[i].isEnum) {
+      var zero = false
+      for (j in 0u64 until p.datas[i].variants.len) { if (p.datas[i].variants[j].discr == 0) { zero = true } }
+      look = !zero
+    }
+  }
+  if (!look) { return Ok(true) }
+  val ds = p.datas.share()
+  var found = false
+  for (i in 0u64 until p.ir.nodes.len) {
+    if (!found) {
+      val f = p.ir.nodes[i].form.share()
+      if (f is MpForm.SliceOp) { found = mzBad(p.ir,ds,req,i+1) != "" }
+    }
+  }
+  if (!found) { return Ok(true) }
+  for (i in 0u64 until p.funcs.len) {
+    if (p.funcs[i].body != 0) {
+      var ids = Buf<U64>()
+      mpWalk(p.ir,p.funcs[i].body,ids)
+      for (j in 0u64 until ids.len) {
+        val msg = mzBad(p.ir,ds,req,ids[j])
+        if (msg != "") {
+          val n = p.funcs[i].name.share()
+          return Err(mpError(p.ir.node(ids[j]).pos,"$msg (in `$n`)"))
+        }
+      }
+    }
+  }
+  Ok(true)
+}

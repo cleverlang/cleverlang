@@ -127,7 +127,7 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
     again = false
     var c = newCfg()
     this.predLists(f, c)
-    val bs = this.blocksOf(f)
+    val bs = this.liveBlocks(f)
     var dirty = Buf<U8>.zeros(this.nLocB(f))
     val uses = this.useCounts(f)
     var fw = this.fwdNew(f)
@@ -299,7 +299,6 @@ partial fun M.rotateLoops(&mut this, f: U32): U64 {
   this.findLoops(f, c, lp)
   var uStart = Buf<U32>()
   var uList = Buf<U32>()
-  this.users(f, uStart, uList)
   for (l in 0u64 until lp.header.len) {
     if (lp.bodyCnt[l] == 2u32 && lp.nLatch[l] == 1u32) {
       val h = lp.header[l]
@@ -344,6 +343,7 @@ partial fun M.rotateLoops(&mut this, f: U32): U64 {
           // cond must only be used by t
           val ci = cond.toU64()
           if (ok) {
+            if (uStart.len == 0u64) { this.users(f, uStart, uList) }
             for (q in uStart[this.li(ci)].toU64() until uStart[this.li(ci) + 1u64].toU64()) {
               val us = uList[q]
               if (us != NONE && us != t) { ok = false }
@@ -380,7 +380,7 @@ partial fun M.rotateLoops(&mut this, f: U32): U64 {
             if (bodyOnTrue) { this.cbr(b, cond2, b, exit) } else { this.cbr(b, cond2, exit, b) }
             // 4. any outside use of a moved phi gets a join phi in exit: [h: init, b: upd]
             // Create ALL exit phis first so one exit phi's [b: upd] never gets rewritten to another exit phi!
-            val bs = this.blocksOf(f)
+            val bs = this.liveBlocks(f)
             var epList = Buf<U32>()
             var epFor = Buf<U32>()
             for (pk in 0u64 until phis.len) {
@@ -455,7 +455,7 @@ partial fun M.simplifyCfg(&mut this, f: U32): Bool {
     this.removeUnreachable(f)
     var c = newCfg()
     this.predLists(f, c)
-    val bs = this.blocksOf(f)
+    val bs = this.liveBlocks(f)
     val e = this.fEntry[f.toU64()]
     var dirty = Buf<U8>.zeros(this.nLocB(f))
     var fw = this.fwdNew(f)
@@ -629,7 +629,7 @@ partial fun M.layoutBlocks(&mut this, f: U32) {
   val nb = this.nLocB(f)
   val e = this.fEntry[f.toU64()]
   var isCold = Buf<U8>.zeros(nb)
-  val bs0 = this.blocksOf(f)
+  val bs0 = this.liveBlocks(f)
   for (q in 0u64 until bs0.len) {
     if (this.isColdBlk(c, bs0[q], e)) { isCold[this.lb(bs0[q].toU64())] = 1u8 }
   }
@@ -696,11 +696,12 @@ partial fun M.layoutBlocks(&mut this, f: U32) {
 // ---- preheaders ----
 // make sure every loop header has a single outside predecessor ending in BR header; true when
 // the CFG changed
-partial fun M.ensurePreheaders(&mut this, f: U32): Bool {
-  var c = newCfg()
-  this.computeCfg(f, c)
-  var lp = newLoops()
-  this.findLoops(f, c, lp)
+// c and lp become the blocks and loops of f with its preheaders (known: they are those of f already)
+partial fun M.ensurePreheaders(&mut this, f: U32, c: &mut Cfg, lp: &mut Loops, known: Bool) {
+  if (!known) {
+    this.computeCfg(f, c)
+    this.findLoops(f, c, lp)
+  }
   var changed = false
   // a new preheader only changes the predecessors of its own header: one walk makes them all
   for (l in 0u64 until lp.header.len) {
@@ -722,7 +723,10 @@ partial fun M.ensurePreheaders(&mut this, f: U32): Bool {
       changed = true
     }
   }
-  changed
+  if (changed) {
+    this.computeCfg(f, c)
+    this.findLoops(f, c, lp)
+  }
 }
 
 partial fun M.makePreheader(&mut this, f: U32, h: U32, outs: &Buf<U32>) {
@@ -763,18 +767,19 @@ partial fun M.makePreheader(&mut this, f: U32, h: U32, outs: &Buf<U32>) {
 }
 
 // ---- LICM ----
-// is [addr + off] known readable at the end of `pre`: an access to the same base within the
-// same 24-byte object header exists in pre or a block dominating it
+// is [addr + off] known readable at the end of `pre`: an access to the same place exists in pre, or
+// one to the same base within the same 24-byte object header in pre or a block dominating it
 partial fun M.derefBefore(&this, addr: U32, off: U64, c: &Cfg, pre: U32): Bool {
-  if (off >= 24u64) { return false }
   var b = pre
   var steps = 0u64
   while (b != NONE && steps < 64u64) {
     var i = this.bFirst[b.toU64()]
     while (i != NONE) {
       val op = this.iOp[i.toU64()]
-      if (op == O_LOAD && this.iA[i.toU64()] == addr && this.iImm[i.toU64()] < 24u64) { return true }
-      if (op == O_STORE && this.iB[i.toU64()] == addr && this.iImm[i.toU64()] < 24u64) { return true }
+      if ((op == O_LOAD && this.iA[i.toU64()] == addr) || (op == O_STORE && this.iB[i.toU64()] == addr)) {
+        val at = this.iImm[i.toU64()]
+        if ((at == off && b == pre) || (at < 24u64 && off < 24u64)) { return true }
+      }
       i = this.iNext[i.toU64()]
     }
     val d = c.idom[this.lb(b.toU64())]
@@ -795,12 +800,9 @@ partial fun M.preheaderOf(&this, c: &Cfg, lp: &Loops, l: U32): U32 {
   pre
 }
 
-partial fun M.licm(&mut this, f: U32): U64 {
-  val made = this.ensurePreheaders(f)
-  var c = newCfg()
-  this.computeCfg(f, c)
-  var lp = newLoops()
-  this.findLoops(f, c, lp)
+// (for c, lp and known see ensurePreheaders; no block changes after that)
+partial fun M.licm(&mut this, f: U32, c: &mut Cfg, lp: &mut Loops, known: Bool): U64 {
+  this.ensurePreheaders(f, c, lp, known)
   val nb = this.nLocB(f)
   var moved = 0u64
   // the blocks of the current loop (set for its body, cleared after it)
@@ -825,14 +827,14 @@ partial fun M.licm(&mut this, f: U32): U64 {
         }
       }
       sortKV(rk, rb)
-      // memory effects of the loop: stores (their addresses) and calls
+      // memory effects of the loop: stores and calls
       var stores = Buf<U32>()
       var hasCall = false
       for (k in 0u64 until lp.bodyCnt[l].toU64()) {
         var i = this.bFirst[lp.body[s0 + k].toU64()]
         while (i != NONE) {
           val op = this.iOp[i.toU64()]
-          if (op == O_STORE) { stores.push(this.iB[i.toU64()]) }
+          if (op == O_STORE) { stores.push(i) }
           if (wmemBarrier(op)) { hasCall = true }
           i = this.iNext[i.toU64()]
         }
@@ -893,7 +895,7 @@ partial fun M.hoistable(&this, f: U32, i: U32, inL: &Buf<U8>, stores: &Buf<U32>,
     // stores nor its calls change the load
     if (!this.isFrozenParam(f, r)) {
       if (hasCall) { return false }
-      for (k in 0u64 until stores.len) { if (this.mayAlias(f, addr, stores[k])) { return false } }
+      for (k in 0u64 until stores.len) { if (this.mayWrite(f, stores[k], i)) { return false } }
     }
     // speculation: header loads execute whenever the loop is entered; otherwise only object
     // headers (a parameter / slot / global root, small offset) are always readable, and of a

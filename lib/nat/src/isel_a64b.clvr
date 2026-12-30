@@ -11,6 +11,7 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val b = m.iB[ii]
   val sf = sfOf(t)
   val narrowT = t == T_I8 || t == T_I16
+  val clean = narrowT && !this.isLow(m, i)     // the upper bits must be zero
   if (op == O_ADD || op == O_SUB) {
     var x = a
     var y = b
@@ -75,7 +76,7 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
         return
       }
     }
-    val d0 = if (narrowT) mf.newVreg(0u8) else this.reg(m, mf, i)
+    val d0 = if (clean) mf.newVreg(0u8) else this.reg(m, mf, i)
     val rx = this.reg(m, mf, x)
     if (this.isConst(m, y) && (addImmOk(this.cval(m, y) & tyMask(t)) || addImmOk((0u64 -% this.cval(m, y)) & tyMask(t)))) {
       val cv = this.cval(m, y) & tyMask(t)
@@ -97,7 +98,7 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       val z = this.e(mf, if (op == O_ADD) A_ADD else A_SUB, d0, rx, __h24, 0u64, sf)
     }
     val __h25 = this.reg(m, mf, i)
-    if (narrowT) { this.narrow(mf, __h25, d0, t) }
+    if (clean) { this.narrow(mf, __h25, d0, t) }
     return
   }
   if (op == O_AND || op == O_OR || op == O_XOR) {
@@ -123,6 +124,7 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
         return
       }
     }
+    if ((op == O_AND || op == O_OR) && this.selShifted(m, mf, i, d)) { return }
     // x & ~y -> bic, ~x & y -> bic, x | ~y -> orn, ~x | y -> orn
     val yi = y.toU64()
     val xi = x.toU64()
@@ -142,6 +144,10 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
         return
       }
     }
+    if (op == O_AND && this.fused[m.li(x.toU64())] == 6u8) {
+      this.extract(m, mf, d, x, bitWidth(this.cval(m, y) & tyMask(t)))
+      return
+    }
     val rx = this.reg(m, mf, x)
     if (this.isConst(m, y)) {
       val cv = this.cval(m, y) & tyMask(t)
@@ -157,12 +163,12 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_MUL) {
-    val d0 = if (narrowT) mf.newVreg(0u8) else this.reg(m, mf, i)
+    val d0 = if (clean) mf.newVreg(0u8) else this.reg(m, mf, i)
     val __h28 = this.reg(m, mf, a)
     val __h29 = this.reg(m, mf, b)
     val z = this.e3(mf, A_MADD, d0, __h28, __h29, 31u32, 0u64, sf)
     val __h30 = this.reg(m, mf, i)
-    if (narrowT) { this.narrow(mf, __h30, d0, t) }
+    if (clean) { this.narrow(mf, __h30, d0, t) }
     return
   }
   if (op == O_UMULH || op == O_SMULH) {
@@ -198,7 +204,7 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val w = tyBits(t)
     var ra = this.reg(m, mf, a)
     if (op == O_ASHR && narrowT) { ra = this.sext(mf, ra, t) }
-    val d0 = if (narrowT && op != O_LSHR) mf.newVreg(0u8) else this.reg(m, mf, i)
+    val d0 = if (narrowT && (op == O_ASHR || (op == O_SHL && clean))) mf.newVreg(0u8) else this.reg(m, mf, i)
     if (this.isConst(m, b)) {
       val k = this.cval(m, b) & (w - 1u64)
       val ww = if (sf == 1u64) 64u64 else 32u64
@@ -215,7 +221,7 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       val z = this.e(mf, if (op == O_SHL) A_LSLV else if (op == O_LSHR) A_LSRV else A_ASRV, d0, ra, __h36, 0u64, sf)
     }
     val __h37 = this.reg(m, mf, i)
-    if (narrowT && op != O_LSHR) { this.narrow(mf, __h37, d0, t) }
+    if (narrowT && (op == O_ASHR || (op == O_SHL && clean))) { this.narrow(mf, __h37, d0, t) }
     return
   }
   if (op == O_ROTR || op == O_ROTL) {
@@ -286,6 +292,10 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
   }
   if (op == O_TRUNC) {
     val d = this.reg(m, mf, i)
+    if (this.fused[m.li(a.toU64())] == 6u8) {
+      this.extract(m, mf, d, a, tyBits(t))
+      return
+    }
     val ra = this.reg(m, mf, a)
     if (t == T_I32) {
       if (zero32(m, a, 0u64) || this.trunc32NoExt(m, i)) { this.mov(mf, d, ra) }
@@ -374,6 +384,50 @@ partial fun zero32(m: &M, v: U32, d: U64): Bool {
   if ((op == O_UDIV || op == O_UREM) && m.iTy[vi] == T_I64) { return zero32(m, m.iA[vi], d + 1u64) }
   op == O_CLZ || op == O_CTZ || op == O_POPCNT || (op == O_SELECT && zero32(m, m.iB[vi], d + 1u64) && zero32(m, m.iC[vi], d + 1u64))
 }
+
+// ---- narrow values with dirty upper bits ----
+// An 8 / 16-bit value has zeros above it in its register. The result of an add, sub, mul or shl
+// whose users all read its low bits only (low = 0) does without: nothing cuts it to its width.
+partial fun Isel.prepLow(&mut this, m: &M, bs: &Buf<U32>) {
+  this.low.clear()
+  if (m.regs[R_OPT] < 2u64 || (m.regs[R_PASSMASK] & PM_POSTRA) == 0u64) { return }
+  var any = false
+  for (k in 0u64 until bs.len) {
+    var i = m.bFirst[bs[k].toU64()]
+    while (i != NONE && !any) {
+      if (lowOp(m, i)) { any = true }
+      i = m.iNext[i.toU64()]
+    }
+  }
+  if (!any) { return }
+  this.low = Buf<U8>.zeros(this.fused.len)
+  var ops = Buf<U32>()
+  for (k in 0u64 until bs.len) {
+    var i = m.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (!lowOp(m, i)) { this.low[m.li(i.toU64())] = 1u8 }
+      m.operandsInto(i, ops)
+      for (q in 0u64 until ops.len) {
+        if (ops[q] != NONE && !this.lowUse(m, i, ops[q])) { this.low[m.li(ops[q].toU64())] = 1u8 }
+      }
+      i = m.iNext[i.toU64()]
+    }
+  }
+}
+partial fun lowOp(m: &M, i: U32): Bool {
+  val op = m.iOp[i.toU64()]
+  val t = m.iTy[i.toU64()]
+  (t == T_I8 || t == T_I16) && (op == O_ADD || op == O_SUB || op == O_MUL || op == O_SHL)
+}
+// does instruction i read only the low bits of its operand v, one of lowOp?
+partial fun Isel.lowUse(&this, m: &M, i: U32, v: U32): Bool {
+  val ii = i.toU64()
+  val op = m.iOp[ii]
+  if (op == O_ADD || op == O_SUB || op == O_MUL || op == O_TRUNC || op == O_SEXT) { return true }
+  if (op == O_SHL || op == O_STORE) { return m.iB[ii] != v }
+  op == O_AND && (this.isConst(m, m.iA[ii]) || this.isConst(m, m.iB[ii]))
+}
+partial fun Isel.isLow(&this, m: &M, i: U32): Bool = this.low.len != 0u64 && this.low[m.li(i.toU64())] == 0u8
 
 // true when every use of a T_I32 trunc lives in the same block and only reads its low 32 bits
 partial fun Isel.trunc32NoExt(&this, m: &M, i: U32): Bool {
@@ -662,4 +716,850 @@ partial fun Isel.vecInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   val z = this.e(mf, aop, d, ra, rb, 0u64, aux)
+}
+
+// ---- bit fields, shifted operands ----
+
+// the number of low ones when v is 2^n - 1 (n > 0), else 0
+partial fun bitWidth(v: U64): U64 = if (v != 0u64 && (v & (v +% 1u64)) == 0u64) 64u64 - clz(v) else 0u64
+
+// is v a shift by a constant below its width?
+partial fun Isel.constShift(&this, m: &M, v: U32): Bool {
+  val vi = v.toU64()
+  val t = m.iTy[vi]
+  m.iOp[vi] >= O_SHL && m.iOp[vi] <= O_ROTL && (t == T_I32 || t == T_I64) && this.isConst(m, m.iB[vi]) && this.cval(m, m.iB[vi]) < tyBits(t)
+}
+
+// instructions that become part of user i: (x >> s) & (2^w - 1) and trunc (x >> s) are one ubfx,
+// AND / OR take one shifted register, (x << w - k) | (y >> k) is extr, a branch on one bit is tbz
+partial fun Isel.prepBits(&mut this, m: &M, i: U32) {
+  val ii = i.toU64()
+  val op = m.iOp[ii]
+  val t = m.iTy[ii]
+  val a = m.iA[ii]
+  if (op == O_TRUNC || (op == O_AND && (t == T_I32 || t == T_I64) && this.isConst(m, m.iB[ii]) && bitWidth(this.cval(m, m.iB[ii]) & tyMask(t)) != 0u64)) {
+    val ai = a.toU64()
+    if (m.iOp[ai] == O_LSHR && this.constShift(m, a) && this.fusable(m, a, i) && this.fused[m.li(ai)] == 0u8 &&
+        (op == O_AND || t != T_I32 || !(zero32(m, a, 0u64) || this.trunc32NoExt(m, i)))) {
+      this.fused[m.li(ai)] = 6u8
+    }
+    return
+  }
+  if ((op == O_AND || op == O_OR) && (t == T_I32 || t == T_I64)) {
+    val b = m.iB[ii]
+    if (a == b || this.isConst(m, a) || this.isConst(m, b)) { return }
+    if (m.iOp[a.toU64()] == O_XOR || m.iOp[b.toU64()] == O_XOR) { return }
+    val sa = this.constShift(m, a) && this.fusable(m, a, i) && this.fused[m.li(a.toU64())] == 0u8
+    val sb = this.constShift(m, b) && this.fusable(m, b, i) && this.fused[m.li(b.toU64())] == 0u8
+    if (sa && sb && op == O_OR && this.extrOf(m, a, b) != NONE) {
+      this.fused[m.li(a.toU64())] = 7u8
+      this.fused[m.li(b.toU64())] = 7u8
+    } else if (sb) { this.fused[m.li(b.toU64())] = 1u8 }
+    else if (sa) { this.fused[m.li(a.toU64())] = 1u8 }
+    return
+  }
+  if ((op == O_CBR || op == O_TRAPIF) && !this.isConst(m, a) && this.bitTests(m)) {
+    // trunc.i1 only for its branch
+    val ai = a.toU64()
+    if (m.iOp[ai] == O_TRUNC && m.iTy[ai] == T_I1 && this.fusable(m, a, i) && this.fused[m.li(ai)] == 0u8) { this.fused[m.li(ai)] = 5u8 }
+  }
+}
+
+// may this function test bits with tbz / tbnz, and branch through tables? One that handles secrets
+// keeps the branches its source has.
+partial fun Isel.bitTests(&this, m: &M): Bool = (m.fFlags[this.regs[IS_FN]] & FF_SECRET) == 0u64
+
+// of the shifts a and b in a | b: the one to the right when together they are an extr, else NONE
+partial fun Isel.extrOf(&this, m: &M, a: U32, b: U32): U32 {
+  val oa = m.iOp[a.toU64()]
+  val ob = m.iOp[b.toU64()]
+  val sum = this.cval(m, m.iB[a.toU64()]) + this.cval(m, m.iB[b.toU64()])
+  if (sum != tyBits(m.iTy[a.toU64()])) { return NONE }
+  if (oa == O_SHL && ob == O_LSHR) { b } else if (oa == O_LSHR && ob == O_SHL) { a } else { NONE }
+}
+
+// d <- the w bits of x from bit s on, where v = x >> s
+partial fun Isel.extract(&mut this, m: &M, mf: &mut Mf, d: U32, v: U32, w: U64) {
+  val vi = v.toU64()
+  val s = this.cval(m, m.iB[vi])
+  val bits = tyBits(m.iTy[vi])
+  val top = if (s + w > bits) bits - 1u64 else s + w - 1u64
+  val r = this.reg(m, mf, m.iA[vi])
+  val z = this.e(mf, A_UBFM, d, r, NONE, (s << 8u64) | top, sfOf(m.iTy[vi]))
+}
+
+// AND / OR i with a shifted operand, or an extr (prepBits)
+partial fun Isel.selShifted(&mut this, m: &M, mf: &mut Mf, i: U32, d: U32): Bool {
+  val ii = i.toU64()
+  val t = m.iTy[ii]
+  if (t != T_I32 && t != T_I64) { return false }
+  var x = m.iA[ii]
+  var y = m.iB[ii]
+  if (this.fused[m.li(x.toU64())] == 7u8) {
+    val lo = this.extrOf(m, x, y)
+    val hi = if (lo == x) y else x
+    val rn = this.reg(m, mf, m.iA[hi.toU64()])
+    val rm = this.reg(m, mf, m.iA[lo.toU64()])
+    val k = this.cval(m, m.iB[lo.toU64()])
+    val z = this.e(mf, A_EXTR, d, rn, rm, k, sfOf(t))
+    return true
+  }
+  if (this.fused[m.li(x.toU64())] == 1u8) {
+    x = m.iB[ii]
+    y = m.iA[ii]
+  }
+  val yi = y.toU64()
+  val sh = m.iOp[yi]
+  if (this.fused[m.li(yi)] != 1u8 || sh < O_SHL || sh > O_ROTL) { return false }
+  val k = this.cval(m, m.iB[yi])
+  val amount = if (sh == O_ROTL) (tyBits(t) - k) % tyBits(t) else k
+  val kind = if (sh == O_ROTL) 3u64 else (sh - O_SHL).toU64()
+  val rx = this.reg(m, mf, x)
+  val ry = this.reg(m, mf, m.iA[yi])
+  val z = this.e(mf, if (m.iOp[ii] == O_AND) A_AND else A_ORR, d, rx, ry, (kind << 6u64) | amount, sfOf(t))
+  true
+}
+
+// the second operand of a select computed by it: x + 1 (csinc), 0 - x (csneg), ~x (csinv), or 0
+partial fun Isel.selFold(&this, m: &M, v: U32): U8 {
+  val vi = v.toU64()
+  val t = m.iTy[vi]
+  val op = m.iOp[vi]
+  if (op == O_ADD && this.isConst(m, m.iB[vi]) && this.cval(m, m.iB[vi]) == 1u64) { return A_CSINC }
+  if (op == O_SUB && this.isConst(m, m.iA[vi]) && (this.cval(m, m.iA[vi]) & tyMask(t)) == 0u64) { return A_CSNEG }
+  if (op == O_XOR && this.isConst(m, m.iB[vi]) && (this.cval(m, m.iB[vi]) & tyMask(t)) == tyMask(t)) { return A_CSINV }
+  0u8
+}
+partial fun Isel.selFoldReg(&mut this, m: &M, mf: &mut Mf, v: U32): U32 =
+  this.reg(m, mf, if (m.iOp[v.toU64()] == O_SUB) m.iB[v.toU64()] else m.iA[v.toU64()])
+// an operand of a select: 0 is xzr
+partial fun Isel.selOp(&mut this, m: &M, mf: &mut Mf, v: U32): U32 {
+  if (this.isConst(m, v) && this.cval(m, v) == 0u64 && clsOf(m.iTy[v.toU64()]) == 0u8 && this.vr[m.li(v.toU64())] == NONE) { return 31u32 }
+  this.reg(m, mf, v)
+}
+
+// ---- conditions ----
+// `a && b`, `a || b` and `!a` of compares and Bools, each used once in one block, set the flags with
+// cmp and one ccmp per further operand: with the value so far true iff cc, `ccmp y, z, #f, cc`
+// compares only when it is, and else leaves flags f for which y ? z does not hold (an OR: only when
+// it is not, and f for which it does).
+
+// operands of condition node v: (kind 1 and, 2 or, 3 not, 0 none; a; b)
+partial fun Isel.condNode(&this, m: &M, v: U32): (U8, U32, U32) {
+  val vi = v.toU64()
+  val op = m.iOp[vi]
+  if (m.iTy[vi] != T_I1) { return (0u8, NONE, NONE) }
+  val a = m.iA[vi]
+  val b = m.iB[vi]
+  if (op == O_AND || op == O_OR) {
+    if (a == b || this.isConst(m, a) || this.isConst(m, b)) { return (0u8, NONE, NONE) }
+    return (if (op == O_AND) 1u8 else 2u8, a, b)
+  }
+  if (op == O_XOR && this.isConst(m, b) && (this.cval(m, b) & 1u64) == 1u64 && !this.isConst(m, a)) { return (3u8, a, NONE) }
+  if (op == O_SELECT && !this.isConst(m, a)) {
+    val c = m.iC[vi]
+    if (this.isConst(m, c) && (this.cval(m, c) & 1u64) == 0u64 && !this.isConst(m, b) && a != b) { return (1u8, a, b) }
+    if (this.isConst(m, b) && (this.cval(m, b) & 1u64) == 1u64 && !this.isConst(m, c) && a != c) { return (2u8, a, c) }
+  }
+  (0u8, NONE, NONE)
+}
+// v as an operand of condition i: 1 a compare, 2 a node, 3 a register, 0 none of them
+partial fun Isel.condKind(&this, m: &M, v: U32, i: U32): U8 {
+  val vi = v.toU64()
+  val fu = this.fused[m.li(vi)]
+  if (this.fusable(m, v, i)) {
+    if (m.iOp[vi] == O_ICMP && (fu == 0u8 || fu == 2u8)) { return 1u8 }
+    if (m.iOp[vi] == O_FCMP && (fu == 0u8 || fu == 2u8)) { return 4u8 }
+    if (fu == FU_ROOT) { return 2u8 }
+  }
+  // (a carry may be only in the flags)
+  if (fu == 0u8 && m.iOp[vi] != O_ADCO && m.iOp[vi] != O_SBCO) 3u8 else 0u8
+}
+// the value and mask that AND x (fused 4) tests: of (y >> s) & k that is y with k << s
+partial fun Isel.tested(&this, m: &M, x: U32): (U32, U64) {
+  val xi = x.toU64()
+  val a = m.iA[xi]
+  val tm = tyMask(m.iTy[xi])
+  val k = this.cval(m, m.iB[xi]) & tm
+  if (this.fused[m.li(a.toU64())] != 6u8) { return (a, k) }
+  (m.iA[a.toU64()], (k << this.cval(m, m.iB[a.toU64()])) & tm)
+}
+// can operand v follow in a ccmp (a compare of integers or a register, under any number of `!`)?
+partial fun Isel.condLeaf(&this, m: &M, v: U32): Bool {
+  var x = v
+  while (this.fused[m.li(x.toU64())] >= FU_COND && m.iOp[x.toU64()] == O_XOR) { x = m.iA[x.toU64()] }
+  this.fused[m.li(x.toU64())] < FU_COND && m.iOp[x.toU64()] != O_FCMP
+}
+partial fun Isel.prepCond(&mut this, m: &M, i: U32) {
+  val ii = i.toU64()
+  val op = m.iOp[ii]
+  if (op == O_CBR || op == O_TRAPIF || op == O_SELECT) {
+    // the condition of a branch, trap or select stays in the flags
+    val c = m.iA[ii]
+    if (this.fused[m.li(c.toU64())] == FU_ROOT && this.fusable(m, c, i) && (op != O_SELECT || (m.iB[ii] != c && m.iC[ii] != c))) {
+      this.fused[m.li(c.toU64())] = FU_COND
+    }
+  }
+  val (kind, a, b) = this.condNode(m, i)
+  if (kind == 0u8) { return }
+  // (a select whose condition was taken above is that select's own operand here)
+  if (op == O_SELECT && this.fused[m.li(a.toU64())] == FU_COND) { this.fused[m.li(a.toU64())] = FU_ROOT }
+  val ka = this.condKind(m, a, i)
+  if (kind == 3u8) {
+    if (ka != 1u8 && ka != 2u8 && ka != 4u8) { return }
+    this.condTake(m, a, ka)
+    this.fused[m.li(ii)] = FU_ROOT
+    return
+  }
+  val kb = this.condKind(m, b, i)
+  if (ka == 0u8 || kb == 0u8 || (ka == 3u8 && kb == 3u8) || !(this.condLeaf(m, a) || this.condLeaf(m, b))) {
+    if (op == O_SELECT && ka == 2u8) { this.fused[m.li(a.toU64())] = FU_COND }
+    return
+  }
+  this.condTake(m, a, ka)
+  this.condTake(m, b, kb)
+  this.fused[m.li(ii)] = FU_ROOT
+}
+partial fun Isel.condTake(&mut this, m: &M, v: U32, kind: U8) {
+  if (kind == 1u8 || kind == 4u8) {
+    this.fused[m.li(v.toU64())] = 2u8
+    // ccmp has no form of tst: the AND gets a register
+    val x = m.iA[v.toU64()]
+    if (this.fused[m.li(x.toU64())] == 4u8) { this.fused[m.li(x.toU64())] = 0u8 }
+  }
+  if (kind == 2u8) { this.fused[m.li(v.toU64())] = FU_COND }
+}
+// does user i read condition c from the flags (flagsFor)?
+partial fun Isel.condInFlags(&this, m: &M, c: U32, i: U32): Bool {
+  val ci = c.toU64()
+  val fu = this.fused[m.li(ci)]
+  fu == FU_COND || ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && (fu == 2u8 || (this.uses[m.li(ci)] == 1u32 && m.iNext[ci] == i)))
+}
+// set the flags for condition v; the AArch64 condition that holds iff v does
+partial fun Isel.condFlags(&mut this, m: &M, mf: &mut Mf, v: U32): U64 {
+  val vi = v.toU64()
+  if (this.fused[m.li(vi)] >= FU_COND) {
+    val (kind, a, b) = this.condNode(m, v)
+    if (kind == 3u8) { return this.condFlags(m, mf, a) ^ 1u64 }
+    val swap = !this.condLeaf(m, b)
+    var y = if (swap) a else b
+    val cc = this.condFlags(m, mf, if (swap) b else a)
+    var inv = 0u64
+    while (this.fused[m.li(y.toU64())] >= FU_COND) {
+      inv = inv ^ 1u64
+      y = m.iA[y.toU64()]
+    }
+    return this.ccmp(m, mf, y, if (kind == 1u8) cc else cc ^ 1u64, kind == 2u8, inv)
+  }
+  if (m.iOp[vi] == O_ICMP || m.iOp[vi] == O_FCMP) { return this.emitCmp(m, mf, m.iA[vi], m.iB[vi], m.iImm[vi]) }
+  val r = this.reg(m, mf, v)
+  val z = this.e(mf, A_CMPI, NONE, r, NONE, 0u64, 0u64)
+  AC_NE
+}
+// flags for which condition cc holds
+partial fun flagsWith(cc: U64): U64 =
+  if (cc == AC_EQ || cc == AC_LE) 4u64 else if (cc == AC_HS || cc == AC_HI) 2u64
+  else if (cc == AC_MI || cc == AC_LT) 8u64 else if (cc == AC_VS) 1u64 else 0u64
+// compare leaf v when cond holds, else set flags for which v (after inv) is `other`; its condition
+partial fun Isel.ccmp(&mut this, m: &M, mf: &mut Mf, v: U32, cond: U64, other: Bool, inv: U64): U64 {
+  val vi = v.toU64()
+  var cc = AC_NE
+  var rx = NONE
+  var ry = NONE
+  var imm = 0u64
+  var aux = 2u64
+  if (m.iOp[vi] == O_ICMP && this.fused[m.li(vi)] == 2u8) {
+    var x = m.iA[vi]
+    var y = m.iB[vi]
+    var icc = m.iImm[vi]
+    val t = m.iTy[x.toU64()]
+    if (this.isConst(m, x) && !this.isConst(m, y)) {
+      x = m.iB[vi]
+      y = m.iA[vi]
+      icc = swapCC(icc)
+    }
+    val narrowS = icc >= CC_SLT && (t == T_I8 || t == T_I16)
+    cc = a64cc(icc)
+    rx = this.reg(m, mf, x)
+    if (narrowS) { rx = this.sext(mf, rx, t) }
+    val sf = sfOf(t)
+    val k = this.cval(m, y) & tyMask(t)
+    val neg = (0u64 -% k) & tyMask(t)
+    if (this.isConst(m, y) && k < 32u64) {
+      imm = k
+      aux = sf | 2u64
+    } else if (this.isConst(m, y) && neg < 32u64 && (t == T_I32 || t == T_I64)) {
+      imm = neg
+      aux = sf | 6u64
+    } else {
+      ry = this.reg(m, mf, y)
+      if (narrowS) { ry = this.sext(mf, ry, t) }
+      aux = sf
+    }
+  } else { rx = this.reg(m, mf, v) }
+  cc = cc ^ inv
+  val fl = flagsWith(if (other) cc else cc ^ 1u64)
+  val z = this.e(mf, A_CCMP, NONE, rx, ry, imm | (fl << 8u64) | (cond << 12u64), aux)
+  cc
+}
+// condition i as a value
+partial fun Isel.condReg(&mut this, m: &M, mf: &mut Mf, i: U32) {
+  val cc = this.flagsFor(m, mf, i)
+  val d = this.reg(m, mf, i)
+  val z = this.e(mf, A_CSET, d, NONE, NONE, cc, 0u64)
+}
+
+// CBR / TRAPIF i on one bit, the sign, or the low 32 bits of a register: tbz / tbnz / cbz w. The
+// branch goes to tb, else to fb (NONE: the next instruction); next = the block that follows.
+partial fun Isel.bitBranch(&mut this, m: &M, mf: &mut Mf, i: U32, tb: U32, fb: U32, next: U32): Bool {
+  if (!this.bitTests(m)) { return false }
+  val c = m.iA[i.toU64()]
+  val ci = c.toU64()
+  var r = NONE
+  var bit = 0u64
+  var set = true         // to tb when the bit is set (word: when the value is not 0)
+  var word = false
+  if (this.fused[m.li(ci)] == 5u8) {
+    r = m.iA[ci]
+    if (this.fused[m.li(r.toU64())] == 6u8) {
+      bit = this.cval(m, m.iB[r.toU64()])
+      r = m.iA[r.toU64()]
+    }
+  } else if (m.iOp[ci] == O_ICMP && this.uses[m.li(ci)] == 1u32 && this.regs[IS_CMP] != ci && this.condInFlags(m, c, i) && this.isConst(m, m.iB[ci])) {
+    val cc = m.iImm[ci]
+    val x = m.iA[ci]
+    val t = m.iTy[x.toU64()]
+    if ((this.cval(m, m.iB[ci]) & tyMask(t)) != 0u64) { return false }
+    if ((cc == CC_EQ || cc == CC_NE) && this.fused[m.li(x.toU64())] == 4u8) {
+      val (src, k) = this.tested(m, x)
+      set = cc == CC_NE
+      if (k == 0xFFFFFFFFu64) { word = true } else if ((k & (k - 1u64)) == 0u64) { bit = ctz(k) } else { return false }
+      r = src
+    } else if ((cc == CC_SLT || cc == CC_SGE) && !this.isConst(m, x)) {
+      bit = tyBits(t) - 1u64
+      set = cc == CC_SLT
+      r = x
+    } else { return false }
+  } else { return false }
+  val rr = this.reg(m, mf, r)
+  val onSet = if (word) A_CBNZ else A_TBNZ
+  val onClear = if (word) A_CBZ else A_TBZ
+  val aux = 1u64 | (if (word) 2u64 else bit << 8u64)
+  if (fb != NONE && tb == next) {
+    val z = mf.add(if (set) onClear else onSet, SH_BR, NONE, rr, NONE, NONE, fb.toU64(), aux)
+    return true
+  }
+  val z = mf.add(if (set) onSet else onClear, SH_BR, NONE, rr, NONE, NONE, tb.toU64(), aux)
+  if (fb != NONE && fb != next) { val z2 = mf.add(A_B, SH_BR, NONE, NONE, NONE, NONE, fb.toU64(), 0u64) }
+  true
+}
+
+// ---- switches ----
+// The front end tests the keys of a switch one after another. A chain of blocks that compare one
+// value with constants for equality becomes a binary search over clusters: runs of at least SW_MIN
+// keys that fill half of their range are jump tables, other keys are compared. The search uses the
+// MIR blocks of the chain, which are otherwise empty. Functions that handle secrets keep the chain.
+const PM_SWITCH: U64 = 8192u64    // R_PASSMASK bits of the back ends (--passes)
+const PM_POSTRA: U64 = 16384u64
+const SW_MIN: U64 = 6u64          // keys of a table
+const SW_SEARCH: U64 = 8u64       // keys of a search without a table
+const SW_KEYS: U64 = 1024u64
+const SW_SPAN: U64 = 4096u64
+
+data Sw(
+  val key: Buf<U64>,     // the keys of all switches, ascending in each, and their IR blocks
+  val tgt: Buf<U64>,
+  val cLo: Buf<U32>,     // clusters: keys cLo .. cHi; a table when they differ
+  val cHi: Buf<U32>,
+  val of: Buf<U32>,      // per switch: the IR value, the default IR block, its IR blocks pool[from .. to]
+  val dfl: Buf<U32>,
+  val from: Buf<U32>,
+  val to: Buf<U32>,
+  val pool: Buf<U32>,    // IR blocks of the chains, the head first, then in layout order
+  val next: Buf<U32>,    // per switch: the first free block of its pool
+  val node: Buf<U32>,    // per MIR block: the switch it is a part of (NONE), and the clusters it decides
+  val nLo: Buf<U32>,
+  val nHi: Buf<U32>
+)
+partial fun newSw(): Sw = Sw(Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
+
+// block b ends in `v == constant`: (v, the constant, the block for equal, the other), or v = NONE
+partial fun Isel.swTest(&this, m: &M, b: U32): (U32, U64, U32, U32) {
+  val e = m.bLast[b.toU64()]
+  if (e == NONE || m.iOp[e.toU64()] != O_CBR) { return (NONE, 0u64, NONE, NONE) }
+  val c = m.iA[e.toU64()].toU64()
+  if (m.iOp[c] != O_ICMP || m.iImm[c] > CC_NE || m.iBlk[c] != b || this.uses[m.li(c)] != 1u32) { return (NONE, 0u64, NONE, NONE) }
+  val v = m.iA[c]
+  val t = m.iTy[v.toU64()]
+  if (!this.isConst(m, m.iB[c]) || this.isConst(m, v) || (t != T_I8 && t != T_I16 && t != T_I32 && t != T_I64)) { return (NONE, 0u64, NONE, NONE) }
+  val eq = m.iImm[c] == CC_EQ
+  val yes = m.iB[e.toU64()]
+  val no = m.iC[e.toU64()]
+  (v, this.cval(m, m.iB[c]) & tyMask(t), if (eq) yes else no, if (eq) no else yes)
+}
+// nothing in b but its test and constants
+partial fun Isel.swBare(&this, m: &M, b: U32): Bool {
+  val e = m.bLast[b.toU64()]
+  val c = m.iA[e.toU64()]
+  var i = m.bFirst[b.toU64()]
+  while (i != NONE) {
+    val op = m.iOp[i.toU64()]
+    if (op != O_CONST && op != O_NOP && i != e && i != c) { return false }
+    i = m.iNext[i.toU64()]
+  }
+  true
+}
+
+partial fun Isel.findSwitches(&mut this, m: &M, f: U32, bs: &Buf<U32>) {
+  this.sw.node.clear()
+  if (m.regs[R_OPT] < 2u64 || (m.regs[R_PASSMASK] & PM_SWITCH) == 0u64 || (m.fFlags[f.toU64()] & FF_SECRET) != 0u64 || bs.len <= SW_MIN) { return }
+  var tests = 0u64
+  for (k in 0u64 until bs.len) {
+    val (v, key, hit, miss) = this.swTest(m, bs[k])
+    if (v != NONE) { tests = tests + 1u64 }
+  }
+  if (tests < SW_MIN) { return }
+  var preds = Buf<U32>.zeros(m.nLocB(f))
+  for (k in 0u64 until bs.len) {
+    val ss = m.succs(bs[k])
+    for (q in 0u64 until ss.len) { preds[m.lb(ss[q].toU64())] = preds[m.lb(ss[q].toU64())] + 1u32 }
+  }
+  var seen = Buf<U8>.zeros(bs.len)
+  this.sw = newSw()
+  for (k in 0u64 until bs.len) {
+    if (seen[k] == 0u8) { this.findSwitch(m, bs, k, preds, seen) }
+  }
+}
+
+partial fun Isel.findSwitch(&mut this, m: &M, bs: &Buf<U32>, k: U64, preds: &Buf<U32>, seen: &mut Buf<U8>) {
+  val head = bs[k]
+  val (v, key0, hit0, miss0) = this.swTest(m, head)
+  if (v == NONE) { return }
+  var keys = Buf<U64>()
+  var tgts = Buf<U64>()
+  var at = Buf<U64>()       // layout positions of the chain after its head
+  keys.push(key0)
+  tgts.push(hit0.toU64())
+  var cur = miss0
+  while (cur != head && keys.len < SW_KEYS && preds[m.lb(cur.toU64())] == 1u32) {
+    val pos = this.mb(m, cur).toU64()
+    val (v2, key, hit, miss) = this.swTest(m, cur)
+    if (v2 != v || pos <= k || pos >= bs.len || seen[pos] != 0u8 || hit == cur || !this.swBare(m, cur)) { break }
+    keys.push(key)
+    tgts.push(hit.toU64())
+    at.push(pos)
+    seen[pos] = 1u8
+    cur = miss
+  }
+  if (keys.len < SW_MIN) { return }
+  sortKV(keys, tgts)
+  // the first test of a key decides (the sort is stable); clusters
+  val s = this.sw.of.len
+  val k0 = this.sw.key.len
+  for (q in 0u64 until keys.len) {
+    if (q == 0u64 || keys[q] != keys[q - 1u64]) {
+      this.sw.key.push(keys[q])
+      this.sw.tgt.push(tgts[q])
+    }
+  }
+  val k1 = this.sw.key.len
+  val c0 = this.sw.cLo.len
+  var tables = false
+  var q = k0
+  while (q < k1) {
+    var end = q
+    for (j in q + SW_MIN - 1u64 until k1) {
+      val span = this.sw.key[j] - this.sw.key[q]
+      if (span >= SW_SPAN) { break }
+      if (span + 1u64 <= 2u64 * (j - q + 1u64)) { end = j }
+    }
+    if (end != q) { tables = true }
+    this.sw.cLo.push(q.truncU32())
+    this.sw.cHi.push(end.truncU32())
+    q = end + 1u64
+  }
+  if (!tables && k1 - k0 < SW_SEARCH) {
+    while (this.sw.key.len > k0) {
+      this.sw.key.pop()
+      this.sw.tgt.pop()
+    }
+    while (this.sw.cLo.len > c0) {
+      this.sw.cLo.pop()
+      this.sw.cHi.pop()
+    }
+    return
+  }
+  if (this.sw.node.len == 0u64) {
+    for (j in 0u64 until bs.len) {
+      this.sw.node.push(NONE)
+      this.sw.nLo.push(0u32)
+      this.sw.nHi.push(0u32)
+    }
+  }
+  this.sw.of.push(v)
+  this.sw.dfl.push(cur)
+  this.sw.from.push(this.sw.pool.len.truncU32())
+  this.sw.pool.push(head)
+  this.sw.next.push(this.sw.pool.len.truncU32())
+  var order = at.share()
+  sortKV(at, order)
+  for (j in 0u64 until at.len) { this.sw.pool.push(bs[at[j]]) }
+  this.sw.to.push(this.sw.pool.len.truncU32())
+  this.sw.node[k] = s.truncU32()
+  this.sw.nLo[k] = c0.truncU32()
+  this.sw.nHi[k] = (this.sw.cLo.len - 1u64).truncU32()
+  // the tests select to nothing; constants of the chain move to its head (swConsts)
+  for (j in this.sw.from[s].toU64() until this.sw.pool.len) {
+    val e = m.bLast[this.sw.pool[j].toU64()]
+    this.fused[m.li(e.toU64())] = 1u8
+    this.fused[m.li(m.iA[e.toU64()].toU64())] = 1u8
+  }
+}
+
+// the constants of the chain of switch s that need a register, selected at its head block k
+partial fun Isel.swConsts(&mut this, m: &M, s: U64, out: &mut Buf<U32>) {
+  for (j in this.sw.from[s].toU64() + 1u64 until this.sw.to[s].toU64()) {
+    var i = m.bFirst[this.sw.pool[j].toU64()]
+    while (i != NONE) {
+      if (m.iOp[i.toU64()] == O_CONST && this.fused[m.li(i.toU64())] == 0u8) {
+        this.fused[m.li(i.toU64())] = FU_DONE
+        out.push(i)
+      }
+      i = m.iNext[i.toU64()]
+    }
+  }
+}
+// the right half mid .. hi of a search gets the next free block, which comes later in the layout
+partial fun Isel.swSplit(&mut this, m: &M, s: U64, mid: U64, hi: U64): U32 {
+  val j = this.sw.next[s]
+  this.sw.next[s] = j + 1u32
+  val mb = this.mb(m, this.sw.pool[j.toU64()])
+  this.sw.node[mb.toU64()] = s.truncU32()
+  this.sw.nLo[mb.toU64()] = mid.truncU32()
+  this.sw.nHi[mb.toU64()] = hi.truncU32()
+  mb
+}
+// must clusters lo .. hi be split? (up to three keys are compared one after another)
+partial fun Isel.swWide(&this, lo: U64, hi: U64): Bool {
+  if (hi == lo) { return false }
+  if (hi - lo >= 3u64) { return true }
+  for (c in lo until hi + 1u64) { if (this.sw.cLo[c] != this.sw.cHi[c]) { return true } }
+  false
+}
+
+// compare v (register r, type t) with key
+partial fun Isel.swCmp(&mut this, mf: &mut Mf, r: U32, t: U8, key: U64) {
+  val sf = sfOf(t)
+  val neg = (0u64 -% key) & tyMask(t)
+  if (addImmOk(key)) {
+    val z = if (key >= 4096u64) this.e(mf, A_CMPI, NONE, r, NONE, key >> 12u64, sf | 2u64) else this.e(mf, A_CMPI, NONE, r, NONE, key, sf)
+  } else if (addImmOk(neg) && (t == T_I32 || t == T_I64)) {
+    val z = if (neg >= 4096u64) this.e(mf, A_CMPI, NONE, r, NONE, neg >> 12u64, sf | 6u64) else this.e(mf, A_CMPI, NONE, r, NONE, neg, sf | 4u64)
+  } else {
+    val k = mf.newVreg(0u8)
+    this.movi(mf, k, key)
+    val z = this.e(mf, A_CMP, NONE, r, k, 0u64, sf)
+  }
+}
+
+// the part of a switch that MIR block k decides
+partial fun Isel.switchA64(&mut this, m: &M, mf: &mut Mf, k: U64) {
+  val s = this.sw.node[k].toU64()
+  if (this.mb(m, this.sw.pool[this.sw.from[s].toU64()]).toU64() == k) {
+    var cs = Buf<U32>()
+    this.swConsts(m, s, cs)
+    for (j in 0u64 until cs.len) { this.inst(m, mf, cs[j]) }
+  }
+  val v = this.sw.of[s]
+  val t = m.iTy[v.toU64()]
+  val r = this.reg(m, mf, v)
+  val dfl = this.mb(m, this.sw.dfl[s])
+  val lo = this.sw.nLo[k].toU64()
+  var hi = this.sw.nHi[k].toU64()
+  while (this.swWide(lo, hi)) {
+    val mid = (lo + hi + 1u64) / 2u64
+    val right = this.swSplit(m, s, mid, hi)
+    this.swCmp(mf, r, t, this.sw.key[this.sw.cLo[mid].toU64()])
+    val z = mf.add(A_BCC, SH_BR, NONE, NONE, NONE, AC_HS.truncU32(), right.toU64(), 1u64)
+    hi = mid - 1u64
+  }
+  val q0 = this.sw.cLo[lo].toU64()
+  val q1 = this.sw.cHi[lo].toU64()
+  if (q0 == q1) {
+    for (c in lo until hi + 1u64) {
+      val q = this.sw.cLo[c].toU64()
+      val to = this.mb(m, this.sw.tgt[q].truncU32())
+      if (this.sw.key[q] == 0u64) {
+        val z = mf.add(A_CBZ, SH_BR, NONE, r, NONE, NONE, to.toU64(), 1u64)
+      } else {
+        this.swCmp(mf, r, t, this.sw.key[q])
+        val z = mf.add(A_BCC, SH_BR, NONE, NONE, NONE, AC_EQ.truncU32(), to.toU64(), 1u64)
+      }
+    }
+    if (dfl.toU64() != k + 1u64) { val z = mf.add(A_B, SH_BR, NONE, NONE, NONE, NONE, dfl.toU64(), 0u64) }
+    return
+  }
+  // a few entries more are cheaper than a subtraction
+  val first = this.sw.key[q0]
+  val min = if (first <= 4u64) 0u64 else first
+  val span = this.sw.key[q1] - min
+  var idx = r
+  if (min != 0u64) {
+    idx = mf.newVreg(0u8)
+    if (addImmOk(min)) {
+      val z = if (min >= 4096u64) this.e(mf, A_SUBI, idx, r, NONE, min >> 12u64, sfOf(t) | 2u64) else this.e(mf, A_SUBI, idx, r, NONE, min, sfOf(t))
+    } else {
+      val c = mf.newVreg(0u8)
+      this.movi(mf, c, min)
+      val z = this.e(mf, A_SUB, idx, r, c, 0u64, sfOf(t))
+    }
+  }
+  if (!(t == T_I8 && min == 0u64 && span == 255u64)) {
+    this.swCmp(mf, idx, if (t == T_I64) T_I64 else T_I32, span)
+    val z = mf.add(A_BCC, SH_BR, NONE, NONE, NONE, AC_HI.truncU32(), dfl.toU64(), 1u64)
+  }
+  val z = mf.add(A_JT, SH_USE, NONE, idx, NONE, NONE, span + 1u64, if (t == T_I64) 0u64 else 2u64)
+  var q = q0
+  for (j in 0u64 until span + 1u64) {
+    var to = dfl
+    if (this.sw.key[q] == min + j) {
+      to = this.mb(m, this.sw.tgt[q].truncU32())
+      q = q + 1u64
+    }
+    val z2 = mf.add(A_JTE, SH_BR, NONE, NONE, NONE, NONE, to.toU64(), if (j == span) 0u64 else 1u64)
+  }
+}
+
+// ---- rows of a long multiplication ----
+// Schoolbook multiplication adds the row a * b[0 .. n) to x[0 .. n), limb by limb, with a carry word k:
+//   lo = a *% b[j]; hi = mulHi(a, b[j]); u = x[j] + lo (carry c1); s[j] = u + k (carry c2); k = hi + c1 + c2
+// Limb by limb that takes four additions, and k goes through all of them. But the row is one sum,
+//   x + lo[..] + (hi[..] << 64) + k0,
+// and any order of adding gives the same limbs: u[j] = x[j] + lo[j] is one chain of carries in the flags
+// (adds, adcs, ..: the multiplications between do not touch them), s[j] = u[j] + hi[j - 1] another one behind
+// it. The last k is hi[n - 1] plus the last carry of each; it cannot overflow, being the same number as before.
+// 2n + 1 instructions instead of 4n - 2. A row with nothing to add to (s[j] = lo[j] + k) is one chain as it is.
+//
+// All steps are in one block, with nothing between them that writes the flags or reads a limb s[j] that
+// the second chain, which stands where the last k did, has yet to compute; else the row ends earlier.
+// The operations do not depend on values, so this is as constant-time as what it replaces.
+
+const ROW_LIMBS: U64 = 16u64
+const ROW_STEP: U64 = 11u64
+// a limb: u, c1, z1, w = hi + c1, hi, lo, x; and when k is added separately: s, c2, z2, k = w + c2 (else NONE)
+const RS_U: U64 = 0u64
+const RS_W: U64 = 3u64
+const RS_HI: U64 = 4u64
+const RS_LO: U64 = 5u64
+const RS_X: U64 = 6u64
+const RS_S: U64 = 7u64
+const RS_K: U64 = 10u64
+const FU_IN: U8 = 13u8      // (only inside prepRow) a step of the row; one that the second chain computes
+const FU_LATE: U8 = 14u8
+
+// the first user of v behind it in its block, when it is an op
+partial fun Isel.nextUser(&this, m: &M, v: U32, op: U8): U32 {
+  var j = m.iNext[v.toU64()]
+  var steps = 0u64
+  while (j != NONE && steps < 64u64) {
+    val ji = j.toU64()
+    if (m.iA[ji] == v || m.iB[ji] == v || m.iC[ji] == v) { return if (m.iOp[ji] == op) j else NONE }
+    j = m.iNext[ji]
+    steps = steps + 1u64
+  }
+  NONE
+}
+partial fun Isel.used(&this, m: &M, v: U32, n: U32): Bool = v != NONE && this.uses[m.li(v.toU64())] == n
+partial fun Isel.plainSum(&this, m: &M, s: U32): Bool {
+  val i = s.toU64()
+  m.iOp[i] == O_ADC && m.iTy[i] == T_I64 && this.isConst(m, m.iC[i]) && this.cval(m, m.iC[i]) == 0u64
+}
+
+// u = x + lo with its carry in w = hi + c1: push the limb (without the k part)
+partial fun Isel.limb(&this, m: &M, u: U32, out: &mut Buf<U32>): Bool {
+  if (u == NONE || !this.plainSum(m, u)) { return false }
+  val c1 = this.partner(m, u, O_ADCO)
+  if (!this.used(m, c1, 1u32)) { return false }
+  val z1 = this.nextUser(m, c1, O_ZEXT)
+  if (!this.used(m, z1, 1u32)) { return false }
+  val w = this.nextUser(m, z1, O_ADD)
+  if (w == NONE) { return false }
+  val hi = if (m.iA[w.toU64()] == z1) m.iB[w.toU64()] else m.iA[w.toU64()]
+  val h = hi.toU64()
+  if (m.iOp[h] != O_UMULH || m.iTy[h] != T_I64 || !this.used(m, hi, 1u32)) { return false }
+  var lo = m.iB[u.toU64()]
+  var x = m.iA[u.toU64()]
+  for (side in 0u64 until 2u64) {
+    val l = lo.toU64()
+    if (m.iOp[l] == O_MUL && ((m.iA[l] == m.iA[h] && m.iB[l] == m.iB[h]) || (m.iA[l] == m.iB[h] && m.iB[l] == m.iA[h]))) {
+      out.push(u); out.push(c1); out.push(z1); out.push(w); out.push(hi); out.push(lo); out.push(x)
+      out.push(NONE); out.push(NONE); out.push(NONE); out.push(NONE)
+      return true
+    }
+    lo = m.iA[u.toU64()]
+    x = m.iB[u.toU64()]
+  }
+  false
+}
+// complete the last limb of out: s = u + k0, k = w + c2; returns k0 (NONE: it has no such part)
+partial fun Isel.limbK(&this, m: &M, out: &mut Buf<U32>): U32 {
+  val at = out.len - ROW_STEP
+  val u = out[at + RS_U]
+  val w = out[at + RS_W]
+  if (!this.used(m, u, 2u32) || !this.used(m, w, 1u32)) { return NONE }
+  val s = this.nextUser(m, u, O_ADC)
+  if (s == NONE || !this.plainSum(m, s) || m.iA[s.toU64()] == m.iB[s.toU64()]) { return NONE }
+  val c2 = this.partner(m, s, O_ADCO)
+  if (!this.used(m, c2, 1u32)) { return NONE }
+  val z2 = this.nextUser(m, c2, O_ZEXT)
+  if (!this.used(m, z2, 1u32)) { return NONE }
+  val k = this.nextUser(m, w, O_ADD)
+  if (k == NONE || (m.iA[k.toU64()] != z2 && m.iB[k.toU64()] != z2)) { return NONE }
+  out[at + RS_S] = s
+  out[at + RS_S + 1u64] = c2
+  out[at + RS_S + 2u64] = z2
+  out[at + RS_K] = k
+  if (m.iA[s.toU64()] == u) m.iB[s.toU64()] else m.iA[s.toU64()]
+}
+
+partial fun Isel.prepRows(&mut this, m: &M, f: U32, bs: &Buf<U32>) {
+  this.row.clear()
+  this.rows.clear()
+  for (b in 0u64 until bs.len) {
+    var i = m.bFirst[bs[b].toU64()]
+    while (i != NONE) {
+      if (m.iOp[i.toU64()] == O_ADC && this.fused[m.li(i.toU64())] == 0u8 && this.plainSum(m, i)) { this.prepRow(m, f, i) }
+      i = m.iNext[i.toU64()]
+    }
+  }
+}
+
+// the longest row that starts with u0
+partial fun Isel.prepRow(&mut this, m: &M, f: U32, u0: U32) {
+  var r = Buf<U32>()
+  if (!this.limb(m, u0, r)) { return }
+  val k0 = this.limbK(m, r)
+  var two = k0 != NONE                 // are there two chains?
+  var n = 1u64
+  while (n < ROW_LIMBS) {
+    val at = r.len - ROW_STEP
+    val k = if (r[at + RS_K] != NONE) r[at + RS_K] else r[at + RS_W]
+    if (!this.used(m, k, 2u32)) { break }
+    val s = this.nextUser(m, k, O_ADC)
+    if (s == NONE || !this.plainSum(m, s)) { break }
+    if (!two && this.limb(m, s, r)) {
+      if (r[r.len - ROW_STEP + RS_X] != k) { this.dropLimb(r); break }
+    } else {
+      val u = if (m.iA[s.toU64()] == k) m.iB[s.toU64()] else m.iA[s.toU64()]
+      if ((!two && n > 1u64) || !this.limb(m, u, r)) { break }
+      if (this.limbK(m, r) != k) { this.dropLimb(r); break }
+      two = true
+    }
+    n = n + 1u64
+  }
+  while (n >= 2u64) {
+    if (this.rowFits(m, r, n, two, k0 != NONE)) {
+      if (this.row.len == 0u64) { for (q in 0u64 until m.nLoc(f)) { this.row.push(0u32) } }
+      this.keepRow(m, r, n, two, k0)
+      return
+    }
+    n = n - 1u64
+  }
+}
+partial fun Isel.dropLimb(&this, r: &mut Buf<U32>) { for (q in 0u64 until ROW_STEP) { r.pop() } }
+
+// may the first n limbs of r be done as a row? Then its steps are marked FU_IN / FU_LATE.
+partial fun Isel.rowFits(&mut this, m: &M, r: &Buf<U32>, n: U64, two: Bool, k0: Bool): Bool {
+  for (q in 0u64 until n * ROW_STEP) {
+    val v = r[q]
+    val part = q % ROW_STEP
+    if (v != NONE && part != RS_HI && part != RS_LO && part != RS_X && this.fused[m.li(v.toU64())] != 0u8) { return false }
+  }
+  val late = (n - 1u64) * ROW_STEP
+  val end = if (r[late + RS_K] != NONE) r[late + RS_K] else r[late + RS_W]
+  this.markRow(m, r, n, FU_IN, FU_LATE)
+  var link = 0u64                      // the next limb whose first sum comes
+  var i = r[RS_U]
+  var ok = true
+  while (ok && i != end) {
+    if (i == NONE) { ok = false; break }
+    val ii = i.toU64()
+    val fu = this.fused[m.li(ii)]
+    if (fu != FU_IN && fu != FU_LATE) {
+      val op = m.iOp[ii]
+      if (!(op == O_CONST || op == O_LOAD || op == O_ZEXT || op == O_GADDR || op == O_ADD || op == O_MUL || op == O_UMULH)) { ok = false }
+      if (this.isLate(m, m.iA[ii]) || this.isLate(m, m.iB[ii]) || this.isLate(m, m.iC[ii])) { ok = false }
+    } else if (link < n && r[link * ROW_STEP + RS_U] == i) {
+      if (this.isLate(m, r[link * ROW_STEP + RS_LO]) || this.isLate(m, r[link * ROW_STEP + RS_X])) { ok = false }
+      link = link + 1u64
+    }
+    i = m.iNext[ii]
+  }
+  if (link != n) { ok = false }
+  if (!ok) { this.markRow(m, r, n, 0u8, 0u8) }
+  ok
+}
+partial fun Isel.isLate(&this, m: &M, v: U32): Bool = v != NONE && this.fused[m.li(v.toU64())] == FU_LATE
+partial fun Isel.markRow(&mut this, m: &M, r: &Buf<U32>, n: U64, inside: U8, late: U8) {
+  for (q in 0u64 until n * ROW_STEP) {
+    val part = q % ROW_STEP
+    if (r[q] != NONE && part != RS_HI && part != RS_LO && part != RS_X) { this.fused[m.li(r[q].toU64())] = if (part == RS_S) late else inside }
+  }
+}
+
+// record it: a first sum has 1, first?, x, lo; the last k has 2, its hi, how many s, then u, addend, s of each
+partial fun Isel.keepRow(&mut this, m: &M, r: &Buf<U32>, n: U64, two: Bool, k0: U32) {
+  this.markRow(m, r, n, 1u8, 1u8)
+  for (j in 0u64 until n) {
+    val at = j * ROW_STEP
+    this.row[m.li(r[at + RS_U].toU64())] = this.rows.len.truncU32()
+    this.fused[m.li(r[at + RS_U].toU64())] = FU_ROW
+    this.rows.push(1u32)
+    this.rows.push(if (j == 0u64) 1u32 else 0u32)
+    // (in a single chain x is the k before it, whose carry is in the flags: what is left is its hi)
+    this.rows.push(if (!two && j > 0u64) r[at - ROW_STEP + RS_HI] else r[at + RS_X])
+    this.rows.push(r[at + RS_LO])
+  }
+  val last = (n - 1u64) * ROW_STEP
+  val end = if (r[last + RS_K] != NONE) r[last + RS_K] else r[last + RS_W]
+  this.row[m.li(end.toU64())] = this.rows.len.truncU32()
+  this.fused[m.li(end.toU64())] = FU_ROW
+  this.rows.push(2u32)
+  this.rows.push(r[last + RS_HI])
+  val from = if (k0 != NONE) 0u64 else 1u64
+  this.rows.push(if (two) (n - from).truncU32() else 0u32)
+  if (two) {
+    for (j in from until n) {
+      this.rows.push(r[j * ROW_STEP + RS_U])
+      this.rows.push(if (j == 0u64) k0 else r[(j - 1u64) * ROW_STEP + RS_HI])
+      this.rows.push(r[j * ROW_STEP + RS_S])
+    }
+  }
+}
+
+partial fun Isel.rowInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
+  val at = this.row[m.li(i.toU64())].toU64()
+  if (this.rows[at] == 1u32) {
+    val x = this.regZ(m, mf, this.rows[at + 2u64])
+    val lo = this.reg(m, mf, this.rows[at + 3u64])
+    val d = this.reg(m, mf, i)
+    val z = this.e(mf, if (this.rows[at + 1u64] == 1u32) A_ADDS else A_ADCS, d, x, lo, 0u64, 1u64)
+    return
+  }
+  val hi = this.reg(m, mf, this.rows[at + 1u64])
+  val n = this.rows[at + 2u64].toU64()
+  val d = this.reg(m, mf, i)
+  if (n == 0u64) {
+    val z = this.e(mf, A_ADC, d, hi, 31u32, 0u64, 1u64)
+    return
+  }
+  val t = mf.newVreg(0u8)
+  val z1 = this.e(mf, A_ADC, t, hi, 31u32, 0u64, 1u64)
+  for (k in 0u64 until n) {
+    val u = this.reg(m, mf, this.rows[at + 3u64 + 3u64 * k])
+    val y = this.regZ(m, mf, this.rows[at + 4u64 + 3u64 * k])
+    val s = this.reg(m, mf, this.rows[at + 5u64 + 3u64 * k])
+    val z2 = this.e(mf, if (k == 0u64) A_ADDS else A_ADCS, s, u, y, 0u64, 1u64)
+  }
+  val z3 = this.e(mf, A_ADC, d, t, 31u32, 0u64, 1u64)
 }

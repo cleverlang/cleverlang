@@ -822,17 +822,31 @@ partial fun PState.recoverStmt(&mut this, start: U64) {
   this.i = k
   this.ignoreNl = false
 }
+// The error for a statement that starts with `-` and whose value is not used.
+fun unusedMinus(p: Pos): String =
+  p.errorAt("this line starts with `-`, so it is a statement of its own and its value is not used; to subtract from the line above, end that line with `-`")
 partial fun PState.stmtsUntil(&mut this, p: Pos): Buf<U64>? {
   val old = this.layout(false)
   var ss = Buf<U64>()
+  // an expression statement that starts with `-`, until it is known to be the block's value
+  var minus: Pos? = null
+  var ret = false
   while (true) {
     this.skipSeps()
     if (this.peek() is Tok.Rbrace) { this.bump(); break }
+    val late = minus
+    if (late != null) { this.errs.push(unusedMinus(late)); minus = null }
+    val at = this.here()
+    val neg = this.peek() is Tok.Minus
+    if (neg && ret) { this.errs.push(unusedMinus(at)) }
     if (this.peek() is Tok.Eof) { val q = this.here(); this.failAt(q,"expected `}` to close the block opened at ${p.show()}, got end of file"); return null }
     val c = this.save()
     val i = this.parseStmt()
     var ok = false
     if (i != null) {
+      val s = this.arena.stmts[i].share()
+      ret = s is Stmt.Ret
+      if (neg && s is Stmt.Expr) { minus = Some(at) }
       val n = this.peek()
       if (n is Tok.Newline || n is Tok.Semi || n is Tok.Rbrace || n is Tok.Eof) {
         ss.push(i)
@@ -861,6 +875,11 @@ partial fun PState.parseStmt(&mut this): U64? {
   if (t.kw(Keyword.For)) { return this.parseFor(ParMode.Seq) }
   if (t.kw(Keyword.While)) { return this.parseWhile() }
   if (t.kw(Keyword.Return) || t.kw(Keyword.Break)) { return this.exitStmt() }
+  // a statement only (`x ?: continue` reads a variable of that name), and otherwise a name
+  if (t.id("continue")) {
+    val n = this.at(this.i+1)
+    if (n is Tok.Newline || n is Tok.Semi || n is Tok.Rbrace || n is Tok.Eof || n.kw(Keyword.Else)) { this.bump(); return this.arena.addStmt(Stmt.Cont(p)) }
+  }
   if (t.id("par")) {
     if (this.at(this.i+1).kw(Keyword.For)) { this.bump(); return this.parseFor(ParMode.Cpu) }
     if (this.gpu() && this.at(this.i+4).kw(Keyword.For)) { this.i += 4; return this.parseFor(ParMode.Gpu) }
@@ -2172,13 +2191,28 @@ partial fun PState.program(&mut this, script: Bool): Result<Parsed,String> {
   }
   Ok(Parsed(newProgram(ds),this.arena.share(),ss))
 }
+// The names of the functions that `test ".."` blocks become are the compiler's.
+partial fun checkReserved(ts: &Buf<Token>): Result<Bool,String> {
+  for (i in 0u64 until ts.len) {
+    val t = ts[i].tok.share()
+    if (t is Tok.Ident) {
+      if (t.name.startsWith("clvtest__")) {
+        return Err(ts[i].pos.errorAt("`${t.name}`: names that start with `clvtest__` are reserved for the functions of `test \"..\"` blocks; choose another name"))
+      }
+    }
+  }
+  Ok(true)
+}
 partial fun parseTokens(ts: Buf<Token>): Result<Parsed,String> {
+  checkReserved(ts)?
   var s = parser(ts,syntaxArena())
   s.program(false)
 }
 partial fun parseProgram(src: &String): Result<Parsed,String> = parseTokens(tokenize(src)?)
 partial fun parseScript(src: &String): Result<Parsed,String> {
-  var s = parser(tokenize(src)?,syntaxArena())
+  val ts = tokenize(src)?
+  checkReserved(ts)?
+  var s = parser(ts,syntaxArena())
   s.program(true)
 }
 partial fun PState.atRparen(&mut this): Bool = this.peek() is Tok.Rparen

@@ -62,6 +62,10 @@ const X_LOCK_XADD: U8 = 47u8 // SH_DU: lock xadd [a], d; aux = width (xAtomicW: 
 const X_XCHG: U8 = 48u8      // SH_DU: xchg [a], d (implicit LOCK); aux = width
 const X_LOCK_CAS: U8 = 49u8  // SH_DU: d=rax (expected in / old out), a=addr, b=desired; lock cmpxchg [a], b
 const X_LOCK_RMW: U8 = 50u8  // SH_DU: d=rax ([a] in, old out), a=addr, b=val, c=scratch (all inputs); imm=alu opc (0x21 and / 0x09 or / 0x31 xor)
+const X_JTLEA: U8 = 51u8     // SH_DEF: d <- address of the jump table of the next X_JMPR
+const X_JTLD: U8 = 52u8      // SH_DEF: d <- sign-extended 32 bits at [a + b << 2]
+const X_JMPR: U8 = 53u8      // SH_USE: jump to a; imm X_JTE follow
+const X_JTE: U8 = 54u8       // SH_BR: an entry of a jump table, the distance of block imm from the table (aux 0: the last)
 
 // condition codes
 const XC_O: U64 = 0u64
@@ -187,6 +191,7 @@ partial fun layoutFrameX(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
   fr.v.clear()
   for (k in 0u64 until FR_SPILLOFF) { fr.v.push(0u64) }
   fr.v[FR_OUT] = out
+  fr.v[FR_FN] = f.toU64()
   fr.v[FR_SAVEG] = out
   fr.v[FR_SPILL] = out + saveG
   for (s in 0u64 until spRel.len) { fr.v.push(fr.v[FR_SPILL] + spRel[s]) }
@@ -205,6 +210,7 @@ partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   // 16-byte aligned function starts
   while (o.text.len % 16u64 != 0u64) { o.text.push(0xCCu8) }
   o.fnOff[f.toU64()] = o.text.len
+  val fix0 = o.fixOff.len
   var g = Buf<U32>()
   savedRegsX(mf, g)
   if (fr.v[FR_HAS] == 1u64) {
@@ -216,18 +222,111 @@ partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   var bOff = Buf<U64>()
   var brAt = Buf<U64>()
   var brBlk = Buf<U32>()
+  var bBr = Buf<U64>()       // per block: how many branches come before it
+  var jtLea = Buf<U64>()     // per jump table: the disp32 of its lea, the branches before that, its X_JMPR
+  var jtBr = Buf<U64>()
+  var jtJmp = Buf<U64>()
   for (b in 0u64 until mf.bStart.len) {
     bOff.push(o.text.len)
+    bBr.push(brAt.len)
     for (i in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
+      val op = mf.mOp[i]
+      if (op == X_JTE) { continue }
       emitX64Inst(m, mf, o, i, fr, g, brAt, brBlk)
+      if (op == X_JTLEA) {
+        jtLea.push(o.text.len - 4u64)
+        jtBr.push(brAt.len)
+      } else if (op == X_JMPR) { jtJmp.push(i) }
     }
+  }
+  if (m.regs[R_OPT] >= 2u64 && (m.regs[R_PASSMASK] & PM_POSTRA) != 0u64 && m.regs[R_LONGBR] == 0u64) {
+    shortenX64(o, fix0, bOff, bBr, brAt, brBlk, jtLea, jtBr)
+  }
+  // tables, behind the code: distances from the table, so they stay right wherever the code goes
+  for (k in 0u64 until jtJmp.len) {
+    val at = o.text.len
+    patch32(o.text, jtLea[k], xRel32(at, jtLea[k] + 4u64).toU64())
+    val i = jtJmp[k]
+    for (j in 0u64 until mf.mImm[i]) { o.wb((bOff[mf.mImm[i + 1u64 + j]] -% at) & 0xFFFFFFFFu64, 4u64) }
   }
   // patch rel32 branches (brAt = offset of the rel32 field; the instruction ends 4 bytes later)
   for (k in 0u64 until brAt.len) {
     val at = brAt[k]
+    if (at == 0u64) { continue }
     val rel = xRel32(bOff[brBlk[k].toU64()], at + 4u64)
     patch32(o.text, at, rel.toU64())
   }
+}
+
+// Branches that reach their target with a rel8 get one, and jumps to the next instruction go. All start
+// long; a branch that becomes short only brings others closer, so this repeats until nothing changes.
+// The code moves together, with its offsets; brAt is 0 for a branch that is done.
+partial fun shortenX64(o: &mut Obj, fix0: U64, bOff: &mut Buf<U64>, bBr: &Buf<U64>, brAt: &mut Buf<U64>, brBlk: &Buf<U32>,
+    jtLea: &mut Buf<U64>, jtBr: &Buf<U64>) {
+  val n = brAt.len
+  if (n == 0u64) { return }
+  var save = Buf<U64>.zeros(n)          // bytes that branch k loses, and the branches before it
+  var cum = Buf<U64>.zeros(n + 1u64)
+  var again = true
+  while (again) {
+    again = false
+    for (k in 0u64 until n) {
+      if (save[k] == 5u64) { continue }
+      val jmp = o.text[brAt[k] - 1u64] == 0xE9u8
+      if (save[k] != 0u64 && !jmp) { continue }
+      val t = brBlk[k].toU64()
+      val d = (bOff[t] - cum[bBr[t]]) -% (brAt[k] + 4u64 - cum[k] - save[k])
+      if (jmp && d == 0u64) {
+        save[k] = 5u64
+        again = true
+      } else if (save[k] == 0u64 && d +% 128u64 < 256u64) {
+        save[k] = if (jmp) 3u64 else 4u64
+        again = true
+      }
+    }
+    for (k in 0u64 until n) { cum[k + 1u64] = cum[k] + save[k] }
+  }
+  if (cum[n] == 0u64) { return }
+  for (b in 0u64 until bOff.len) { bOff[b] = bOff[b] - cum[bBr[b]] }
+  for (k in 0u64 until jtLea.len) { jtLea[k] = jtLea[k] - cum[jtBr[k]] }
+  var q = 0u64
+  for (k in fix0 until o.fixOff.len) {
+    while (q < n && brAt[q] < o.fixOff[k]) { q = q + 1u64 }
+    o.fixOff[k] = o.fixOff[k] - cum[q]
+  }
+  var r = brAt[0u64]
+  var w = r
+  for (k in 0u64 until n) {
+    val at = brAt[k]
+    while (r < at) {
+      o.text[w] = o.text[r]
+      r = r + 1u64
+      w = w + 1u64
+    }
+    if (save[k] == 0u64) {
+      brAt[k] = w
+      continue
+    }
+    brAt[k] = 0u64
+    r = at + 4u64
+    if (save[k] == 5u64) {
+      w = w - 1u64
+      continue
+    }
+    // 0F 8x rel32 -> 7x rel8, E9 rel32 -> EB rel8
+    if (save[k] == 4u64) {
+      w = w - 1u64
+      o.text[w - 1u64] = o.text[at - 1u64] - 16u8
+    } else { o.text[w - 1u64] = 0xEBu8 }
+    o.text[w] = ((bOff[brBlk[k].toU64()] -% (w + 1u64)) & 0xFFu64).truncU8()
+    w = w + 1u64
+  }
+  while (r < o.text.len) {
+    o.text[w] = o.text[r]
+    r = r + 1u64
+    w = w + 1u64
+  }
+  while (o.text.len > w) { o.text.pop() }
 }
 
 partial fun emitEpilogueX(o: &mut Obj, fr: &Frame, g: &Buf<U32>) {
@@ -473,6 +572,22 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     brBlk.push(imm.truncU32())
     return
   }
+  if (op == X_JTLEA) {
+    o.wb(xRex(1u32, rd >> 3u32, 0u32, 0u32).toU64(), 1u64)
+    o.wb(0x8Du64, 1u64)
+    o.wb(xModrm(0u32, rd, 5u32).toU64(), 1u64)
+    o.wb(0u64, 4u64)
+    return
+  }
+  if (op == X_JTLD) {
+    xMemOp(o, 0u64, 1u32, 0u64, 0x63u64, d, a, b, 2u64, 0u64)
+    return
+  }
+  if (op == X_JMPR) {
+    // jmp r/m64: FF /4
+    o.wb(xRR(0u32, 0xFFu32, 4u32, ra).toU64(), 3u64)
+    return
+  }
   if (op == X_CALLR) {
     // call r/m64: FF /2
     o.wb(xRR(0u32, 0xFFu32, 2u32, ra).toU64(), 3u64)
@@ -521,11 +636,22 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   }
   if (op == X_RET) {
     emitEpilogueX(o, fr, g)
+    emitEntryExitX(m, mf, o, fr.v[FR_FN], aux & 255u64, aux >> 8u64)
     o.wb(xRet().toU64(), 1u64)
     return
   }
   if (op == X_SYSCALL) {
     o.wb(xSyscall().toU64(), 2u64)
+    // clone: test rax, rax; jnz parent (+8). The child, whose stack holds {function, argument}:
+    // xor ebp, ebp; pop rcx; pop rdi; call rcx; ud2
+    if (imm == SYS_CLONE_FLAG) {
+      o.wb(0xC08548u64, 3u64)
+      o.wb(0x0875u64, 2u64)
+      o.wb(0xED31u64, 2u64)
+      o.wb(0x5F59u64, 2u64)
+      o.wb(0xD1FFu64, 2u64)
+      o.wb(xUd2().toU64(), 2u64)
+    }
     return
   }
   if (op == X_MFENCE) {

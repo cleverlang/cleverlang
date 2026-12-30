@@ -1,12 +1,12 @@
 package cleverc
 
-import nat.{M,newM,NONE,CC_EQ,CC_NE,CC_ULT,CC_UGT,CC_SGT,CC_SGE,CC_SLT}
+import nat.{M,newM,NONE,R_TARGET,CC_EQ,CC_NE,CC_ULT,CC_UGT,CC_UGE,CC_SGT,CC_SGE,CC_SLT}
 import nat.{T_VOID,T_I1,T_I8,T_I16,T_I32,T_I64,T_F32,T_F64,T_V8X16,T_V16X8,T_V32X4,T_V64X2,tyName,opName,ccName}
 import nat.{FF_NOINLINE,FF_MAYALIAS,FF_EXPORT,EXT_CONST,EXT_PARAM}
-import nat.{O_CONST,O_PARAM,O_ADD,O_SUB,O_MUL,O_AND,O_OR,O_XOR,O_LSHR,O_UMULH,O_SMULH,O_ICMP,O_FCMP,O_SELECT,O_ZEXT,O_SEXT,O_TRUNC,
+import nat.{O_CONST,O_PARAM,O_ADD,O_SUB,O_MUL,O_AND,O_XOR,O_LSHR,O_UMULH,O_SMULH,O_ICMP,O_FCMP,O_SELECT,O_ZEXT,O_SEXT,O_TRUNC,
   O_FPEXT,O_FPTRUNC,O_UITOFP,O_SITOFP,O_FPTOUI,O_FPTOSI,O_BITCAST,O_FSUB,O_FDIV,O_FSQRT,O_FMA,O_LOAD,O_STORE,O_GADDR,O_SLOTADDR,
-  O_VGET,O_VSET,O_CALL,O_BR,O_CBR,O_RET,O_TRAP,O_TRAPIF,O_ADC,O_ADCO,O_SBC,O_SBCO,O_BSWAP,O_SPLAT,O_EXTRACT,O_INSERT,O_RES2,
-  O_VCMPEQ,O_VCMGT,O_VCMHI,O_VTBL1,O_COUNT}
+  O_VGET,O_VSET,O_CALL,O_CALLI,O_BR,O_CBR,O_RET,O_TRAP,O_TRAPIF,O_ADC,O_ADCO,O_SBC,O_SBCO,O_BSWAP,O_SPLAT,O_EXTRACT,O_INSERT,O_RES2,
+  O_FADDR,O_ATADD,O_ATSUB,O_ATAND,O_ATOR,O_ATXCHG,O_ATCAS,O_ATLD,O_COUNT}
 
 // Flow to lib/nat's SSA module, instruction by instruction, without a text in between. Values are
 // instructions of M. Only mutable Flow locals become NatIR variables (vget / vset).
@@ -14,13 +14,15 @@ import nat.{O_CONST,O_PARAM,O_ADD,O_SUB,O_MUL,O_AND,O_OR,O_XOR,O_LSHR,O_UMULH,O_
 //
 // first: the module's first program function; globals: its first global. ops: the NatIR operation
 // (or condition) of each Flow binary operator. text: runtime functions are not in the module,
-// so a call declares the callee by name.
-data NatNames(val names: FlowIndex,val segments: FlowIndex,val files: Bool,val first: U64,val globals: U64,val ops: Bytes,val text: Bool)
+// so a call declares the callee by name. simd: the module is for WebAssembly.
+data NatNames(val names: FlowIndex,val segments: FlowIndex,val files: Bool,val first: U64,val globals: U64,val ops: Bytes,val text: Bool,
+  val simd: Bool = false)
 // Blocks have numbers here before they are in the module: `made` holds the block of each number.
 // `plain` lists what the text writes without its usual zero offset or trailing blank.
 data NatState(val f: U32,val block: U32,val types: Bytes,val vars: Buf<U64>,val temps: Buf<U32>,
   val bounds: Buf<U128>,val labels: Buf<Bytes>,val targets: Buf<U64>,val made: Buf<U32>,val plain: Buf<U32>,
-  val var0: U64 = 0,val started: U64 = 0,val closed: Bool = false,val indirect: U32 = 0xFFFFFFFFu32,val error: String = "")
+  val var0: U64 = 0,val started: U64 = 0,val closed: Bool = false,val indirect: U32 = 0xFFFFFFFFu32,val error: String = "",
+  val simd: Bool = false,val neon: Bool = false)
 const NAT_BAD: U8 = 255
 partial fun natState(g: &mut M,f: U32,n: U64): NatState {
   var ts = Buf<U32>()
@@ -38,6 +40,7 @@ fun natF(w: U64): U8 = if (w == 64) T_F64 else if (w == 32) T_F32 else NAT_BAD
 fun natTy(t: FTy): U8 =
   if (t.w == 0) T_I64 else if (t.lanes == 0) natW(t.w) else if (t.lanes > 16 || t.w > 64 || t.lanes*t.w != 128) NAT_BAD
   else if (t.w == 8) T_V8X16 else if (t.w == 16) T_V16X8 else if (t.w == 32) T_V32X4 else if (t.w == 64) T_V64X2 else NAT_BAD
+fun natIsVec(t: U8): Bool = t >= T_V8X16 && t <= T_V64X2
 fun natLane(t: U8): U8 = if (t == T_V8X16) T_I8 else if (t == T_V16X8) T_I16 else if (t == T_V32X4) T_I32 else T_I64
 // the operation (or condition) with this name, else NAT_BAD
 partial fun natOp(name: &Bytes): U8 {
@@ -189,15 +192,19 @@ partial fun natHost(n: &Bytes): String {
   if (feq(n,b"clever_io_print_u64")) { return "__rt_flow_print" }
   ""
 }
-// the host calls that rt/flow_fs.clvr defines (in-process native links only)
+// the host calls that rt/flow_*.clvr defines (in-process native links only)
 partial fun natFile(n: &Bytes): String {
+  if (feq(n,b"ioCpuCount")) { return "__rt_io_cpus" }
+  if (lprefix(n,b"clever_net_") || lprefix(n,b"clever_jit_")) {
+    return "__rt_${String(lpart(n,7,n.len))}"
+  }
   if (lprefix(n,b"clever_fs_")) {
-    val known = b" open create read write read_at write_at close seek truncate sync take_error size file_size is_dir mtime stat set_mode scan_open scan_close scan_read_full mkdir remove rename open_dir close_dir entry read_link "
+    val known = b" open create read write read_at write_at close seek truncate sync take_error size file_size is_dir mtime stat set_mode sync_dir links copy_owner map_open map_direct map_len map_view map_read map_close scan_read scan_read_slim scan_read_names scan_open_file scan_read_file scan_unlink scan_open scan_close scan_read_full mkdir remove rename open_dir close_dir entry read_link "
     val name = lpart(n,10,n.len)
     return if (lcontains(known,ll3(b" ",name,b" "))) "__rt_fs_${String(name)}" else ""
   }
   if (lprefix(n,b"clever_io_")) {
-    val known = b" write println print_u64 out_error read read_some read_byte clock_now wall_now random random_fill "
+    val known = b" write println print_u64 out_error read read_some read_byte clock_now clock_deadline wall_now random random_fill "
     val name = lpart(n,10,n.len)
     if (lcontains(known,ll3(b" ",name,b" "))) { return "__rt_io_${String(name)}" }
     if (feq(name,b"proc_start") || feq(name,b"proc_next") || feq(name,b"proc_finish")) { return "__rt_${String(name)}" }
@@ -227,6 +234,39 @@ partial fun NatState.library(&mut this,g: &mut M,u: &NatNames,name: &Bytes,t: U8
 }
 partial fun NatState.call(&mut this,g: &mut M,u: &NatNames,ds: &Buf<U64>,n: &Bytes,xs: &Buf<FOp>,host: Bool) {
   var vs = this.args(g,xs)
+  // The raw runtime validates the handle. Only the SSA backend can
+  // issue an indirect call. Keep the invalid-handle path out of CALLI.
+  if (host && u.files && lprefix(n,b"clever_jit_call")) {
+    val guarded = lprefix(n,b"clever_jit_call_guarded")
+    val vm = feq(n,b"clever_jit_call_guarded_vm")
+    val raw = feq(n,b"clever_jit_call_guarded")
+    if (ds.len != 1 || vs.len != (if (raw) 5u64 else 6u64)) { this.fail("unexpected Jit call ABI"); return }
+    val entry = this.rt(g,u,if (raw) b"__rt_jit_entry" else b"__rt_jit_exec_addr",T_I64,vs[0],vs[1])
+    val result = this.slot(g,8,8)
+    val fallback = this.num(g,if (guarded) 22u64 else 0u64)
+    this.store(g,0,fallback,result)
+    val zero = this.num(g,0)
+    val rec = if (guarded) this.rt(g,u,b"__rt_jit_prepare",T_I64,entry,NONE) else entry
+    val valid = this.icmp(g,CC_NE,rec,zero)
+    val run = this.fresh()
+    val done = this.fresh()
+    this.cbr(g,valid,run,done)
+    this.start(g,run)
+    var args = Buf<U32>()
+    if (guarded) { args.push(entry) }
+    for (j in 2u64 until vs.len) { if (!vm || j != 3) { args.push(vs[j]) } }
+    if (guarded) { args.push(rec) }
+    val target = if (guarded) this.load(g,T_I64,40,rec) else entry
+    val list = g.newList(args)
+    val answer = this.inst(g,O_CALLI,T_I64,target,NONE,NONE,0,list)
+    if (guarded) { val ignored = this.rt(g,u,b"__rt_jit_leave",T_VOID,rec,NONE) }
+    this.store(g,0,answer,result)
+    this.br(g,done)
+    this.start(g,done)
+    val v = this.load(g,T_I64,0,result)
+    this.put(g,ds[0],v)
+    return
+  }
   val idx = if (host) 0u64 else u.names.find(n)
   val library = if (host && u.files) natFile(n) else ""
   val name = if (library != "") library else if (host) natHost(n) else ""
@@ -239,19 +279,41 @@ partial fun NatState.call(&mut this,g: &mut M,u: &NatNames,ds: &Buf<U64>,n: &Byt
     vs[0] = fd
   }
   var buf = NONE
-  if (ds.len > 9) {
+  var vecs = 0u64
+  for (k in 0u64 until ds.len) { if (natIsVec(this.types[ds[k]])) { vecs += 1 } }
+  val indirect = natInMemory(ds.len,vecs)
+  if (indirect) {
     buf = this.slot(g,16*ds.len,16)
     var all = Buf<U32>()
     all.push(buf)
     all.append(vs)
     vs = all
   }
-  val t = if (ds.len == 0 || ds.len > 9) T_VOID else this.types[ds[0]]
+  val t = if (ds.len == 0 || indirect) T_VOID else this.types[ds[0]]
   val first = if (idx > 0) this.invoke(g,u,(u.first+idx-1).truncU32(),t,vs) else this.library(g,u,name.utf8,t,vs)
   if (this.error != "") { return }
+  if (name == "__rt_jit_alloc" || name == "__rt_jit_write_exec") {
+    val flush = this.rt(g,u,b"__rt_jit_flush_fn",T_I64,NONE,NONE)
+    val zero = this.num(g,0)
+    val hasFlush = this.icmp(g,CC_NE,flush,zero)
+    val present = if (name == "__rt_jit_alloc") hasFlush else this.value(g,O_AND,T_I1,hasFlush,first)
+    val run = this.fresh()
+    val done = this.fresh()
+    this.cbr(g,present,run,done)
+    this.start(g,run)
+    val handle = if (name == "__rt_jit_alloc") first else vs[1]
+    val addr = this.rt(g,u,b"__rt_jit_code",T_I64,handle,NONE)
+    var args = Buf<U32>()
+    args.push(addr)
+    args.push(vs[vs.len-1])
+    val list = g.newList(args)
+    val ignored = this.inst(g,O_CALLI,T_I64,flush,NONE,NONE,0,list)
+    this.br(g,done)
+    this.start(g,done)
+  }
   for (k in 0u64 until ds.len) {
     val d = ds[k]
-    if (ds.len > 9) { val v = this.load(g,this.types[d],16*k,buf); this.put(g,d,v) }
+    if (indirect) { val v = this.load(g,this.types[d],16*k,buf); this.put(g,d,v) }
     else {
       var v = if (k == 0) first else this.inst(g,O_RES2,this.types[d],first,NONE,NONE,k,0)
       if (full) {
@@ -371,23 +433,10 @@ partial fun NatState.bytes16(&mut this,g: &mut M,t: U8,lo: U64,hi: U64): U32 {
   }
   this.cast(g,O_BITCAST,T_V64X2,t,v)
 }
-// The lanes a shuffle takes from its operand with lanes base, base+1, ..; the others are zero.
-partial fun NatState.table(&mut this,g: &mut M,p: &LPrim,base: U64,x: U32): U32 {
-  val size = p.num(0)/8
-  val n = p.num(1)
-  var lo = 0u64
-  var hi = 0u64
-  for (j in 0u64 until 16u64) {
-    val q = p.num(j/size+2)
-    val k = if (q >= base && q < base+n) (q-base)*size+j%size else 255u64
-    if (j < 8) { lo = lo | (k << (8*j)) } else { hi = hi | (k << (8*(j-8))) }
-  }
-  val at = this.bytes16(g,T_V8X16,lo,hi)
-  this.value(g,O_VTBL1,T_V8X16,x,at)
-}
 partial fun NatState.prim(&mut this,g: &mut M,ds: &Buf<U64>,prim: &Bytes,xs: &Buf<FOp>) {
   val p = lprim(prim)
   if (ds.len == 0 || p.words.len < 2 || xs.len == 0) { this.fail("invalid primitive"); return }
+  if (feq(p.words[0],b"vec")) { this.vec(g,ds,p,prim,xs); return }
   val d = ds[0]
   val t = this.types[d]
   val vs = this.args(g,xs)
@@ -396,45 +445,6 @@ partial fun NatState.prim(&mut this,g: &mut M,ds: &Buf<U64>,prim: &Bytes,xs: &Bu
   if (feq(p.words[0],b"float")) {
     val v = this.fp(g,p,vs,t)
     this.put(g,d,v)
-  } else if (feq(p.words[0],b"vec")) {
-    if (p.op(b"tbl16") || p.op(b"lookup")) { this.assign(g,d,O_VTBL1,a,b) }
-    else if (p.op(b"splat")) { val x = this.lane(g,xs[0],a,t); this.assign(g,d,O_SPLAT,x,NONE) }
-    else if (p.op(b"lane")) { val v = this.inst(g,O_EXTRACT,t,a,NONE,NONE,p.num(2),0); this.put(g,d,v) }
-    else if (p.op(b"withLane")) {
-      val x = this.lane(g,xs[1],b,t)
-      val v = this.inst(g,O_INSERT,t,a,x,NONE,p.num(2),0)
-      this.put(g,d,v)
-    } else if (p.op(b"cons")) {
-      val first = this.lane(g,xs[0],a,t)
-      var v = this.value(g,O_SPLAT,t,first,NONE)
-      for (k in 1u64 until vs.len) {
-        val x = this.lane(g,xs[k],vs[k],t)
-        v = this.inst(g,O_INSERT,t,v,x,NONE,k,0)
-      }
-      this.put(g,d,v)
-    } else if (p.op(b"not")) {
-      val ones = this.bytes16(g,t,lmask(64).truncU64(),lmask(64).truncU64())
-      this.assign(g,d,O_XOR,a,ones)
-    } else if (p.op(b"shift")) {
-      val n = this.konst(g,natLane(t),p.num(2))
-      this.assign(g,d,mfShiftOp(p.words[2]),a,n)
-    } else if (p.op(b"cast")) { val v = this.cast(g,O_BITCAST,this.ty(xs[0]),t,a); this.put(g,d,v) }
-    else if (p.op(b"shuffle") || p.op(b"shuffle2")) {
-      val from = this.cast(g,O_BITCAST,t,T_V8X16,a)
-      var r = this.table(g,p,0,from)
-      if (p.op(b"shuffle2")) {
-        val other = this.cast(g,O_BITCAST,t,T_V8X16,b)
-        val x = this.table(g,p,p.num(1),other)
-        r = this.value(g,O_OR,T_V8X16,r,x)
-      }
-      val v = this.cast(g,O_BITCAST,T_V8X16,t,r)
-      this.put(g,d,v)
-    } else if (p.sub(b"eq")) { this.assign(g,d,O_VCMPEQ,a,b) }
-    else if (p.sub(b"lt") || p.sub(b"ltS")) { this.assign(g,d,if (p.sub(b"lt")) O_VCMHI else O_VCMGT,b,a) }
-    else {
-      val op = if (p.words.len > 2) natOp(p.words[2]) else NAT_BAD
-      this.assign(g,d,op,a,b)
-    }
   } else if (p.op(b"ctBool")) {
     val v = this.extend(g,xs[0])
     this.put(g,d,v)
@@ -575,7 +585,15 @@ partial fun NatState.body(&mut this,g: &mut M,m: &FModule,u: &NatNames,id: U64) 
         val x = this.op(g,i.v); val p = this.addr(g,i.addr,false)
         this.store(g,i.addr.offset,x,p)
       }
-      is FI.Par -> {
+      is FI.Par -> if (u.files) {
+        // __rt_par(count, ctx, body) of rt/flow_threads.clvr
+        val f = u.names.find(i.name)
+        if (f == 0) { this.fail("unknown range body"); return }
+        var vs = Buf<U32>()
+        vs.push(this.extend(g,i.count)); vs.push(this.op(g,i.ctx))
+        vs.push(this.inst(g,O_FADDR,T_I64,NONE,NONE,NONE,u.first+f-1,0))
+        val done = this.library(g,u,b"__rt_par",T_VOID,vs)
+      } else {
         var args = Buf<FOp>()
         args.push(i.ctx); args.push(FOp(64,0)); args.push(i.count)
         this.call(g,u,Buf<U64>(),i.name,args,false)
@@ -716,13 +734,22 @@ partial fun natFacts(g: &mut M,id: U32,f: &FFunc,vars: &Buf<U64>,first: U64,libr
     }
   }
 }
+// Are n results, vecs of them vectors, stored through a pointer? There are registers for 9, or for 8
+// vectors on x86-64. Both kinds together would do as well, but `res2` counts the registers of one
+// kind for the code generator and all results for the inliner.
+fun natInMemory(n: U64,vecs: U64): Bool = n > 9 || vecs > 8 || (vecs != 0 && vecs != n)
+fun natIndirect(ts: &Buf<FTy>): Bool {
+  var vecs = 0u64
+  for (k in 0u64 until ts.len) { if (ts[k].lanes != 0) { vecs += 1 } }
+  natInMemory(ts.len,vecs)
+}
 // declare a function: the first result type is its type, more go in a list
 partial fun natDeclare(g: &mut M,name: &Bytes,f: &FFunc): Result<U32,String> {
   var ps = Buf<U32>()
   var more = Buf<U32>()
   var ret = T_VOID
   var ok = true
-  if (f.results.len > 9) { ps.push(T_I64.toU32()) }
+  if (natIndirect(f.results)) { ps.push(T_I64.toU32()) }
   else {
     for (k in 0u64 until f.results.len) {
       val t = natTy(f.results[k])
@@ -740,11 +767,57 @@ partial fun natDeclare(g: &mut M,name: &Bytes,f: &FFunc): Result<U32,String> {
   if (more.len > 0) { val l = g.newList(more); g.fMoreResults[id.toU64()] = l }
   Ok(id)
 }
+// Functions of Flow whose body only serves a program with one thread. In a native image they are
+// the runtime's scheduler and locks (rt/flow_threads.clvr) and atomic instructions, as in the LLVM
+// backend (llvm_linux.clvr, atomic.clvr).
+partial fun natIsHook(n: &Bytes): Bool =
+  lprefix(n,b"clv$atomic$") || feq(n,b"clv$locked$lock") || feq(n,b"clv$locked$unlock") ||
+  feq(n,b"clv$sched$run") || feq(n,b"clv$sched$lock") || feq(n,b"clv$sched$unlock") ||
+  feq(n,b"clv$sched$waitid") || feq(n,b"clv$sched$waitptr") || feq(n,b"clv$sched$sigid") ||
+  feq(n,b"clv$sched$sigptr") || feq(n,b"clv$sched$waitstatus") || feq(n,b"clv$sched$iokey")
+partial fun NatState.hook(&mut this,g: &mut M,u: &NatNames,n: &Bytes,ps: &Buf<U32>) {
+  var out = Buf<U32>()
+  if (lprefix(n,b"clv$atomic$")) {
+    val w = lsplitAtomic(n)
+    val k = w.op
+    val t = natW(w.w)
+    val op = if (k == 0) O_ATLD else if (k == 1) O_ATXCHG else if (k == 2) O_ATADD else if (k == 3) O_ATSUB
+      else if (k == 4) O_ATAND else if (k == 5) O_ATOR else O_ATCAS
+    val v = this.inst(g,op,t,ps[0],if (k == 0) NONE else ps[1],if (k == 6) ps[2] else NONE,0,0)
+    out.push(if (k == 6) this.icmp(g,CC_EQ,v,ps[1]) else v)
+  } else if (feq(n,b"clv$sched$waitstatus")) { out.push(this.num(g,3)) }
+  else if (feq(n,b"clv$sched$iokey")) { out.push(this.rt(g,u,b"__rt_task_iokey",T_I64,ps[1],ps[2])) }
+  else if (feq(n,b"clv$sched$run")) {
+    val f = u.names.find(b"clv$dispatch")
+    if (f == 0) { this.fail("no task dispatcher"); return }
+    val at = this.inst(g,O_FADDR,T_I64,NONE,NONE,NONE,u.first+f-1,0)
+    val done = this.rt(g,u,b"__rt_tasks",T_VOID,ps[0],at)
+  } else {
+    val wait = feq(n,b"clv$sched$waitid") || feq(n,b"clv$sched$waitptr")
+    val signal = feq(n,b"clv$sched$sigid") || feq(n,b"clv$sched$sigptr")
+    val name = if (wait) b"__rt_task_wait" else if (signal) b"__rt_task_signal"
+      else if (feq(n,b"clv$sched$lock")) b"__rt_task_lock" else if (feq(n,b"clv$sched$unlock")) b"__rt_task_unlock"
+      else if (feq(n,b"clv$locked$lock")) b"__rt_shared_lock" else b"__rt_shared_unlock"
+    val done = this.rt(g,u,name,T_VOID,ps[if (wait || signal) 1u64 else 0u64],NONE)
+  }
+  this.ret(g,out,false)
+}
+// clv$atomic$OP$W: the number of the operation (mfAtomicOp) and its width
+data NatAtomic(val op: U8,val w: U64)
+partial fun lsplitAtomic(n: &Bytes): NatAtomic {
+  for (k in 0u64 until 7u64) {
+    if (feq(n,mfAtomicName(k.truncU8(),32))) { return NatAtomic(k.truncU8(),32) }
+    if (feq(n,mfAtomicName(k.truncU8(),64))) { return NatAtomic(k.truncU8(),64) }
+  }
+  NatAtomic(0,0)
+}
 // Function j of m becomes function at of g. stack: the global with the bound of the stack.
 partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,at: U64,stack: U64,recursive: Bool,library: Bool): Result<NatState,String> {
   val f = m.funcs[j].share()
   val id = at.truncU32()
   var s = natState(g,id,mfNext(f))
+  s.simd = u.simd
+  s.neon = !u.text && g.regs[R_TARGET] != 1
   var count = 0u64
   for (k in 0u64 until f.locals.len) {
     val l = f.locals[k].share()
@@ -764,16 +837,23 @@ partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,at: U64,stack:
     if (b.id < s.vars.len && s.vars[b.id] == 0 && (s.bounds[b.id] == 0 || b.hi < s.bounds[b.id])) { s.bounds[b.id] = b.hi }
   }
   var first = 0u64
-  if (f.results.len > 9) {
+  if (natIndirect(f.results)) {
     val buf = s.param(g,T_I64,0)
     s.indirect = buf
     first = 1
   }
   natFacts(g,id,f,s.vars,first,library)
+  var ps = Buf<U32>()
   for (k in 0u64 until f.params.len) {
     val d = f.params[k]
     val v = s.param(g,s.types[d],first+k)
+    ps.push(v)
     s.put(g,d,v)
+  }
+  if (u.files && natIsHook(f.name)) {
+    s.hook(g,u,f.name,ps)
+    if (!s.finish(g,u)) { return Err("NatIR in ${String(f.name.share())}: ${s.error}") }
+    return Ok(s)
   }
   if (recursive) {
     val p = s.global(g,stack)
@@ -781,9 +861,27 @@ partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,at: U64,stack:
     s.plain.push(base)
     val sp = s.slot(g,8,8)
     if (u.files) {
-      // the global holds the lowest address of this thread's stack (SPEC-v3 2.5)
-      val overflow = s.icmp(g,CC_ULT,sp,base)
+      // The first word is the lowest address of the main thread's stack (SPEC-v3 2.5), which has
+      // less than 1 GiB above it. Elsewhere this is another thread: its stack is a slot of 16 MiB
+      // in the 2 GiB region at the second word, usable above its first 512 KiB.
+      val up = s.value(g,O_SUB,T_I64,sp,base)
+      val gib = s.num(g,1073741824)
+      val other = s.icmp(g,CC_UGE,up,gib)
+      val check = s.fresh()
+      val good = s.fresh()
+      s.cbr(g,other,check,good)
+      s.start(g,check)
+      val region = s.load(g,T_I64,8,p)
+      val off = s.value(g,O_SUB,T_I64,sp,region)
+      val size = s.num(g,2147483648)
+      val outside = s.icmp(g,CC_UGE,off,size)
+      s.trapif(g,15,outside)
+      val mask = s.num(g,16777215)
+      val low = s.value(g,O_AND,T_I64,sp,mask)
+      val least = s.num(g,524288)
+      val overflow = s.icmp(g,CC_ULT,low,least)
       s.trapif(g,15,overflow)
+      s.start(g,good)
     } else {
       val used = s.value(g,O_SUB,T_I64,base,sp)
       val limit = s.num(g,m.limits.stack)
@@ -792,34 +890,9 @@ partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,at: U64,stack:
     }
   }
   s.body(g,m,u,f.body)
-  if (s.error == "") { if (f.results.len == 0 || f.results.len > 9) { s.ret(g,Buf<U32>(),true) } else { s.trap(g,5) } }
+  if (s.error == "") { if (f.results.len == 0 || natIndirect(f.results)) { s.ret(g,Buf<U32>(),true) } else { s.trap(g,5) } }
   if (!s.finish(g,u)) { return Err("NatIR in ${String(f.name.share())}: ${s.error}") }
   Ok(s)
-}
-// Native 128-bit SIMD where the interchange supports every operation.
-// Scalarize a vector calling convention as a unit to keep both ends in sync.
-partial fun natNativeVec(m: &FModule,f: &FFunc): Bool {
-  for (j in 0u64 until f.locals.len) {
-    val t = f.locals[j].t
-    if (t.lanes != 0 && t.lanes*t.w != 128) { return false }
-  }
-  val xs = mfAll(m.bodies,f.body)
-  for (k in 0u64 until xs.len) {
-    val i = m.bodies[xs[k].id][xs[k].index].share()
-    if (i is FI.Select && i.t.lanes > 0) { return false }
-    if (i is FI.Prim) {
-      val p = lprim(i.prim)
-      if ((p.op(b"select") || p.op(b"ctSelect")) && p.num(1) != 0) { return false }
-      if (p.words.len > 0 && feq(p.words[0],b"vec")) {
-        val binary = p.op(b"bin") && (p.sub(b"add") || p.sub(b"sub") || p.sub(b"and") ||
-          p.sub(b"or") || p.sub(b"xor") || p.sub(b"lt") || p.sub(b"ltS") || p.sub(b"eq") ||
-          (p.sub(b"mul") && (p.num(0) == 16 || p.num(0) == 32)))
-        if (!(binary || p.op(b"tbl16") || p.op(b"splat") || p.op(b"cons") || p.op(b"lane") ||
-          p.op(b"withLane") || (p.op(b"lookup") && p.num(0) == 16 && p.num(1) == 16))) { return false }
-      }
-    }
-  }
-  true
 }
 // What a function needs before the walk. wide: 128-bit values. They are all in 128-bit locals or
 // are immediates. count: Flow instructions.
@@ -1016,32 +1089,27 @@ partial fun natLegalize(m: &mut FModule,ids: &Buf<U64>): Bytes {
   }
   Bytes()
 }
-// simd: for WebAssembly, whose lowering has more vector operations (vec128.clvr)
+// simd: for WebAssembly
 partial fun natPrepare(m: &mut FModule,simd: Bool,count: &mut U64): Bytes {
   var keep = Buf<Bytes>()
-  var abi = false
-  var expand = false
-  for (j in 0u64 until m.funcs.len) {
-    val f = m.funcs[j].share()
-    if (!simd && mfHasVec(f)) {
-      if (mfVecSignature(f)) { abi = true }
-      if (natNativeVec(m,f)) { keep.push(f.name.share()) } else { expand = true }
+  var expand = simd
+  if (simd) { keep = mfKeep128(m) }
+  else {
+    for (j in 0u64 until m.funcs.len) {
+      val f = m.funcs[j].share()
+      if (mfHasVec(f)) { if (natNativeVec(m,f)) { keep.push(f.name.share()) } else { expand = true } }
     }
   }
-  if (simd) { keep = mfKeep128(m); expand = true }
   if (expand) {
-    if (abi) { keep.truncate(0) }
     val err = mfScalarize(m,keep)
     if (err.len != 0) { return err }
   }
-  if (simd) {
-    for (j in 0u64 until m.funcs.len) {
-      if (mfNamed(keep,m.funcs[j].name)) {
-        var f = m.funcs[j].share()
-        val err = mfSplit128(m.bodies,f)
-        if (err.len != 0) { return err }
-        m.funcs[j] = f
-      }
+  for (j in 0u64 until m.funcs.len) {
+    if (mfNamed(keep,m.funcs[j].name)) {
+      var f = m.funcs[j].share()
+      val err = mfSplit128(m.bodies,f,simd)
+      if (err.len != 0) { return err }
+      m.funcs[j] = f
     }
   }
   var wide = Buf<U64>()
@@ -1086,21 +1154,23 @@ partial fun natDeclareAll(g: &mut M,u: &mut NatNames,m: &FModule,datas: &Buf<FDa
 }
 // the first global of main's arguments
 partial fun natArgs(g: &mut M,datas: U64,stack: Bool,args: &Buf<Bytes>,u: &NatNames): Result<U64,String> {
-  if (stack) { natGlobal(g,Bytes.zeros(8),16,true)? }
+  if (stack) { natGlobal(g,Bytes.zeros(if (u.files) 16u64 else 8u64),16,true)? }
   for (j in 0u64 until args.len) { natGlobal(g,args[j],16,true)? }
   Ok(u.globals+datas+(if (stack) 1u64 else 0u64))
 }
 // the process entry: the stack bound (global `stack`, or NONE), the heap, clever_main, the status
-partial fun natMain(g: &mut M,u: &NatNames,m: &FModule,main: U32,stack: U64,next: U64,args: U64,files: Bool): Result<NatState,String> {
+partial fun natMain(g: &mut M,u: &NatNames,m: &FModule,main: U32,stack: U64,next: U64,args: U64,files: Bool,sec: &NatSec): Result<NatState,String> {
   var s = natState(g,main,0)
   g.fFlags[main.toU64()] = FF_MAYALIAS
   if (stack != NONE.toU64()) {
     val sp = s.slot(g,8,8)
     val p = s.global(g,stack)
-    val base = if (files) s.rt(g,u,b"__rt_stack_floor",T_I64,sp,NONE) else sp
+    val base = if (files) s.rt(g,u,b"__rt_stack_floor",T_I64,sp,p) else sp
     val i = s.inst(g,O_STORE,T_VOID,base,p,NONE,0,0)
     s.plain.push(i)
   }
+  if (sec.dit && g.regs[R_TARGET] == 2) { s.rt(g,u,b"__rt_dit_init",T_VOID,NONE,NONE) }
+  if (sec.sandbox) { val caps = s.num(g,sec.caps); s.rt(g,u,b"__rt_sandbox",T_VOID,caps,NONE) }
   val heap = s.num(g,m.limits.heap)
   val init = s.rt(g,u,b"__rt_flow_init",T_VOID,heap,NONE)
   var vs = Buf<U32>()
@@ -1141,7 +1211,7 @@ partial fun natModule(g: &mut M,m: &mut FModule,args: &Buf<Bytes>,files: Bool,si
   val graph = mfGraph(edges)
   var out = Bytes()
   val print = text != null
-  var u = NatNames(edges.names.share(),flowIndex(m.datas.len),files,g.fName.len,g.gOff.len,natOps(),print)
+  var u = NatNames(edges.names.share(),flowIndex(m.datas.len),files,g.fName.len,g.gOff.len,natOps(),print,simd)
   val stack = natDeclareAll(g,u,m,m.datas,graph.out,hasMain)?
   val next = natArgs(g,m.datas.len,stack,args,u)?
   val main = if (hasMain) g.newFn(b"main",T_I64,Buf<U32>()) else NONE
@@ -1152,7 +1222,7 @@ partial fun natModule(g: &mut M,m: &mut FModule,args: &Buf<Bytes>,files: Bool,si
     if (print) { natText(out,g,s) }
   }
   if (hasMain) {
-    val s = natMain(g,u,m,main,if (stack) u.globals+m.datas.len else NONE.toU64(),next,args.len,files)?
+    val s = natMain(g,u,m,main,if (stack) u.globals+m.datas.len else NONE.toU64(),next,args.len,files,natNoSec())?
     if (print) { natText(out,g,s); out.pop() }
   }
   Ok(out)

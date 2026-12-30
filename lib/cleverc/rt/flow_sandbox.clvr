@@ -1,0 +1,185 @@
+// `cleverc exe --sandbox`: the kernel enforces the capabilities that main can exercise. The rules
+// are those of Clever/Backend/Sandbox.lean. Only a build with --sandbox has this text, after
+// flow_jit.clvr, and calls __rt_sandbox before anything of the program runs.
+//
+// Fail-closed: when the sandbox cannot be installed the process says why and exits with 70.
+// caps: 1 Fs, 2 Net, 4 Unix domain sockets beneath the Fs root (with 1 and 2).
+const SB_FS: U64 = 1u64
+const SB_NET: U64 = 2u64
+const SB_UNIX: U64 = 4u64
+const SB_ROOM: U64 = 8192u64
+
+// what: text; why: a NUL-terminated string, or 0; err: a negated errno, or 0
+fun __sb_fail(what: U64, why: U64, err: U64) {
+  __rt_write_buf(2, b"clever: --sandbox: ", 0)
+  __rt_write_buf(2, what, 0)
+  if (why != 0) {
+    __rt_write_buf(2, b": ", 0)
+    __rt_write(2, why, __rt_cstrlen(why))
+  }
+  if (err != 0) {
+    __rt_write_buf(2, b": errno ", 0)
+    __rt_print_u64_raw(2, 0u64 -% err)
+  }
+  __rt_write_buf(2, b"; not running without the kernel sandbox", 1)
+  __rt_exit(70)
+}
+// The Fs root's descriptor, opened now by the path as given: later a root reached through a
+// symbolic link could not be resolved, and every operation is beneath this descriptor anyway.
+fun __sb_root(): U64 {
+  val top = __rt_calloc(16)
+  val fd = __fs_view(top)
+  __rt_free(top, 16)
+  if (fd == FS_FAIL) {
+    var r = __rt_getenv(__peek64(b"CLEVER_ROOT"), 11)
+    if (r != 0) { if (__peek8(r) == 0u8) { r = 0 } }
+    if (r == 0) { r = __peek64(b".\x00") }
+    __sb_fail(b"cannot resolve the Fs root", r, 0)
+  }
+  fd
+}
+
+// ---- macOS: a Seatbelt profile ----
+// at p: the length, then the text
+fun __sb_add(p: U64, s: U64, n: U64) {
+  val len = __peek64(p)
+  if (len + n >= SB_ROOM - 8) { __sb_fail(b"the Seatbelt profile is too long", 0, 0) }
+  for (i in 0u64 until n) { __poke8(p + 8 + len + i, __peek8(s + i)) }
+  __poke64(p, len + n)
+}
+fun __sb_put(p: U64, text: U64) { __sb_add(p, __peek64(text), __peek64(text + 8)) }
+fun __sb_darwin(caps: U64) {
+  val p = __rt_calloc(SB_ROOM)
+  __sb_put(p, b"(version 1)(deny default)(allow sysctl-read (sysctl-name \"hw.optional.arm.FEAT_DIT\"))(deny dynamic-code-generation)")
+  if ((caps & SB_FS) != 0) {
+    val fd = __sb_root()
+    val real = __rt_calloc(4096)
+    // fcntl(fd, F_GETPATH)
+    val r = __syscall(92, fd, 50, real)
+    if (__rt_is_err(r)) { __sb_fail(b"cannot resolve the Fs root", 0, r) }
+    val n = __rt_cstrlen(real)
+    for (i in 0u64 until n) {
+      val c = __peek8(real + i)
+      if (c == 34u8 || c == 92u8) { __sb_fail(b"the Fs root's path has a quote or a backslash", real, 0) }
+    }
+    if ((caps & SB_UNIX) != 0) { __sb_put(p, b"(define clv-root \"") } else { __sb_put(p, b"(allow file-read* file-write* (subpath \"") }
+    __sb_add(p, real, n)
+    if ((caps & SB_UNIX) != 0) { __sb_put(p, b"\")(allow file-read* file-write* (subpath clv-root))") } else { __sb_put(p, b"\"))") }
+    __rt_free(real, 4096)
+  }
+  if ((caps & SB_NET) != 0) {
+    __sb_put(p, b"(allow network*)(allow system-socket)(deny network* (remote unix-socket) (local unix-socket))")
+    __sb_put(p, b"(allow mach-lookup (global-name \"com.apple.dnssd.service\"))(allow file-read-metadata (literal \"/var\") (literal \"/etc\"))")
+    __sb_put(p, b"(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))(allow file-read* (literal \"/private/etc/hosts\") (literal \"/private/etc/services\") (literal \"/private/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\"))")
+    if ((caps & SB_UNIX) != 0) {
+      __sb_put(p, b"(allow network* (remote unix-socket (subpath clv-root)) (local unix-socket (subpath clv-root)))")
+    }
+  }
+  // the profile does not let the program ask for it later
+  __poke64(__global(134), __team_cpus())
+  val err = __rt_calloc(16)
+  if ((__import(17, p + 8, 0, err) & 0xffffffffu64) != 0) { __sb_fail(b"sandbox_init failed", __peek64(err), 0) }
+  __rt_free(err, 16)
+  __rt_free(p, SB_ROOM)
+}
+
+// ---- Linux: Landlock for files and TCP, seccomp for the rest ----
+fun __sb_nr(x64: U64, arm: U64): U64 = if (TARGET_OS == 1) x64 else arm
+fun __sb_must(what: U64, r: U64): U64 {
+  if (__rt_is_err(r)) { __sb_fail(what, 0, r) }
+  r
+}
+// rule: 16 bytes of scratch. rights beneath the open file fd
+fun __sb_allow(rs: U64, fd: U64, rights: U64, rule: U64) {
+  __poke64(rule, rights)
+  __poke32(rule + 8, fd)
+  __sb_must(b"landlock_add_rule failed", __syscall(445, rs, 1, rule, 0))
+}
+fun __sb_resolver(rs: U64, path: U64, rule: U64) {
+  // O_PATH | O_CLOEXEC; a file that does not exist allows nothing
+  val fd = __fs_openat(FS_CWD, __peek64(path), 0x280000, 0)
+  if (!__rt_is_err(fd)) { __sb_allow(rs, fd, 4, rule); __rt_close(fd) }
+}
+// one instruction of classic BPF; the place of the next
+fun __sb_op(p: U64, code: U64, yes: U64, no: U64, k: U64): U64 {
+  __poke32(p, code | (yes << 16) | (no << 24))
+  __poke32(p + 4, k)
+  p + 8
+}
+const SB_ERRNO: U64 = 0x50000u64
+const SB_ALLOW: U64 = 0x7fff0000u64
+fun __sb_deny(p: U64, nr: U64, err: U64): U64 = __sb_op(__sb_op(p, 0x15, 0, 1, nr), 6, 0, 0, SB_ERRNO | err)
+// EPERM for call nr when the low word of its argument at offset arg has one of the bits
+fun __sb_bits(p: U64, nr: U64, arg: U64, bits: U64): U64 {
+  val a = __sb_op(__sb_op(p, 0x15, 0, 4, nr), 0x20, 0, 0, arg)
+  val b = __sb_op(__sb_op(a, 0x45, 0, 1, bits), 6, 0, 0, SB_ERRNO | 1)
+  __sb_op(b, 6, 0, 0, SB_ALLOW)
+}
+// ... unless the test `code k` holds for its first argument
+fun __sb_only(p: U64, nr: U64, code: U64, k: U64): U64 {
+  val a = __sb_op(__sb_op(p, 0x15, 0, 4, nr), 0x20, 0, 0, 16)
+  val b = __sb_op(__sb_op(a, code, 1, 0, k), 6, 0, 0, SB_ERRNO | 1)
+  __sb_op(b, 6, 0, 0, SB_ALLOW)
+}
+fun __sb_filter(net: Bool) {
+  val f = __rt_calloc(4096)
+  var p = __sb_op(f, 0x20, 0, 0, 4)
+  p = __sb_op(p, 0x15, 1, 0, __sb_nr(0xc000003e, 0xc00000b7))
+  p = __sb_op(p, 6, 0, 0, 0x80000000u64)
+  p = __sb_op(p, 0x20, 0, 0, 0)
+  if (TARGET_OS == 1) {
+    // x32 calls share the audit arch and set bit 30
+    p = __sb_op(p, 0x35, 0, 1, 0x40000000)
+    p = __sb_op(p, 6, 0, 0, SB_ERRNO | 1)
+    p = __sb_deny(p, 57, 1)                                // fork
+    p = __sb_deny(p, 58, 1)                                // vfork
+  }
+  p = __sb_deny(p, __sb_nr(59, 221), 1)                    // execve
+  p = __sb_deny(p, __sb_nr(322, 281), 1)                   // execveat
+  p = __sb_deny(p, 435, 38)                                // clone3: ENOSYS
+  p = __sb_only(p, __sb_nr(56, 220), 0x45, 0x10000)        // clone: threads
+  if (!net) { p = __sb_only(p, __sb_nr(41, 198), 0x15, 1) }   // socket: AF_UNIX
+  p = __sb_bits(p, __sb_nr(9, 222), 32, 4)                 // mmap, PROT_EXEC
+  p = __sb_bits(p, __sb_nr(10, 226), 32, 4)                // mprotect
+  p = __sb_bits(p, __sb_nr(30, 196), 32, 0x8000)           // shmat, SHM_EXEC
+  p = __sb_deny(p, __sb_nr(329, 288), 1)                   // pkey_mprotect
+  p = __sb_deny(p, 425, 1)                                 // io_uring_setup
+  p = __sb_op(p, 6, 0, 0, SB_ALLOW)
+  val prog = __rt_calloc(16)
+  __poke64(prog, (p - f) / 8)
+  __poke64(prog + 8, f)
+  // SECCOMP_SET_MODE_FILTER
+  __sb_must(b"seccomp filter failed", if (TARGET_OS == 1) __syscall(317, 1, 0, prog) else __syscall(277, 1, 0, prog))
+  __rt_free(prog, 16)
+  __rt_free(f, 4096)
+}
+fun __sb_linux(caps: U64) {
+  val abi = __syscall(444, 0, 0, 1)
+  if (__rt_is_err(abi) || abi == 0) { __sb_fail(b"Landlock is not available on this kernel", 0, abi) }
+  var files = 0x1fffu64
+  if (abi >= 2) { files = files | 0x2000 }
+  if (abi >= 3) { files = files | 0x4000 }
+  if (abi >= 5) { files = files | 0x8000 }
+  val attr = __rt_calloc(16)
+  __poke64(attr, files)
+  if ((caps & SB_NET) == 0 && abi >= 4) { __poke64(attr + 8, 3) }
+  val rs = __sb_must(b"landlock_create_ruleset failed", __syscall(444, attr, if (abi >= 4) 16u64 else 8u64, 0))
+  // everything but EXECUTE
+  if ((caps & SB_FS) != 0) { __sb_allow(rs, __sb_root(), files - 1, attr) }
+  if ((caps & SB_NET) != 0) {
+    __sb_resolver(rs, b"/etc/hosts\x00", attr)
+    __sb_resolver(rs, b"/etc/resolv.conf\x00", attr)
+    __sb_resolver(rs, b"/etc/nsswitch.conf\x00", attr)
+    __sb_resolver(rs, b"/etc/services\x00", attr)
+    __sb_resolver(rs, b"/etc/gai.conf\x00", attr)
+  }
+  __rt_free(attr, 16)
+  // PR_SET_NO_NEW_PRIVS
+  __sb_must(b"PR_SET_NO_NEW_PRIVS failed", if (TARGET_OS == 1) __syscall(157, 38, 1, 0, 0, 0) else __syscall(167, 38, 1, 0, 0, 0))
+  __sb_must(b"landlock_restrict_self failed", __syscall(446, rs, 0))
+  __rt_close(rs)
+  __sb_filter((caps & SB_NET) != 0)
+}
+fun __rt_sandbox(caps: U64) {
+  if (TARGET_OS == 0) { __sb_darwin(caps) } else { __sb_linux(caps) }
+}

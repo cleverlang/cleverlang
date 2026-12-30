@@ -3,6 +3,7 @@ import Clever.Flow.Sched
 import Clever.Flow.CallGraph
 import Clever.Flow.Serial
 import Clever.Hash.Fast
+import Clever.Util.Lz4
 import Clever.Par
 
 /-!
@@ -234,6 +235,17 @@ def finish (p : Prep) (g : Func) : Except String Func :=
   if p.sched then (·.1) <$> Sched.schedCheckedWith p.hw g else .ok g
 
 /-! ## Entries -/
+
+/-- An entry as its file has it: packed (`Util.Lz4`), to less than half on average. -/
+def fileOf (entry : ByteArray) : ByteArray := Util.Lz4.pack entry
+
+/-- The entry that a file's bytes hold: packed, or as it is, which is how all were written once and
+the small ones still are. `none`: neither, or damaged. -/
+def readEntry (file : ByteArray) : Option ByteArray :=
+  if Util.Lz4.isPacked file then Util.Lz4.unpack? file
+  -- (`pushStr "CFC3"`)
+  else if file.extract 0 5 == pushStr .empty "CFC3" then some file
+  else none
 
 /-- Where an appended site comes from. -/
 inductive Src where

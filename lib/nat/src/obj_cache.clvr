@@ -80,8 +80,8 @@ fun ncRebase(off: U64, base: U64): U64 = off +% base
 fun ncSpanOk(off: U64, len: U64, total: U64): Bool = off <= total && len <= total - off
 
 // the fixup classes: function references, global references, and the patched bytes of each
-fun ncFixKindValid(k: U8): Bool = k >= FX_BL && k <= FX_B
-fun ncFixIsFn(k: U8): Bool = k == FX_BL || k == FX_B || k == FX_REL32 || k == FX_ADRF || k == FX_RIPFN
+fun ncFixKindValid(k: U8): Bool = k >= FX_BL && k <= FX_SCRUB
+fun ncFixIsFn(k: U8): Bool = k == FX_BL || k == FX_B || k == FX_REL32 || k == FX_ADRF || k == FX_RIPFN || k == FX_SCRUB
 fun ncFixIsGlobal(k: U8): Bool = k == FX_ADRP || k == FX_RIPLEA
 fun ncFixWidth(k: U8): U64 = if (k == FX_ADRP || k == FX_ADRF) 8u64 else 4u64
 fun ncFixInBounds(off: U64, k: U8, textLen: U64): Bool = ncFixKindValid(k) && ncSpanOk(off, ncFixWidth(k), textLen)
@@ -556,6 +556,14 @@ partial fun ncVerifyImage(m: &M, o: &Obj, img: &Bytes, t: U64, errs: &mut Buf<U8
     val at = o.fixOff[k]
     val kind = o.fixKind[k]
     val tg = o.fixTgt[k]
+    if (kind == FX_SCRUB) {
+      // not an address: only that it was filled in (movz x16, #n; or a negative count)
+      val n = ncGet32(img, textOff + at)
+      if (if (m.regs[R_TARGET] == 1u64) n < 0x80000000u32 else ((n & 0xFFE0001Fu32) != 0xD2800010u32 || n == 0xD2800010u32)) {
+        return ncFail(errs, b"image check: a secret entry without its scrub size")
+      }
+      continue
+    }
     val pc = textVa + at
     var want = 0u64
     if (ncFixIsFn(kind)) { want = textVa + o.fnOff[tg] }

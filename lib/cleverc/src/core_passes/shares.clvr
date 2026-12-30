@@ -1,0 +1,346 @@
+package cleverc
+
+// Moves.Shares: what a program does with the reference counts of the values its functions borrow.
+// A block of a value has a level: 1 for the block of a `Buf` itself, 2 for those of its elements,
+// and so on. A second reference to a block (a share of it, or a copy of what refers to it) makes the
+// blocks below it shared too, so what counts is the lowest level.
+// lend: passed on as parameter `idx` of `name`; else shared, and name says how. level: the level, or
+// for lend the number of blocks the place goes through
+data ShUse(val lend: Bool, val root: String, val name: String, val idx: U64, val level: U64)
+data ShUses(val uses: Buf<ShUse>, val views: Buf<MpPair>)
+// counted: by type, may code that borrows a value of it reach a reference count through it?
+// elems: by type, does it hold heap values as its elements? at: by function, where its parameters
+// begin in the others. shared: by parameter, 1 + the lowest level of a reference that the function may
+// take, or 0. keeps: the same where the reference may outlive the call
+data MvShares(val funcs: MpNameMap, val at: Buf<U64>, val elems: Buf<Bool>, val counted: Buf<Bool>, val shared: Buf<U64>, val keeps: Buf<U64>)
+partial fun mvNoShares(): MvShares = MvShares(mpNoNames(), Buf<U64>(), Buf<Bool>(), Buf<Bool>(), Buf<U64>(), Buf<U64>())
+
+partial fun shIsArray(ir: &MpIR, id: U64): Bool = mpSame(ir.tys[ir.nodes[id - 1].ty - 1].kind, "array")
+// The blocks a place goes through: its element steps. up: the steps through an enum value count too,
+// whose payload may be behind a block of its own (a bound from above).
+partial fun shDepth(ir: &MpIR, id: U64, up: Bool): U64 {
+  var k = id
+  var n = 0u64
+  while (!mpIsRoot(ir.nodes[k - 1].form)) {
+    val base = ir.nodes[k - 1].kids[0]
+    if (mvIsIndex(ir.nodes[k - 1].form)) { if (!shIsArray(ir, base)) { n += 1 } }
+    else if (up && shIsPayload(ir.nodes[k - 1].form)) { n += 1 }
+    k = base
+  }
+  n
+}
+partial fun shIsSpawn(callee: &String): Bool = mpEnds(mpCopy(callee), "\$spawn")
+partial fun shIsPayload(f: &MpForm): Bool = f is MpForm.PVariantField
+// the level of the elements of a slice place
+partial fun shElemLevel(ir: &MpIR, id: U64): U64 = shDepth(ir, id, false) + (if (shIsArray(ir, id)) 1u64 else 2u64)
+// Of a `share`, `append` or `toBuf` with these places: the level it shares, for place i, or 0.
+partial fun shOpLevel(ir: &MpIR, elems: &Buf<Bool>, op: &String, i: U64, place: U64): U64 {
+  if (op == "bufShare") { return shDepth(ir, place, false) + 1 }
+  if ((op == "bufAppend" && i == 1) || (op == "bufOfSlice" && i == 0)) {
+    if (elems[ir.nodes[place - 1].ty]) { return shElemLevel(ir, place) }
+  }
+  0
+}
+fun shHow(op: &String): String =
+  if (op == "bufShare") "`share()`" else if (op == "bufAppend") "`append` of its elements" else "`toBuf()` of its elements"
+// The parameter that borrowed argument k of n reaches: the member behind a call on a locked object,
+// the body of a spawned task. False: the locked object itself, whose state is reached only under its lock.
+partial fun shLentTo(fs: &Buf<MpFunc>, funcs: &MpNameMap, callee: &String, k: U64, n: U64, name: &mut String, idx: &mut U64): Bool {
+  name = callee.share()
+  idx = k
+  if (mpStarts(callee, "clv\$locked\$")) {
+    if (k == 0) { return false }
+    val b = callee.utf8
+    val member = mpPart(b, 11, b.len)
+    val j = funcs.find(member)
+    if (j != 0) {
+      val total = fs[j - 1].params.len + k
+      idx = if (total < n) 0u64 else total - n
+      name = member
+    }
+  } else if (k > 0 && shIsSpawn(callee)) {
+    val b = callee.utf8
+    name = mpPart(b, 0, b.len - 6)
+    idx = k - 1
+  }
+  true
+}
+// The nodes are lent, not shared: this walks the whole program.
+partial fun shCollect(ir: &MpIR, fs: &Buf<MpFunc>, funcs: &MpNameMap, heap: &Buf<Bool>, elems: &Buf<Bool>, id: U64, out: &mut ShUses) {
+  if (id != 0) { shCollectIn(ir, fs, funcs, heap, elems, ir.nodes[id - 1], ir.nodes[id - 1].form, out) }
+}
+partial fun shCollectIn(ir: &MpIR, fs: &Buf<MpFunc>, funcs: &MpNameMap, heap: &Buf<Bool>, elems: &Buf<Bool>, x: &MpNode, f: &MpForm, out: &mut ShUses) {
+  val n = x.kids.len
+  when (f) {
+    is MpForm.SliceOp -> shSliceOp(ir, elems, x, f.ops[0].kind, out)
+    is MpForm.OfPlace -> {
+      if (heap[x.ty]) { out.uses.push(ShUse(false, mpRoot(ir, x.kids[0]), "a second reference to an element", 0, shDepth(ir, x.kids[0], false) + 1)) }
+    }
+    is MpForm.Call -> {
+      for (i in 0u64 until n) {
+        if (mvIsBorrow(ir.nodes[x.kids[i] - 1].form)) {
+          val place = ir.nodes[x.kids[i] - 1].kids[0]
+          var name = ""
+          var idx = 0u64
+          if (shLentTo(fs, funcs, f.callee, i, n, name, idx)) {
+            out.uses.push(ShUse(true, mpRoot(ir, place), name, idx, shDepth(ir, place, false)))
+          }
+        }
+      }
+    }
+    is MpForm.Chunk -> out.views.push(MpPair(f.name.share(), mpRoot(ir, x.kids[0])))
+    else -> {}
+  }
+  for (i in 0u64 until n) { shCollect(ir, fs, funcs, heap, elems, x.kids[i], out) }
+}
+partial fun shSliceOp(ir: &MpIR, elems: &Buf<Bool>, x: &MpNode, op: &String, out: &mut ShUses) {
+  if (op == "bufShare" || op == "bufAppend" || op == "bufOfSlice") {
+    val n = mpSlicePlaces(ir, x)
+    for (i in 0u64 until n) {
+      val l = shOpLevel(ir, elems, op, i, x.kids[i])
+      if (l != 0) { out.uses.push(ShUse(false, mpRoot(ir, x.kids[i]), shHow(op), 0, l)) }
+    }
+  }
+}
+// The uses of variable `r`, directly or through a chunk variable over it.
+partial fun shUsesOf(us: &ShUses, r: &String): Buf<ShUse> {
+  var names = Buf<String>()
+  names.push(mpCopy(r))
+  var grew = us.views.len != 0
+  while (grew) {
+    grew = false
+    for (i in 0u64 until us.views.len) {
+      if (mpHas(names, us.views[i].value) && !mpHas(names, us.views[i].name)) { names.push(us.views[i].name.share()); grew = true }
+    }
+  }
+  var out = Buf<ShUse>()
+  for (i in 0u64 until us.uses.len) { if (mpHas(names, us.uses[i].root)) { out.push(us.uses[i].share()) } }
+  out
+}
+partial fun shFuncUses(p: &MpProgram, funcs: &MpNameMap, heap: &Buf<Bool>, elems: &Buf<Bool>, f: &MpFunc): ShUses {
+  var us = ShUses(Buf<ShUse>(), Buf<MpPair>())
+  val es = mpCode(f, false)
+  for (i in 0u64 until es.len) { shCollect(p.ir, p.funcs, funcs, heap, elems, es[i], us) }
+  us
+}
+partial fun shHolds(ir: &MpIR, counted: &Buf<Bool>, t: U64): Bool {
+  if (counted[t]) { return true }
+  val x = ir.ty(t)
+  if (x.kind == "tuple" || x.kind == "adt") {
+    for (i in 0u64 until x.args.len) { if (shHolds(ir, counted, x.args[i])) { return true } }
+  }
+  false
+}
+// The functions that may call a member of a locked object, which can keep a reference.
+partial fun shLockers(p: &MpProgram): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until p.funcs.len) { if (mpStarts(p.funcs[i].name, "clv\$locked\$")) { out.push(p.funcs[i].name.share()) } }
+  if (out.len == 0) { return out }
+  var calls = Buf<MpNames>()
+  for (i in 0u64 until p.funcs.len) { calls.push(MpNames(p.funcs[i].name.share(), mpCallees(p.ir, mpCode(p.funcs[i], false)))) }
+  mpPropagate(calls, out)
+  out
+}
+// The least fixed point over the calls. heap: by type, is a value of it a heap value?
+partial fun mvShares(p: &MpProgram, heap: &Buf<Bool>): MvShares {
+  val funcs = mpFuncMap(p.funcs)
+  var elems = Buf<Bool>()
+  var counted = Buf<Bool>()
+  elems.push(false)
+  counted.push(false)
+  for (i in 0u64 until p.ir.tys.len) {
+    val t = p.ir.tys[i].share()
+    val e = (t.kind == "buf" || t.kind == "slice" || t.kind == "array") && heap[t.args[0]]
+    elems.push(e)
+    counted.push(e || heap[i + 1])
+  }
+  var at = Buf<U64>()
+  var total = 0u64
+  for (i in 0u64 until p.funcs.len) { at.push(total); total += p.funcs[i].params.len }
+  // who lends its parameter to this one, and at what depth: a list for each parameter
+  var first = Buf<U64>.zeros(total)
+  var next = Buf<U64>()
+  var from = Buf<U64>()
+  var depth = Buf<U64>()
+  var work = Buf<U64>()
+  var levels = Buf<U64>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    var us = ShUses(Buf<ShUse>(), Buf<MpPair>())
+    var have = false
+    for (j in 0u64 until f.params.len) {
+      if (f.params[j].mode != "own" && counted[f.params[j].ty]) {
+        val here = at[i] + j
+        if (f.body == 0) { work.push(here); levels.push(1) }
+        else {
+          if (!have) { us = shFuncUses(p, funcs, heap, elems, f); have = true }
+          val mine = shUsesOf(us, f.params[j].name)
+          for (k in 0u64 until mine.len) {
+            val u = mine[k].share()
+            val g = if (u.lend) funcs.find(u.name) else 0u64
+            if (!u.lend) { work.push(here); levels.push(u.level) }
+            else if (g == 0 || u.idx >= p.funcs[g - 1].params.len) { work.push(here); levels.push(u.level + 1) }
+            else {
+              val to = at[g - 1] + u.idx
+              next.push(first[to])
+              from.push(here)
+              depth.push(u.level)
+              first[to] = next.len
+            }
+          }
+        }
+      }
+    }
+  }
+  var shared = Buf<U64>.zeros(total)
+  while (work.len != 0) {
+    val n = work.pop()!!
+    val l = levels.pop()!!
+    // levels only go down, so this ends
+    if (shared[n] == 0 || shared[n] > l + 1) {
+      shared[n] = l + 1
+      var k = first[n]
+      while (k != 0) {
+        work.push(from[k - 1])
+        levels.push(l + depth[k - 1])
+        k = next[k - 1]
+      }
+    }
+  }
+  // A function that takes references only for itself has dropped them when it returns.
+  val lockers = shLockers(p)
+  var keeps = Buf<U64>.zeros(total)
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    var some = false
+    for (j in 0u64 until f.params.len) { if (shared[at[i] + j] != 0) { some = true } }
+    if (some) {
+      var out = f.body == 0 || f.flags.isSuspend || shHolds(p.ir, counted, f.ret) || (lockers.len != 0 && mpHas(lockers, f.name))
+      for (j in 0u64 until f.params.len) { if (f.params[j].mode == "refMut" && shHolds(p.ir, counted, f.params[j].ty)) { out = true } }
+      if (out) { for (j in 0u64 until f.params.len) { keeps[at[i] + j] = shared[at[i] + j] } }
+    }
+  }
+  MvShares(funcs, at, elems, counted, shared, keeps)
+}
+
+// Below, the program is only read (checks.clvr).
+// 1 + the lowest level of what a call of `g` may leave a second reference to, in what it borrows as
+// parameter i, or 0
+partial fun MvShares.retains(&this, g: &String, i: U64): U64 {
+  val j = this.funcs.lookup(g)
+  if (j == 0) { return 2 }
+  val end = if (j < this.at.len) this.at[j] else this.keeps.len
+  if (this.at[j - 1] + i < end) this.keeps[this.at[j - 1] + i] else 0u64
+}
+// May evaluating node `id` leave a second reference to a block of `r` at level `lv` or lower: one
+// taken by a callee, or by copying elements? The address of a place that goes through `lv` blocks
+// of `r`, taken before, would then point into a block that is no longer unique.
+partial fun mvKeeps(c: &MvCtx, r: &String, lv: U64, id: U64): Bool =
+  mvKeepsIn(c, r, lv, id, c.ir.nodes[id - 1], c.ir.nodes[id - 1].form)
+partial fun mvKeepsIn(c: &MvCtx, r: &String, lv: U64, id: U64, x: &MpNode, f: &MpForm): Bool {
+  val n = x.kids.len
+  if (f is MpForm.SliceOp) {
+    val places = mpSlicePlaces(c.ir, x)
+    for (i in 0u64 until places) {
+      if (mpRootIs(c.ir, x.kids[i], r)) {
+        val l = shOpLevel(c.ir, c.shares.elems, f.ops[0].kind, i, x.kids[i])
+        if (l != 0 && l <= lv) { return true }
+      }
+    }
+  }
+  if (f is MpForm.OfPlace) {
+    if (c.heap[x.ty] && mpRootIs(c.ir, x.kids[0], r) && shDepth(c.ir, x.kids[0], false) < lv) { return true }
+  }
+  if (f is MpForm.Call) {
+    for (i in 0u64 until n) {
+      if (mvIsBorrow(c.ir.nodes[x.kids[i] - 1].form)) {
+        val pl = c.ir.nodes[x.kids[i] - 1].kids[0]
+        if (mpRootIs(c.ir, pl, r) && mvLendKeeps(c, f.callee, i, shDepth(c.ir, pl, false), lv)) { return true }
+      }
+    }
+  }
+  if (f is MpForm.ForChunks) {
+    val count = mpChunkCount(c.ir, x)
+    for (i in 0u64 until count) {
+      if (mvViewKeeps(c, r, lv, x, count, c.ir.nodes[x.kids[i] - 1], c.ir.nodes[x.kids[i] - 1].form)) { return true }
+    }
+  }
+  for (i in 0u64 until n) { if (mvKeeps(c, r, lv, x.kids[i])) { return true } }
+  false
+}
+// Is argument k of a call a parameter that keeps a reference of level `lv` or lower?
+partial fun mvLendKeeps(c: &MvCtx, callee: &String, k: U64, depth: U64, lv: U64): Bool {
+  var l = 0u64
+  if (mpStarts(mpCopy(callee), "clv\$locked\$")) { if (k != 0) { l = c.shares.retains(callee, k) } }
+  else if (k > 0 && shIsSpawn(callee)) {
+    val b = mpCopy(callee).utf8
+    l = c.shares.retains(mpPart(b, 0, b.len - 6), k - 1)
+  } else { l = c.shares.retains(callee, k) }
+  l != 0 && depth + l - 1 <= lv
+}
+partial fun mvViewKeeps(c: &MvCtx, r: &String, lv: U64, loop: &MpNode, n: U64, b: &MpNode, chunk: &MpForm): Bool {
+  if (chunk is MpForm.Chunk) {
+    if (mpRootIs(c.ir, b.kids[0], r)) {
+      for (j in n until loop.kids.len) { if (mvKeeps(c, chunk.name, lv, loop.kids[j])) { return true } }
+    }
+  }
+  false
+}
+// mvKeeps for the variable at node `root` (mvRoot): not when it is 0
+partial fun mvRootKept(c: &MvCtx, root: U64, lv: U64, id: U64): Bool =
+  !c.caps && root != 0 && c.shares.at.len != 0 && mvFormKept(c, c.ir.nodes[root - 1].form, lv, id)
+partial fun mvFormKept(c: &MvCtx, root: &MpForm, lv: U64, id: U64): Bool {
+  if (root is MpForm.PVar) { return mvKeeps(c, root.name, lv, id) }
+  false
+}
+// Operations that evaluate their arguments before they look at their place, so an argument may
+// take a second reference to it.
+partial fun mvArgsFirst(op: &String): Bool =
+  op == "bufPush" || op == "bufPushInt" || op == "bufAppend" || op == "bufResize" || op == "bufResizeUninit" ||
+  op == "bufTruncate" || op == "bufSwap"
+
+// checkSpawnShares: what a task borrows from its parent, followed through the calls. Visiting each
+// parameter once handles recursion and argument permutations. A share of a local or of another
+// parameter is unrelated to the capture.
+partial fun mvSpawn(p: &MpProgram, heap: &Buf<Bool>, sh: &MvShares): String {
+  var some = false
+  for (i in 0u64 until p.funcs.len) { if (mpEnds(p.funcs[i].name, "\$spawn")) { some = true; break } }
+  if (!some) { return "" }
+  var seen = Buf<Bool>()
+  for (i in 0u64 until sh.shared.len) { seen.push(false) }
+  for (t in 0u64 until p.funcs.len) {
+    val task = p.funcs[t].share()
+    if (task.flags.isSuspend && sh.funcs.find("${task.name}\$spawn") != 0) {
+      for (i in 0u64 until task.params.len) {
+        if (task.params[i].mode != "own" && sh.counted[task.params[i].ty]) {
+          val cap = mpDisplay(task.params[i].name)
+          var fs = mpOne(sh.funcs.find(task.name) - 1)
+          var ix = mpOne(i)
+          while (fs.len != 0) {
+            val a = fs.pop()!!
+            val k = ix.pop()!!
+            // (a parameter that is never shared needs no walk)
+            if (k < p.funcs[a].params.len && !seen[sh.at[a] + k] && sh.shared[sh.at[a] + k] != 0) {
+              seen[sh.at[a] + k] = true
+              val f = p.funcs[a].share()
+              var bad = if (f.body == 0) "passing it on" else ""
+              val mine = shUsesOf(shFuncUses(p, sh.funcs, heap, sh.elems, f), f.params[k].name)
+              for (j in 0u64 until mine.len) {
+                val g = if (mine[j].lend) sh.funcs.find(mine[j].name) else 0u64
+                if (g != 0) { fs.push(g - 1); ix.push(mine[j].idx) }
+                else if (bad == "") { bad = if (mine[j].lend) "passing it on" else mine[j].name.share() }
+              }
+              if (bad != "") {
+                return mpError(
+                  task.pos,
+                  "`${cap}` is captured by this task; ${bad} through `${f.name}` would change its parent's reference count from another task (SPEC-v3 §10.2)"
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  ""
+}
