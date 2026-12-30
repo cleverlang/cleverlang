@@ -61,6 +61,7 @@ const MK_STP: U32    = 4u32    // [ea], [ea + w] <- u0, u1
 const MK_PRFM: U32   = 5u32    // prefetch: no access
 const MK_LOADOP: U32 = 6u32    // d0 <- f(u0, [ea])          (x86-64 ALU with a memory source)
 const MK_RMW: U32    = 7u32    // [ea] <- f([ea], u0)         (x86-64 ALU with a memory destination)
+const MK_ATOMIC: U32 = 8u32    // d0 <- [ea], [ea] <- f([ea], u0, u1)   (one indivisible exchange, add, compare-and-swap)
 
 // writeback
 const WB_NONE: U32 = 0u32
@@ -555,10 +556,40 @@ fun rdA64(w: U32, pc: U64, u: &mut Uop) {
     u.mb = a64S(rn)
     u.mw = 8u32
     u.d0 = 32u32 + rd
-  } else if (g == 0u32) { rdA64V(w, a64GroupV(w), u) }
+  } else if (g == 0u32 && !rdA64Atomic(w, u)) { rdA64V(w, a64GroupV(w), u) }
 }
 
 // scalar floating point and Advanced SIMD
+// the atomics on one general register's worth of memory, every size and ordering: ldadd ldclr ldeor
+// ldset ld[su]{max,min} swp (their st* aliases load into the zero register), cas, ldar, ldapr, stlr.
+// False: w is none of them.
+fun rdA64Atomic(w: U32, u: &mut Uop): Bool {
+  val rt = w & 31u32
+  val rs = (w >> 16u32) & 31u32
+  val ld = (w & 0x3FFFFC00u32) == 0x08DFFC00u32 || (w & 0x3FFFFC00u32) == 0x38BFC000u32
+  val st = (w & 0x3FFFFC00u32) == 0x089FFC00u32
+  val rmw = (w & 0x3F208C00u32) == 0x38200000u32 || (w & 0x3F20FC00u32) == 0x38208000u32
+  val cas = (w & 0x3FA07C00u32) == 0x08A07C00u32
+  if (!ld && !st && !rmw && !cas) { return false }
+  u.cls = UC_MEM
+  u.mb = a64S(w >> 5u32)
+  u.mw = 1u32 << (w >> 30u32)
+  if (ld) {
+    u.mk = MK_LOAD
+    u.d0 = a64G(rt)
+  } else if (st) {
+    u.mk = MK_STORE
+    u.u0 = a64G(rt)
+    if (rt == 31u32) { u.sub = US_ZERO }
+  } else {
+    u.mk = MK_ATOMIC
+    u.u0 = a64G(rs)
+    if (cas) { u.u1 = a64G(rt) }
+    u.d0 = a64G(if (cas) { rs } else { rt })
+  }
+  true
+}
+
 fun rdA64V(w: U32, g: U32, u: &mut Uop) {
   val rd = w & 31u32
   val rn = (w >> 5u32) & 31u32
@@ -785,6 +816,7 @@ fun rdX64(code: &Buf<U8>, off: U64, end: U64, pc: U64, u: &mut Uop) {
       val op2 = xb(code, p, end)
       val m2 = xb(code, p + 1u64, end)
       val rm8 = (op2 >= 0x90u32 && op2 <= 0x9Fu32) || op2 == 0xB6u32 || op2 == 0xBEu32
+      if ((op2 == 0xB0u32 || op2 == 0xC0u32) && (m2 & 0x20u32) != 0u32) { return }
       if (rm8 && m2 <= 255u32 && xmMod(m2) == 3u32 && (m2 & 4u32) != 0u32) { return }
     }
   }
@@ -987,6 +1019,19 @@ fun rdX64(code: &Buf<U8>, off: U64, end: U64, pc: U64, u: &mut Uop) {
     u.cls = UC_POP
     u.d0 = x64Loc((op & 7u32) | ((rex & 1u32) << 3u32))
     if (u.d0 == LOC_SP) { u.cls = UC_BAD }
+  } else if (op == 0x86u32 || op == 0x87u32) {
+    // xchg [m], r (of two registers: not decoded)
+    if (isReg) { return }
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32) { return }
+    p = p + n.toU64()
+    val regL = x64Loc(regF)
+    if (regL == LOC_SP) { return }
+    u.cls = UC_MEM
+    u.mk = MK_ATOMIC
+    u.mw = if (op == 0x86u32) { 1u32 } else { vsz }
+    u.u0 = regL
+    u.d0 = regL
   } else if (op == 0x68u32 || op == 0x6Au32) {
     u.cls = UC_PUSH
     val isz = if (op == 0x6Au32) { 1u32 } else { 4u32 }
@@ -1274,6 +1319,22 @@ fun rdX64(code: &Buf<U8>, off: U64, end: U64, pc: U64, u: &mut Uop) {
         u.d0 = regL
         if (op2 == 0xAFu32) { u.u0 = regL }
       }
+    } else if (op2 == 0xB0u32 || op2 == 0xB1u32 || op2 == 0xC0u32 || op2 == 0xC1u32) {
+      // cmpxchg [m], r (rax: compared, then the old value) / xadd [m], r
+      if (isReg2 || rep != 0u32) { return }
+      val n = xModrmOp(code, p, end, rex, 0u64, u)
+      if (n == 0u32) { return }
+      p = p + n.toU64()
+      val regL = x64Loc(reg2)
+      if (regL == LOC_SP) { return }
+      u.cls = UC_MEM
+      u.mk = MK_ATOMIC
+      u.mw = if ((op2 & 1u32) == 0u32) { 1u32 } else { vsz }
+      u.fw = FL_ALL
+      u.u0 = regL
+      if (op2 < 0xC0u32) { u.u1 = 0u32
+                           u.d0 = 0u32 }
+      else { u.d0 = regL }
     } else if (op2 >= 0xC8u32 && op2 <= 0xCFu32) {
       u.cls = UC_OP
       u.d0 = x64Loc((op2 & 7u32) | ((rex & 1u32) << 3u32))

@@ -12,7 +12,7 @@ import weave.*
 // calling convention of the function's signature (docs/NATIR_FORMAT.md section 5) and its call
 // relocations: every bl / call / tail b with a fixup is a declared WE_CALL effect at that pc,
 // WE_EXIT when the callee is __rt_trap (it never returns). A WE_CALL effect states the callee's
-// results and whether it is a register-preserving cold helper; the callee's own unit is checked
+// results and, on arm64, its keep set (a WE_KEEP effect); the callee's own unit is checked
 // against the same statement. The function's IR stack slots are declared as its stack objects. The checker then rejects a call the
 // relocations do not declare, a declared call that is not there, a misaligned stack at a call,
 // and everything wrCheck checks of a lifted unit.
@@ -57,9 +57,18 @@ partial fun natWeaveResults(m: &M, f: U64): (U32, U32) {
   if (rt == T_VOID) { return (0u32, 0u32) }
   if (rt >= T_F32) { (0u32, 1u32) } else { (1u32, 0u32) }
 }
-partial fun natWeavePreserves(m: &M, f: U64): Bool = (m.fFlags[f] & FF_PRESERVE) != 0u64
-// its whole call graph uses no vector register (markNoVec): register-preserving helpers rely on it
-partial fun natWeaveNoVec(m: &M, f: U64): Bool = (m.fFlags[f] & FF_NOVEC) != 0u64
+// the keep set of f on arm64, as a mask of locations: exactly what the instruction selector lets a caller
+// rely on (keepOf). A register-preserving helper (FF_PRESERVE) and a function whose whole call graph uses no
+// vector register (FF_NOVEC) are two of its cases.
+partial fun natWeaveKeep(m: &M, f: U64): U64 = keepRegs(keepOf(m, f))
+
+// declare the call at `pc` of function `callee`: its results and its keep set
+partial fun natWeaveCall(m: &M, tab: &mut WeaveTables, arch: U32, pc: U32, callee: U64, trap: Bool) {
+  val (ri, rv) = natWeaveResults(m, callee)
+  wtEffect(tab, pc, callee.truncU32(), wccPack(ri, rv), 0u16, if (trap) { WE_EXIT } else { WE_CALL }, WM_PLAIN)
+  val keep = if (arch == ARCH_A64 && !trap) { natWeaveKeep(m, callee) } else { 0u64 }
+  if (keep != 0u64) { wtEffect(tab, pc, keep.truncU32(), (keep >> 32u64).truncU32(), 0u16, WE_KEEP, WM_PLAIN) }
+}
 
 // the clever-nat ABI of function f on target t (0 darwin-arm64, 1 linux-x86_64, 2 linux-arm64):
 // its parameters, results and saved registers, and where its stack slots lie
@@ -85,8 +94,7 @@ partial fun natWeaveAbi(m: &M, o: &Obj, f: U64, t: U64): WrAbi {
   val (ri, rv) = natWeaveResults(m, f)
   var a = if (t == 1u64) { wrAbiX64(X64_NAT_ARGS, nInt, nVec, 0u32, 0u32) } else { wrAbiA64(nInt, nVec, 0u32, 0u32, t == 0u64) }
   wrAbiResults(a, ri, rv)
-  if (t != 1u64 && natWeavePreserves(m, f)) { wrAbiPreserve(a) }
-  if (t != 1u64 && natWeaveNoVec(m, f)) { wrAbiNoVec(a) }
+  if (t != 1u64) { wrAbiKeep(a, natWeaveKeep(m, f)) }
   wrAbiStackArgs(a, sa.truncU32())
   if (2u64 * f + 1u64 < o.fnObj.len) { wrAbiObjects(a, o.fnObj[2u64 * f].truncU32(), o.fnObj[2u64 * f + 1u64].truncU32()) }
   a
@@ -307,9 +315,7 @@ partial fun natWeaveDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: 
       var q = p
       while (q < fix.len && o.fixOff[fix[q].toU64()] < s + pc + l) decreases (fix.len - q) {
         val callee = o.fixTgt[fix[q].toU64()]
-        val (ri, rv) = natWeaveResults(m, callee)
-        val cc = wccPack(ri, rv, natWeavePreserves(m, callee), natWeaveNoVec(m, callee))
-        wtEffect(tab, pc.truncU32(), callee.truncU32(), cc, 0u16, if (callee == trap) { WE_EXIT } else { WE_CALL }, WM_PLAIN)
+        natWeaveCall(m, tab, arch, pc.truncU32(), callee, callee == trap)
         q = q + 1u64
       }
     }

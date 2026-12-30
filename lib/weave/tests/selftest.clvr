@@ -170,6 +170,105 @@ fun wrDescribe(out: &mut Out, r: &ReplayState, res: U64) {
   wrPutHex(out, r.errWant.toU64())
 }
 
+// ---- keep sets and atomics: lifted units ---------------------------------------------------------
+
+// lift and check code that makes one declared call at `site` (0xFFFFFFFF: none) with keep set `keep`;
+// the unit itself promises `own`. Class | loc << 8 of the rejection, 0 if accepted.
+fun wrtLifted(arch: U32, code: &Buf<U8>, nInt: U32, own: U64, site: U32, keep: U64, r: &mut ReplayState): U64 {
+  var abi = if (arch == ARCH_A64) { wrAbiA64(nInt, 0u32, 1u32, 0u32, true) } else { wrAbiX64(X64_SYSV_ARGS, nInt, 0u32, 1u32, 0u32) }
+  wrAbiKeep(abi, own)
+  var t = wtNew()
+  if (site != 0xFFFFFFFFu32) {
+    wtEffect(t, site, 0u32, wccPack(1u32, 0u32), 0u16, WE_CALL, WM_PLAIN)
+    if (keep != 0u64) { wtEffect(t, site, keep.truncU32(), (keep >> 32u64).truncU32(), 0u16, WE_KEEP, WM_PLAIN) }
+  }
+  var k = wkNew()
+  val cm = Buf<U32>()
+  wrLiftUnit(code, abi, t, k, r)
+  val res = wrCheck(k, code, abi, t, cm, r)
+  if (res == 0u64) { 0u64 } else { wrErrClass(res) | ((r.errLoc.toU64() & 255u64) << 8u64) }
+}
+
+fun wrtW(c: &mut Buf<U8>, w: U32) { for (i in 0u32 until 4u32) { c.push((w >> (8u32 * i)).truncU8()) } }
+// n bytes of x, the lowest first
+fun wrtB(c: &mut Buf<U8>, x: U64, n: U64) { for (i in 0u64 until n) { c.push(((x >> (8u64 * (i & 7u64))) & 255u64).truncU8()) } }
+
+fun wrtLine(out: &mut Out, name: Bytes, got: U64, want: U64): U64 {
+  out.print(if (got == want) { b"  ok   " } else { b"  FAIL " })
+  out.print(name)
+  out.print(b": ")
+  out.print(wrClassName(got & 255u64))
+  out.print(b" loc ")
+  wPutDec(out, got >> 8u64)
+  out.println(b"")
+  if (got == want) { 0u64 } else { 1u64 }
+}
+
+fun wrtKeepTests(out: &mut Out, r: &mut ReplayState): U64 {
+  var fails = 0u64
+  val none = 0xFFFFFFFFu32
+  val x9 = 1u64 << 9u64
+  // a value the caller holds in x9 / v16 across a call
+  var c = Buf<U8>()
+  wrtW(c, 0xA9BF7BFDu32)      // stp x29, x30, [sp, #-16]!
+  wrtW(c, 0xD28000A9u32)      // mov x9, #5
+  wrtW(c, 0x94000000u32)      // bl
+  wrtW(c, 0x8B090000u32)      // add x0, x0, x9
+  wrtW(c, 0xA8C17BFDu32)      // ldp x29, x30, [sp], #16
+  wrtW(c, 0xD65F03C0u32)      // ret
+  fails = fails + wrtLine(out, b"arm64  x9 held across a call that keeps it", wrtLifted(ARCH_A64, c, 0u32, 0u64, 8u32, x9, r), 0u64)
+  fails = fails + wrtLine(out, b"arm64  x9 held across a call that keeps x10", wrtLifted(ARCH_A64, c, 0u32, 0u64, 8u32, x9 << 1u64, r), WX_OPERAND | (9u64 << 8u64))
+  // the same unit writes x9: it cannot promise it
+  fails = fails + wrtLine(out, b"arm64  a promised x9 overwritten", wrtLifted(ARCH_A64, c, 0u32, x9, 8u32, x9, r), WX_CALLEE | (9u64 << 8u64))
+  // x30 is no keep set's: the call writes it
+  var lr = Buf<U8>()
+  wrtW(lr, 0x94000000u32)     // bl
+  wrtW(lr, 0xD65F03C0u32)     // ret
+  fails = fails + wrtLine(out, b"arm64  x30 in a keep set", wrtLifted(ARCH_A64, lr, 0u32, 0u64, 0u32, 1u64 << 30u64, r), WX_CALLEE | (30u64 << 8u64))
+  // an argument register the unit promises
+  var a = Buf<U8>()
+  wrtW(a, 0x8B010000u32)      // add x0, x0, x1
+  wrtW(a, 0xD65F03C0u32)      // ret
+  fails = fails + wrtLine(out, b"arm64  a promised argument x1, read only", wrtLifted(ARCH_A64, a, 2u32, 2u64, none, 0u64, r), 0u64)
+  fails = fails + wrtLine(out, b"arm64  a promised argument x0, overwritten", wrtLifted(ARCH_A64, a, 2u32, 3u64, none, 0u64, r), WX_CALLEE)
+  // a tail call answers for the unit's promise as well
+  var tl = Buf<U8>()
+  wrtW(tl, 0x14000000u32)     // b
+  fails = fails + wrtLine(out, b"arm64  a tail call that keeps the promised x9", wrtLifted(ARCH_A64, tl, 0u32, x9, 0u32, x9, r), 0u64)
+  fails = fails + wrtLine(out, b"arm64  a tail call that may lose the promised x9", wrtLifted(ARCH_A64, tl, 0u32, x9, 0u32, 0u64, r), WX_CALLEE | (9u64 << 8u64))
+  // atomics: every operand is read, the old value is a definition
+  val rmw = [0xF8E20020u32, 0xF8E28020u32, 0xC8E0FC22u32]      // ldaddal x2, x0, [x1]; swpal x2, x0, [x1]; casal x0, x2, [x1]
+  for (i in 0u64 until 3u64) {
+    var g = Buf<U8>()
+    wrtW(g, rmw[i])
+    wrtW(g, 0xD65F03C0u32)
+    fails = fails + wrtLine(out, b"arm64  ldadd / swp / cas", wrtLifted(ARCH_A64, g, 3u32, 6u64, none, 0u64, r), 0u64)
+    fails = fails + wrtLine(out, b"arm64  ldadd / swp / cas of an undefined x2", wrtLifted(ARCH_A64, g, 2u32, 0u64, none, 0u64, r), WX_OPERAND | (2u64 << 8u64))
+    fails = fails + wrtLine(out, b"arm64  ldadd / swp / cas write a promised x0", wrtLifted(ARCH_A64, g, 3u32, 1u64, none, 0u64, r), WX_CALLEE)
+  }
+  // an atomic on a saved register's slot
+  var sv = Buf<U8>()
+  wrtW(sv, 0xA9BF7BFDu32)     // stp x29, x30, [sp, #-16]!
+  wrtW(sv, 0xF8E003E0u32)     // ldaddal x0, x0, [sp]
+  wrtW(sv, 0xA8C17BFDu32)     // ldp x29, x30, [sp], #16
+  wrtW(sv, 0xD65F03C0u32)     // ret
+  fails = fails + wrtLine(out, b"arm64  ldadd on a saved register's slot", wrtLifted(ARCH_A64, sv, 1u32, 0u64, none, 0u64, r), WX_FRAME | (31u64 << 8u64))
+  // x86-64: rax is read and defined by cmpxchg, the source register defined by xadd and xchg
+  var x = Buf<U8>()
+  wrtB(x, 0xF08948u64, 3u64)              // mov rax, rsi
+  wrtB(x, 0x17B10F48F0u64, 5u64)          // lock cmpxchg [rdi], rdx
+  wrtB(x, 0x17C10F48F0u64, 5u64)          // lock xadd [rdi], rdx
+  wrtB(x, 0x178748u64, 3u64)              // xchg [rdi], rdx
+  wrtB(x, 0xC3u64, 1u64)
+  fails = fails + wrtLine(out, b"x86_64 cmpxchg / xadd / xchg", wrtLifted(ARCH_X64, x, 3u32, 0u64, none, 0u64, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 cmpxchg of an undefined rdx", wrtLifted(ARCH_X64, x, 2u32, 0u64, none, 0u64, r), WX_OPERAND | (2u64 << 8u64))
+  var y = Buf<U8>()
+  wrtB(y, 0x17B10F48F0u64, 5u64)
+  wrtB(y, 0xC3u64, 1u64)
+  fails = fails + wrtLine(out, b"x86_64 cmpxchg with an undefined rax", wrtLifted(ARCH_X64, y, 3u32, 0u64, none, 0u64, r), WX_OPERAND)
+  fails
+}
+
 // run every program on both ISAs; prints one line per planted bug; returns the failure count
 fun wrSelfTest(out: &mut Out): U64 {
   var fails = 0u64
@@ -215,5 +314,5 @@ fun wrSelfTest(out: &mut Out): U64 {
   out.println(if (bhRejected && dilOk) { b"  ok   x86_64 mov bh, al rejected (AH..BH unmodelled); mov dil, al decoded" }
               else { b"  FAIL x86_64 AH..BH byte-register decoding" })
   if (!(bhRejected && dilOk)) { fails = fails + 1u64 }
-  fails
+  fails + wrtKeepTests(out, r)
 }
