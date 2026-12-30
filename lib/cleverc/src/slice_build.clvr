@@ -81,6 +81,17 @@ suspend fun sliceRun(fs: &mut Fs,src: String,roots: &Buf<String>,opts: &MirrorOp
   val dt = t.tick(c); t.lower += dt
   Ok(SliceRun(said,m,env.core.share(),facts.evaluated.share()))
 }
+partial fun same64(a: &Buf<U64>,b: &Buf<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (k in 0u64 until a.len) { if (a[k] != b[k]) { return false } }
+  true
+}
+// lists without repetitions
+partial fun sameCalls(a: &Buf<U64>,b: &Buf<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (k in 0u64 until a.len) { if (!has64(b,a[k])) { return false } }
+  true
+}
 partial fun sameKey(a: &Buf<U32>,i: U64,b: &Buf<U32>,j: U64): Bool {
   for (k in 0u64 until 4u64) { if (a[4*i+k] != b[4*j+k]) { return false } }
   true
@@ -136,6 +147,8 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
   var s = snap.share()
   s.src = b.share()
   s.chunks = e.chunks.share()
+  s.before = snap.program
+  s.only = snap.program != 0 && snap.paged && opts.quick
   if (e.dirty.len == 0) { snap = s; return Ok(true) }
   var need = sliceNeed(snap.share(),b.share(),e.chunks.share())
   need.close(e.dirty)
@@ -187,7 +200,10 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
       if (more && !feq(now.own[j],old.own[at])) { return Err("${String(n)} mentions other types or instances") }
       if (!sameKey(now.keys,j,old.keys,at) && !(more && ofAllTypes(n))) {
         if (need.owner[z-1] == 0 || !has64(e.dirty,need.owner[z-1]-1)) { return Err("the edit changes ${String(n)}") }
+        s.program = s.program -% snapTerm(n,snap.keys,4*(z-1)) +% snapTerm(n,now.keys,4*j)
         if (!s.put(z-1,x.m,j,now.keys,lits)) { return Err("a literal of ${String(n)}") }
+        s.edited.push(z-1)
+        if (!sameCalls(snap.edges(z-1),s.calls[z-1])) { s.only = false }
         note.changed += 1
       }
       at += 1
@@ -206,7 +222,11 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
         val ls = x.core.litsOf(j)
         var b = Buf<U64>()
         for (k in 0u64 until ls.len) { val l = s.lit(litBytes(ls[k])); b.push(l) }
-        s.uses[u-1] = b
+        if (!same64(b,s.uses[u-1])) {
+          s.uses[u-1] = b
+          s.only = false
+          if (!has64(s.moved,u-1)) { s.moved.push(u-1) }
+        }
       }
     }
   }
@@ -220,61 +240,55 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
 // The file order of ticketInputs is the order in combine. Keep the guards for
 // manifests, directory membership and preludes beside the source ranges.
 // A stamp within the build's clock uncertainty always forces a content read.
+// size of a directory: 0, or for that of the output the digest of its names (ticketNames), which
+// holds when the time does not; then a time of 1 is none.
 data SourceStamp(val path: String,val dir: Bool,val size: U64,val time: U64,val inode: U64 = 0)
-partial fun sourceScan(fs: &mut Fs,h: U64,names: &mut FlowIndex,stats: &mut Buf<U64>): Bool {
-  var buf = Bytes.zeros(32768)
-  while (true) {
-    val r = fs.scanReadFull(h,buf,1)
-    val n = r & 0x1fffffffffffffff
-    if (r >> 63 != 0 || n > buf.len) { return false }
-    var p = 0u64
-    while (p < n) {
-      if (n-p < 43) { return false }
-      val len = buf[p+1].toU64()+256*buf[p+2].toU64()
-      if (len > n-p-43) { return false }
-      if (buf[p] == 1) {
-        if (names.add(lpart(buf,p+43,p+43+len)) != stats.len/3+1) { return false }
-        stats.push(buf.loadLe64(p+19))
-        stats.push(buf.loadLe64(p+35))
-        stats.push(buf.loadLe64(p+27))
-      }
-      p += 43+len
-    }
-    if (r >> 62 != 0) { return true }
-    if (n == 0) { return false }
-  }
-  false
-}
 partial fun sourceStamps(fs: &mut Fs,inputs: &Buf<SourceStamp>,count: U64,begin: U64): Buf<SourceStamp>? {
   var out = Buf<SourceStamp>()
-  var dir = ""
-  var names = flowIndex(0)
-  var stats = Buf<U64>()
+  var dirs = flowIndex(64)
+  var names = Buf<FlowIndex>()
+  var stats = Buf<Buf<U64>>()
   for (j in 0u64 until inputs.len) {
     val path = inputs[j].path.share()
+    val d = parentDir(path)
+    var k = dirs.find(d.utf8)
     if (j < count) {
-      val d = parentDir(path)
-      if (d != dir) {
-        dir = d
-        val h = sourceDir(fs,dir)
-        if (h == 0 || h >> 63 != 0) { return null }
-        names = flowIndex(64)
-        stats = Buf<U64>()
-        val ok = sourceScan(fs,h,names,stats)
-        val closed = fs.scanClose(h)
-        if (!ok) { return null }
+      if (k == 0) {
+        var ns = flowIndex(64)
+        var st = Buf<U64>()
+        if (!ticketScan(fs,d,ns,st)) { return null }
+        k = dirs.add(d.utf8)
+        names.push(ns)
+        stats.push(st)
       }
-      val z = names.find(fileName(path).utf8)
+      val z = names[k-1].find(fileName(path).utf8)
       if (z == 0) { return null }
-      val at = 3*(z-1)
-      val t = stats[at+1]
-      val safe = t < begin && begin-t > (if (t%1000000000 == 0) ticketSecond else ticketTick)
-      out.push(SourceStamp(path,false,stats[at],if (safe) t else 0u64,stats[at+2]))
+      val at = 4*(z-1)
+      if (stats[k-1][at] != 1) { return null }
+      val t = stats[k-1][at+2]
+      out.push(SourceStamp(path,false,stats[k-1][at+1],if (t < begin && !ticketFresh(t,begin)) t else 0u64,stats[k-1][at+3]))
     } else {
-      val st = fs.stat(path.utf8) ?: return null
-      if (st.kind != (if (inputs[j].dir) fsKindDir else fsKindFile)) { return null }
-      if (st.mtime >= begin || begin-st.mtime <= (if (st.mtime%1000000000 == 0) ticketSecond else ticketTick)) { return null }
-      out.push(SourceStamp(path,inputs[j].dir,st.size,st.mtime))
+      var kind = 0u64
+      var size = 0u64
+      var time = 0u64
+      if (k != 0) {
+        val z = names[k-1].find(fileName(path).utf8)
+        if (z == 0) { return null }
+        kind = stats[k-1][4*(z-1)]; size = stats[k-1][4*(z-1)+1]; time = stats[k-1][4*(z-1)+2]
+      } else {
+        val st = fs.stat(path.utf8) ?: return null
+        kind = st.kind.toU64(); size = st.size; time = st.mtime
+      }
+      if (kind != (if (inputs[j].dir) 2u64 else 1u64)) { return null }
+      val fresh = time >= begin || ticketFresh(time,begin)
+      if (inputs[j].dir && inputs[j].size != 0) {
+        val same = time == inputs[j].time
+        val now = if (same) inputs[j].size else ticketNames(fs,path)
+        if (now == 0) { return null }
+        out.push(SourceStamp(path,true,now,if (fresh) 1u64 else time))
+      }
+      else if (fresh) { return null }
+      else { out.push(SourceStamp(path,inputs[j].dir,if (inputs[j].dir) 0u64 else size,time)) }
     }
   }
   Some(out)
@@ -292,7 +306,8 @@ partial fun Snap.indexFiles(&this,fs: &mut Fs,r: &MirrorRequest,begin: U64): Buf
   val xs = ticketInputs(fs,r.opts.root,r.path,String(this.src.share())) ?: return null
   if (xs.len <= ends.len) { return null }
   var inputs = Buf<SourceStamp>()
-  for (j in 0u64 until xs.len) { inputs.push(SourceStamp(xs[j].second.share(),xs[j].first == "D",0,0)) }
+  val own = parentDir(r.out)
+  for (j in 0u64 until xs.len) { inputs.push(SourceStamp(xs[j].second.share(),xs[j].first == "D",if (xs[j].first == "D" && xs[j].second == own) 1u64 else 0u64,0)) }
   val stamps = sourceStamps(fs,inputs,ends.len,begin) ?: return null
   var start = 0u64
   for (j in 0u64 until ends.len) {
@@ -313,6 +328,7 @@ partial fun Snap.refresh(&mut this,fs: &mut Fs,begin: U64,note: &mut SliceNote):
   for (j in 0u64 until now.len) {
     val old = this.files[j].share()
     if (j < ends.len && ends[j] != start+%old.size+%1) { return null }
+    if (old.dir && old.size != 0) { if (now[j].size != old.size) { return null }; continue }
     if (old.time == 0 || old.time != now[j].time || old.size != now[j].size || old.inode != now[j].inode) {
       if (j >= ends.len || start > this.src.len || old.size > this.src.len-start) { return null }
       val res = readText(fs,old.path)

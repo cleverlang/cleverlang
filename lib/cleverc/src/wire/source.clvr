@@ -1,7 +1,7 @@
 package cleverc
 
 import self.syntax.*
-import self.flow.{FlowIndex,flowIndex}
+import self.flow.{FlowIndex,flowIndex,feq,lpart,lcopy}
 import self.pkg.*
 import self.core_passes.*
 import std.strings.*
@@ -55,6 +55,98 @@ partial fun wireAppend(p: &mut Parsed,ts: Buf<Token>): Result<Buf<U64>,String> {
   val parsed = ps.program(false)?
   p.arena = parsed.arena.share()
   Ok(parsed.program.decls.share())
+}
+// ---- what the tokens mention ----
+// The first mention of each identifier, in order; where Map and Set are; and what needs a prelude: a string
+// with `${..}`, Show or Codec in a derive attribute, Json.
+data WireWords(val names: FlowIndex,val maps: Buf<U64>,val template: Bool,val show: Bool,val codec: Bool,val json: Bool)
+const WW_CHUNK: U64 = 32768
+// Of tokens lo ..hi: chunk, flags, the places of maps and of derive attributes (number, places), names (length, bytes)
+partial fun wireWordsOf(ts: &Buf<Token>,lo: U64,hi: U64,n: U64): Bytes {
+  var s = WireSeen(flowIndex(1024),Buf<U64>(),Buf<U64>())
+  var flags = 0u64
+  for (i in lo until hi) { flags = flags | s.word(ts[i].tok,i) }
+  if (s.names.find(b"Json") != 0) { flags = flags | 8 }
+  var b = Bytes()
+  b.pushLe64(n)
+  b.pushLe64(flags)
+  b.pushLe64(s.maps.len)
+  for (j in 0u64 until s.maps.len) { b.pushLe64(s.maps[j]) }
+  b.pushLe64(s.derives.len)
+  for (j in 0u64 until s.derives.len) { b.pushLe64(s.derives[j]) }
+  for (j in 0u64 until s.names.keys.len) { b.pushLe32(s.names.keys[j].len.truncU32()); b.append(s.names.keys[j]) }
+  b
+}
+// tasks may not share what they borrow
+partial fun wwText(x: &String): String = "${x}"
+data WireSeen(val names: FlowIndex,val maps: Buf<U64>,val derives: Buf<U64>)
+partial fun WireSeen.name(&mut this,x: &Bytes,i: U64) {
+  if (this.names.find(x) == 0) { this.names.add(x) }
+  if (x.len == 3 && (feq(x,b"Map") || feq(x,b"Set"))) { this.maps.push(i) }
+}
+partial fun WireSeen.attr(&mut this,x: &Bytes,i: U64) { if (feq(x,b"derive")) { this.derives.push(i) } }
+partial fun WireSeen.word(&mut this,x: &Tok,i: U64): U64 {
+  when (x) {
+    is Tok.Ident -> { val n = wwText(x.name); this.name(n.utf8,i); return 0 }
+    is Tok.StrLit -> { return if (x.codes.len != 0) 1u64 else 0u64 }
+    is Tok.Attr -> { val n = wwText(x.name); this.attr(n.utf8,i); return 0 }
+    else -> { return 0 }
+  }
+}
+partial fun WireWords.derive(&mut this,x: Tok) {
+  if (x is Tok.Attr) {
+    val arg = x.arg.share()
+    if (arg == null) { return }
+    val attrs = arg.split(",")
+    for (j in 0u64 until attrs.size()) {
+      val trait = trimAscii(attrs.at(j))
+      if (trait == "Show") { this.show = true }
+      if (mpStarts(trait,"Codec")) { this.codec = true }
+    }
+  }
+}
+suspend fun wireWordsWork(ts: &Buf<Token>,to: U64,next: &Atomic<U64>,done: &Channel<Bytes>) {
+  while (true) {
+    val n = next.fetchAdd(1u64)
+    if (n*WW_CHUNK >= to) { return }
+    val hi = (n+1)*WW_CHUNK
+    done.send(wireWordsOf(ts,n*WW_CHUNK,if (hi < to) hi else to,n))
+  }
+}
+// b: of a part of ts
+partial fun WireWords.take(&mut this,ts: &Buf<Token>,b: &Bytes) {
+  val flags = b.loadLe64(8)
+  if ((flags & 1) != 0) { this.template = true }
+  if ((flags & 8) != 0) { this.json = true }
+  val n = b.loadLe64(16)
+  for (j in 0u64 until n) { this.maps.push(b.loadLe64(24+8*j)) }
+  var at = 24+8*n
+  val m = b.loadLe64(at)
+  for (j in 0u64 until m) { this.derive(ts[b.loadLe64(at+8+8*j)].tok.share()) }
+  at += 8+8*m
+  while (at < b.len) {
+    val len = b.loadLe32(at).toU64()
+    val name = lpart(b,at+4,at+4+len)
+    if (this.names.find(name) == 0) { this.names.add(name) }
+    at += 4+len
+  }
+}
+suspend fun WireWords.scan(&mut this,ts: &Buf<Token>,jobs: U64) {
+  val n = (ts.len+WW_CHUNK-1)/WW_CHUNK
+  val width = if (jobs < n) jobs else n
+  var got = Buf<Bytes>()
+  if (width <= 1) { for (j in 0u64 until n) { got.push(wireWordsOf(ts,j*WW_CHUNK,if ((j+1)*WW_CHUNK < ts.len) (j+1)*WW_CHUNK else ts.len,j)) } }
+  else {
+    for (j in 0u64 until n) { got.push(Bytes()) }
+    val next = Atomic<U64>(0u64)
+    val to = ts.len
+    scope {
+      val done = Channel<Bytes>(n)
+      for (j in 0u64 until width) { spawn { wireWordsWork(ts,to,next,done) } }
+      for (j in 0u64 until n) { val b = done.receive(); got[b.loadLe64(0)] = b }
+    }
+  }
+  for (j in 0u64 until n) { this.take(ts,got[j]) }
 }
 partial fun wireMention(ids: &FlowIndex,list: &String): Bool {
   val words = list.split(" ")
@@ -154,21 +246,22 @@ suspend fun wireMapWork(ms: &Buf<MgInstance>,next: &Atomic<U64>,done: &Channel<B
     done.send(wireMapImage(pfText(ms[i].k),pfText(ms[i].v),i))
   }
 }
-suspend fun wireMaps(p: &mut Parsed,ts: &Buf<Token>,own: &FlowIndex,ordered: &Buf<String>,jobs: U64): Result<Bool,String> {
+suspend fun wireMaps(p: &mut Parsed,ts: &Buf<Token>,maps: &Buf<U64>,own: &FlowIndex,ordered: &Buf<String>,jobs: U64): Result<Bool,String> {
   // only what follows a Map or a Set tells an instance
   var toks = Buf<MgToken>()
   var known = Buf<String>()
   var run = 0u64
-  for (i in 0u64 until ts.len) {
-    val t = ts[i].tok.share()
-    if (t is Tok.Ident && i >= run && (t.name == "Map" || t.name == "Set")) {
-      run = i
-      while (run < ts.len && pfInType(ts[run].tok)) { run += 1 }
-      toks.push(MgToken("",""))
-    }
-    if (i < run) {
+  for (j in 0u64 until maps.len) {
+    if (maps[j] < run) { continue }
+    var i = maps[j]
+    run = i
+    while (run < ts.len && pfInType(ts[run].tok)) { run += 1 }
+    toks.push(MgToken("",""))
+    while (i < run) {
+      val t = ts[i].tok.share()
       toks.push(wireMapToken(t))
       if (t is Tok.Ident && own.knows(t.name) && !mpHas(known,t.name)) { known.push(t.name.share()) }
+      i += 1
     }
   }
   val ms = mgInstancesOf(toks,known,ordered)
@@ -219,10 +312,9 @@ suspend fun wirePreludes(fs: &mut Fs,root: &String,src: &String,input: &WireSour
     }
   }
   var json = mpHas(derived,"Codec<Json>")
-  for (i in 0u64 until ts.len) {
-    val t = ts[i].tok.share()
-    if (t is Tok.Ident && t.name == "Json") { json = true }
-  }
+  var words = WireWords(flowIndex(ts.len/8),Buf<U64>(),false,false,false,false)
+  words.scan(ts,input.jobs)
+  if (words.json) { json = true }
   var all = Declared(flowIndex(p.program.decls.len+2048),0)
   all.update(p)
   if (json && !all.names.knows("Json")) {
@@ -230,31 +322,20 @@ suspend fun wirePreludes(fs: &mut Fs,root: &String,src: &String,input: &WireSour
     val jt = part.tokens.share()
     val jd = part.ids.share()
     p.program.decls.append(jd)
+    val more = wireWordsOf(jt,0,jt.len,0)
+    val from = words.maps.len
+    words.take(jt,more)
+    for (j in from until words.maps.len) { words.maps[j] += ts.len }
     ts.append(jt)
   }
   all.update(p)
   val own = all.names.share()
   var ids = Buf<String>()
-  var seenIds = flowIndex(ts.len/8)
-  var template = false
-  var showAttr = false
-  var codecAttr = false
-  for (i in 0u64 until ts.len) {
-    val t = ts[i].tok.share()
-    if (t is Tok.Ident && seenIds.find(t.name.utf8) == 0) { seenIds.add(t.name.utf8); ids.push(t.name.share()) }
-    if (t is Tok.StrLit && t.codes.len != 0) { template = true }
-    if (t is Tok.Attr && t.name == "derive") {
-      val arg = t.arg.share()
-      if (arg != null) {
-        val attrs = arg.split(",")
-        for (j in 0u64 until attrs.size()) {
-          val trait = trimAscii(attrs.at(j))
-          if (trait == "Show") { showAttr = true }
-          if (mpStarts(trait,"Codec")) { codecAttr = true }
-        }
-      }
-    }
-  }
+  for (i in 0u64 until words.names.keys.len) { ids.push(String(words.names.keys[i].share())) }
+  var seenIds = words.names.share()
+  val template = words.template
+  val showAttr = words.show
+  val codecAttr = words.codec
   val showId = seenIds.knows("Show")
   val show = showId || mpHas(derived,"Show")
   var codec = wireMention(seenIds,"Codec Scale Compact Decoded DecodeError CompactInt scaleEncode scaleDecode scaleCompactPut scaleCompactGet codecIsPrefix")
@@ -298,7 +379,7 @@ suspend fun wirePreludes(fs: &mut Fs,root: &String,src: &String,input: &WireSour
     j += 1
   }
   for (i in 0u64 until pre.len) { if (wanted.knows(pre[i].name)) { p.program.decls.push(pre[i].id) } }
-  if (wireMention(seenIds,"Map Set")) { wireMaps(p,ts,own,ordered,input.jobs)? }
+  if (wireMention(seenIds,"Map Set")) { wireMaps(p,ts,words.maps,own,ordered,input.jobs)? }
   wireFullPrelude(p,fs,root,store,"unsafe",seenIds,"Perm RawPtr unsafe",all)?
   wireFullPrelude(p,fs,root,store,"io",seenIds,"",all)?
   wireFullPrelude(p,fs,root,store,"mmio",seenIds,"Mmio MmioRegion",all)?
