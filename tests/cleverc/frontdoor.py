@@ -67,13 +67,26 @@ exit 37
     check(r.returncode == 7 and r.stdout == b"--interp\na b\n", "native run after --", r)
     delegate("exe", "", "a b", "'$x'", "a\nb", os.fsdecode(b"\xff"), CLEVER_ENGINE="lean")
     delegate("prove", "--help")
-    delegate("fmt", "--stdout", src.name)
-    delegate("hash", ".")
+    delegate("fmt", "--stdout", str(work.parent / "elsewhere.clvr"))
+    delegate("hash", "../elsewhere.clvr")
+    delegate("script", "x.clvs", "--root", ".", "--", "a b")
+    delegate("script", "--test", "x.clvs")
+    r = run("fmt", "--stdout", src.name)
+    check(r.returncode == 0 and b"suspend fun main" in r.stdout, "fmt is native", r)
+    r = run("hash", src.name)
+    check(r.returncode == 0 and b"clever_main sha256:" in r.stdout, "hash is native", r)
+    r = run("check", src.name, "--effects")
+    check(r.returncode == 0 and b"clever_main: {" in r.stdout, "check --effects is native", r)
+    (work / "x.clvs").write_text("val x = 6\nx * 7\n")
+    r = run("script", "x.clvs")
+    check(r.returncode == 0 and r.stdout == b"42\n", "script is native", r)
+    r = run("script", "--test", "x.clvs", CLEVER_ENGINE="nat")
+    check(r.returncode == 125 and b"Lean" in r.stderr, "nat refuses script --test", r)
     for cmd, flags in [("run", "--interp --jit --calls --clock --seed=5 --root --net --env"),
-                       ("check", "--effects --check-stack --cache")]:
+                       ("check", "--check-stack --cache")]:
         for flag in flags.split():
             delegate(cmd, src.name, flag)
-    for args in [("prove",), ("run", src.name, "--jit"), ("check", src.name, "--effects")]:
+    for args in [("prove",), ("run", src.name, "--jit"), ("check", src.name, "--check-stack")]:
         r = run(*args, CLEVER_ENGINE="nat")
         check(r.returncode == 2 and b"CLEVER_ENGINE" in r.stderr, "nat refuses " + str(args), r)
     check(run("exe", CLEVER_ENGINE="invalid").returncode == 2, "invalid engine")
