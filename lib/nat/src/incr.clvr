@@ -11,6 +11,7 @@ import isa.*
 //   reachability      the functions it calls (E2) and whose address it takes (FA)
 //   identical code    the digest of its NatIR (S0), with symbols instead of numbers
 //   inlining          the facts the inliner reads of a callee, and what the inliner decided in it
+//   code generation   the registers that its code changes, and what it relies on of its callees
 //   the join          machine code, with fixups that name functions and globals by symbol
 //
 // Inlining is the one pass in which functions depend on each other. Its state for a function is
@@ -20,6 +21,10 @@ import isa.*
 // Otherwise it needs its body (needDirty), as does a virtual callee that a real function inlines
 // (needBody): the build starts again with those bodies. What a real function reads is never less
 // than in a clean build, so the image is the same, byte for byte.
+//
+// Code generation goes up the call graph, and a caller uses the registers that its callees leave alone
+// (Keeps, shard.clvr). So code is only used again when every callee still has the keep set that the record
+// names. If not, a real function is compiled; a virtual one needs its body.
 //
 // All numbers are little-endian words. `sid` is a symbol of `st`, whose table only grows, so an
 // unchanged record is copied as it is.
@@ -40,7 +45,7 @@ import isa.*
 // =============================================================================================
 
 const IC_MAGIC: U32 = 0x4B504E43u32    // "CNPK"
-const IC_FORMAT: U32 = 6u32            // 6: heap helpers keep registers (keepContracts), which cached callers rely on
+const IC_FORMAT: U32 = 7u32            // 7: records have the keep sets that their code relies on (IR_KEEPS)
 const IC_HDR: U64 = 44u64
 const IT_MAGIC: U32 = 0x54504E43u32    // "CNPT"
 const IT_HDR: U64 = 64u64
@@ -71,7 +76,12 @@ const IR_INL: U64 = 11u64              // word of the inlining section, 0: none
 const IR_CODE: U64 = 12u64             // word of the code section, 0: none
 const IR_FINAL: U64 = 13u64            // V after inlining, 4 words
 const IR_LISTS: U64 = 17u64            // word of the lists that follow the front end's
-const IR_HEAD: U64 = 18u64             // the front end's lists
+const IR_KEEPS: U64 = 18u64            // word of the keep sets, 0: none (see Incr.reuse)
+const IR_HEAD: U64 = 19u64             // the front end's lists
+// The keep sets follow the code: Keeps.base of the function, the number of its callees, and for each
+// its symbol and the keep set that the code relies on, with
+const IK_SAME: U32 = 0x40000000u32     // it is in the component of the function
+const IK_CALLED: U32 = 0x80000000u32   // and the code calls it
 
 // facts of a function, as the inliner reads them
 const IF_LOOP: U32 = 1u32
@@ -130,6 +140,9 @@ data Incr(
   // of the old pack: the end of its first part, functions with a record
   val base: U64 = 0, val count: U64 = 0,
   // for the index: by symbol, the digest for folding, or 0; digest and flags of the program, its functions
+  // by function: the keep sets of a record (IR_KEEPS). stale: functions whose code relies on others than those
+  // of this build, and lack a body; restarts: how often there were some
+  val relies: Buf<Buf<U32>> = Buf<Buf<U32>>(), val stale: Buf<U32> = Buf<U32>(), val restarts: U64 = 0,
   val folds: Buf<U64> = Buf<U64>(), val program: U64 = 0, val flags: U32 = 0, val funcs: U64 = 0, val folded: U64 = 0
 )
 partial fun newIncr(): Incr = Incr(false, Bytes(), Buf<U32>(), newM(), Buf<U64>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
@@ -388,7 +401,7 @@ partial fun Incr.recordOk(&this,r: U64,words: U64,lists: U64,inl: U64,code: U64)
     }
   }
   if (p != stop) { return false }
-  if (code == 0) { return true }
+  if (code == 0) { return this.rw(r,IR_KEEPS) == 0 }
   p = this.globalsEnd(r,code+5,words)
   if (p == 0 || p >= words) { return false }
   val fixes = this.rw(r,p).toU64()
@@ -396,7 +409,14 @@ partial fun Incr.recordOk(&this,r: U64,words: U64,lists: U64,inl: U64,code: U64)
   val sizeAt = p+4*fixes
   if (sizeAt >= words) { return false }
   val size = this.rw(r,sizeAt).toU64()
-  if (sizeAt+1+(size+3)/4 != words) { return false }
+  val keeps = this.rw(r,IR_KEEPS).toU64()
+  if (sizeAt+1+(size+3)/4 != (if (keeps == 0) words else keeps)) { return false }
+  if (keeps != 0) {
+    if (keeps+2 > words) { return false }
+    val callees = this.rw(r,keeps+1).toU64()
+    if (keeps+2+2*callees != words) { return false }
+    for (j in 0u64 until callees) { if (this.rw(r,keeps+2+2*j).toU64() >= this.rec.len) { return false } }
+  }
   for (j in 0u64 until fixes) {
     val at = this.rw(r,p).toU64()
     val kind = this.rw(r,p+1)
@@ -585,6 +605,8 @@ partial fun Incr.begin(&mut this, m: &M) {
   this.e2.clear()
   this.fa.clear()
   this.log.clear()
+  this.relies.clear()
+  this.stale.clear()
   this.v = Buf<U32>.zeros(4u64 * nf)
   this.s0 = Buf<U32>.zeros(4u64 * nf)
   this.preAt = Buf<U64>.zeros(nf)
@@ -624,6 +646,7 @@ partial fun Incr.begin(&mut this, m: &M) {
     this.e2.push(calls)
     this.fa.push(addrs)
     this.log.push(Buf<U32>())
+    this.relies.push(Buf<U32>())
   }
 }
 // append the functions of a record's list to `out`; a name without a function is NONE
@@ -1157,6 +1180,82 @@ partial fun Incr.keeps(&this, f: U64): Bool {
   for (k in 0u64 until 4u64) { if (this.rw(r, IR_FINAL + k) != this.v[4u64 * f + k]) { return false } }
   true
 }
+// the keep sets that the code of f relies on, for its record. Keeps.take was called.
+partial fun Incr.noteKeeps(&mut this, m: &M, k: &Keeps, f: U64, calls: &Buf<U32>) {
+  var w = Buf<U32>()
+  w.push(k.base[f])
+  w.push((calls.len / 2u64).truncU32())
+  for (q in 0u64 until calls.len / 2u64) {
+    val g = calls[2u64 * q]
+    w.push(this.fsid[g.toU64()])
+    var x = k.seen(m, f, g.toU64())
+    if (k.comp[g.toU64()] == k.comp[f]) { x = x | IK_SAME | (if (hasU32(k.inner[f], g)) IK_CALLED else 0u32) }
+    w.push(x)
+  }
+  this.relies[f] = w
+}
+// The callees of f have their keep sets. Is there code for f that relies on just these? Then k gets what it
+// changes. A function without a body is never compiled: it goes to `stale` when its code is not right, and
+// the build starts again. Until then the code of its record, and that of other functions, stands for the new.
+partial fun Incr.reuse(&mut this, m: &M, k: &mut Keeps, f: U64, calls: &Buf<U32>): Bool {
+  if (!this.keeps(f)) {
+    if (this.stale.len == 0u64) { return false }
+    this.guess(k, f)
+    return true
+  }
+  val r = this.recOf(f)
+  val at = this.rw(r, IR_KEEPS).toU64()
+  val n = if (at == 0u64) 0u64 else this.rw(r, at + 1u64).toU64()
+  var same = at != 0u64 && n == calls.len / 2u64
+  k.inner[f] = Buf<U32>()
+  for (q in 0u64 until n) {
+    val g = this.fnOf[this.rw(r, at + 2u64 + 2u64 * q).toU64()]
+    if (g == NONE) { same = false; continue }
+    val x = this.rw(r, at + 3u64 + 2u64 * q)
+    val near = k.comp[g.toU64()] != NONE && k.comp[g.toU64()] == k.comp[f]
+    if ((x & ~IK_CALLED) != (k.seen(m, f, g.toU64()) | (if (near) IK_SAME else 0u32))) { same = false }
+    if (near && (x & IK_CALLED) != 0u32) { k.inner[f].push(g) }
+  }
+  if (!same && this.virt[f] == 0u8 && this.stale.len == 0u64) { return false }
+  if (!same && this.virt[f] == 1u8) { this.stale.push(f.truncU32()) }
+  k.base[f] = if (at == 0u64) 0u32 else this.rw(r, at)
+  true
+}
+// f will not be compiled, for the build starts again: take what its last code changed
+partial fun Incr.guess(&this, k: &mut Keeps, f: U64) {
+  val r = this.recOf(f)
+  val at = if (r == 0u64) 0u64 else this.rw(r, IR_KEEPS).toU64()
+  k.base[f] = if (at == 0u64) 0u32 else this.rw(r, at)
+  k.inner[f] = Buf<U32>()
+}
+// The build needs the bodies of the functions in `stale`. New code of theirs may again change what their
+// callers rely on. That mostly ends after a step; when it did not, take all functions that call them, however
+// far away, so that the number of starts does not grow with the depth of the call graph.
+partial fun Incr.needStale(&mut this, calls: &Buf<Buf<U32>>) {
+  this.restarts = this.restarts + 1u64
+  var todo = this.stale.share()
+  if (this.restarts > 2u64) {
+    var from = Buf<U32>()
+    var to = Buf<U32>()
+    for (f in 0u64 until calls.len) {
+      for (q in 0u64 until calls[f].len / 2u64) { from.push(calls[f][2u64 * q]); to.push(f.truncU32()) }
+    }
+    var offs = Buf<U32>()
+    var callers = Buf<U32>()
+    csrGroup(from, to, calls.len, offs, callers)
+    var seen = Buf<U8>.zeros(calls.len)
+    for (q in 0u64 until todo.len) { seen[todo[q].toU64()] = 1u8 }
+    var q = 0u64
+    while (q < todo.len) {
+      val g = todo[q].toU64()
+      q = q + 1u64
+      for (j in offs[g].toU64() until offs[g + 1u64].toU64()) {
+        if (seen[callers[j].toU64()] == 0u8) { seen[callers[j].toU64()] = 1u8; todo.push(callers[j]) }
+      }
+    }
+  }
+  for (q in 0u64 until todo.len) { if (this.virt[todo[q].toU64()] == 1u8) { this.needBody.push(this.fsid[todo[q].toU64()]) } }
+}
 partial fun icList(out: &mut Buf<U8>, x: &Incr, fs: &Buf<U32>) {
   out.pushLe32(fs.len.truncU32())
   for (k in 0u64 until fs.len) { out.pushLe32(x.fsid[fs[k].toU64()]) }
@@ -1174,6 +1273,7 @@ partial fun Incr.encode(&this, m: &M, f: U64, code: Bool, src: &Buf<U32>, start:
   out.pushLe32(0u32)
   out.pushLe32(0u32)
   for (k in 0u64 until 4u64) { out.pushLe32(this.v[4u64 * f + k]) }
+  out.pushLe32(0u32)
   out.pushLe32(0u32)
   for (k in 1u64 until this.head[f].len) { out.pushLe32(this.head[f][k]) }
   icPatch(out, r + 4u64 * IR_LISTS, (out.len - r) / 4u64)
@@ -1226,6 +1326,10 @@ partial fun Incr.encode(&this, m: &M, f: U64, code: Bool, src: &Buf<U32>, start:
     out.pushLe32(src[at])
     val end = takeWords(src, at, out)
     while (out.len % 4u64 != 0u64) { out.push(0u8) }
+    if (this.relies[f].len != 0u64) {
+      icPatch(out, r + 4u64 * IR_KEEPS, (out.len - r) / 4u64)
+      for (k in 0u64 until this.relies[f].len) { out.pushLe32(this.relies[f][k]) }
+    }
   }
   icPatch(out, r, (out.len - r) / 4u64)
 }
@@ -1357,6 +1461,7 @@ suspend fun buildModuleIncr(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
   if (x.needDirty.len != 0u64) { return IB_AGAIN }
   var pre = Buf<Bytes>()
   for (f in 0u64 until nf) { pre.push(Bytes()) }
+  var calls = Buf<Buf<U32>>()
   if (opt >= 2u64) {
     val queue = x.queue(m, false)
     val parts = shardRun(m, queue, SH_PRE, shardJobs(jobs, x.weight(m, queue), queue.len))
@@ -1385,7 +1490,7 @@ suspend fun buildModuleIncr(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
       }
     }
     t = tick(clk, wall, SW_OPT, t)
-    m.inlineModule(x)
+    m.inlineModule(x, calls)
     if (!m.verifyModule(b"inline")) {
       errs.append(m.errs)
       return IB_FAILED
@@ -1394,12 +1499,22 @@ suspend fun buildModuleIncr(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
     if (x.needDirty.len != 0u64 || x.needBody.len != 0u64) { return IB_AGAIN }
   }
   val queue = x.queue(m, true)
+  val width = shardJobs(jobs, x.weight(m, queue), queue.len)
   val mode = SH_CODE | (if (opt >= 2u64) SH_POST else SH_PRE)
-  val parts = shardRun(m, queue, mode, shardJobs(jobs, x.weight(m, queue), queue.len))
+  var parts = Buf<Buf<U32>>()
+  if (usesKeeps(m, calls)) {
+    var k = keepsStart(m, calls)
+    parts = codeRun(m, Bodies(Buf<Buf<U32>>(), Buf<U32>(), Buf<U64>()), calls, k, x, width)
+    if (x.stale.len != 0u64) {
+      x.needStale(calls)
+      return IB_AGAIN
+    }
+    for (f in 0u64 until nf) { k.publish(m, f) }
+  } else { parts = shardRun(m, queue, mode, width) }
   t = tick(clk, wall, SW_CODE, t)
   val ix = indexParts(m, parts)
-  for (k in 0u64 until queue.len) {
-    val f = queue[k].toU64()
+  for (f in 0u64 until nf) {
+    if (ix.part[f] == 0u32) { continue }
     val p = ix.part[f].toU64() - 1u64
     if (parts[p][ix.at[f] + SR_OK] == 0u32) {
       val e = takeWords(parts[p], ix.at[f] + SR_BODY, errs)

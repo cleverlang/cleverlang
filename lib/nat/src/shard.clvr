@@ -15,6 +15,9 @@ package nat
 //
 //   level 0, 1:  [ SSA, scalar passes, selection, allocation, emission ]          one round
 //   level 2, 3:  [ SSA, scalar passes ]  inlining (in waves)  [ the rest, emission ]  two rounds
+//
+// On arm64 the second round of levels 2 and 3 goes up the call graph (codeRun): a function is compiled
+// when the registers that its callees change are known, and keeps values in the others across the calls.
 // =============================================================================================
 
 const SH_PRE: U64 = 1u64       // SSA construction and the first scalar round
@@ -561,14 +564,14 @@ partial fun packFailure(out: &mut Buf<U32>, f: U32, msg: &Bytes) {
   out[start + SR_WORDS] = (out.len - start).truncU32()
 }
 
-// Machine code of f: whether it uses float or vector registers, its callees (both for
-// markNoVec), allocator statistics, its stack slots, the globals it added, fixups, text.
+// Machine code of f: whether it uses float or vector registers (PC_VEC) and the keep set of its own
+// instructions, its callees (for markNoVec), allocator statistics, its stack slots, the globals it added, fixups, text.
 partial fun packCode(m: &M, f: U32, gBase: U64, o: &mut Obj, vec: Bool, callees: &Buf<U32>, out: &mut Buf<U32>) {
   val start = out.len
   out.push(f)
   out.push(0u32)
   out.push(1u32)
-  out.push(if (vec) 1u32 else 0u32)
+  out.push((if (vec) PC_VEC else 0u32) | (if (f.toU64() < o.clob.len) keepOutside(o.clob[f.toU64()]).truncU32() else 0u32))
   out.push(callees.len.truncU32())
   for (k in 0u64 until callees.len) { out.push(callees[k]) }
   for (k in 0u64 until 3u64) { out.push(o.stats[k].truncU32()) }
@@ -590,6 +593,18 @@ partial fun packCode(m: &M, f: U32, gBase: U64, o: &mut Obj, vec: Bool, callees:
   out[start + SR_WORDS] = (out.len - start).truncU32()
 }
 
+const PC_VEC: U32 = 0x40000000u32
+
+// what a worker needs besides its module
+data ShardTools(val mp: PackMaps, val o: Obj, val gBase: U64, val heads: U64, val zero: U32)
+partial fun shardTools(m: &M, w: &M, clob: Bool): ShardTools {
+  var o = newObj()
+  o.fnOff = Buf<U64>.zeros(m.fName.len)
+  if (clob) { o.clob = Buf<U64>.zeros(m.fName.len) }
+  ShardTools(PackMaps(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>.zeros(1u64)), o,
+    m.gOff.len, w.gData.len, m.findFn(b"__rt_memset"))
+}
+
 // one worker: functions from the queue until it is empty, one record each, then its counters
 // bodies: the packed functions, if it is not empty; they are the module's otherwise
 partial fun shardWork(m: &M, bodies: &Bodies, queue: &Buf<U32>, next: &Atomic<U64>, mode: U64): Buf<U32> {
@@ -597,66 +612,67 @@ partial fun shardWork(m: &M, bodies: &Bodies, queue: &Buf<U32>, next: &Atomic<U6
   var k = next.fetchAdd(1u64)
   if (k >= queue.len) { return out }
   var w = shardModule(m)
-  var mp = PackMaps(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>.zeros(1u64))
-  var clk = NoClock(0u8)
-  var pt = Buf<U64>.zeros(PT_COUNT)
-  var tmp = Buf<U32>()
-  var o = newObj()
-  o.fnOff = Buf<U64>.zeros(m.fName.len)
-  val gBase = m.gOff.len
-  val heads = w.gData.len
-  val opt = m.regs[R_OPT]
-  val zero = m.findFn(b"__rt_memset")
+  var tools = shardTools(m, w, false)
   while (k < queue.len) {
-    val f = queue[k]
-    tmp.clear()
-    w.clearCode()
-    w.copySignature(m, f.toU64())
-    var ok = true
-    if (bodies.parts.len != 0u64) { w.unpackFn(bodies.parts[bodies.part[f.toU64()].toU64()], bodies.at[f.toU64()]) }
-    else if (m.isPacked(f.toU64())) { w.loadPacked(m, f.toU64()) }
-    else {
-      ok = m.packFn(f, gBase, mp, tmp)
-      if (ok) { w.unpackFn(tmp, 0u64) }
-    }
-    if (ok) {
-      if ((mode & SH_PRE) != 0u64) { ok = preFn(w, f, opt, zero, clk, pt) }
-      if (ok && (mode & SH_POST) != 0u64) { ok = postFn(w, f, clk, pt) }
-      if (ok && (mode & SH_CODE) == 0u64) { ok = w.packFn(f, gBase, mp, out) }
-      else if (ok) {
-        var callees = Buf<U32>()
-        val vec = w.usesVec(f, callees)
-        o.text.clear()
-        o.fixOff.clear()
-        o.fixKind.clear()
-        o.fixTgt.clear()
-        for (j in 0u64 until 3u64) { o.stats[j] = 0u64 }
-        var msg = Buf<U8>()
-        ok = if (m.regs[R_TARGET] != 1u64) backendA64(w, f, o, msg, clk, pt) else backendX64(w, f, o, msg, clk, pt)
-        if (ok) { packCode(w, f, gBase, o, vec, callees, out) } else { w.errs.append(msg) }
-      }
-    }
-    if (!ok) {
-      if (w.errs.len == 0u64) {
-        w.errs.append(b"internal error: dangling reference in ")
-        m.appendSym(w.errs, m.fName[f.toU64()])
-        w.errs.push(10u8)
-      }
-      packFailure(out, f, w.errs)
-      w.errs.clear()
-      w.regs[R_NERR] = 0u64
-    }
-    w.gOff.truncate(gBase)
-    w.gLen.truncate(gBase)
-    w.gAlign.truncate(gBase)
-    w.gMut.truncate(gBase)
-    w.gData.truncate(heads)
+    shardOne(m, bodies, queue[k], mode, w, tools, out)
     k = next.fetchAdd(1u64)
   }
+  shardCounts(m, w, out)
+  out
+}
+partial fun shardCounts(m: &M, w: &M, out: &mut Buf<U32>) {
   out.push(NONE)
   out.push(R_COUNT.truncU32() + 2u32)
   for (r in 0u64 until R_COUNT) { out.push(if (isCounter(r)) (w.regs[r] -% m.regs[r]).truncU32() else 0u32) }
-  out
+}
+// function f through the passes of `mode` in module w: one record
+partial fun shardOne(m: &M, bodies: &Bodies, f: U32, mode: U64, w: &mut M, s: &mut ShardTools, out: &mut Buf<U32>) {
+  var clk = NoClock(0u8)
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  val gBase = s.gBase
+  val opt = m.regs[R_OPT]
+  w.clearCode()
+  w.copySignature(m, f.toU64())
+  var ok = true
+  if (bodies.parts.len != 0u64) { w.unpackFn(bodies.parts[bodies.part[f.toU64()].toU64()], bodies.at[f.toU64()]) }
+  else if (m.isPacked(f.toU64())) { w.loadPacked(m, f.toU64()) }
+  else {
+    var tmp = Buf<U32>()
+    ok = m.packFn(f, gBase, s.mp, tmp)
+    if (ok) { w.unpackFn(tmp, 0u64) }
+  }
+  if (ok) {
+    if ((mode & SH_PRE) != 0u64) { ok = preFn(w, f, opt, s.zero, clk, pt) }
+    if (ok && (mode & SH_POST) != 0u64) { ok = postFn(w, f, clk, pt) }
+    if (ok && (mode & SH_CODE) == 0u64) { ok = w.packFn(f, gBase, s.mp, out) }
+    else if (ok) {
+      var callees = Buf<U32>()
+      val vec = w.usesVec(f, callees)
+      s.o.text.clear()
+      s.o.fixOff.clear()
+      s.o.fixKind.clear()
+      s.o.fixTgt.clear()
+      for (j in 0u64 until 3u64) { s.o.stats[j] = 0u64 }
+      var msg = Buf<U8>()
+      ok = if (m.regs[R_TARGET] != 1u64) backendA64(w, f, s.o, msg, clk, pt) else backendX64(w, f, s.o, msg, clk, pt)
+      if (ok) { packCode(w, f, gBase, s.o, vec, callees, out) } else { w.errs.append(msg) }
+    }
+  }
+  if (!ok) {
+    if (w.errs.len == 0u64) {
+      w.errs.append(b"internal error: dangling reference in ")
+      m.appendSym(w.errs, m.fName[f.toU64()])
+      w.errs.push(10u8)
+    }
+    packFailure(out, f, w.errs)
+    w.errs.clear()
+    w.regs[R_NERR] = 0u64
+  }
+  w.gOff.truncate(gBase)
+  w.gLen.truncate(gBase)
+  w.gAlign.truncate(gBase)
+  w.gMut.truncate(gBase)
+  w.gData.truncate(s.heads)
 }
 
 suspend fun shardRun(m: &M, queue: &Buf<U32>, mode: U64, jobs: U64): Buf<Buf<U32>> =
@@ -680,6 +696,394 @@ suspend fun shardRunOf(m: &M, bodies: &Bodies, queue: &Buf<U32>, mode: U64, jobs
       val r = done.receive()
       parts.push(r)
     }
+  }
+  parts
+}
+
+// ---- code generation up the call graph ----
+//
+// The registers that a function changes are known once it and all it calls have code (Obj.clob). Its callers
+// then keep values in the others (keep sets, mir.clvr). So a function waits for its callees. Functions that
+// call each other in a circle (a component of the call graph) do not wait for one another: each sees of the
+// others what they promised before (keepContracts), and what they keep in the end is the greatest solution
+// for the whole component.
+//
+// What a function may know of a callee is fixed by the call graph after inlining, not by what happens to be
+// compiled already: a task names the keep sets of its callees, and the worker forgets them after it. So the
+// code is the same for every number of jobs, and for one function after the other (buildModuleEx).
+
+data Keeps(
+  val on: Bool,
+  // by function: its component, NONE: it has no code here, or promises what it keeps (FF_PRESERVE).
+  // The components are numbered callees first.
+  val comp: Buf<U32>,
+  val now: Buf<U32>,          // by function: the keep set that callers may use
+  val base: Buf<U32>,         // of a function with code: what it keeps if the rest of its component does
+  val inner: Buf<Buf<U32>>,   // and the functions of its component that it calls
+  // by component: members, those without code, calls into components that are not done, callers' components
+  val start: Buf<U32>, val member: Buf<U32>,
+  val left: Buf<U32>,
+  val need: Buf<U32>,
+  val uStart: Buf<U32>, val user: Buf<U32>,
+  val rank: Buf<U64>,         // the work on the longest way up from here
+  val mark: Buf<U32>          // scratch, by function
+)
+partial fun noKeeps(): Keeps = Keeps(false, Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<Buf<U32>>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+  Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>())
+
+// The components of the call graph (Tarjan 1972), callees first; how many. calls: as M.callsOf has them
+partial fun callComponents(m: &M, calls: &Buf<Buf<U32>>, comp: &mut Buf<U32>): U64 {
+  val nf = m.fName.len
+  comp = filled32(nf, NONE)
+  var num = Buf<U32>.zeros(nf)      // order of the visit + 1
+  var low = Buf<U32>.zeros(nf)
+  var open = Buf<U32>()
+  var stF = Buf<U32>()
+  var stK = Buf<U64>()
+  var visits = 0u32
+  var n = 0u32
+  for (r in 0u64 until nf) {
+    if (num[r] != 0u32 || !inComponent(m, r)) { continue }
+    stF.push(r.truncU32())
+    stK.push(0u64)
+    while (stF.len > 0u64) {
+      val top = stF.len - 1u64
+      val f = stF[top].toU64()
+      val k = stK[top]
+      if (k == 0u64) {
+        visits = visits + 1u32
+        num[f] = visits
+        low[f] = visits
+        open.push(stF[top])
+      }
+      if (k < calls[f].len) {
+        val g = calls[f][k].toU64()
+        stK[top] = k + 2u64
+        if (inComponent(m, g)) {
+          if (num[g] == 0u32) {
+            stF.push(g.truncU32())
+            stK.push(0u64)
+          } else if (comp[g] == NONE && num[g] < low[f]) { low[f] = num[g] }
+        }
+        // (a function without calls comes here once, one with calls never with k = 0 again)
+        continue
+      }
+      if (low[f] == num[f]) {
+        while (true) {
+          val g = open[open.len - 1u64]
+          open.pop()
+          comp[g.toU64()] = n
+          if (g.toU64() == f) { break }
+        }
+        n = n + 1u32
+      }
+      stF.pop()
+      stK.pop()
+      if (stF.len > 0u64) {
+        val p = stF[stF.len - 1u64].toU64()
+        if (low[f] < low[p]) { low[p] = low[f] }
+      }
+    }
+  }
+  n.toU64()
+}
+partial fun inComponent(m: &M, f: U64): Bool = m.fDefined[f] == 1u8 && (m.fFlags[f] & FF_PRESERVE) == 0u64
+
+partial fun keepsStart(m: &M, calls: &Buf<Buf<U32>>): Keeps {
+  val nf = m.fName.len
+  var k = noKeeps()
+  k.on = true
+  val nc = callComponents(m, calls, k.comp)
+  k.base = Buf<U32>.zeros(nf)
+  k.mark = Buf<U32>.zeros(nf)
+  k.left = Buf<U32>.zeros(nc)
+  k.need = Buf<U32>.zeros(nc)
+  k.rank = Buf<U64>.zeros(nc)
+  var key = Buf<U32>()
+  var fns = Buf<U32>()
+  var from = Buf<U32>()
+  var to = Buf<U32>()
+  for (f in 0u64 until nf) {
+    k.now.push(keepOf(m, f).truncU32())
+    k.inner.push(Buf<U32>())
+    val c = k.comp[f]
+    if (c == NONE) { continue }
+    key.push(c)
+    fns.push(f.truncU32())
+    k.left[c.toU64()] = k.left[c.toU64()] + 1u32
+    k.rank[c.toU64()] = k.rank[c.toU64()] + codeWeight(m, f)
+    for (q in 0u64 until calls[f].len / 2u64) {
+      val d = k.comp[calls[f][2u64 * q].toU64()]
+      if (d != NONE && d != c) {
+        from.push(d)
+        to.push(c)
+        k.need[c.toU64()] = k.need[c.toU64()] + 1u32
+      }
+    }
+  }
+  var start = Buf<U32>()
+  var group = Buf<U32>()
+  csrGroup(key, fns, nc, start, group)
+  k.start = start
+  k.member = group
+  var uStart = Buf<U32>()
+  var users = Buf<U32>()
+  csrGroup(from, to, nc, uStart, users)
+  k.uStart = uStart
+  k.user = users
+  // callers have higher numbers
+  for (q in 0u64 until nc) {
+    val c = nc - 1u64 - q
+    var up = 0u64
+    for (j in k.uStart[c].toU64() until k.uStart[c + 1u64].toU64()) { if (k.rank[k.user[j].toU64()] > up) { up = k.rank[k.user[j].toU64()] } }
+    k.rank[c] = k.rank[c] + up
+  }
+  k
+}
+partial fun codeWeight(m: &M, f: U64): U64 = m.fNI[f].toU64() + 4u64 * m.fNB[f].toU64() + 20u64
+
+// the keep set of g that the code of f may use
+partial fun Keeps.seen(&this, m: &M, f: U64, g: U64): U32 = if (this.comp[g] != NONE && this.comp[g] == this.comp[f]) keepOf(m, g).truncU32() else this.now[g]
+// f has code. own: what its instructions keep; targets: the functions it calls or ends in, calls: those
+// that were known before
+partial fun Keeps.take(&mut this, m: &M, f: U64, own: U32, targets: &Buf<U32>, calls: &Buf<U32>) {
+  var keep = own
+  this.inner[f] = Buf<U32>()
+  for (q in 0u64 until calls.len / 2u64) { this.mark[calls[2u64 * q].toU64()] = 1u32 }
+  for (q in 0u64 until targets.len) {
+    val g = targets[q].toU64()
+    if (this.mark[g] == 2u32) { continue }
+    if (this.mark[g] == 0u32) { keep = keep & keepOf(m, g).truncU32(); continue }
+    this.mark[g] = 2u32
+    if (this.comp[g] == this.comp[f]) { this.inner[f].push(targets[q]) } else { keep = keep & this.now[g] }
+  }
+  for (q in 0u64 until calls.len / 2u64) { this.mark[calls[2u64 * q].toU64()] = 0u32 }
+  this.base[f] = keep
+}
+// All of component c has code: what its functions keep. (A function restores what it promised.)
+partial fun Keeps.settle(&mut this, m: &M, c: U64) {
+  val lo = this.start[c].toU64()
+  val hi = this.start[c + 1u64].toU64()
+  for (j in lo until hi) {
+    val f = this.member[j].toU64()
+    this.now[f] = if ((m.fFlags[f] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) 0u32 else this.base[f] | promiseOf(m, f).truncU32()
+  }
+  var again = true
+  while (again) {
+    again = false
+    for (j in lo until hi) {
+      val f = this.member[j].toU64()
+      if (this.now[f] == 0u32) { continue }
+      var x = this.now[f]
+      for (q in 0u64 until this.inner[f].len) { x = x & this.now[this.inner[f][q].toU64()] }
+      x = x | promiseOf(m, f).truncU32()
+      if (x != this.now[f]) { this.now[f] = x; again = true }
+    }
+  }
+}
+// the result as flags of the module, for functions with code
+partial fun Keeps.publish(&this, m: &mut M, f: U64) {
+  if (this.comp[f] != NONE && (m.fFlags[f] & (FF_SECRET | FF_SCRUB | FF_DIT)) == 0u64) {
+    m.fFlags[f] = (m.fFlags[f] & ~(KEEP_BITS << FF_KEEP_AT)) | (this.now[f].toU64() << FF_KEEP_AT)
+  }
+}
+
+// the functions that the code of record `start` calls or ends in
+partial fun codeTargets(src: &Buf<U32>, start: U64): Buf<U32> {
+  var out = Buf<U32>()
+  var at = skipGlobals(src, start + SR_BODY + 7u64 + src[start + SR_BODY + 1u64].toU64())
+  val n = src[at].toU64()
+  at = at + 1u64
+  for (k in 0u64 until n) {
+    val kind = (src[at + 1u64] & 255u32).truncU8()
+    if (kind == FX_BL || kind == FX_B) { out.push(src[at + 2u64]) }
+    at = at + 3u64
+  }
+  out
+}
+
+// A task: for each function its number, how many keep sets follow, and those: callee, keep set. The keep
+// sets of all other functions are those in the module.
+const CT_BATCH: U64 = 16u64
+const CT_WEIGHT: U64 = 1500u64
+partial fun codeTask(m: &M, bodies: &Bodies, task: &Buf<U32>, w: &mut M, s: &mut ShardTools): Buf<U32> {
+  var out = Buf<U32>()
+  var at = 0u64
+  while (at < task.len) {
+    val f = task[at]
+    val n = task[at + 1u64].toU64()
+    for (q in 0u64 until n) {
+      val g = task[at + 2u64 + 2u64 * q].toU64()
+      w.fFlags[g] = (w.fFlags[g] & ~(KEEP_BITS << FF_KEEP_AT)) | (task[at + 3u64 + 2u64 * q].toU64() << FF_KEEP_AT)
+    }
+    shardOne(m, bodies, f, SH_POST | SH_CODE, w, s, out)
+    for (q in 0u64 until n) { val g = task[at + 2u64 + 2u64 * q].toU64(); w.fFlags[g] = m.fFlags[g] }
+    at = at + 2u64 + 2u64 * n
+  }
+  out
+}
+// a worker: tasks until an empty one, which it answers with its counters
+suspend fun codeWork(m: &M, bodies: &Bodies, todo: &Channel<Buf<U32>>, done: &Channel<Buf<U32>>) {
+  var task = todo.receive()
+  if (task.len == 0u64) { done.send(Buf<U32>()); return }
+  var w = shardModule(m)
+  var tools = shardTools(m, w, true)
+  while (task.len != 0u64) {
+    val r = codeTask(m, bodies, task, w, tools)
+    done.send(r)
+    task = todo.receive()
+  }
+  var last = Buf<U32>()
+  shardCounts(m, w, last)
+  done.send(last)
+}
+
+// what is ready: functions, the one with the most work above it first (a heap)
+data CodeQueue(val key: Buf<U64>, val fns: Buf<U32>)
+partial fun CodeQueue.less(&this, a: U64, b: U64): Bool = this.key[a] < this.key[b] || (this.key[a] == this.key[b] && this.fns[a] > this.fns[b])
+partial fun CodeQueue.swap(&mut this, a: U64, b: U64) {
+  val x = this.key[a]
+  val y = this.fns[a]
+  this.key[a] = this.key[b]
+  this.fns[a] = this.fns[b]
+  this.key[b] = x
+  this.fns[b] = y
+}
+partial fun CodeQueue.add(&mut this, key: U64, f: U32) {
+  this.key.push(key)
+  this.fns.push(f)
+  var i = this.fns.len - 1u64
+  while (i > 0u64 && this.less((i - 1u64) / 2u64, i)) {
+    this.swap(i, (i - 1u64) / 2u64)
+    i = (i - 1u64) / 2u64
+  }
+}
+partial fun CodeQueue.next(&mut this): U32 {
+  val f = this.fns[0]
+  this.swap(0u64, this.fns.len - 1u64)
+  this.key.pop()
+  this.fns.pop()
+  var i = 0u64
+  while (true) {
+    var c = 2u64 * i + 1u64
+    if (c >= this.fns.len) { break }
+    if (c + 1u64 < this.fns.len && this.less(c, c + 1u64)) { c = c + 1u64 }
+    if (!this.less(i, c)) { break }
+    this.swap(i, c)
+    i = c
+  }
+  f
+}
+
+// f has a result: when that was the last of its component, the callers' components may become ready
+partial fun codeDone(m: &M, k: &mut Keeps, f: U64, ready: &mut Buf<U32>) {
+  val c = k.comp[f].toU64()
+  k.left[c] = k.left[c] - 1u32
+  if (k.left[c] != 0u32) { return }
+  k.settle(m, c)
+  for (j in k.uStart[c].toU64() until k.uStart[c + 1u64].toU64()) {
+    val d = k.user[j].toU64()
+    k.need[d] = k.need[d] - 1u32
+    if (k.need[d] == 0u32) { ready.push(d.truncU32()) }
+  }
+}
+// Queue the functions of the components in `ready` that need new code. The others (x, src/incr.clvr) have
+// a result at once, which may make more components ready.
+partial fun codeOpen(m: &M, k: &mut Keeps, calls: &Buf<Buf<U32>>, x: &mut Incr, ready: &mut Buf<U32>, queue: &mut CodeQueue) {
+  while (ready.len > 0u64) {
+    val c = ready[ready.len - 1u64].toU64()
+    ready.pop()
+    for (j in k.start[c].toU64() until k.start[c + 1u64].toU64()) {
+      val f = k.member[j].toU64()
+      if (x.on && x.reuse(m, k, f, calls[f])) { codeDone(m, k, f, ready) }
+      else { queue.add(k.rank[c], k.member[j]) }
+    }
+    // the build starts again with more bodies: compile nothing any more, only look for others it lacks
+    while (x.stale.len != 0u64 && queue.fns.len != 0u64) {
+      val f = queue.next().toU64()
+      x.guess(k, f)
+      codeDone(m, k, f, ready)
+    }
+  }
+}
+partial fun codeNext(m: &M, k: &Keeps, calls: &Buf<Buf<U32>>, queue: &mut CodeQueue): Buf<U32> {
+  var task = Buf<U32>()
+  var n = 0u64
+  var weight = 0u64
+  while (queue.fns.len > 0u64 && n < CT_BATCH && weight < CT_WEIGHT) {
+    val f = queue.next().toU64()
+    val at = task.len
+    task.push(f.truncU32())
+    task.push(0u32)
+    for (q in 0u64 until calls[f].len / 2u64) {
+      val g = calls[f][2u64 * q].toU64()
+      if (k.comp[g] != NONE && k.comp[g] != k.comp[f] && k.now[g] != keepOf(m, g).truncU32()) {
+        task.push(g.truncU32())
+        task.push(k.now[g])
+      }
+    }
+    task[at + 1u64] = ((task.len - at) / 2u64 - 1u64).truncU32()
+    n = n + 1u64
+    weight = weight + codeWeight(m, f)
+  }
+  task
+}
+partial fun codeTake(m: &M, k: &mut Keeps, calls: &Buf<Buf<U32>>, r: &Buf<U32>, x: &mut Incr, ready: &mut Buf<U32>) {
+  var at = 0u64
+  while (at < r.len) {
+    val f = r[at].toU64()
+    if (r[at + SR_OK] == 0u32) { k.take(m, f, 0u32, Buf<U32>(), calls[f]) }
+    else { k.take(m, f, r[at + SR_BODY] & ~PC_VEC, codeTargets(r, at), calls[f]) }
+    if (x.on) { x.noteKeeps(m, k, f, calls[f]) }
+    codeDone(m, k, f, ready)
+    at = at + r[at + SR_WORDS].toU64()
+  }
+}
+
+// Code for all functions in the components of k (with x: those without usable code) on up to `jobs`
+// threads. This thread hands out the work and takes the results.
+suspend fun codeRun(m: &M, bodies: &Bodies, calls: &Buf<Buf<U32>>, k: &mut Keeps, x: &mut Incr, jobs: U64): Buf<Buf<U32>> {
+  var parts = Buf<Buf<U32>>()
+  var ready = Buf<U32>()
+  var queue = CodeQueue(Buf<U64>(), Buf<U32>())
+  for (c in 0u64 until k.need.len) { if (k.need[c] == 0u32) { ready.push(c.truncU32()) } }
+  codeOpen(m, k, calls, x, ready, queue)
+  if (jobs <= 1u64) {
+    if (queue.fns.len == 0u64) { return parts }
+    var w = shardModule(m)
+    var tools = shardTools(m, w, true)
+    while (queue.fns.len > 0u64) {
+      val r = codeTask(m, bodies, codeNext(m, k, calls, queue), w, tools)
+      codeTake(m, k, calls, r, x, ready)
+      parts.push(r)
+      codeOpen(m, k, calls, x, ready, queue)
+    }
+    var last = Buf<U32>()
+    shardCounts(m, w, last)
+    parts.push(last)
+    return parts
+  }
+  val most = jobs + jobs / 2u64
+  scope {
+    val todo = Channel<Buf<U32>>(most)
+    val done = Channel<Buf<U32>>(most)
+    for (j in 0u64 until jobs) { spawn { codeWork(m, bodies, todo, done) } }
+    var out = 0u64
+    while (true) {
+      while (out < most && queue.fns.len > 0u64) {
+        val task = codeNext(m, k, calls, queue)
+        todo.send(task)
+        out = out + 1u64
+      }
+      if (out == 0u64) { break }
+      val r = done.receive()
+      out = out - 1u64
+      codeTake(m, k, calls, r, x, ready)
+      parts.push(r)
+      codeOpen(m, k, calls, x, ready, queue)
+    }
+    for (j in 0u64 until jobs) { val stop = Buf<U32>(); todo.send(stop) }
+    for (j in 0u64 until jobs) { val r = done.receive(); parts.push(r) }
   }
   parts
 }
@@ -814,6 +1218,9 @@ partial fun dropBodies(m: &mut M) {
   }
 }
 
+// does this build go up the call graph (codeRun)? calls: the call graph after inlining, empty without it
+partial fun usesKeeps(m: &M, calls: &Buf<Buf<U32>>): Bool = m.regs[R_TARGET] != 1u64 && m.regs[R_OPT] >= 2u64 && calls.len != 0u64
+
 // buildModule on up to `jobs` threads. The cold runtime helpers that preserve all registers
 // (FF_PRESERVE; only in a build that links the runtime from source) wait for the whole call
 // graph's register use, so this thread compiles them in place.
@@ -827,6 +1234,7 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
   t = tick(clk, wall, SW_PREP, t)
   var weight = 0u64
   var bodies = Bodies(Buf<Buf<U32>>(), Buf<U32>(), Buf<U64>())
+  var calls = Buf<Buf<U32>>()
   if (opt >= 2u64) {
     val keep = m.addressTaken()
     val queue = shardQueue(m, 0u64, weight)
@@ -841,7 +1249,7 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
     dropBodies(m)
     bodies = takeBodies(m, ix, parts)
     t = tick(clk, wall, SW_OPT, t)
-    if ((m.regs[R_PASSMASK] & 64u64) != 0u64 && !inlineModuleJobs(m, jobs, keep, bodies)) {
+    if ((m.regs[R_PASSMASK] & 64u64) != 0u64 && !inlineModuleJobs(m, jobs, keep, bodies, calls)) {
       errs.append(b"internal error: dangling reference after inlining\n")
       return false
     }
@@ -864,7 +1272,14 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
   }
   val queue = shardQueue(m, FF_PRESERVE, weight)
   val mode = SH_CODE | (if (opt >= 2u64) SH_POST else SH_PRE)
-  val parts = shardRunOf(m, bodies, queue, mode, shardJobs(jobs, weight, queue.len))
+  val width = shardJobs(jobs, weight, queue.len)
+  var parts = Buf<Buf<U32>>()
+  if (usesKeeps(m, calls)) {
+    var k = keepsStart(m, calls)
+    var none = newIncr()
+    parts = codeRun(m, bodies, calls, k, none, width)
+    for (f in 0u64 until nf) { k.publish(m, f) }
+  } else { parts = shardRunOf(m, bodies, queue, mode, width) }
   t = tick(clk, wall, SW_CODE, t)
   val ix = indexParts(m, parts)
   var none = NoClock(0u8)
@@ -883,7 +1298,7 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
         val e = takeWords(parts[p], at + SR_BODY, errs)
         return false
       }
-      vec[f] = parts[p][at + SR_BODY].truncU8()
+      if ((parts[p][at + SR_BODY] & PC_VEC) != 0u32) { vec[f] = 1u8 }
       for (k in 0u64 until parts[p][at + SR_BODY + 1u64].toU64()) {
         caller.push(fu)
         callee.push(parts[p][at + SR_BODY + 2u64 + k])
