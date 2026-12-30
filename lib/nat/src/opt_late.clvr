@@ -8,8 +8,9 @@ package nat
 // =============================================================================================
 
 partial fun M.lowerLate(&mut this, f: U32): U64 {
-  var n = 0u64
+  var n = this.knownBranches(f)
   val bs = this.liveBlocks(f)
+  var vecs = false
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     var mem = 0u64
@@ -19,11 +20,229 @@ partial fun M.lowerLate(&mut this, f: U32): U64 {
       if (op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_ROTL || op == O_ROTR) { n = n + this.shiftAmount(i) }
       else if (op == O_LOAD || op == O_STORE) { mem = mem + 1u64 }
       else if (op == O_ADCO) { n = n + this.carryNext(i) }
+      else if (op == O_SPLAT || op == O_INSERT) { vecs = true }
+      if (op == O_LSHR && this.bitCount(i)) { n = n + 1u64 }
       i = this.iNext[ii]
     }
     if (mem >= 2u64) { n = n + this.shareBases(bs[k]) }
   }
+  if (vecs && !this.isRtFn(f)) { n = n + this.poolVectors(f, bs) }
   n
+}
+
+// Branches on what became constant after the scalar passes ran: the edge not taken goes.
+partial fun M.knownBranches(&mut this, f: U32): U64 {
+  var n = 0u64
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    val t = this.bLast[bs[k].toU64()]
+    if (t != NONE && this.iOp[t.toU64()] == O_CBR && this.iB[t.toU64()] != this.iC[t.toU64()]) {
+      val ti = t.toU64()
+      val c = this.knownBool(this.iA[ti], 0u64)
+      if (c < 2u64) {
+        val gone = if (c == 1u64) this.iC[ti] else this.iB[ti]
+        if (c == 0u64) { this.iB[ti] = this.iC[ti] }
+        this.iOp[ti] = O_BR
+        this.iA[ti] = NONE
+        this.iC[ti] = NONE
+        var p = this.bFirst[gone.toU64()]
+        while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+          this.prunePhi(p)
+          p = this.iNext[p.toU64()]
+        }
+        n = n + 1u64
+      }
+    }
+  }
+  if (n > 0u64) { this.removeUnreachable(f) }
+  n
+}
+// 0 or 1 when the Bool v is constants under and / or / xor, else 2
+partial fun M.knownBool(&this, v: U32, depth: U64): U64 {
+  if (this.isC(v)) { return this.cv(v) & 1u64 }
+  val vi = v.toU64()
+  val op = this.iOp[vi]
+  if (depth >= 4u64 || this.iTy[vi] != T_I1 || (op != O_AND && op != O_OR && op != O_XOR)) { return 2u64 }
+  val a = this.knownBool(this.iA[vi], depth + 1u64)
+  val b = this.knownBool(this.iB[vi], depth + 1u64)
+  if (op == O_AND && (a == 0u64 || b == 0u64)) { return 0u64 }
+  if (op == O_OR && (a == 1u64 || b == 1u64)) { return 1u64 }
+  if (a == 2u64 || b == 2u64) { return 2u64 }
+  if (op == O_AND) a & b else if (op == O_OR) a | b else a ^ b
+}
+
+// ---- constant vectors ----
+// The 16 bytes of v, a tree of splats, inserts and casts over integer constants, in lo and hi; false
+// when it is not one.
+partial fun M.vecBytes(&this, v: U32, lo: &mut U64, hi: &mut U64): Bool {
+  // from v down to the splat, then the inserts back up
+  var ins = Buf<U32>()
+  var x = v
+  while (this.iOp[x.toU64()] != O_SPLAT) {
+    val xi = x.toU64()
+    val op = this.iOp[xi]
+    if (!isVecTy(this.iTy[xi]) || ins.len >= 32u64) { return false }
+    if (op == O_INSERT) {
+      if (!this.isC(this.iB[xi]) || isFltTy(laneTy(this.iTy[xi]))) { return false }
+      ins.push(x)
+    } else if (op != O_BITCAST && op != O_COPY) { return false }
+    x = this.iA[xi]
+  }
+  val s = this.iA[x.toU64()]
+  val lt = laneTy(this.iTy[x.toU64()])
+  if (!this.isC(s) || isFltTy(lt)) { return false }
+  var w = this.cv(s) & tyMask(lt)
+  var b = tyBits(lt)
+  while (b < 64u64) {
+    w = w | (w << b)
+    b = b * 2u64
+  }
+  lo = w
+  hi = w
+  var k = ins.len
+  while (k > 0u64) {
+    k = k - 1u64
+    val ii = ins[k].toU64()
+    val t = laneTy(this.iTy[ii])
+    val at = this.iImm[ii] * tyBits(t)
+    val c = this.cv(this.iB[ii]) & tyMask(t)
+    val m = tyMask(t) << (at & 63u64)
+    if (at < 64u64) { lo = (lo & ~m) | (c << at) } else { hi = (hi & ~m) | (c << (at - 64u64)) }
+  }
+  true
+}
+
+// Instructions that build the constant (lo, hi) in a register, about
+partial fun buildCost(lo: U64, hi: U64): U64 {
+  if (lo == 0u64 && hi == 0u64) { return 1u64 }
+  if (lo != hi) { return 2u64 + halves(lo) + halves(hi) }
+  1u64 + (if (lo == (lo & 0xFFu64) *% 0x0101010101010101u64) 1u64 else if (lo == (lo & 0xFFFFu64) *% 0x0001000100010001u64) 1u64
+          else if (lo == (lo & 0xFFFFFFFFu64) *% 0x0000000100000001u64) halves(lo & 0xFFFFFFFFu64) else halves(lo))
+}
+partial fun halves(v: U64): U64 {
+  var n = 0u64
+  for (k in 0u64 until 4u64) { if (((v >> (16u64 * k)) & 0xFFFFu64) != 0u64) { n = n + 1u64 } }
+  if (n == 0u64) 1u64 else n
+}
+
+// Constant vectors that take more instructions to build than to load go to one table of the function.
+// A block has one address of the table for all it loads.
+partial fun M.poolVectors(&mut this, f: U32, bs: &Buf<U32>): U64 {
+  // what each block builds: the last value of a tree (the others are only part of it)
+  val uses = this.useCounts(f)
+  var at = Buf<U32>()
+  var los = Buf<U64>()
+  var his = Buf<U64>()
+  var n = 0u64
+  var los2 = Buf<U64>()        // the table
+  var his2 = Buf<U64>()
+  val g = this.gOff.len
+  for (k in 0u64 until bs.len) {
+    at.clear()
+    los.clear()
+    his.clear()
+    var cost = 0u64
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      if ((op == O_SPLAT || op == O_INSERT) && uses[this.li(ii)] != 0u32 && !this.partOfVector(i)) {
+        var lo = 0u64
+        var hi = 0u64
+        if (this.vecBytes(i, lo, hi) && (lo | hi) != 0u64) {
+          at.push(i)
+          los.push(lo)
+          his.push(hi)
+          cost = cost + buildCost(lo, hi)
+        }
+      }
+      i = this.iNext[ii]
+    }
+    // adrp, add and a load each
+    if (at.len > 0u64 && cost > at.len + 2u64 && at.len + los2.len < 1024u64) {
+      val base = this.before(at[0], O_GADDR, T_I64, NONE, NONE, g)
+      for (q in 0u64 until at.len) {
+        var e = 0u64
+        while (e < los2.len && !(los2[e] == los[q] && his2[e] == his[q])) { e = e + 1u64 }
+        if (e == los2.len) {
+          los2.push(los[q])
+          his2.push(his[q])
+        }
+        val ii = at[q].toU64()
+        this.iOp[ii] = O_LOAD
+        this.iA[ii] = base
+        this.iB[ii] = NONE
+        this.iImm[ii] = 16u64 * e
+        n = n + 1u64
+      }
+    }
+  }
+  if (los2.len == 0u64) { return 0u64 }
+  while (this.gData.len % 16u64 != 0u64) { this.gData.push(0u8) }
+  this.gOff.push(this.gData.len)
+  this.gLen.push(16u64 * los2.len)
+  this.gAlign.push(16u64)
+  this.gMut.push(0u8)
+  for (e in 0u64 until los2.len) {
+    for (b in 0u64 until 8u64) { this.gData.push((los2[e] >> (8u64 * b)).truncU8()) }
+    for (b in 0u64 until 8u64) { this.gData.push((his2[e] >> (8u64 * b)).truncU8()) }
+  }
+  this.fn_flags[f.toU64()] = this.fn_flags[f.toU64()] | HAS_MEM
+  n
+}
+// is i only a step on the way to a larger constant: does an insert of a constant right behind take it?
+partial fun M.partOfVector(&this, i: U32): Bool {
+  var j = this.iNext[i.toU64()]
+  for (steps in 0u64 until 4u64) {
+    if (j == NONE) { return false }
+    val ji = j.toU64()
+    if (this.iOp[ji] == O_INSERT && this.iA[ji] == i && this.isC(this.iB[ji])) { return true }
+    j = this.iNext[ji]
+  }
+  false
+}
+
+// ---- bit counts ----
+// x - ((x >> 1) & 55..), the sums of 2 and of 4 bits, * 01.. >> 56: the number of ones in x
+partial fun M.bitCount(&mut this, i: U32): Bool {
+  val ii = i.toU64()
+  if (this.iTy[ii] != T_I64 || !this.isK(this.iB[ii], 56u64)) { return false }
+  val mul = this.iA[ii].toU64()
+  if (this.iOp[mul] != O_MUL || !this.isK(this.iB[mul], 0x0101010101010101u64)) { return false }
+  val fours = this.iA[mul].toU64()
+  if (this.iOp[fours] != O_AND || !this.isK(this.iB[fours], 0x0F0F0F0F0F0F0F0Fu64)) { return false }
+  val (a, a4) = this.sumWith(this.iA[fours], O_ADD, 4u64)
+  if (a == NONE || a != a4) { return false }
+  val ai = a.toU64()
+  if (this.iOp[ai] != O_ADD) { return false }
+  val m3 = 0x3333333333333333u64
+  val b = this.maskedBy(this.iA[ai], m3)
+  val c = this.maskedBy(this.iB[ai], m3)
+  if (b == NONE || c == NONE || !this.isShr(c, b, 2u64)) { return false }
+  val bi = b.toU64()
+  if (this.iOp[bi] != O_SUB) { return false }
+  val x = this.iA[bi]
+  val y = this.maskedBy(this.iB[bi], 0x5555555555555555u64)
+  if (y == NONE || !this.isShr(y, x, 1u64)) { return false }
+  this.iOp[ii] = O_POPCNT
+  this.iA[ii] = x
+  this.iB[ii] = NONE
+  true
+}
+partial fun M.isK(&this, v: U32, k: U64): Bool = this.isC(v) && this.cv(v) == k
+partial fun M.isShr(&this, v: U32, x: U32, k: U64): Bool =
+  this.iOp[v.toU64()] == O_LSHR && this.iA[v.toU64()] == x && this.isK(this.iB[v.toU64()], k)
+partial fun M.maskedBy(&this, v: U32, k: U64): U32 =
+  if (this.iOp[v.toU64()] == O_AND && this.isK(this.iB[v.toU64()], k)) this.iA[v.toU64()] else NONE
+// v = a op (b >> k), in either order for an addition: a and b
+partial fun M.sumWith(&this, v: U32, op: U8, k: U64): (U32, U32) {
+  val vi = v.toU64()
+  if (this.iOp[vi] != op) { return (NONE, NONE) }
+  val a = this.iA[vi]
+  val b = this.iB[vi]
+  if (this.isShr(b, a, k)) { return (a, a) }
+  if (this.isShr(a, b, k)) { return (b, b) }
+  (NONE, NONE)
 }
 
 // x + carry, with the carry of co: to right behind co if x is there already. Selection makes it one

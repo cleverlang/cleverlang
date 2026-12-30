@@ -131,16 +131,22 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
     var dirty = Buf<U8>.zeros(this.nLocB(f))
     val uses = this.useCounts(f)
     var fw = this.fwdNew(f)
+    var order = newCfg()        // the blocks in order, once a join of more than two paths needs it
     var k = 0u64
     while (k < bs.len) {
       val b = bs[k]
       val t = this.bLast[b.toU64()]
-      if (t != NONE && this.iOp[t.toU64()] == O_CBR && dirty[this.lb(b.toU64())] == 0u8 &&
+      if (t != NONE && this.iOp[t.toU64()] == O_BR && dirty[this.lb(b.toU64())] == 0u8 && dirty[this.lb(this.iB[t.toU64()].toU64())] == 0u8 &&
+          this.threadBoolEdge(f, b, t, this.iB[t.toU64()], 0u64, c, order, uses, dirty, fw)) {
+        n = n + 1u64
+        again = true
+      }
+      else if (t != NONE && this.iOp[t.toU64()] == O_CBR && dirty[this.lb(b.toU64())] == 0u8 &&
           dirty[this.lb(this.iB[t.toU64()].toU64())] == 0u8 && dirty[this.lb(this.iC[t.toU64()].toU64())] == 0u8) {
         val x = this.iB[t.toU64()]
         val y = this.iC[t.toU64()]
         // thread short-circuit boolean && / || feeding a cbr instead of if-converting to cset/csel
-        val threaded = x != y && (this.threadBoolEdge(b, t, x, 0u64, c, uses, dirty, fw) || this.threadBoolEdge(b, t, y, 1u64, c, uses, dirty, fw))
+        val threaded = x != y && (this.threadBoolEdge(f, b, t, x, 0u64, c, order, uses, dirty, fw) || this.threadBoolEdge(f, b, t, y, 1u64, c, order, uses, dirty, fw))
         if (threaded) { n = n + 1u64; again = true }
         val jx = if (threaded) NONE else this.forwardOf(x)
         val jy = if (threaded) NONE else this.forwardOf(y)
@@ -217,12 +223,26 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
   n
 }
 
-// thread edge b -> sj (true side = 0, false = 1) past a single-phi i1 branch block sj
-partial fun M.threadBoolEdge(&mut this, b: U32, t: U32, sj: U32, side: U64, c: &Cfg, uses: &Buf<U32>, dirty: &mut Buf<U8>, fw: &mut Buf<U32>): Bool {
-  if (sj == b || c.pCnt[this.lb(sj.toU64())] != 2u32) { return false }
+// does an edge that comes from later in the order lead to b (a loop header)?
+partial fun M.isHeader(&this, c: &Cfg, b: U32): Bool {
+  val k = this.lb(b.toU64())
+  if (k >= c.rpoIdx.len || c.rpoIdx[k] == NONE) { return true }
+  for (r in 0u64 until c.pCnt[k].toU64()) {
+    val pi = c.rpoIdx[this.lb(c.preds[c.pStart[k].toU64() + r].toU64())]
+    if (pi != NONE && pi >= c.rpoIdx[k]) { return true }
+  }
+  false
+}
+
+// thread edge b -> sj (true side = 0, false = 1; the only edge of a `br` is side 0) past a single-phi
+// i1 branch block sj. With more than two paths into sj the others still go through it: then neither
+// sj nor the target may be a loop header, or a loop would get a second way in.
+partial fun M.threadBoolEdge(&mut this, f: U32, b: U32, t: U32, sj: U32, side: U64, c: &Cfg, order: &mut Cfg, uses: &Buf<U32>, dirty: &mut Buf<U8>, fw: &mut Buf<U32>): Bool {
+  val paths = c.pCnt[this.lb(sj.toU64())].toU64()
+  if (sj == b || paths < 2u64) { return false }
   val q = this.bFirst[sj.toU64()]
   if (q == NONE || this.iOp[q.toU64()] != O_PHI || this.iTy[q.toU64()] != T_I1 ||
-      this.listLen(this.iX[q.toU64()]) != 4u64 || uses[this.li(q.toU64())] != 1u32) { return false }
+      this.listLen(this.iX[q.toU64()]) != 2u64 * paths || uses[this.li(q.toU64())] != 1u32) { return false }
   val n1 = this.iNext[q.toU64()]; val jl = this.bLast[sj.toU64()]
   val flip = n1 != NONE && this.iOp[n1.toU64()] == O_XOR && this.iA[n1.toU64()] == q &&
       this.isC(this.iB[n1.toU64()]) && (this.cv(this.iB[n1.toU64()]) & 1u64) == 1u64 &&
@@ -230,15 +250,22 @@ partial fun M.threadBoolEdge(&mut this, b: U32, t: U32, sj: U32, side: U64, c: &
   if (jl == NONE || this.iOp[jl.toU64()] != O_CBR || this.iA[jl.toU64()] != (if (flip) n1 else q) || (!flip && n1 != jl)) { return false }
   val ql = this.iX[q.toU64()]
   var bv = NONE; var ov = NONE; var op = NONE
-  for (r in 0u64 until 2u64) {
+  for (r in 0u64 until paths) {
     val pb = this.listAt(ql, 2u64 * r); val pv = this.listAt(ql, 2u64 * r + 1u64)
-    if (pb == b) { bv = pv } else { op = pb; ov = pv }
+    if (pb == b) {
+      if (bv != NONE) { return false }
+      bv = pv
+    } else { op = pb; ov = pv }
   }
   if (bv == NONE || op == NONE || op == sj) { return false }
   val kval = if (bv == this.iA[t.toU64()]) (1u64 - side) else if (this.isC(bv)) (if (this.cv(bv) != 0u64) 1u64 else 0u64) else 2u64
   if (kval > 1u64) { return false }
   val tgt = if (if (flip) (kval == 0u64) else (kval == 1u64)) this.iB[jl.toU64()] else this.iC[jl.toU64()]
   if (tgt == sj || tgt == b || dirty[this.lb(tgt.toU64())] != 0u8) { return false }
+  if (paths > 2u64) {
+    if (order.rpo.len == 0u64) { this.computeCfg(f, order) }
+    if (this.isHeader(order, sj) || this.isHeader(order, tgt)) { return false }
+  }
   val tf = this.bFirst[tgt.toU64()]
   if (tf != NONE && this.iOp[tf.toU64()] == O_PHI) {
     for (pr in 0u64 until c.pCnt[this.lb(tgt.toU64())].toU64()) {
@@ -253,7 +280,16 @@ partial fun M.threadBoolEdge(&mut this, b: U32, t: U32, sj: U32, side: U64, c: &
     }
   }
   if (side == 0u64) { this.iB[t.toU64()] = tgt } else { this.iC[t.toU64()] = tgt }
-  this.fwdSet(fw, q, this.fwdGet(fw, ov)); this.remove(q)
+  if (paths == 2u64) {
+    this.fwdSet(fw, q, this.fwdGet(fw, ov)); this.remove(q)
+  } else {
+    var rest = Buf<U32>()
+    for (r in 0u64 until paths) {
+      if (this.listAt(ql, 2u64 * r) != b) { rest.push(this.listAt(ql, 2u64 * r)); rest.push(this.listAt(ql, 2u64 * r + 1u64)) }
+    }
+    val rl = this.newList(rest)
+    this.iX[q.toU64()] = rl
+  }
   dirty[this.lb(b.toU64())] = 1u8; dirty[this.lb(sj.toU64())] = 1u8; dirty[this.lb(tgt.toU64())] = 1u8; dirty[this.lb(op.toU64())] = 1u8
   true
 }

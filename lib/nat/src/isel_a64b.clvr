@@ -152,6 +152,10 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     if (this.isConst(m, y)) {
       val cv = this.cval(m, y) & tyMask(t)
       val enc = bitmaskImm(cv, t == T_I64)
+      if (op == O_XOR && cv == tyMask(t) && (t == T_I32 || t == T_I64)) {
+        val z = this.e(mf, A_ORN, d, 31u32, rx, 0u64, sf)      // mvn
+        return
+      }
       if (enc != 0xFFFFu32) {
         val opc = if (op == O_AND) 0u64 else if (op == O_OR) 1u64 else 2u64
         val z = this.e(mf, A_LOGI, d, rx, NONE, enc.toU64(), sf | (opc << 4u64))
@@ -583,8 +587,7 @@ partial fun Isel.vecInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     } else {
       val z = this.e(mf, A_VADDV, f, ra, NONE, 0u64, vs)
     }
-    val z2 = this.e(mf, A_VUMOV, d, f, NONE, 0u64, vs)
-    if (t == T_I8 || t == T_I16) { this.narrow(mf, d, d, t) }
+    val z2 = this.e(mf, A_VUMOV, d, f, NONE, 0u64, vs)      // (umov clears the bits above the lane)
     return
   }
   if (op == O_EXTRACT) {
@@ -598,6 +601,13 @@ partial fun Isel.vecInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     }
     val __h53 = this.reg(m, mf, a)
     val z = this.e(mf, A_VUMOV, d, __h53, NONE, m.iImm[ii], vecSize(vt))
+    return
+  }
+  if (op == O_INSERT && m.iImm[ii] == 0u64 && (laneTy(t) == T_I64 || laneTy(t) == T_I32) && this.zeroSplat(m, a)) {
+    // into lane 0 of zero: fmov clears the rest of the register
+    val g0 = this.reg(m, mf, b)
+    val f0 = if (laneTy(t) == T_I64) 1u64 else 0u64
+    val z = this.e(mf, A_FMOVG2F, d, g0, NONE, 0u64, f0 | (f0 << 1u64))
     return
   }
   if (op == O_INSERT) {
@@ -716,6 +726,13 @@ partial fun Isel.vecInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   val z = this.e(mf, aop, d, ra, rb, 0u64, aux)
+}
+
+partial fun Isel.zeroSplat(&this, m: &M, v: U32): Bool {
+  var x = v
+  while (m.iOp[x.toU64()] == O_BITCAST && isVecTy(m.iTy[m.iA[x.toU64()].toU64()])) { x = m.iA[x.toU64()] }
+  val xi = x.toU64()
+  m.iOp[xi] == O_SPLAT && !isFltTy(m.iTy[m.iA[xi].toU64()]) && this.isConst(m, m.iA[xi]) && this.cval(m, m.iA[xi]) == 0u64
 }
 
 // ---- bit fields, shifted operands ----
