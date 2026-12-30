@@ -11,7 +11,7 @@ import std.strings.*
 
 @limits(heap = 8192 MiB)
 
-data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions,val cgu: U64,val timing: Bool,val level: U64,val backend: String,val rtCache: String,val run: Buf<Bytes>? = null,val ticket: String = "",val key: String = "",val pages: Bool = false,val show: Bool = false,val cores: U64 = 1,val base: Bytes = Bytes())
+data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions,val cgu: U64,val timing: Bool,val level: U64,val backend: String,val rtCache: String,val run: Buf<Bytes>? = null,val ticket: String = "",val key: String = "",val pages: Bool = false,val show: Bool = false,val cores: U64 = 1,val base: Bytes = Bytes(),val llvmLevel: U64 = 0)
 partial fun parseCgu(s: &String): U64 {
   val bs = s.utf8
   if (bs.len == 0u64) { return 0u64 }
@@ -43,9 +43,13 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   var sec = NatSec()
   var show = false
   var i = 2u64
+  // --backend=llvm --dev: the Flow passes of -O1, and LLVM at -O0
+  var llvmDev = false
   while (i < args.len()) {
     val flag = String(args.bytes(i))
     i += 1
+    if (flag == "--dev") { llvmDev = true }
+    if (flag == "--no-opt" || flag == "--standalone-opt" || (flag.len == 3 && flag.startsWith("-O"))) { llvmDev = false }
     if (run && flag == "--") {
       var rest = Buf<Bytes>()
       for (j in i until args.len()) { rest.push(args.bytes(j)) }
@@ -130,6 +134,7 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   r.cores = args.cpus()
   // the directory of Fs, for tools: not this process's when CLEVER_ROOT names another
   r.base = (envString(args,"CLEVER_ROOT") ?: "").utf8
+  r.llvmLevel = if (llvmDev) 0u64 else level
   // a run always has a ticket; exe has one with --cache
   if (cmd == "exe" && !show && (run || opts.cache != "")) {
     val dir = if (opts.cache != "") opts.cache.share() else "${opts.root}lib/cleverc/out"
@@ -144,8 +149,10 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
       val path = envString(args,"PATH") ?: ""
       val sdk = envString(args,"SDKROOT") ?: ""
       val dev = envString(args,"DEVELOPER_DIR") ?: ""
-      val env = "$path|$sdk|$dev"
-      r.key = "$what out=$out cgu=$cgu tools=${hexStr(env)}"
+      val inside = envString(args,"CLEVER_LLVM_INPROC") ?: ""
+      val lib = envString(args,"CLEVER_LIBLLVM") ?: ""
+      val env = "$path|$sdk|$dev|$inside|$lib"
+      r.key = "$what out=$out cgu=$cgu llvm=${r.llvmLevel} tools=${hexStr(env)}"
     }
   }
   Ok(r)
@@ -371,7 +378,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
 // cache has are not compiled again, and a linker makes the executable (flow/llvm_link.clvr).
 suspend fun llvmCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,err: &mut Out): Result<String,String> {
   val (finder,compilers) = proc.split()
-  val target = llvmTarget(opts.target,r.level)
+  val target = llvmTarget(opts.target,r.llvmLevel)
   val darwin = target.darwin
   // look for the tools beside the front end
   var probe = Bytes()
@@ -406,7 +413,8 @@ suspend fun llvmCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOp
     printMs(err,"llvm_keys",n.keys)
     printMs(err,"llvm_codegen",n.codegen)
     printMs(err,"llvm_link",n.link)
-    err.println("[llvm] units=${n.units} cached=${n.cached} compiled=${n.compiled} ir=${n.bytes}".utf8)
+    val by = if (n.inside) "libLLVM" else "tools"
+    err.println("[llvm] units=${n.units} cached=${n.cached} compiled=${n.compiled} ir=${n.bytes} by=$by".utf8)
   }
   Ok(u.src.share())
 }
