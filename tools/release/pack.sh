@@ -60,7 +60,7 @@ mkdir -p "$T/bin" "$T/libexec" "$T/Clever/Prelude" "$T/lib/std" "$T/lib/runtime"
 cp "$native" "$T/bin/clever"
 cp "$clever" "$T/libexec/clever-lean"
 cp "$core" "$T/bin/cleverc-core"
-cp "$CC_DIR/bin/cleverc" "$T/bin/cleverc"
+printf '#!/bin/sh\nexec "$(dirname "$0")/clever" "$@"\n' > "$T/bin/cleverc"
 strip -x "$T/libexec/clever-lean" "$T/bin/cleverc-core" 2>/dev/null || true
 chmod 755 "$T/bin/"* "$T/libexec/clever-lean"
 cp "$here/lib/std/clever.toml" "$T/lib/std/"
