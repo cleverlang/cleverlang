@@ -105,8 +105,43 @@ fun __fs_path(p: U64, n: U64): U64 {
   }
   __rt_cpath(p, n)
 }
+// How the kernel may resolve the checked path c in one call with the rules above: 1 it is a single
+// component, 2 it is told to fail at any symbolic link (macOS), 0 not at all, so __fs_walk opens
+// one directory after the other. A component that starts with `..` is always walked: macOS reads
+// `file/..namedfork/rsrc` as the resource fork of a file, and only a walk finds that `file` is no
+// directory. So are paths near PATH_MAX, a limit of one call but not of a walk.
+const FS_NOFOLLOW_ANY: U64 = 0x20000000u64
+const FS_NOLINK_ANY: U64 = 0x800u64
+fun __fs_whole(c: U64, n: U64): U64 {
+  var how = 1u64
+  var start = true
+  for (i in 0u64 until n) {
+    val b = __peek8(c + i)
+    if (start && b == 46u8 && __peek8(c + i + 1) == 46u8) { return 0 }
+    start = b == 47u8
+    if (start) { how = 2 }
+  }
+  if (how == 2 && (TARGET_OS != 0 || n >= 1000)) { 0u64 } else { how }
+}
+// lstat of the checked path c below dir into st, in one call: its kind, -ENOENT, or 0 when only
+// a walk can tell
+fun __fs_glance(dir: U64, c: U64, n: U64, st: U64): U64 {
+  val how = __fs_whole(c, n)
+  if (how == 0) { return 0 }
+  val k = __syscall(FS_FSTATAT, dir, c, st, if (how == 2) FS_NOLINK | FS_NOLINK_ANY else FS_NOLINK)
+  if (k == 0u64 -% 2) { return k }
+  if (__rt_is_err(k)) 0u64 else __fs_kind(st)
+}
 // open the n bytes of components at c (a checked copy, which this cuts) below dir
 fun __fs_walk(dir: U64, c: U64, n: U64, flags: U64, perm: U64): U64 {
+  if (TARGET_OS == 0) {
+    // FS_DIR and FS_FILE have O_NOFOLLOW (0x100), which the kernel does not take together with
+    // the stronger O_NOFOLLOW_ANY. A NUL ends the path here: callers may pass a prefix of c.
+    if (__fs_whole(c, n) == 2) {
+      __poke8(c + n, 0u8)
+      return __fs_openat(dir, c, (flags & ~0x100u64) | FS_NOFOLLOW_ANY, perm)
+    }
+  }
   var base = dir
   var start = 0u64
   for (i in 0u64 until n + 1) {
@@ -285,6 +320,13 @@ fun __fs_meta(fs: U64, p: U64, n: U64, st: U64, follow: Bool): U64 {
     }
   }
   var c = __fs_path(p, n)
+  if (c != 0) {
+    val k = __fs_glance(view, c, n, st)
+    if (k != 0 && !(follow && k == 3)) {
+      __rt_free(c, n + 1)
+      return k
+    }
+  }
   var len = n
   var base = view
   var depth = 0u64
@@ -463,9 +505,46 @@ fun __fs_list(fd: U64, c: U64): Bool {
   __poke64(c + 40, count)
   ok
 }
+// whether listing c is of the directory with the stat record at st, unchanged since
+fun __fs_same(c: U64, st: U64): Bool =
+  __peek64(c + 8) == __peek64(st + 8) && __peek64(c + 16) == __peek32(st).toU64() &&
+  __peek64(c + 24) == __fs_time(st) && __peek64(c + 32) == __fs_time(st + 16)
+// Whether listing c is of the directory that path p names now, by one call. False when that takes
+// more: the caller then opens the directory.
+fun __fs_listed(fs: U64, p: U64, n: U64, c: U64): Bool {
+  if (__peek64(c) == 0) { return false }
+  val view = __fs_view(fs)
+  if (view == FS_FAIL) { return false }
+  val q = __fs_path(p, n)
+  if (q == 0) { return false }
+  val st = __rt_calloc(256)
+  var ok = __fs_glance(view, q, n, st) == 2
+  if (ok) { ok = __fs_same(c, st) }
+  __rt_free(st, 256)
+  __rt_free(q, n + 1)
+  ok
+}
+// the k-th name of listing c, as __rt_fs_entry returns it
+fun __fs_name(c: U64, k: U64, dst: U64, cap: U64): U64 {
+  if (k >= __peek64(c + 40)) { return FS_FAIL }
+  val e = __peek64(__peek64(c + 48) + k * 8)
+  val l = e & 0xffffu64
+  __rt_copy(dst, __peek64(c + 64) + (e >> 16), if (l < cap) l else cap)
+  l
+}
 // the k-th name of directory p in byte order: its length, and as much of it as fits at dst
 fun __rt_fs_entry(fs: U64, p: U64, n: U64, k: U64, dst: U64, cap: U64): U64 {
   __fs_count(fs)
+  if (k != 0) {
+    __rt_guard(__global(152))
+    val c = __rt_table(__global(303), 80)
+    if (__fs_listed(fs, p, n, c)) {
+      val l = __fs_name(c, k, dst, cap)
+      __rt_unguard(__global(152))
+      return l
+    }
+    __rt_unguard(__global(152))
+  }
   val fd = __fs_open(fs, p, n, FS_DIR, 0)
   if (__rt_is_err(fd)) { return FS_FAIL }
   __rt_guard(__global(152))
@@ -477,8 +556,8 @@ fun __rt_fs_entry(fs: U64, p: U64, n: U64, k: U64, dst: U64, cap: U64): U64 {
   val dev = __peek32(st).toU64()
   val mtime = __fs_time(st)
   val ctime = __fs_time(st + 16)
+  val same = __fs_same(c, st)
   __rt_free(st, 256)
-  val same = __peek64(c + 8) == ino && __peek64(c + 16) == dev && __peek64(c + 24) == mtime && __peek64(c + 32) == ctime
   if (ok && (k == 0 || __peek64(c) == 0 || !same)) {
     __poke64(c, 0)
     ok = __fs_list(fd, c)
@@ -489,12 +568,7 @@ fun __rt_fs_entry(fs: U64, p: U64, n: U64, k: U64, dst: U64, cap: U64): U64 {
     if (ok) { __poke64(c, 1) }
   }
   __rt_close(fd)
-  var l = FS_FAIL
-  if (ok && k < __peek64(c + 40)) {
-    val e = __peek64(__peek64(c + 48) + k * 8)
-    l = e & 0xffffu64
-    __rt_copy(dst, __peek64(c + 64) + (e >> 16), if (l < cap) l else cap)
-  }
+  val l = if (ok) __fs_name(c, k, dst, cap) else FS_FAIL
   __rt_unguard(__global(152))
   l
 }

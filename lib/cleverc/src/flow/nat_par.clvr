@@ -17,7 +17,7 @@ import nat.{M,NONE,PackMaps,shardModule,putWords,takeWords,FF_MAYALIAS,O_STORE,T
 const NS_TRAPS: U64 = 1u64     // Linear has something to remove
 const NS_WIDE: U64 = 2u64      // 128-bit integers: legalize it
 const NS_PRIMS: U64 = 4u64
-const NS_SCALAR: U64 = 8u64    // vectors that lib/nat cannot keep
+const NS_SCALAR: U64 = 8u64    // its vectors become scalar code (natNativeVec)
 const NS_VECSIG: U64 = 16u64
 const NS_VEC: U64 = 32u64
 const NS_LOOKUP: U64 = 64u64
@@ -232,6 +232,10 @@ partial fun natLegal(p: &NatPar,own: &mut FModule,q: U64): Bytes {
     own.funcs[0] = f.share()
     if (err.len != 0) { return err }
     if (tables.len != p.tables.len) { return b"a table outside of the scan" }
+  } else if (mfHasVec(f)) {
+    val err = mfSplit128(own.bodies,f,false)
+    own.funcs[0] = f.share()
+    if (err.len != 0) { return err }
   }
   val need = natNeed(own,f)
   if (need.wide) {
@@ -448,12 +452,11 @@ partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,re
   }
   val wide = (all & NS_WIDE) != 0
   val n = src.len
-  // a vector in a signature: all functions with vectors change together
   var scalar = Bytes.zeros(n+1)
   var tables = Buf<FData>()
   if ((all & NS_SCALAR) != 0) {
     for (q in 0u64 until n) {
-      if ((flags[q] & NS_VEC) != 0 && ((all & NS_VECSIG) != 0 || (flags[q] & NS_SCALAR) != 0)) {
+      if ((flags[q] & NS_SCALAR) != 0) {
         scalar[q] = 1
         if ((flags[q] & NS_LOOKUP) != 0) { natTables(m,src[q],tables) }
       }
@@ -462,7 +465,7 @@ partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,re
   var heads = mfEmptyModule(Bytes())
   heads.limits = m.limits
   heads.imports = m.imports.share()
-  for (q in 0u64 until n) { heads.funcs.push(natHead(m.funcs[src[q]],scalar[q] != 0,false)) }
+  for (q in 0u64 until n) { heads.funcs.push(mfHead128(natHead(m.funcs[src[q]],scalar[q] != 0,false))) }
   var legal = mfEmptyModule(Bytes())
   if (wide) {
     legal = heads.share()
@@ -477,7 +480,7 @@ partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,re
       }
     }
     for (q in 0u64 until n) {
-      if (seen[q] != 0) { legal.funcs[q] = natHead(m.funcs[src[q]],scalar[q] != 0,true) }
+      if (seen[q] != 0) { legal.funcs[q] = mfHead128(natHead(m.funcs[src[q]],scalar[q] != 0,true)) }
       if ((flags[q] & NS_WIDE) != 0) { val h = natSplitHead(heads.funcs[q]); heads.funcs[q] = h }
     }
     for (k in 0u64 until heads.imports.len) {
