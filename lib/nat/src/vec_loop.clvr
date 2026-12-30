@@ -10,8 +10,12 @@ package nat
 // Float reductions are never vectorized (reassociation would change results); float
 // element-wise operations are (lane results are bit-identical to scalar ones).
 // Dependences: a store and a load / store whose addresses may alias must be the same access
-// a[i] (an in-place update), otherwise the loop is left alone.
+// a[i] (an in-place update), otherwise the vector loop runs only when a test before it finds the
+// bytes of the two apart (at most VEC_CHECKS such pairs; the scalar loop runs when they are not).
 // =============================================================================================
+
+// address pairs of one loop that are compared at run time
+const VEC_CHECKS: U64 = 6u64
 
 const VC_SCALAR: U8 = 1u8   // the IV, its increment, address arithmetic (stays scalar)
 const VC_VECTOR: U8 = 2u8   // computed per lane
@@ -90,7 +94,7 @@ partial fun M.vectorizeLoops(&mut this, f: U32): U64 {
   var count = 0u64
   var again = true
   var guard = 0u64
-  while (again && guard < 16u64) {
+  while (again && guard < 64u64) {
     again = false
     guard = guard + 1u64
     var c = newCfg()
@@ -263,22 +267,31 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
       if (!(vz.cls[this.li(uo)] == VC_SCALAR || us == iv.v[IV_CMP])) { return false }
     }
   }
-  // 3. dependences
+  // 3. dependences; the pairs that only a test at run time can tell apart
+  var chkA = Buf<U32>()
+  var chkB = Buf<U32>()
   for (s in 0u64 until stores.len) {
     val si = stores[s].toU64()
     val sa = this.iB[si]
     for (q in 0u64 until loads.len) {
       val li = loads[q].toU64()
       val la = this.iA[li]
-      if (this.mayAlias(f, sa, la) && !(la == sa && this.iImm[li] == this.iImm[si])) { return false }
+      if (this.mayAlias(f, sa, la) && !(la == sa && this.iImm[li] == this.iImm[si])) {
+        if (la == sa || this.isMayaliasSame(sa, la)) { return false }
+        this.addCheck(chkA, chkB, stores[s], loads[q])
+      }
     }
     for (q in 0u64 until stores.len) {
       if (q != s) {
         val qa = this.iB[stores[q].toU64()]
-        if (this.mayAlias(f, sa, qa) && !(qa == sa && this.iImm[stores[q].toU64()] == this.iImm[si])) { return false }
+        if (this.mayAlias(f, sa, qa) && !(qa == sa && this.iImm[stores[q].toU64()] == this.iImm[si])) {
+          if (qa == sa || this.isMayaliasSame(sa, qa)) { return false }
+          if (q > s) { this.addCheck(chkA, chkB, stores[s], stores[q]) }
+        }
       }
     }
   }
+  if (chkA.len > VEC_CHECKS) { return false }
   // 4. transform
   val vt = vecOf(lt)
   val vf = laneCount(vt)
@@ -367,7 +380,27 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   val msk = this.before(term, O_CONST, ivt, NONE, NONE, (0u64 -% (vf * uf)) & tyMask(ivt))
   val whole = this.before(term, O_AND, ivt, span, msk, 0u64)
   val endv = this.before(term, O_ADD, ivt, st0, whole, 0u64)
-  val nvec = this.mkInst(O_SELECT, ivt, runs, endv, st0, 0u64, 0u32)
+  // (accesses of one stride: they are apart iff the distance of their first bytes is at least the
+  // bytes that the vector loop covers, both ways)
+  var go = runs
+  if (chkA.len > 0u64) {
+    var bytes = if (ivt == T_I64) whole else this.before(term, O_ZEXT, T_I64, whole, NONE, 0u64)
+    if (esz > 1u64) {
+      val sc = this.before(term, O_CONST, T_I64, NONE, NONE, log2u(esz))
+      bytes = this.before(term, O_SHL, T_I64, bytes, sc, 0u64)
+    }
+    for (k in 0u64 until chkA.len) {
+      val pa = this.firstByte(term, chkA[k], ptrIdx, ptrInits)
+      val pb = this.firstByte(term, chkB[k], ptrIdx, ptrInits)
+      val ab = this.before(term, O_SUB, T_I64, pa, pb, 0u64)
+      val ba = this.before(term, O_SUB, T_I64, pb, pa, 0u64)
+      val c1 = this.before(term, O_ICMP, T_I1, ab, bytes, CC_UGE)
+      val c2 = this.before(term, O_ICMP, T_I1, ba, bytes, CC_UGE)
+      val both = this.before(term, O_AND, T_I1, c1, c2, 0u64)
+      go = this.before(term, O_AND, T_I1, go, both, 0u64)
+    }
+  }
+  val nvec = this.mkInst(O_SELECT, ivt, go, endv, st0, 0u64, 0u32)
   this.insertBefore(term, nvec)
   // pre-guard vh: skip vector body completely if st0 >= nvec (rotated bottom-tested loop)
   val cc0 = this.emit(vh, O_ICMP, T_I1, st0, nvec, CC_ULT)
@@ -514,6 +547,40 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   true
 }
 
+// is the difference of two addresses the same in every run? Then a test for it is either useless or
+// always fails: a dependence at a constant distance is left to the scalar loop.
+partial fun M.isMayaliasSame(&this, p: U32, q: U32): Bool {
+  var a = 0u64
+  var c = 0u64
+  this.baseOff(p, 0u64, a) == this.baseOff(q, 0u64, c) ||
+    (this.iOp[p.toU64()] == O_ADD && this.iOp[q.toU64()] == O_ADD &&
+     (this.iA[p.toU64()] == this.iA[q.toU64()] || this.iA[p.toU64()] == this.iB[q.toU64()]) &&
+     (this.iB[p.toU64()] == this.iB[q.toU64()] || this.iB[p.toU64()] == this.iA[q.toU64()]))
+}
+// the address and offset of a load or store
+partial fun M.accessOf(&this, i: U32): (U32, U64) =
+  (if (this.iOp[i.toU64()] == O_LOAD) this.iA[i.toU64()] else this.iB[i.toU64()], this.iImm[i.toU64()])
+// remember to compare the accesses x and y, once per pair of addresses and offsets
+partial fun M.addCheck(&this, xs: &mut Buf<U32>, ys: &mut Buf<U32>, x: U32, y: U32) {
+  val (ax, ox) = this.accessOf(x)
+  val (ay, oy) = this.accessOf(y)
+  for (k in 0u64 until xs.len) {
+    val (bx, px) = this.accessOf(xs[k])
+    val (by, py) = this.accessOf(ys[k])
+    if (ax == bx && ay == by && ox == px && oy == py) { return }
+  }
+  xs.push(x)
+  ys.push(y)
+}
+// the first byte that load or store i touches, as a value before `at`
+partial fun M.firstByte(&mut this, at: U32, i: U32, ptrIdx: &Buf<U32>, ptrInits: &Buf<U32>): U32 {
+  val (ad, off) = this.accessOf(i)
+  val p = ptrInits[ptrIdx[this.li(ad.toU64())].toU64()]
+  if (off == 0u64) { return p }
+  val c = this.before(at, O_CONST, T_I64, NONE, NONE, off)
+  this.before(at, O_ADD, T_I64, p, c, 0u64)
+}
+
 // Vectorize byte-match count loop: for (i in start until n) { if (a[i] == key) acc += 1 }
 // Uses 2-level chunked NEON cmeq.16b + sub.16b (15 * 64 = 960 bytes/chunk -> <= 240/acc, no u8 overflow).
 partial fun M.vectorizeCountByte(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: &Iv): Bool {
@@ -573,7 +640,9 @@ partial fun M.vectorizeCountByte(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32,
     key = tmp
   }
   val ldi = ld.toU64()
-  if (this.iOp[ldi] != O_LOAD || this.iBlk[ldi] != b || this.iTy[ldi] != T_I8 || this.iImm[ldi] != 0u64) { return false }
+  if (this.iOp[ldi] != O_LOAD || this.iBlk[ldi] != b || this.iTy[ldi] != T_I8) { return false }
+  val at0 = this.iImm[ldi]          // (the header of a buffer comes before its bytes)
+  if (at0 % 16u64 != 0u64 || at0 > 4096u64) { return false }
   val kb = this.iBlk[key.toU64()]
   if (kb != NONE && inL[this.lb(kb.toU64())] == 1u8 && !this.isC(key)) { return false }
   val base = this.strideBase(this.iA[ldi], phi, 1u64, inL)
@@ -641,7 +710,7 @@ partial fun M.vectorizeCountByte(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32,
     aPhis.push(ap)
   }
   for (u in 0u64 until 4u64) {
-    val vl2 = this.emit(ib, O_LOAD, vt8, ip, NONE, u * 16u64)
+    val vl2 = this.emit(ib, O_LOAD, vt8, ip, NONE, at0 + u * 16u64)
     val eq = this.emit(ib, O_VCMPEQ, vt8, vl2, vKey, 0u64)
     val an = this.emit(ib, O_SUB, vt8, aPhis[u], eq, 0u64)
     val al = this.iX[aPhis[u].toU64()]
