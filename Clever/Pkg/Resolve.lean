@@ -703,10 +703,22 @@ def Env.body (env : Env) : FunBody → R FunBody
   | .block p ss => return .block p (← env.stmts ss)
   | .none => pure .none
 
+def Env.typeShadows (env : Env) (ps : List (Pos × String)) : R Unit := do
+  -- At a type binder, remember the global it would shadow before binding it.
+  -- An empty target excludes unrelated unqualified names in the flattened program.
+  for (p, n) in ps do
+    unless (env.t.named n).isEmpty do
+      let (hit, _) ← liftR (env.t.lookup env.file p n true)
+      let target := hit.filter fun d => d.pkg == env.t.files[env.file]!.seg.pkg
+      let g := (target.map (·.gname)).getD ""
+      if g != n then modify fun s => { s with aliasSrc := s.aliasSrc.push (p, n, g) }
+      if target.isSome then modify fun s => { s with refs := s.refs.push g }
+
 /-- A function; `name` is its new name. `keepProofs = false` drops `ensures` proofs, except
 those whose text `keepEnsures` accepts. -/
 def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool)
     (keepEnsures : String → Bool := fun _ => false) : R FunDecl := do
+  env.typeShadows f.tparams
   let tenv := env.bind ("This" :: f.tparams.map (·.2))
   let localNames := f.params.map (·.name) ++ f.sharedVars.map (·.name)
   let inner := { tenv.bind localNames with
@@ -1077,6 +1089,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
     | .const c => return .const { c with name := gn c.name, ty := ← env.ty c.ty, value := ← env.expr c.value }
     | .data dd => do
       -- a private field is visible in the lines of this file only (SPEC-v3 §8.1)
+      env.typeShadows dd.tparams
       let tenv := env.bind (dd.tparams.map (·.2))
       let fields ← (← tenv.fields dd.fields).mapM fun fd => do
         let privLines := if fd.priv then some (f.seg.start, f.seg.start + f.lines) else none
@@ -1097,6 +1110,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       return .data { dd with name := gn dd.name, fields, requires, delegates, capModel, capMembers, actorMembers
                              derivedProofs := derived }
     | .enum e => do
+      env.typeShadows e.tparams
       let tenv := env.bind (e.tparams.map (·.2))
       let variants ← e.variants.mapM fun v => do
         return { v with fields := ← tenv.fields v.fields }
@@ -1124,6 +1138,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       let ds' ← ds.mapM fun md => match md with
         | .const c => return Decl.const { c with ty := ← inner.ty c.ty, value := ← inner.expr c.value }
         | .data dd => do
+          inner.typeShadows dd.tparams
           let tenv := inner.bind (dd.tparams.map (·.2))
           let fields ← tenv.fields dd.fields
           let requires ← dd.requires.mapM fun (p, e) => do
@@ -1132,6 +1147,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
             return (p, ← inner.traitRef p tr, fl)
           return .data { dd with fields, requires, delegates }
         | .enum e => do
+          inner.typeShadows e.tparams
           let tenv := inner.bind (e.tparams.map (·.2))
           let variants ← e.variants.mapM fun v => do
             return { v with fields := ← tenv.fields v.fields }
@@ -1149,11 +1165,13 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       return .inst { i with name := gn i.name, module := m, args := ← i.args.mapM env.expr }
     | .trait tr => do
       let supers ← tr.supers.mapM (env.name tr.pos)
+      env.typeShadows tr.tparams
       let inner := env.bind ("This" :: tr.tparams.map (·.2))
       let methods ← tr.methods.mapM fun m => inner.func m m.name keepProofs
       return .trait { tr with name := gn tr.name, supers, methods }
     | .impl im => do
       let trait ← env.name im.pos im.trait
+      env.typeShadows im.tparams
       let tenv := env.bind (im.tparams.map (·.2))
       let bounds ← im.bounds.mapM fun (tv, trs) => return (tv, ← trs.mapM (env.name im.pos))
       let head ← tenv.ty im.head

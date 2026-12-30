@@ -2936,30 +2936,28 @@ partial def heapRecWalk (t : Ty) : ElabM Bool := do
 /-- An owned second reference to the value at the place `e`: a handle shared, a heap record
 (SPEC-v3 §2.3) rebuilt from second references to its fields, any other value copied. The
 place keeps its own references, dropped with it. -/
-partial def shareOwned (p : Pos) (pl : Place) (inHeap : Bool := false) : ElabM Expr := do
+partial def shareOwned (p : Pos) (pl : Place) : ElabM Expr := do
   let t := pl.ty
   if !(Ty.tvarsOf t).isEmpty then return .sliceOp t p .bufShare [pl] [] false
   if t.isHeap then return .sliceOp t p .bufShare [pl] [] false
   -- a heap enum is shared as a whole: its bytes, and each handle or cell of its variant
   -- (SPEC-v3 §1.7 D4; Lower calls its generated share function)
   if ← heapEnumE t then return .sliceOp t p .bufShare [pl] [] false
-  -- a part of an element of a fixed array of heap values is read through its place (the
-  -- array is never moved by reading one element)
+  unless ← heapRecE t do return placeExpr pl
+  -- As with fixed arrays, share an indexed record as a whole. Projecting each
+  -- field separately would re-evaluate the index. Lower retains nested handles
+  -- with shareSlots after copying from the single address.
   let rec viaIndex : Place → Bool
-    | .index _ _ b .. => (match b.ty with | .array .. => true | _ => false)
+    | .index .. => true
     | .field _ b .. | .variantField _ b .. => viaIndex b
     | _ => false
-  unless ← heapRecE t do
-    return if inHeap && viaIndex pl then .ofPlace pl.ty pl else placeExpr pl
-  -- a fixed array of heap values is shared as a whole, like a heap enum: its bytes, then a
-  -- second reference to each handle of each element (Lower's `shareSlots`)
-  if t matches .array .. then return .sliceOp t p .bufShare [pl] [] false
+  if (t matches .array ..) || viaIndex pl then return .sliceOp t p .bufShare [pl] [] false
   let (rn, dd) ← match t with
     | .record rn => pure (rn, ← getData p rn)
     | _ => match RecordEnv.genericRecord? (← get).datas t with
       | some dd => pure (dd.name, dd)
       | none => throwAt p s!"internal error: no record definition for {t}"
-  let fs ← dd.fields.zipIdx.mapM fun (f, k) => shareOwned p (.field f.ty pl rn f.name k) true
+  let fs ← dd.fields.zipIdx.mapM fun (f, k) => shareOwned p (.field f.ty pl rn f.name k)
   pure (.record t rn fs)
 
 /-- Pure heap-type predicate usable during elaboration (before monomorphization): like
@@ -3322,7 +3320,8 @@ partial def checkTparams (tps : List (Pos × String)) (what : String) : ElabM Un
   for (tp, tn) in tps do
     if (tps.filter (·.2 == tn)).length > 1 then
       throwAt tp s!"type parameter `{tn}` of {what} is declared twice"
-    if (Ty.builtin? tn).isSome || (← findDecl? tn).isSome ||
+    let shadowed := ((← get).aliasSrc.get? (tp, tn)).getD tn
+    if (Ty.builtin? tn).isSome || (← findDecl? shadowed).isSome ||
         ["Array", "Slice", "Bytes", "Vec", "Secret", "Option", "Result", "Buf", "This"].contains tn then
       throwAt tp s!"type parameter `{tn}` of {what} has the name of a type"
 
@@ -3408,7 +3407,8 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
     if (Ty.builtin? tn).isSome || tn == "Array" || tn == "Slice" || tn == "Vec" || tn == "Secret" ||
         tn == "Bytes" then
       throwAt tp s!"type parameter `{tn}` of `{d.name}` would hide the built-in type `{tn}`"
-    if let some (.data _) ← findDecl? tn then
+    let shadowed := (st0.aliasSrc.get? (tp, tn)).getD tn
+    if let some (.data _) ← findDecl? shadowed then
       throwAt tp s!"type parameter `{tn}` of `{d.name}` would hide the record `{tn}`"
     if (d.tparams.filter (·.2 == tn)).length > 1 then
       throwAt tp s!"duplicate type parameter `{tn}` of `{d.name}`"

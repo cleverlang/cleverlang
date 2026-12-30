@@ -1874,6 +1874,13 @@ static void clv_tasks_loop(clv_tasks_t *t, clv_tworker *w) {
       if (id == CLV_NO_TASK) break;
     }
 
+    /* A ready task can block in user code. If timers remain without a
+       poller, wake a parked worker before dispatch, including when the
+       first expired timer was taken directly from the local LIFO slot. */
+    if (t->multi && atomic_load_explicit(&t->ntimers, memory_order_seq_cst) > 0 &&
+        !atomic_load_explicit(&t->reactor_polling, memory_order_seq_cst))
+      clv_tasks_wake_n(t, 1);
+
     int repolled = 0;
   repoll_same:
     ;
