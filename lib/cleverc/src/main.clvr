@@ -23,12 +23,12 @@ partial fun parseCgu(s: &String): U64 {
   }
   n
 }
-partial fun mirrorArgs(args: &Args,proc: &mut Proc): Result<MirrorRequest,String> {
-  val run = args.len() > 1 && feq(args.bytes(0),b"run")
-  val check = args.len() > 1 && feq(args.bytes(0),b"check")
-  if (args.len() < 3 && !run && !check) { return Err("usage: cleverc check FILE [--toolchain DIR] [--platform TARGET] [--jobs N] [--require-noabort] [--time]\n       cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--page-patch] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N] [--sandbox] [--print-sandbox] [--dit] [--no-zeroize-secrets]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
-  val cmd = if (run) "exe" else String(args.bytes(0))
-  val path = String(args.bytes(1))
+partial fun mirrorArgs(argv: &Buf<Bytes>,args: &Args,proc: &mut Proc): Result<MirrorRequest,String> {
+  val run = argv.len > 1 && feq(argv[0].share(),b"run")
+  val check = argv.len > 1 && feq(argv[0].share(),b"check")
+  if (argv.len < 3 && !run && !check) { return Err("usage: cleverc check FILE [--toolchain DIR] [--platform TARGET] [--jobs N] [--cache DIR] [--require-noabort] [--time]\n       cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--page-patch] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N] [--sandbox] [--print-sandbox] [--dit] [--no-zeroize-secrets]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
+  val cmd = if (run) "exe" else String(argv[0].share())
+  val path = String(argv[1].share())
   var opts = MirrorOptions("",hostPlatform(),false,false)
   var out = ""
   var timing = false
@@ -44,15 +44,16 @@ partial fun mirrorArgs(args: &Args,proc: &mut Proc): Result<MirrorRequest,String
   var show = false
   var i = 2u64
   // --backend=llvm --dev: the Flow passes of -O1, and LLVM at -O0
+  var noTicket = false
   var llvmDev = false
-  while (i < args.len()) {
-    val flag = String(args.bytes(i))
+  while (i < argv.len) {
+    val flag = String(argv[i].share())
     i += 1
     if (flag == "--dev") { llvmDev = true }
     if (flag == "--no-opt" || flag == "--standalone-opt" || (flag.len == 3 && flag.startsWith("-O"))) { llvmDev = false }
     if (run && flag == "--") {
       var rest = Buf<Bytes>()
-      for (j in i until args.len()) { rest.push(args.bytes(j)) }
+      for (j in i until argv.len) { rest.push(argv[j].share()) }
       given = rest
       break
     }
@@ -60,7 +61,8 @@ partial fun mirrorArgs(args: &Args,proc: &mut Proc): Result<MirrorRequest,String
     if (flag == "--dev" || flag == "-O1") { level = 1 }
     if (flag == "--standalone-opt" || flag == "-O2") { level = 2 }
     if (flag == "-O3") { level = 3 }
-    if (flag.startsWith("--backend=")) { backend = flag.slice(10,flag.len)!! }
+    if (run && flag == "--no-cache") { noTicket = true }
+    else if (flag.startsWith("--backend=")) { backend = flag.slice(10,flag.len)!! }
     else if (flag == "--standalone-opt" || flag == "-O2" || flag == "-O3") { opts.optimize = true; opts.dev = false }
     else if (flag == "--dev" || flag == "-O1") { opts.optimize = true; opts.dev = true }
     else if (flag == "--page-patch") { pages = true }
@@ -72,8 +74,8 @@ partial fun mirrorArgs(args: &Args,proc: &mut Proc): Result<MirrorRequest,String
     else if (flag == "--dit") { sec.dit = true }
     else if (flag == "--no-zeroize-secrets") { sec.scrub = false }
     else {
-      if (i == args.len()) { return Err("missing value for $flag") }
-      val arg = String(args.bytes(i))
+      if (i == argv.len) { return Err("missing value for $flag") }
+      val arg = String(argv[i].share())
       i += 1
       if (flag == "-o") { out = arg }
       else if (flag == "--cache") { opts.cache = arg }
@@ -135,10 +137,10 @@ partial fun mirrorArgs(args: &Args,proc: &mut Proc): Result<MirrorRequest,String
   // the directory of Fs, for tools: not this process's when CLEVER_ROOT names another
   r.base = (envString(args,"CLEVER_ROOT") ?: "").utf8
   r.llvmLevel = if (llvmDev) 0u64 else level
-  // a run always has a ticket; exe has one with --cache
+  // A run needs an output path even when ticket reuse is disabled.
   if (cmd == "exe" && !show && (run || opts.cache != "")) {
     val dir = if (opts.cache != "") opts.cache.share() else "lib/cleverc/out"
-    r.ticket = dir.share()
+    if (!noTicket) { r.ticket = dir.share() }
     val std = load.stdDir.share() ?: "-"
     val what = "${natBuildId()} $backend ${opts.target} $level ${opts.requireNoAbort} ${sec.key()} root=${opts.root} std=$std store=${load.store} rt=$rtCache in=$path"
     if (run) { out = "$dir/run/${programName(path)}-${hexStr(what)}"; r.out = out.share() }
@@ -634,12 +636,21 @@ private suspend fun main(io: Io,proc: Proc): U8 {
   val (out,err,inp,fs,clock,rng,net,args) = io
   val status = frontDoor(args,proc,out,err)
   if (status != null) { return status }
-  if (args.len() != 0 && (feq(args.bytes(0),b"cache-stats") || feq(args.bytes(0),b"cache-gc"))) {
-    val result = cacheCommand(fs,args,out,feq(args.bytes(0),b"cache-gc"))
+  val plan = cliBuildPlan(fs,args)
+  if (plan is Err) { err.println(plan.error.utf8); return 1 }
+  val action = plan!!
+  val argv = when (action) {
+    is CliBuildPlan.DelegateToLean -> {
+      return delegateToLean(args,proc,err)
+    }
+    is CliBuildPlan.RunNative -> action.rewrittenArgs.share()
+  }
+  if (argv.len != 0 && (feq(argv[0],b"cache-stats") || feq(argv[0],b"cache-gc"))) {
+    val result = cacheCommand(fs,argv,out,feq(argv[0],b"cache-gc"))
     if (result is Err) { err.println(result.error.utf8); return 1 }
     return 0
   }
-  val req = mirrorArgs(args,proc)
+  val req = mirrorArgs(argv,args,proc)
   if (req is Err) { err.println(req.error.utf8); return 1 }
   val r = req!!
   val (tools,child) = proc.split()
@@ -702,16 +713,16 @@ partial fun cacheSift(entries: &mut Buf<CacheEntry>,root: U64) {
     i = child
   }
 }
-partial fun cacheCommand(fs: &mut Fs,args: &Args,out: &mut Out,gc: Bool): Result<Bool,String> {
+partial fun cacheCommand(fs: &mut Fs,argv: &Buf<Bytes>,out: &mut Out,gc: Bool): Result<Bool,String> {
   var limit = fsFail
   if (gc) {
-    if (args.len() != 4 || !feq(args.bytes(2),b"--max-mb")) { return Err("usage: cleverc cache-gc DIR --max-mb N") }
-    val mb = String(args.bytes(3))
+    if (argv.len != 4 || !feq(argv[2].share(),b"--max-mb")) { return Err("usage: cleverc cache-gc DIR --max-mb N") }
+    val mb = String(argv[3].share())
     val n = parseCgu(mb)
     if (n == 0 && mb != "0") { return Err("invalid cache limit") }
     limit = n*1048576
-  } else if (args.len() != 2) { return Err("usage: cleverc cache-stats DIR") }
-  val dir = String(args.bytes(1))
+  } else if (argv.len != 2) { return Err("usage: cleverc cache-stats DIR") }
+  val dir = String(argv[1].share())
   val names = directoryNames(fs,dir)?
   var entries = Buf<CacheEntry>()
   var sizes = Buf<U64>.zeros(8)
