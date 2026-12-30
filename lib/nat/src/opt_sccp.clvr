@@ -161,6 +161,82 @@ partial fun foldOp(op: U8, t: U8, at: U8, a: U64, b: U64, c: U64, imm: U64, ok: 
   0u64
 }
 
+// ---- loads from the header of a literal ----
+// A `Bytes` or `String` literal is a read-only global: a count that says it is never freed, its
+// length twice, a zero word, then the bytes. Loads from those 32 bytes are constants, and with the
+// count go the tests before a share or a drop.
+//
+// Only that header is folded, and only of a global that cannot be anything else. The incremental build
+// (incr.clvr) names a literal by its contents, but a constant table of the program by its name: code
+// that was inlined with a word of such a table in it would outlive an edit of the table. A table can
+// have the bytes of a literal, but its size is a multiple of its alignment. So a literal counts when
+// its size is not a multiple of 16, which leaves out the empty one.
+const LH_SIZE: U64 = 32u64
+const LH_COUNT: U64 = 0x4000000000000000u64
+const LH_STEPS: U64 = 4u64
+
+// is global g, whose bytes are at gOff[g] of gData, surely a literal? (isMutGlobal does not know of
+// writable globals that start as zero, which have no bytes.)
+partial fun M.isLiteral(&this, g: U64): Bool {
+  if (g >= this.gMut.len || g >= this.gLen.len || g >= this.gAlign.len || this.gMut[g] != 0u8 || this.gAlign[g] != 16u64) { return false }
+  val n = this.gLen[g]
+  val at = this.gOff[g]
+  if (n < LH_SIZE || n % 16u64 == 0u64 || this.gData.len < LH_SIZE || at > this.gData.len - LH_SIZE) { return false }
+  this.gData.loadLe64(at) == LH_COUNT && this.gData.loadLe64(at + 8u64) == n - LH_SIZE &&
+    this.gData.loadLe64(at + 16u64) == n - LH_SIZE && this.gData.loadLe64(at + 24u64) == 0u64
+}
+// The value of type t at address v + off when that is in the header of a literal, or the same in
+// those of all literals that v may be. steps: how many more phis, selects and additions to look through.
+partial fun M.literalWord(&this, v: U32, off: U64, t: U8, steps: U64, ok: &mut Bool): U64 {
+  ok = false
+  if (v == NONE || off >= LH_SIZE) { return 0u64 }
+  val i = v.toU64()
+  val op = this.iOp[i]
+  if (op == O_GADDR) {
+    val g = this.iImm[i]
+    val sz = tySize(t)
+    if (t < T_I8 || t > T_F64 || off + sz > LH_SIZE || !this.isLiteral(g)) { return 0u64 }
+    var x = 0u64
+    for (k in 0u64 until sz) { x = x | (this.gData[this.gOff[g] + off + k].toU64() << (8u64 * k)) }
+    ok = true
+    return x
+  }
+  if (steps == 0u64) { return 0u64 }
+  if (op == O_ADD && this.iTy[i] == T_I64) {
+    val b = this.iB[i]
+    if (this.iOp[b.toU64()] != O_CONST || this.iImm[b.toU64()] >= LH_SIZE) { return 0u64 }
+    return this.literalWord(this.iA[i], off + this.iImm[b.toU64()], t, steps - 1u64, ok)
+  }
+  if (op == O_SELECT) {
+    val x = this.literalWord(this.iB[i], off, t, steps - 1u64, ok)
+    if (!ok) { return 0u64 }
+    val y = this.literalWord(this.iC[i], off, t, steps - 1u64, ok)
+    if (x != y) { ok = false }
+    return x
+  }
+  if (op == O_PHI) {
+    val l = this.iX[i]
+    var x = 0u64
+    var some = false
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      val u = this.listAt(l, 2u64 * q + 1u64)
+      if (u != v) {
+        val y = this.literalWord(u, off, t, steps - 1u64, ok)
+        if (!ok) { return 0u64 }
+        if (some && x != y) {
+          ok = false
+          return 0u64
+        }
+        x = y
+        some = true
+      }
+    }
+    ok = some
+    return x
+  }
+  0u64
+}
+
 // def -> users (CSR)
 partial fun M.users(&this, f: U32, uStart: &mut Buf<U32>, uList: &mut Buf<U32>) {
   var ops = Buf<U32>()
@@ -396,6 +472,10 @@ partial fun M.sccpVisit(&this, i: U32, lat: &mut Buf<U8>, val0: &mut Buf<U64>, r
         }
       }
     }
+  } else if (op == O_LOAD) {
+    var ok = false
+    nv = this.literalWord(this.iA[ii], this.iImm[ii], this.iTy[ii], LH_STEPS, ok)
+    if (ok) { nl = LT_CONST }
   } else if (this.isPure(i) && !isVecTy(this.iTy[ii])) {
     val a = this.iA[ii]
     val bb = this.iB[ii]
