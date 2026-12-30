@@ -62,16 +62,18 @@ def parts : IO (Array Part) := do
     if let some c ← nonempty "CLEVER_CACHE" then pure (c / "units") else
     if let some x ← nonempty "XDG_CACHE_HOME" then pure (x / "clever" / "units") else
     pure (home / ".cache" / "clever" / "units")
-  let snapshot := "parsed files and checked programs"
+  let sources := "sources of the last builds"
+  let snapshot := "checked programs"
   let mut out := #[]
-  for (n, what) in [("elab", snapshot), ("ast", snapshot), ("flow", "optimized functions"),
+  for (n, what) in [("elab", snapshot), ("ast", sources), ("flow", "optimized functions"),
+      ("flow/snap", "optimized programs"),
       ("obj", "objects"), ("llvm-obj", "objects"), ("linkobj", "objects"), ("lto", "objects"),
       ("wasm", "objects"), ("out", "whole builds"), ("work", "directories builds work in"),
       ("direct", "native builds"), ("nat", "the native backend"), ("llvm-abi", "target facts"),
       ("prelude", "parsed preludes"), ("tok", "sources seen"), ("tc", "digests of tools"),
       ("lockok", "locks checked")] do
     out := out.push { group := "build", root := build, name := n, what }
-  for (n, what) in [("elab", snapshot), ("ast", snapshot), ("src", "sources compiled"), ("c", "C"),
+  for (n, what) in [("elab", snapshot), ("ast", sources), ("src", "sources compiled"), ("c", "C"),
       ("check", "sources checked"), ("tc", "digests of tools")] do
     out := out.push { group := "units", root := units, name := n, what }
   out := out.push { group := "tests", root := ← Build.TestCache.dir, name := "", what := "tests that passed" }
@@ -181,7 +183,10 @@ private def row (name : String) (entries files bytes : Nat) (what : String) : St
 private def scan : IO (Array (Part × Array Entry)) := do
   let tasks ← (← parts).filterMapM fun p => do
     unless ← p.path.isDir do return none
-    return some (p, ← IO.asTask (unitsIn p.path true))
+    -- (`flow/snap` is a part of its own)
+    return some (p, ← IO.asTask do
+      let us ← unitsIn p.path true
+      return if p.name == "flow" then us.filter (!·.paths.contains (p.path / "snap")) else us)
   tasks.mapM fun (p, t) => return (p, ← IO.ofExcept (← IO.wait t))
 
 private def sum (us : Array Entry) (f : Entry → Nat) : Nat := us.foldl (· + f ·) 0
