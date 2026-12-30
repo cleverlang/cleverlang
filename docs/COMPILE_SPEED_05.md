@@ -1,42 +1,59 @@
 # Compilers, backends and compile speed in 0.5
 
-What compiles what in this repository, how long it takes, and what 0.5 changed. Every number was measured on
-one Apple M5 Max (18 cores, macOS 27.4) on 2026-12-28 while other work ran on it, so read
-differences below about 10% as noise. What is proven about these parts is in [verification.md](verification.md).
+What compiles what in this repository, how long it takes, and what 0.5 changed. Final release
+headline numbers below were measured on a quiet Apple M5 Max (18 cores) at `v0.5.0`; historical
+milestone tables retain their exact commit measurements. What is proven about these parts is in
+[verification.md](verification.md).
+
+## 0.5.0 Final Headline Timings (Quiet Machine, Apple M5 Max)
+
+`bin/clever` in 0.5.0 is the unified self-hosted native compiler (`lib/cleverc` + `lib/nat`, zero LLVM) with automatic `1.8 ms` `execve` delegation to `libexec/clever-lean` for Lean-only commands (`prove`, `gate`, `test`, GPU/C backends).
+
+### Zero-LLVM NatIR (`clever` / `cleverc exe`)
+
+| Benchmark | Cold `--dev` | Cold `-O2` (release) | 1-line edit | Unchanged (noop) |
+|---|---:|---:|---:|---:|
+| **Self-build (`cleverc`, ~172K LOC, 9,339 fns → `9.7 MB` ARM64)** | **1.99 s** | **3.10 s** *(best 3.03 s)* | **36.2 ms** *(`--page-patch`)* | **1.60 ms** |
+| **`lib/nat` (`71.9K LOC`, 1,472 fns)** | **361.5 ms** | **586.2 ms** | **12.2 ms** | **0.42 ms** |
+| **SHA-256 (`examples/verified-silicon`)** | **34.5 ms** | — | **11.2 ms** | **2.97 ms** *(Wasm)* |
+| **Hello World (`tests/io/hello.clvr`)** | **26.5 ms** | — | **20.1 ms** | **3.17 ms** |
+
+### In-Process `libLLVM` (`clever exe --backend=llvm` / `clever build --llvm`)
+
+| Benchmark | Cold `--dev` | Cold `-O2` | 1-line edit (`--dev`) | Unchanged (noop) |
+|---|---:|---:|---:|---:|
+| **Self-build (`cleverc`, ~172K LOC, 9,339 fns → `17 MB` ARM64)** | **6.16 s** *(`cg 557 ms`)* | **27.45 s** | **538.8 ms** | **1.86–2.43 ms** |
+
+- **NatIR v6 runtime speed vs LLVM (23-program suite, Apple M5 Max):** **`0.82×`** at `-O2` (18% faster than LLVM) and **`0.81×`** at `-O3` (19% faster than LLVM), with **43% smaller binaries** (`9.7 MB` vs `17 MB`) and full multi-core `par for` / `spawn` / `Locked` runtime support.
+- **Native CLI dev tooling:** `clever lsp` live diagnostics **`5.2 ms`**, `clever fmt` **`8.8 ms`** (2,369/2,369 byte-identical to Lean), `clever check --effects` **`7.8 ms`**, `clever hash` **`7.6 ms`**.
+- **Stage 2 == Stage 3 zero-LLVM self-hosting fixpoint** verified on macOS ARM64 (`9.7 MB`), Linux x86-64 (`17 MB` static ELF), and Linux ARM64 (`9.7 MB` static ELF).
 
 ## The parts
 
 | Path | What it is |
 |---|---|
-| `Clever/`, `Main.lean` | `clever`, the reference compiler, written in Lean: front end, Flow optimizer, translation validation, Clever's kernel, every target |
-| `lib/cleverc` | `cleverc`, the compiler written in CleverLang: its own front end and Flow optimizer, with `lib/nat` built in. **Experimental** |
-| `lib/nat` | the NatIR backend (`clever-nat`): SSA optimizer, code generators for ARM64 and x86-64, image writers for Mach-O and ELF, and `src/wasm`, the wasm32 emitter |
-| `lib/isa` | the ARM64 and x86-64 instruction encoders, with bit-vector laws |
-| `lib/weave` | structural checks of finished machine code (Weave Stage 2, CPC2) |
+| `lib/cleverc` | `cleverc`, the unified self-hosted compiler written in CleverLang (`bin/clever` in 0.5.0): own front end, Flow optimizer, `lib/nat` built in, in-process `libLLVM` via `dlopen`, and native `build`/`fmt`/`lsp`/`check --effects`/`hash`/`script`/`cache` |
+| `Clever/`, `Main.lean` | `libexec/clever-lean`, the Lean 4.34 reference compiler and trust root: `prove`, `gate`, `test`, translation validation, Clever's kernel, GPU/C/JS/Lean backends |
+| `lib/nat` | the NatIR v6 backend (`clever-nat`): SSA optimizer, ARM64 and x86-64 code generators, Mach-O and ELF image writers, and `src/wasm` wasm32 emitter |
+| `lib/isa` | the ARM64 and x86-64 instruction encoders, with 169 bit-vector laws |
+| `lib/weave` | structural checks of finished machine code (Weave Stage 2, CPC2; 0/13,581 failures on ARM64 & x86-64) |
 | `lib/ssa` | the Machine-SSA library of clever-wasm, on `lib/isa` and `lib/weave`; the compilers here do not use it |
 | `lib/nat-tv` | validators for NatIR and machine code, and models of both processors, in Lean; no compiler runs them |
 
 Both compilers go from source to Core to Flow, and leave Flow by one of two main backends:
 
-| | NatIR (`lib/nat`) | LLVM |
+| | NatIR (`lib/nat`, default in 0.5.0) | LLVM (`--backend=llvm` / `--llvm`) |
 |---|---|---|
-| ARM64: macOS, Linux | `clever c --natir --exe`, `cleverc exe` | `clever c --exe` (the default) |
+| ARM64: macOS, Linux | `clever build`, `clever exe`, `clever c --exe` | `clever build --llvm`, `clever exe --backend=llvm` |
 | x86-64: Linux | the same with `--platform linux-x86_64` | the same with `--platform linux-x86_64` |
-| wasm32 | `clever wasm --nat`, `cleverc exe -o F.wasm` | `clever wasm` (the default) |
-| needs, for each program | nothing else | LLVM's library or tools, and a linker |
+| wasm32 | `clever wasm --nat`, `clever exe -o F.wasm` | `clever wasm` (freestanding C + clang) |
+| needs, for each program | nothing else (zero LLVM, zero C compiler) | `libLLVM` (loaded in-process via `dlopen`) and a linker |
 
-`nat-core`, `natwasm` and `cleverc` are CleverLang programs, and building them the first time takes the LLVM route.
-After that the NatIR routes use no part of LLVM.
+`cleverc` is self-hosted (Stage 2 == Stage 3 byte-identical with zero LLVM). Bootstrapping from a fresh source checkout builds Stage 1 once via `lake build clever`, after which the NatIR routes use no part of LLVM.
 
-The wasm32 cell of LLVM goes through C and `clang`; there is no direct printer from Flow to LLVM IR for
-wasm32. `clever wasm --direct` is a third wasm route with proofs about its passes
-([internals/wasm.md](internals/wasm.md)). `cleverc exe --backend=llvm` and `cleverc bundle` write LLVM IR that
-has to be linked separately.
+`clever exe` runs in one process: no `clang`, linker, `codesign`, NatIR file or child process. macOS executables are signed ad hoc by `lib/nat`, and Linux executables are standalone static ELFs. `clever exe --backend=llvm` loads `libLLVM` in-process via `dlopen` with zero `.ll`/`.bc` temp files, a disk-cached runtime bundle (`rt-llvm-*.bin`), and pre-key CGU CAS.
 
-`cleverc exe` runs in one process: no `clang`, linker, `codesign`, NatIR file or child process.
-macOS executables are signed ad hoc by `lib/nat`.
-
-## How long a build takes
+## Early 0.5 Milestone Baseline (2026-12-28, Loaded Machine)
 
 Median wall time of the whole command in ms, with the minimum in parentheses, from
 [`bench/compile_speed`](../bench/compile_speed/README.md) (the routes take turns, load average 6 to 14).

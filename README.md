@@ -88,13 +88,13 @@ Measured on an Apple M5 Max (quiet machine, median of 3–5 runs, `clever` / `cl
 
 | Benchmark | Cold `--dev` | Cold `-O2` (release) | 1-line semantic edit | Unchanged (noop) |
 |---|---:|---:|---:|---:|
-| **Compiler builds itself** (`~172K LOC`, `9,339` fns → `9.7 MB` ARM64) | **1.99 s** | **3.10 s** *(vs `27.45 s` LLVM)* | **36.2 ms** *(`--page-patch`)* | **1.87 ms** |
+| **Compiler builds itself** (`~172K LOC`, `9,339` fns → `9.7 MB` ARM64) | **1.99 s** | **3.10 s** *(vs `27.45 s` LLVM)* | **36.2 ms** *(`--page-patch`)* | **1.60 ms** |
 | **`lib/nat`** (`71.9K LOC`, `1,472` fns) | **361.5 ms** | **586.2 ms** | **12.2 ms** | **0.42 ms** |
 | **SHA-256** (`examples/verified-silicon`) | **34.5 ms** | — | **11.2 ms** | **2.97 ms** *(Wasm)* |
 | **Hello World** (`tests/io/hello.clvr`) | **26.5 ms** | — | **20.1 ms** | **3.17 ms** |
 
-- **Native dev tooling latency:** `clever fmt` in **`8.8 ms`** (100% byte-identical across 2,369 files), `clever lsp` live diagnostics in **`5.2 ms`**, `clever check --effects` in **`14.8 ms`**, `clever hash` in **`12.9 ms`**.
-- **In-process `libLLVM` (`--backend=llvm`):** Loads `libLLVM` via `dlopen` with zero link-time dependency, zero `.ll`/`.bc` temp files written to disk, cached runtime bundle, and per-CGU content-addressed `.o` caching (`539 ms` 1-line `--dev` edit on 172K LOC, `1.86 ms` noop).
+- **Native dev tooling latency:** `clever fmt` in **`8.8 ms`** (100% byte-identical across 2,369 files), `clever lsp` live diagnostics in **`5.2 ms`**, `clever check --effects` in **`7.8 ms`**, `clever hash` in **`7.6 ms`**.
+- **In-process `libLLVM` (`--backend=llvm`):** Loads `libLLVM` via `dlopen` with zero link-time dependency, zero `.ll`/`.bc` temp files written to disk, cached runtime bundle, and per-CGU content-addressed `.o` caching (`6.16 s` cold `--dev`, `539 ms` 1-line `--dev` edit on 172K LOC, `1.86 ms` noop).
 - **Storage-frugal caches:** `+0 MB` net cache growth per edit on NatIR; >100× smaller compressed `.src` AST cache (`2.8 MB` for 167K LOC) and ~70× smaller `ElabCache` root in Lean `clever-lean`.
 
 See [Compile speed in 0.5](docs/COMPILE_SPEED_05.md) for the full breakdown.
@@ -146,33 +146,40 @@ CleverLang launches in waves of real software, raced against what it replaces.
 On macOS (Apple silicon) and Linux (x86-64 and ARM64):
 
 ```sh
-curl -fsSL https://cleverlang.org/install.sh | sh
+curl -fsSL https://pkg.cleverlang.org/install.sh | sh
 ```
 
-The installer is itself a CleverLang program running inside the kernel sandbox: files under `~/.clever` only, no network, no child processes. It installs `bin/clever` (the self-hosted native compiler) alongside `libexec/clever-lean` (for `clever prove`, `clever gate`, GPU/C backends), verifies the release before unpacking, and offers to install Lean via elan if you want `clever prove`.
+*(Also mirrored at `https://cleverlang.org/install.sh` and [GitHub Releases](https://github.com/cleverlang/cleverlang/releases/tag/v0.5.0). Already installed? Run `clever toolchain update`, or pin a specific version with `CLEVER_VERSION=0.5.0`.)*
+
+The installer is itself a CleverLang program running inside the kernel sandbox: files under `~/.clever` only, no network, no child processes. It installs **`bin/clever`** (the self-hosted zero-LLVM native compiler, with `bin/cleverc` routed to it) alongside **`libexec/clever-lean`** (the Lean 4.34 trust root for `clever prove`, `clever gate`, `clever test`, and GPU/C backends), verifies every SHA-256 checksum before unpacking, and offers to install Lean via elan if you want `clever prove`. Native executables via NatIR require **zero LLVM and zero C compiler**.
 
 Or hand it to your agent. Paste this into any coding agent:
 
 ```text
-Set up CleverLang and try it out. On macOS (Apple silicon) or Linux (x86-64 or ARM64), install it with `curl -fsSL https://cleverlang.org/install.sh | sh` and use ~/.clever/bin/clever; elsewhere, clone https://github.com/cleverlang/cleverlang and follow "Building from source" in docs/book/01-quickstart.md. Then write a small function of your own with a law (like the clamp example in the quickstart), run `clever check` and `clever prove` on it, and show me what was proved, or the input that breaks it.
+Set up CleverLang and try it out. On macOS (Apple silicon) or Linux (x86-64 or ARM64), install it with `curl -fsSL https://pkg.cleverlang.org/install.sh | sh` and use ~/.clever/bin/clever; elsewhere, clone https://github.com/cleverlang/cleverlang and follow "Building from source" in docs/book/01-quickstart.md. Then write a small function of your own with a law (like the clamp example in the quickstart), run `clever check` and `clever prove` on it, and show me what was proved, or the input that breaks it.
 ```
 
 ### Everyday commands
 
 ```sh
 clever build                             # fast native executable via NatIR (zero LLVM)
+clever build --dev                       # fastest edit-compile loop (~36 ms incremental)
 clever build --llvm                      # native executable via in-process libLLVM
+clever exe app.clvr -o app               # single-file native executable (supports --dev, --page-patch, --platform)
 clever run --native tests/io/hello.clvr  # compile & run (cached in ~3 ms)
 clever wasm app.clvr --nat -o app.wasm   # WebAssembly via NatIR (zero clang)
 clever check app.clvr                    # types, ownership, secrets
-clever check --effects app.clvr          # effect & custom cap class audit
+clever check --effects app.clvr          # effect & custom cap class audit (~8 ms)
 clever prove app.clvr --strict           # formally prove every law (checked by Lean 4)
 clever gate app.clvr                     # verification + capability receipt gate
 clever fmt app.clvr                      # format source (~9 ms)
+clever hash app.clvr                     # canonical Core code/spec SHA-256 (~8 ms)
 clever script hello.clvs                 # run a CleverLang script natively
 clever lsp                               # native language server (~5 ms diagnostics)
 clever cache stats                       # inspect cache footprint (`clever cache gc` to trim)
 ```
+
+Engine routing is automatic (`CLEVER_ENGINE=auto`): native commands run directly in `bin/clever` and Lean commands delegate in-place (`1.8 ms` `execve`) to `libexec/clever-lean`. Force either engine anytime with `CLEVER_ENGINE=nat` or `CLEVER_ENGINE=lean`.
 
 ### Building from source
 
@@ -183,10 +190,10 @@ lake build clever                                             # builds .lake/bui
 .lake/build/bin/clever c lib/cleverc/src/main.clvr --exe \
   -o lib/cleverc/out/cleverc-nat --release                    # bootstrap self-hosted cleverc
 ./lib/cleverc/out/cleverc-nat exe lib/cleverc/src/main.clvr \
-  -o lib/cleverc/out/cleverc-nat -O2                          # zero-LLVM self-hosted rebuild (~3.1 s)
+  -o lib/cleverc/out/cleverc-nat -O2 --toolchain .            # zero-LLVM self-hosted rebuild (~3.1 s)
 ```
 
-Then read [the book](docs/book/README.md): a [quickstart](docs/book/01-quickstart.md), a [language tour](docs/book/02-language-tour.md), and a guide [for Rust, Kotlin and Lean programmers](docs/book/07-coming-from-rust-kotlin-lean.md).
+Then read [the CleverLang 0.5 Book](docs/book/README.md): a [quickstart](docs/book/01-quickstart.md), a [language tour](docs/book/02-language-tour.md), [second-class borrows](docs/book/03-second-class-borrows.md), [proving & trust](docs/book/04-proving-and-trust.md), and a guide [for Rust, Kotlin and Lean programmers](docs/book/07-coming-from-rust-kotlin-lean.md).
 
 ---
 

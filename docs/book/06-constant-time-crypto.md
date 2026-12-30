@@ -157,4 +157,4 @@ Similarly, `@native(alt)` (reserved for the compiler prelude and `lib/std/`) let
 
 ## Next Steps
 
-Coming from another language? Read [Chapter 7: Coming from Rust, Kotlin, or Lean](07-coming-from-rust-kotlin-lean.md), or jump straight to [Chapter 8: v0.1 Single-Page Reference](08-v01-reference.md).
+Coming from another language? Read [Chapter 7: Coming from Rust, Kotlin, or Lean](07-coming-from-rust-kotlin-lean.md), or jump straight to [Chapter 8: Single-Page Reference (v0.5)](08-v01-reference.md).

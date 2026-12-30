@@ -1,12 +1,24 @@
 # Direct native compilation with NatIR
 
-`clever c --natir` runs the Clever frontend, monomorphization and Flow pipeline,
-then writes the text accepted by `clever-nat compile-ir`. With `--exe` it runs
-that image writer. The executable path needs no C toolchain, assembler, linker,
-system C library or external signing tool.
+In **CleverLang 0.5**, **NatIR (`lib/nat`)** is built directly into the unified self-hosted `bin/clever` binary (`clever build`, `clever exe`, `clever c --exe`, `clever run --native`, `clever wasm --nat`) and is also reachable from the Lean CLI via `clever c --natir --exe`. The executable path needs **no LLVM, no C toolchain, no assembler, no external linker, no system C library, and no external signing tool**.
 
-The image writer is `lib/nat` in this repository. `clever` builds its program, `nat-core`, on
-first use and keeps it in the build cache.
+Highlights in 0.5.0 (NatIR v6 Universal-Crown):
+- **Runtime speed:** `0.82×` (`-O2`) and `0.81×` (`-O3`) geometric mean vs LLVM across the 23-program benchmark suite (18–19% faster than LLVM), with 43% smaller binaries (`9.7 MB` vs `17 MB` on the compiler itself).
+- **Compile speed:** Self-compiles the entire `~172K LOC` / `9,339`-function compiler in **`1.99 s`** (`--dev`) / **`3.10 s`** (`-O2`), **`36.2 ms`** on 1-line edits (`--page-patch`), and **`1.60 ms`** unchanged — with exact Stage 2 == Stage 3 byte-identical fixpoints on macOS ARM64, Linux x86-64, and Linux ARM64.
+- **Full native runtime:** Multi-core threads (`par for`, `spawn`, `Locked`, `Atomic`, `Channel`), `Net` (TCP, Unix sockets, DNS), `Fs`, `Clock`, `Rng`, `Proc`, `--sandbox` (Seatbelt / Landlock+seccomp), ARMv8.4 `DIT`, and secret stack zeroization.
+- **Weave verification:** 0 failures across 13,581 functions on ARM64 & x86-64, backed by 169 formally proven ISA decoder laws.
+
+Quick examples:
+
+```sh
+clever exe tests/io/hello.clvr -o hello                          # zero-LLVM host binary (-O2)
+clever exe tests/io/hello.clvr --dev --cache .cache --page-patch -o hello
+clever exe tests/io/hello.clvr --platform linux-x86_64 -o hello-x64   # static x86-64 ELF
+clever exe tests/io/hello.clvr --platform linux-arm64 -o hello-arm64  # static ARM64 ELF
+clever c tests/cases/adt_boundary.clvr --natir -o library.natir       # inspect text NatIR (via Lean CLI)
+```
+
+For standalone Lean CLI usage (`CLEVER_ENGINE=lean clever c --natir --exe`), `clever` builds `nat-core` on first use and keeps it in the build cache:
 
 ```sh
 lake build clever
@@ -14,7 +26,6 @@ export CLEVER="$PWD/.lake/build/bin/clever"
 "$CLEVER" c tests/cleverlibc/hello_args.clvr --natir --exe --keep-natir -o hello
 RACE_VALUE=bridge ./hello world    # prints world and bridge, exits 17
 "$CLEVER" c tests/cleverlibc/hello_args.clvr --backend natir --exe --platform linux-arm64 -o hello-linux
-"$CLEVER" c tests/cases/adt_boundary.clvr --natir -o library.natir
 ```
 
 `CLEVER_NAT` names another `clever-nat` to run, and `NAT_CORE` another `nat-core`; otherwise the CLI takes

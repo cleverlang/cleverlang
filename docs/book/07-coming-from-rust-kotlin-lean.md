@@ -85,4 +85,4 @@ law safeInc_spec(x: U8): x == 255u8 || safeInc(x).toU16() == x.toU16() + 1u16
 
 ## Next Steps
 
-Bookmark [Chapter 8: v0.1 Single-Page Reference](08-v01-reference.md) for quick day-to-day lookup of syntax, operators, attributes, and CLI commands.
+Bookmark [Chapter 8: Single-Page Reference (v0.5)](08-v01-reference.md) for quick day-to-day lookup of syntax, operators, attributes, and CLI commands.

@@ -1,6 +1,6 @@
-# 8. v0.1 Single-Page Reference
+# 8. Single-Page Reference (v0.5)
 
-A concise cheatsheet for Clever v0.1 syntax, types, operators, attributes, proofs, and CLI commands. The implementer specifications are in [`docs/spec/`](../spec/README.md).
+A concise cheatsheet for CleverLang 0.5 syntax, types, operators, attributes, proofs, and unified CLI commands. The implementer specifications are in [`docs/spec/`](../spec/README.md).
 
 ---
 
@@ -18,7 +18,7 @@ A concise cheatsheet for Clever v0.1 syntax, types, operators, attributes, proof
 | **Options & Results** | `Option<T>` (`T?`), `Result<T, E>` | `null`, `Some(v)`, `Ok(v)`, `Err(e)` |
 | **SIMD vectors** | `Vec<T, N>` | `Vec<U32, 4>(a, b, c, d)` |
 | **Secrecy** | `Secret<T>` | `declassify(expr)`, `select(cond, a, b)` |
-| **Capabilities** | `Io`, `Out`, `In`, `Fs`, `Clock`, `Rng`, `Net`, `Args` | Passed to `main(io: Io)` |
+| **Capabilities** | `Io`, `Out`, `In`, `Fs`, `Clock`, `Rng`, `Net`, `Proc`, `Args`, custom `cap class` | Passed to `main(io: Io)` / audited via `clever check --effects` |
 | **Concurrency** | `Task<T>`, `Channel<T>`, `Locked<A>`, `Atomic<T>` | `scope { spawn { ... } }`, `Channel<T>(cap)`, `Atomic<U64>(0u64)` |
 
 ---
@@ -122,20 +122,23 @@ Other top-level declarations:
 
 ### Core Compile & Run
 ```sh
-clever check F.clvr [--effects]                       # Parse, elaborate, ownership, secrecy check
+clever check F.clvr [--effects]                       # Parse, elaborate, ownership, secrecy, custom cap audit
+clever exe F.clvr -o prog [--backend=nat|llvm|wasm] [--dev|-O0..3] [--platform P] [--cache DIR] [--page-patch] [--sandbox] [--dit]
+clever run --native F.clvr [-- ARGS...]               # Native NatIR compile-and-run (cached)
 clever run F.clvr fn args... [--target c|wasm|js] [--interp=fast|spec|check] [--stats]
 clever run F.clvr main [--clock T] [--seed S] [--root DIR] [--net FILE] [--env K=V] [-- ARGS...]
 clever c F.clvr [-o out.c] [--use-proofs M [--no-verify]] [--require-noabort] [--trust-report R] [-g]
-clever c F.clvr --exe -o prog [--dev|--release] [--cgu N] [--cpu x86-64-v3] [--keep-ll] [--sandbox] [--platform P]  # Executable, by direct LLVM + cleverlibc
+clever c F.clvr --exe -o prog [--dev|--release] [--llvm|--natir] [--cgu N] [--cpu x86-64-v3] [--keep-ll] [--sandbox] [--platform P]
 clever c F.clvr --exe --via-c -o prog [--keep-c] [--link host.c] [--asan] [-g]                    # Executable, through C
 clever c F.clvr --llvm [-o out.ll]                    # LLVM IR
-clever wasm F.clvr -o out.wasm [--direct] [--use-proofs M [--no-verify]] [--require-noabort] [--caps=host] [--trap=return] [--heap=host] [--trust-report R]
+clever wasm F.clvr -o out.wasm [--nat | --direct] [--use-proofs M [--no-verify]] [--require-noabort] [--caps=host] [--trap=return] [--heap=host] [--trust-report R]
 clever wasm-c F.clvr [-o out.c]                       # Freestanding wasm32 C fed to clang
 clever js F.clvr [-o out.mjs] [-g]                    # ES module (32-bit limb legalization)
 clever metal F.clvr [-o out.c] [--msl | --msl-source] # Metal Shading Language / host C stubs
+clever wgsl F.clvr [-o out.wgsl] | clever cuda F.clvr # WebGPU WGSL (incl. atomicAdd) / CUDA PTX
 clever lean F.clvr [-o Model.lean] [--calls CALLS]    # Lean 4 model + theorem stubs
 ```
-*(`clever run --target c|wasm|js` interprets the program as it is optimized for that target; it starts no C compiler, so `$CC` and sanitizer flags have no effect. For a sanitizer build, compile the output of `clever c`, or use `clever c F --exe --asan`.)*
+*(`bin/clever` is the self-hosted native compiler and transparently delegates Lean-only commands to `libexec/clever-lean`; set `CLEVER_ENGINE=auto|nat|lean` to override. `clever run --target c|wasm|js` interprets the program as it is optimized for that target; it starts no C compiler, so `$CC` and sanitizer flags have no effect. For a sanitizer build, compile the output of `clever c`, or use `clever c F --exe --asan`.)*
 
 *(Add `--consensus` to forbid floats; `--tv=on|strict|log|off` controls translation validation; `--no-opt` / `--opt-off P1,P2` control Flow optimization.)*
 
@@ -159,13 +162,15 @@ clever sim F.clvr --entry f [--seeds 1000] [--from S] [--expect V] [args...]
 ```sh
 clever fetch [DIR]                                   # Fetch deps to content-addressed store
 clever lock [DIR] [--accept]                         # Diff or write trust-surface clever.lock
-clever build [DIR] [-o OUT] [--target c|exe|wasm-c] [--dev|--release] [--via-c]  # Hermetic package build (enforces clever.lock)
+clever build [DIR] [-o OUT] [--target c|exe|wasm-c] [--dev|--release] [--llvm|--via-c] [--platform P]  # Package build (NatIR default; enforces clever.lock)
 clever update DEP --to PATH [--review] [--accept]    # Diff surface & re-prove dep laws locally
 clever header F.clvr [-o F.h] [--caps=host] [--trap=return]
 clever rust F.clvr [-o f.rs] [--caps=host] [--trap=return]
-clever fmt [--check | --stdout] F...                 # Canonical formatter
-clever lsp                                           # Language Server Protocol over stdio
+clever fmt [--check | --stdout] F...                 # Canonical native formatter (~9 ms)
+clever lsp                                           # Native Language Server Protocol over stdio (~5 ms)
 clever script [--test | --native] F.clvs             # Script mode & promotion (`clever promote`)
+clever cache stats | clever cache gc [--max-mb N]    # Inspect or trim build cache
+clever toolchain list|update|install|default|uninstall|show  # Manage installed toolchains
 clever const F.clvr NAME                              # Print compile-time constant value
 clever profile F.clvr --driver D.c | clever asm F.clvr --fn NAME
 ```
