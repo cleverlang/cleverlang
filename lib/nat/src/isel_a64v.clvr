@@ -1,0 +1,511 @@
+package nat
+import isa.*
+
+// =============================================================================================
+// AArch64 selection of instructions that take the place of several IR operations (NatIR v7):
+//   EOR3 a ^ b ^ c, BCAX a ^ (b & ~c), RAX1 a ^ rotl(b, 1), XAR rotr(a ^ b, k)     (SHA-3)
+//   BIC b & ~c, MLA c + a * b, MLS c - a * b, ADDP for the 64-bit mask of four vectors
+//   BFI / BFXIL: a field of one word put into another, UMADDL / SMADDL: 32 x 32 bits
+//   LDR / STR d: a word from memory into a vector and back without a general register
+// prepWide runs behind the other pre-passes. Each root it finds gets a record in `pats`; what the
+// root absorbs has one user, in the same block, and emits nothing.
+//
+// The SHA-3 instructions are optional in ARMv8.2. Every Apple Silicon core has them; other arm64
+// machines need not, so only code for darwin-arm64 has them. They take the same time for all data
+// (the architecture lists them under FEAT_DIT), as what they replace.
+// =============================================================================================
+
+const FU_PAT: U8 = 13u8      // the root of a pattern: wideInst
+const FU_GONE: U8 = 14u8       // absorbed by one
+
+const WP_EOR3: U32 = 1u32    // a, b, c
+const WP_BCAX: U32 = 2u32
+const WP_RAX1: U32 = 3u32    // a, b
+const WP_XAR: U32 = 4u32     // a, b, k
+const WP_BIC: U32 = 5u32     // a, b
+const WP_MLA: U32 = 6u32     // a, b, c
+const WP_MLS: U32 = 7u32
+const WP_MASK4: U32 = 8u32   // four vectors, in `more`
+const WP_MASK2: U32 = 9u32   // two
+const WP_BFM: U32 = 10u32    // a: the word that stays, b: the word the field is from, k = immr << 8 | imms
+const WP_WMUL: U32 = 11u32   // a * b + c (or NONE), k: 1 signed, 2 subtract
+const WP_LDD: U32 = 12u32    // a: the load
+const WP_STEP: U64 = 5u64    // kind, three operands, k
+
+// may the code use EOR3, BCAX, RAX1 and XAR?
+partial fun sha3A64(m: &M): Bool = m.regs[R_TARGET] == 0u64
+
+partial fun Isel.setPat(&mut this, m: &M, i: U32, kind: U32, a: U32, b: U32, c: U32, k: U32) {
+  val l = m.li(i.toU64())
+  this.fused[l] = FU_PAT
+  this.pat[l] = this.pats.len.truncU32()
+  this.pats.push(kind)
+  this.pats.push(a)
+  this.pats.push(b)
+  this.pats.push(c)
+  this.pats.push(k)
+}
+partial fun Isel.absorb(&mut this, m: &M, v: U32) { this.fused[m.li(v.toU64())] = FU_GONE }
+// can user u absorb v, an `op` that nothing else took part in yet?
+partial fun Isel.free(&this, m: &M, v: U32, u: U32, op: U8): Bool =
+  v != NONE && m.iOp[v.toU64()] == op && this.fusable(m, v, u) && this.fused[m.li(v.toU64())] == 0u8
+
+partial fun Isel.prepWide(&mut this, m: &M, bs: &Buf<U32>) {
+  for (k in 0u64 until this.fused.len) { this.pat.push(NONE) }
+  val sha3 = sha3A64(m)
+  this.markBases(m, bs)
+  for (k in 0u64 until bs.len) {
+    var i = m.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      if (this.fused[m.li(ii)] == 0u8) {
+        val op = m.iOp[ii]
+        val t = m.iTy[ii]
+        if (isVecTy(t)) {
+          if (!isFltTy(laneTy(t))) { this.prepVec(m, i, op, t, sha3) }
+        } else if (op == O_OR && (t == T_I64 || t == T_I32)) {
+          if (!(t == T_I64 && this.prepMask(m, i))) { this.prepField(m, i, t) }
+        } else if (t == T_I64 && (op == O_MUL || op == O_ADD || op == O_SUB)) { this.prepWiden(m, i, op) }
+        else if (op == O_EXTRACT) { this.prepLane(m, i, t) }
+      }
+      i = m.iNext[ii]
+    }
+  }
+}
+
+// p + i is computed for [p + i, #8] in any case: then [p + i] reads that register too, instead of adding
+// once more, and the two accesses can become one of a pair.
+partial fun Isel.markBases(&mut this, m: &M, bs: &Buf<U32>) {
+  for (k in 0u64 until this.fused.len) { this.based.push(0u8) }
+  for (k in 0u64 until bs.len) {
+    var i = m.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = m.iOp[ii]
+      if (op == O_LOAD || op == O_STORE) {
+        // through constants added to it, as addrMode does
+        var x = if (op == O_LOAD) m.iA[ii] else m.iB[ii]
+        var off = m.iImm[ii]
+        if (m.iOp[x.toU64()] == O_ADD && this.isConst(m, m.iB[x.toU64()])) {
+          off = off +% this.cval(m, m.iB[x.toU64()])
+          x = m.iA[x.toU64()]
+        }
+        val xi = x.toU64()
+        if (off != 0u64 && m.iOp[xi] == O_ADD && !this.isConst(m, m.iB[xi]) && m.iBlk[xi] == m.iBlk[ii]) { this.based[m.li(xi)] = 1u8 }
+      }
+      i = m.iNext[ii]
+    }
+  }
+}
+
+// ---- vectors ----
+partial fun Isel.prepVec(&mut this, m: &M, i: U32, op: U8, t: U8, sha3: Bool) {
+  val ii = i.toU64()
+  val a = m.iA[ii]
+  val b = m.iB[ii]
+  if (op == O_XOR) {
+    if (sha3 && laneTy(t) == T_I64) {
+      for (side in 0u64 until 2u64) {
+        val v = if (side == 0u64) b else a
+        if (a != b && (this.free(m, v, i, O_ROTL) && m.isK(m.iB[v.toU64()], 1u64) || this.free(m, v, i, O_ROTR) && m.isK(m.iB[v.toU64()], 63u64))) {
+          this.absorb(m, v)
+          this.setPat(m, i, WP_RAX1, if (side == 0u64) a else b, m.iA[v.toU64()], NONE, 0u32)
+          return
+        }
+      }
+    }
+    for (side in 0u64 until 2u64) {
+      val v = if (side == 0u64) b else a
+      val y = if (side == 0u64) a else b
+      val vl = m.li(v.toU64())
+      // y ^ (x & y) is y & ~x
+      if (this.free(m, v, i, O_AND) && (m.iA[v.toU64()] == y || m.iB[v.toU64()] == y)) {
+        this.absorb(m, v)
+        this.setPat(m, i, WP_BIC, y, if (m.iA[v.toU64()] == y) m.iB[v.toU64()] else m.iA[v.toU64()], NONE, 0u32)
+        return
+      }
+      if (sha3 && a != b && this.fused[vl] == FU_PAT && this.fusable(m, v, i) && this.pats[this.pat[vl].toU64()] == WP_BIC) {
+        val p = this.pat[vl].toU64()
+        this.absorb(m, v)
+        this.setPat(m, i, WP_BCAX, y, this.pats[p + 1u64], this.pats[p + 2u64], 0u32)
+        return
+      }
+    }
+    if (sha3 && a != b) {
+      for (side in 0u64 until 2u64) {
+        val v = if (side == 0u64) b else a
+        if (this.free(m, v, i, O_XOR)) {
+          this.absorb(m, v)
+          this.setPat(m, i, WP_EOR3, if (side == 0u64) a else b, m.iA[v.toU64()], m.iB[v.toU64()], 0u32)
+          return
+        }
+      }
+    }
+    return
+  }
+  if (op == O_AND) {
+    for (side in 0u64 until 2u64) {
+      val v = if (side == 0u64) b else a
+      if (a != b && this.free(m, v, i, O_XOR) && this.onesVec(m, m.iB[v.toU64()])) {
+        this.absorb(m, v)
+        this.setPat(m, i, WP_BIC, if (side == 0u64) a else b, m.iA[v.toU64()], NONE, 0u32)
+        return
+      }
+    }
+    return
+  }
+  if ((op == O_ROTL || op == O_ROTR) && sha3 && laneTy(t) == T_I64 && this.isConst(m, b) && this.free(m, a, i, O_XOR)) {
+    var k = this.cval(m, b) % 64u64
+    if (op == O_ROTL) { k = (64u64 - k) % 64u64 }
+    this.absorb(m, a)
+    this.setPat(m, i, WP_XAR, m.iA[a.toU64()], m.iB[a.toU64()], NONE, k.truncU32())
+    return
+  }
+  if ((op == O_ADD || op == O_SUB) && tyBits(laneTy(t)) <= 32u64 && a != b) {
+    if (this.free(m, b, i, O_MUL)) {
+      this.absorb(m, b)
+      this.setPat(m, i, if (op == O_ADD) WP_MLA else WP_MLS, m.iA[b.toU64()], m.iB[b.toU64()], a, 0u32)
+    } else if (op == O_ADD && this.free(m, a, i, O_MUL)) {
+      this.absorb(m, a)
+      this.setPat(m, i, WP_MLA, m.iA[a.toU64()], m.iB[a.toU64()], b, 0u32)
+    }
+    return
+  }
+  // a word from memory into lane 0 of zero, right behind its load
+  if (op == O_INSERT && m.iImm[ii] == 0u64 && (laneTy(t) == T_I64 || laneTy(t) == T_I32) && m.iPrev[ii] == b &&
+      m.iOp[b.toU64()] == O_LOAD && this.fusable(m, b, i) && this.fused[m.li(b.toU64())] == 0u8 && this.zeroSplat(m, a)) {
+    this.absorb(m, b)
+    this.setPat(m, i, WP_LDD, b, NONE, NONE, 0u32)
+  }
+}
+
+// is v a constant vector of ones?
+partial fun Isel.onesVec(&this, m: &M, v: U32): Bool {
+  var lo = 0u64
+  var hi = 0u64
+  isVecTy(m.iTy[v.toU64()]) && this.vecConst(m, v, lo, hi) && (lo & hi) == 0xFFFFFFFFFFFFFFFFu64
+}
+// the 16 bytes of v when it is a constant, also one that lowerLate put into a table
+partial fun Isel.vecConst(&this, m: &M, v: U32, lo: &mut U64, hi: &mut U64): Bool {
+  var x = v
+  while ((m.iOp[x.toU64()] == O_BITCAST || m.iOp[x.toU64()] == O_COPY) && isVecTy(m.iTy[m.iA[x.toU64()].toU64()])) { x = m.iA[x.toU64()] }
+  val xi = x.toU64()
+  val op = m.iOp[xi]
+  if (op == O_SPLAT || op == O_INSERT) { return m.vecBytes(x, lo, hi) }
+  if (op != O_LOAD || m.iOp[m.iA[xi].toU64()] != O_GADDR) { return false }
+  val g = m.iImm[m.iA[xi].toU64()]
+  val off = m.iImm[xi]
+  if (g >= m.gOff.len || m.gMut[g] != 0u8 || off > m.gLen[g] || m.gLen[g] - off < 16u64 || m.gOff[g] + off + 16u64 > m.gData.len) { return false }
+  var l = 0u64
+  var h = 0u64
+  for (k in 0u64 until 8u64) {
+    l = l | (m.gData[m.gOff[g] + off + k].toU64() << (8u64 * k))
+    h = h | (m.gData[m.gOff[g] + off + 8u64 + k].toU64() << (8u64 * k))
+  }
+  lo = l
+  hi = h
+  true
+}
+
+// lane 0 straight to memory
+partial fun Isel.prepLane(&mut this, m: &M, i: U32, t: U8) {
+  if (m.iImm[i.toU64()] != 0u64 || (t != T_I64 && t != T_I32) || this.uses[m.li(i.toU64())] != 1u32) { return }
+  val n = m.iNext[i.toU64()]
+  if (n != NONE && m.iOp[n.toU64()] == O_STORE && m.iA[n.toU64()] == i && m.iB[n.toU64()] != i) { this.absorb(m, i) }
+}
+
+// ---- masks ----
+// Four vectors whose byte j is zero or has the bit j % 8, each summed up to 16 bits and those put
+// side by side: neighbours added three times over leave the 64 bits. Adding never carries.
+const MASK_BITS: U64 = 0x8040201008040201u64
+const MASK_PAIRS_LO: U64 = 0x0B030A0209010800u64      // the order 0, 8, 1, 9, ..
+const MASK_PAIRS_HI: U64 = 0x0F070E060D050C04u64
+
+partial fun Isel.prepMask(&mut this, m: &M, i: U32): Bool {
+  // not from the middle of a larger tree
+  if (this.uses[m.li(i.toU64())] == 1u32 && this.nextUser(m, i, O_OR) != NONE) { return false }
+  var todo = Buf<U32>()
+  var nodes = Buf<U32>()          // what goes: ors, shifts and the sums below them
+  var src = Buf<U32>()
+  for (k in 0u64 until 4u64) { src.push(NONE) }
+  todo.push(i)
+  while (todo.len > 0u64) {
+    val v = todo[todo.len - 1u64]
+    todo.pop()
+    val vi = v.toU64()
+    if (nodes.len >= 32u64) { return false }
+    if (v != i) {
+      if (!this.fusable(m, v, i)) { return false }
+      nodes.push(v)
+    }
+    if (m.iOp[vi] == O_OR) {
+      todo.push(m.iA[vi])
+      todo.push(m.iB[vi])
+      continue
+    }
+    var at = 0u64
+    var x = v
+    if (m.iOp[vi] == O_SHL && this.isConst(m, m.iB[vi])) {
+      at = this.cval(m, m.iB[vi])
+      x = m.iA[vi]
+      if (!this.fusable(m, x, i)) { return false }
+      nodes.push(x)
+    }
+    if (at % 16u64 != 0u64 || at >= 64u64 || src[at / 16u64] != NONE) { return false }
+    // zext(redadd(cast(vtbl(x, pairs))))
+    if (m.iOp[x.toU64()] != O_ZEXT) { return false }
+    val s = m.iA[x.toU64()]
+    if (m.iOp[s.toU64()] != O_REDADD || m.iTy[s.toU64()] != T_I16 || !this.fusable(m, s, i)) { return false }
+    val c = m.iA[s.toU64()]
+    if (m.iOp[c.toU64()] != O_BITCAST || !this.fusable(m, c, i)) { return false }
+    val z = m.iA[c.toU64()]
+    if (m.iOp[z.toU64()] != O_VTBL1 || m.iTy[z.toU64()] != T_V8X16 || !this.fusable(m, z, i)) { return false }
+    var lo = 0u64
+    var hi = 0u64
+    if (!this.vecConst(m, m.iB[z.toU64()], lo, hi) || lo != MASK_PAIRS_LO || hi != MASK_PAIRS_HI) { return false }
+    val y = m.iA[z.toU64()]
+    if (!this.maskBits(m, y)) { return false }
+    nodes.push(s)
+    nodes.push(c)
+    nodes.push(z)
+    src[at / 16u64] = y
+  }
+  if (src[0] == NONE || src[1] == NONE || (src[2] == NONE) != (src[3] == NONE)) { return false }
+  for (k in 0u64 until nodes.len) {
+    val fu = this.fused[m.li(nodes[k].toU64())]
+    if (fu != 0u8 && fu != 1u8) { return false }
+  }
+  for (k in 0u64 until nodes.len) { this.absorb(m, nodes[k]) }
+  this.setPat(m, i, if (src[2] == NONE) WP_MASK2 else WP_MASK4, src[0], src[1], src[2], src[3])
+  true
+}
+// is byte j of y zero or 1 << (j % 8), for all j? (y = x & c with such a c, whatever x is)
+partial fun Isel.maskBits(&this, m: &M, y: U32): Bool {
+  var v = y
+  while (m.iOp[v.toU64()] == O_BITCAST && isVecTy(m.iTy[m.iA[v.toU64()].toU64()])) { v = m.iA[v.toU64()] }
+  if (m.iOp[v.toU64()] != O_AND) { return false }
+  for (side in 0u64 until 2u64) {
+    var lo = 0u64
+    var hi = 0u64
+    if (this.vecConst(m, if (side == 0u64) m.iB[v.toU64()] else m.iA[v.toU64()], lo, hi) && (lo & ~MASK_BITS) == 0u64 && (hi & ~MASK_BITS) == 0u64) { return true }
+  }
+  false
+}
+
+// ---- fields ----
+// (x & keep) | field, where the field covers exactly the bits that `keep` clears:
+//   field = y << s with x & (2^s - 1);  field = (y & (2^w - 1)) << s;  field = (y >> s) & (2^w - 1)
+partial fun Isel.prepField(&mut this, m: &M, i: U32, t: U8) {
+  val ii = i.toU64()
+  val bits = tyBits(t)
+  for (side in 0u64 until 2u64) {
+    val kv = if (side == 0u64) m.iA[ii] else m.iB[ii]
+    val fv = if (side == 0u64) m.iB[ii] else m.iA[ii]
+    val ki = kv.toU64()
+    if (kv == fv || !this.free(m, kv, i, O_AND) || !this.isConst(m, m.iB[ki]) || this.isConst(m, m.iA[ki]) || !this.hasReg(m, m.iA[ki])) { continue }
+    val gone = ~this.cval(m, m.iB[ki]) & tyMask(t)
+    val fi = fv.toU64()
+    val fu = this.fused[m.li(fi)]
+    if (gone == 0u64 || !this.fusable(m, fv, i) || (fu != 0u8 && fu != 1u8)) { continue }
+    val s = ctz(gone)
+    val w = bitWidth(gone >> s)
+    if (w == 0u64) { continue }
+    var from = NONE
+    var lsb = 0u64
+    var inner = NONE
+    if (m.iOp[fi] == O_SHL && this.isConst(m, m.iB[fi]) && this.cval(m, m.iB[fi]) == s && s != 0u64) {
+      val y = m.iA[fi]
+      if (s + w == bits) { from = y }
+      else if (this.free(m, y, i, O_AND) && this.isConst(m, m.iB[y.toU64()]) && (this.cval(m, m.iB[y.toU64()]) & tyMask(t)) == lowOnes(w)) {
+        from = m.iA[y.toU64()]
+        inner = y
+      }
+    } else if (fu == 0u8 && s == 0u64 && m.iOp[fi] == O_AND && this.isConst(m, m.iB[fi]) && (this.cval(m, m.iB[fi]) & tyMask(t)) == gone) {
+      from = m.iA[fi]
+      // (its shift is part of it already: prepBits)
+      if (this.fused[m.li(from.toU64())] == 6u8 && this.constShift(m, from)) {
+        val sh = from.toU64()
+        lsb = this.cval(m, m.iB[sh])
+        if (lsb + w > bits) { continue }
+        from = m.iA[sh]
+      }
+    }
+    if (from == NONE || this.isConst(m, from) || !this.hasReg(m, from)) { continue }
+    this.absorb(m, kv)
+    this.absorb(m, fv)
+    if (inner != NONE) { this.absorb(m, inner) }
+    // bfi #s, #w is bfm #(-s mod bits), #(w - 1); bfxil #lsb, #w is bfm #lsb, #(lsb + w - 1)
+    val immr = if (s != 0u64) bits - s else lsb
+    val imms = if (s != 0u64) w - 1u64 else lsb + w - 1u64
+    this.setPat(m, i, WP_BFM, m.iA[ki], from, NONE, ((immr << 8u64) | imms).truncU32())
+    return
+  }
+}
+partial fun lowOnes(w: U64): U64 = if (w >= 64u64) 0xFFFFFFFFFFFFFFFFu64 else (1u64 << w) - 1u64
+
+// ---- 32 x 32 bits ----
+// v as the extension of a 32-bit word: 0 it is none, 1 clean above bit 31 as it is, 2 zero- and 3
+// sign-extended by an operation that only this product needs
+partial fun Isel.halfOf(&this, m: &M, v: U32, u: U32): U64 {
+  val vi = v.toU64()
+  val op = m.iOp[vi]
+  if (this.isConst(m, v)) { return if (this.cval(m, v) < 0x80000000u64) 1u64 else 0u64 }
+  val mine = this.fusable(m, v, u) && this.fused[m.li(vi)] == 0u8
+  if (op == O_AND && mine && m.isK(m.iB[vi], 0xFFFFFFFFu64) && !this.isConst(m, m.iA[vi]) && this.hasReg(m, m.iA[vi])) { return 2u64 }
+  if (op == O_SEXT && mine && m.iTy[m.iA[vi].toU64()] == T_I32 && this.hasReg(m, m.iA[vi]) && !this.isConst(m, m.iA[vi])) { return 3u64 }
+  if (op == O_ZEXT && this.hasReg(m, v) && tyBits(m.iTy[m.iA[vi].toU64()]) <= 32u64) { return 1u64 }
+  0u64
+}
+partial fun Isel.prepWiden(&mut this, m: &M, i: U32, op: U8) {
+  val ii = i.toU64()
+  var p = i
+  var c = NONE
+  if (op != O_MUL) {
+    p = m.iB[ii]
+    c = m.iA[ii]
+    if (op == O_ADD && m.iOp[p.toU64()] != O_MUL) {
+      p = m.iA[ii]
+      c = m.iB[ii]
+    }
+    if (p == c || m.iOp[p.toU64()] != O_MUL || !this.fusable(m, p, i) || !this.hasReg(m, c)) { return }
+    val fp = this.fused[m.li(p.toU64())]
+    if (fp == FU_PAT) {
+      // the product was found on the way here
+      val r = this.pat[m.li(p.toU64())].toU64()
+      if (this.pats[r] != WP_WMUL || this.pats[r + 3u64] != NONE) { return }
+      this.absorb(m, p)
+      this.setPat(m, i, WP_WMUL, this.pats[r + 1u64], this.pats[r + 2u64], c, this.pats[r + 4u64] | (if (op == O_SUB) 2u32 else 0u32))
+    }
+    return
+  }
+  val a = m.iA[ii]
+  val b = m.iB[ii]
+  if (a == b) { return }
+  val ka = this.halfOf(m, a, i)
+  val kb = this.halfOf(m, b, i)
+  if (ka == 0u64 || kb == 0u64 || (ka == 1u64 && kb == 1u64)) { return }
+  val signed = ka == 3u64 || kb == 3u64
+  // a zero-extended word is no sign-extended one (a small constant is both)
+  if (signed && ((ka != 3u64 && !this.isConst(m, a)) || (kb != 3u64 && !this.isConst(m, b)))) { return }
+  if (ka > 1u64) { this.absorb(m, a) }
+  if (kb > 1u64) { this.absorb(m, b) }
+  this.setPat(m, i, WP_WMUL, if (ka > 1u64) m.iA[a.toU64()] else a, if (kb > 1u64) m.iA[b.toU64()] else b, NONE, if (signed) 1u32 else 0u32)
+}
+
+// ---- selection ----
+partial fun Isel.wideInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
+  val p = this.pat[m.li(i.toU64())].toU64()
+  val kind = this.pats[p]
+  val a = this.pats[p + 1u64]
+  val b = this.pats[p + 2u64]
+  val c = this.pats[p + 3u64]
+  val k = this.pats[p + 4u64]
+  val d = this.reg(m, mf, i)
+  val t = m.iTy[i.toU64()]
+  if (kind == WP_LDD) {
+    val ai = a.toU64()
+    val szl = sizeLog(m.iTy[ai])
+    this.memOp(m, mf, A_LDR, A_LDRR, d, NONE, m.iA[ai], m.iImm[ai], szl, szl | 8u64, a)
+    return
+  }
+  val ra = this.reg(m, mf, a)
+  val rb = this.reg(m, mf, b)
+  if (kind == WP_EOR3 || kind == WP_BCAX) {
+    val rc = this.reg(m, mf, c)
+    val z = this.e3(mf, if (kind == WP_EOR3) A_VEOR3 else A_VBCAX, d, ra, rb, rc, 0u64, 0u64)
+  } else if (kind == WP_RAX1) { val z = this.e(mf, A_VRAX1, d, ra, rb, 0u64, 0u64) }
+  else if (kind == WP_XAR) { val z = this.e(mf, A_VXAR, d, ra, rb, k.toU64(), 0u64) }
+  else if (kind == WP_BIC) { val z = this.e(mf, A_VBIC, d, ra, rb, 0u64, 0u64) }
+  else if (kind == WP_MLA || kind == WP_MLS) {
+    val rc = this.reg(m, mf, c)
+    this.mov(mf, d, rc)
+    val z = mf.add(if (kind == WP_MLA) A_VMLA else A_VMLS, SH_DU, d, ra, rb, NONE, 0u64, vecSize(t))
+  } else if (kind == WP_BFM) {
+    this.mov(mf, d, ra)
+    val z = mf.add(A_BFM, SH_DU, d, rb, NONE, NONE, k.toU64(), sfOf(t))
+  } else if (kind == WP_WMUL) {
+    val rc = if (c == NONE) 31u32 else this.reg(m, mf, c)
+    val z = this.e3(mf, if ((k & 1u32) == 0u32) A_UMADDL else A_SMADDL, d, ra, rb, rc, 0u64, (k >> 1u32).toU64())
+  } else {
+    val x = mf.newVreg(1u8)
+    val z = this.e(mf, A_VADDP, x, ra, rb, 0u64, 0u64)
+    var y = x
+    if (kind == WP_MASK4) {
+      val rc = this.reg(m, mf, c)
+      val rk = this.reg(m, mf, k)
+      val x2 = mf.newVreg(1u8)
+      val z2 = this.e(mf, A_VADDP, x2, rc, rk, 0u64, 0u64)
+      y = mf.newVreg(1u8)
+      val z3 = this.e(mf, A_VADDP, y, x, x2, 0u64, 0u64)
+    } else {
+      y = mf.newVreg(1u8)
+      val z4 = this.e(mf, A_VADDP, y, x, x, 0u64, 0u64)
+    }
+    val w = mf.newVreg(1u8)
+    val z5 = this.e(mf, A_VADDP, w, y, y, 0u64, 0u64)
+    val one = if (kind == WP_MASK4) 3u64 else 0u64
+    val z6 = this.e(mf, A_FMOVF2G, d, w, NONE, 0u64, one)
+  }
+}
+
+// ---- modified immediates ----
+// op << 16 | cmode << 12 | imm8 of the MOVI / MVNI that fills a register with the 64 bits v, or
+// NONE when there is none
+partial fun vecImmA64(v: U64): U32 {
+  val b = v & 0xFFu64
+  if (v == b *% 0x0101010101010101u64) { return 0xE000u32 | b.truncU32() }
+  // each byte 0 or 255
+  var m = 0u64
+  var plain = true
+  for (k in 0u64 until 8u64) {
+    val x = (v >> (8u64 * k)) & 0xFFu64
+    if (x == 0xFFu64) { m = m | (1u64 << k) } else if (x != 0u64) { plain = false }
+  }
+  if (plain) { return 0x1E000u32 | m.truncU32() }
+  for (inv in 0u64 until 2u64) {
+    val x = if (inv == 0u64) v else ~v
+    val op = (inv << 16u64).truncU32()
+    val h = x & 0xFFFFu64
+    if (x == h *% 0x0001000100010001u64) {
+      for (k in 0u64 until 2u64) { if ((h & ~(0xFFu64 << (8u64 * k))) == 0u64) { return op | 0x8000u32 | (k << 13u64).truncU32() | (h >> (8u64 * k)).truncU32() } }
+    }
+    val w = x & 0xFFFFFFFFu64
+    if (x == w *% 0x0000000100000001u64) {
+      for (k in 0u64 until 4u64) { if ((w & ~(0xFFu64 << (8u64 * k))) == 0u64) { return op | (k << 13u64).truncU32() | (w >> (8u64 * k)).truncU32() } }
+      // ones shifted in
+      if ((w & 0xFFFF00FFu64) == 0xFFu64) { return op | 0xC000u32 | (w >> 8u64).truncU32() }
+      if ((w & 0xFF00FFFFu64) == 0xFFFFu64) { return op | 0xD000u32 | (w >> 16u64).truncU32() }
+    }
+  }
+  NONE
+}
+// d <- the 64 bits v twice, in one instruction; false when there is none
+partial fun Isel.vecImm(&mut this, mf: &mut Mf, d: U32, v: U64): Bool {
+  if (vecImmA64(v) == NONE) { return false }
+  val i = mf.add(A_VMOVI, SH_DEF, d, NONE, NONE, NONE, v, 0u64)
+  if (d >= RG_FIRSTV) {
+    mf.vRemat[d.toU64()] = 1u8
+    mf.vRematOp[d.toU64()] = A_VMOVI
+    mf.vRematImm[d.toU64()] = v
+  }
+  true
+}
+// the same, or in two when the words are small numbers: movi of 32-bit lanes, then the upper of each two go
+partial fun Isel.vecSplat(&mut this, mf: &mut Mf, d: U32, v: U64): Bool {
+  if (this.vecImm(mf, d, v)) { return true }
+  if (v >= 0x100000000u64 || vecImmA64(v | (v << 32u64)) == NONE) { return false }
+  val x = mf.newVreg(1u8)
+  val ok = this.vecImm(mf, x, v | (v << 32u64))
+  val z = this.e(mf, A_VUSHR, d, x, NONE, 32u64, 3u64)
+  true
+}
+// the low bits of v, a lane of type t, in all lanes
+partial fun spreadLane(v: U64, t: U8): U64 {
+  var b = tyBits(t)
+  var w = v & tyMask(t)
+  while (b < 64u64) {
+    w = w | (w << b)
+    b = b * 2u64
+  }
+  w
+}

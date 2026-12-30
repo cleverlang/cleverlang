@@ -3,6 +3,46 @@ import isa.*
 
 // ---- x86-64: integer, float and vector selection ----
 
+// i = x + (y << 1, 2 or 3), the shift for this alone: one lea
+partial fun Isel.xscaled(&mut this, m: &M, mf: &mut Mf, i: U32, x: U32, y: U32): Bool {
+  val yi = y.toU64()
+  if (m.iOp[yi] != O_SHL || this.uses[m.li(yi)] != 1u32 || !this.isConst(m, m.iB[yi]) || this.isConst(m, x) || this.isConst(m, m.iA[yi])) { return false }
+  val k = this.cval(m, m.iB[yi])
+  if (k == 0u64 || k > 3u64) { return false }
+  val d = this.xreg(m, mf, i)
+  val rx = this.xreg(m, mf, x)
+  val ry = this.xreg(m, mf, m.iA[yi])
+  val z = this.xe(mf, X_LEA, SH_DEF, d, rx, ry, NONE, 0u64, xw(m.iTy[i.toU64()]) | (k << 8u64))
+  true
+}
+// i is one half of a 64 x 64 product and the other half follows in this block: `mul` makes both
+partial fun Isel.xproduct(&mut this, m: &M, mf: &mut Mf, i: U32): Bool {
+  val ii = i.toU64()
+  val other = if (m.iOp[ii] == O_MUL) O_UMULH else O_MUL
+  val a = m.iA[ii]
+  val b = m.iB[ii]
+  var j = m.iNext[ii]
+  var steps = 0u64
+  while (j != NONE && steps < 16u64) {
+    val ji = j.toU64()
+    if (m.iOp[ji] == other && m.iTy[ji] == T_I64 && this.fused[m.li(ji)] == 0u8 && (m.iA[ji] == a && m.iB[ji] == b || m.iA[ji] == b && m.iB[ji] == a)) {
+      val ra = this.xreg(m, mf, a)
+      val rb = this.xreg(m, mf, b)
+      this.xmov(mf, XR_RAX, ra)
+      val z = this.xe(mf, X_MULDIV, SH_DEF2, XR_RAX, XR_RAX, rb, XR_RDX, 4u64, 1u64)
+      val lo = this.xreg(m, mf, if (other == O_UMULH) i else j)
+      val hi = this.xreg(m, mf, if (other == O_UMULH) j else i)
+      this.xmov(mf, lo, XR_RAX)
+      this.xmov(mf, hi, XR_RDX)
+      this.fused[m.li(ji)] = 1u8
+      return true
+    }
+    j = m.iNext[ji]
+    steps = steps + 1u64
+  }
+  false
+}
+
 partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val ii = i.toU64()
   val op = m.iOp[ii]
@@ -19,6 +59,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       x = b
       y = a
     }
+    if (op == O_ADD && !narrowT && (this.xscaled(m, mf, i, x, y) || this.xscaled(m, mf, i, y, x))) { return }
     val d = this.xreg(m, mf, i)
     val d0 = if (clean) mf.newVreg(0u8) else d
     val rx = this.xreg(m, mf, x)
@@ -69,6 +110,18 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       x = b
       y = a
     }
+    if (t == T_I64 && this.xproduct(m, mf, i)) { return }
+    if (!narrowT && this.isConst(m, y)) {
+      // x * 3, 5, 9: lea [x + x * 2, 4, 8], one cycle for three
+      val k = this.cval(m, y) & tyMask(t)
+      val s = if (k == 3u64) 1u64 else if (k == 5u64) 2u64 else if (k == 9u64) 3u64 else 0u64
+      if (s != 0u64) {
+        val d = this.xreg(m, mf, i)
+        val rx = this.xreg(m, mf, x)
+        val z = this.xe(mf, X_LEA, SH_DEF, d, rx, rx, NONE, 0u64, w | (s << 8u64))
+        return
+      }
+    }
     val d = this.xreg(m, mf, i)
     val d0 = if (clean) mf.newVreg(0u8) else d
     val rx = this.xreg(m, mf, x)
@@ -84,6 +137,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_UMULH || op == O_SMULH) {
+    if (op == O_UMULH && this.xproduct(m, mf, i)) { return }
     val ra = this.xreg(m, mf, a)
     val rb = this.xreg(m, mf, b)
     this.xmov(mf, XR_RAX, ra)

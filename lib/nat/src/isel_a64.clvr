@@ -143,6 +143,19 @@ const A_CSINV: U8 = 130u8   // d = cond ? a : ~b, imm = cond
 const A_CSNEG: U8 = 131u8   // d = cond ? a : -b, imm = cond
 const A_FCSEL: U8 = 132u8   // d = cond ? a : b (scalar float), imm = cond; aux 1 = double
 const A_CCMP: U8 = 133u8    // if cond (imm bits 12..15) compare a with b, else flags = imm bits 8..11 (SH_USE); aux: sf, 2 = immediate (imm bits 0..4), 4 = compare with its negative
+// NatIR v7 (selected in isel_a64v.clvr)
+const A_VEOR3: U8 = 134u8   // d = a ^ b ^ c (SHA-3)
+const A_VBCAX: U8 = 135u8   // d = a ^ (b & ~c) (SHA-3)
+const A_VRAX1: U8 = 136u8   // d = a ^ rotl(b, 1), 64-bit lanes (SHA-3)
+const A_VXAR: U8 = 137u8    // d = rotr(a ^ b, imm), 64-bit lanes (SHA-3)
+const A_VBIC: U8 = 138u8    // d = a & ~b
+const A_VMLA: U8 = 139u8    // d (DU) += a * b; aux = size (0..2)
+const A_VMLS: U8 = 140u8    // d (DU) -= a * b
+const A_VADDP: U8 = 141u8   // d = the sums of neighbours of a, then of b; aux = size
+const A_VMOVI: U8 = 142u8   // d = the 64 bits imm twice (movi / mvni: vecImmA64)
+const A_BFM: U8 = 143u8     // a field of a into d (DU); imm = immr << 8 | imms
+const A_UMADDL: U8 = 144u8  // d = c + a * b, the low 32 bits of a and b; aux 1 = c - a * b
+const A_SMADDL: U8 = 145u8
 
 // the size field of an LSE / LDAR / STLR access of an integer of type t: 0 B, 1 H, 2 W, 3 X
 @noabort(strict)
@@ -212,6 +225,9 @@ data Isel(
   val trapBlk: Buf<U32>,    // MIR stub block per trap code
   val low: Buf<U8>,         // 0: a narrow value that may have dirty upper bits (empty: none does; isel_a64b.clvr)
   val sw: Sw,               // the switches of the function (isel_a64b.clvr)
+  val pat: Buf<U32>,        // per value with FU_PAT: where its record in pats is (isel_a64v.clvr)
+  val pats: Buf<U32>,
+  val based: Buf<U8>,       // 1: an address sum that other accesses need in a register (isel_a64v.clvr)
   val row: Buf<U32>,        // per value with FU_ROW: where its record in rows is (empty: no rows; isel_a64b.clvr)
   val rows: Buf<U32>
 )
@@ -235,7 +251,7 @@ const IS_CMP: U64 = 5u64        // the IR compare whose result the flags hold (N
 partial fun newIsel(): Isel {
   var regs = Buf<U64>()
   for (i in 0u64 until 8u64) { regs.push(0u64) }
-  Isel(regs, Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), newSw(), Buf<U32>(), Buf<U32>())
+  Isel(regs, Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), newSw(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>())
 }
 
 partial fun setupA64(mf: &mut Mf, target: U64) {
@@ -370,12 +386,14 @@ partial fun Isel.regZ(&mut this, m: &M, mf: &mut Mf, v: U32): U32 =
 partial fun Isel.matConst(&mut this, m: &M, mf: &mut Mf, r: U32, t: U8, v: U64) {
   if (isVecTy(t)) {
     // a vector constant: splat of the low lane bits
+    if (this.vecSplat(mf, r, spreadLane(v, laneTy(t)))) { return }
     val g = mf.newVreg(0u8)
     this.movi(mf, g, v)
     val dd = this.e(mf, A_VDUP, r, g, NONE, 0u64, vecSize(t))
     return
   }
   if (clsOf(t) == 1u8) {
+    if ((v & tyMask(t)) == 0u64 && this.vecImm(mf, r, 0u64)) { return }
     val g = mf.newVreg(0u8)
     this.movi(mf, g, v)
     val dd = this.e(mf, A_FMOVG2F, r, g, NONE, 0u64, (if (t == T_F64) 1u64 else 0u64) | ((if (t == T_F64) 1u64 else 0u64) << 1u64))
@@ -657,7 +675,10 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
   for (c in 0u64 until 16u64) { sel.trapBlk.push((bs.len + c).truncU32()) }
   sel.findSwitches(m, f, bs)
   sel.prepLow(m, bs)
-  if (m.regs[R_OPT] >= 2u64) { sel.prepRows(m, f, bs) }
+  if (m.regs[R_OPT] >= 2u64) {
+    sel.prepRows(m, f, bs)
+    sel.prepWide(m, bs)
+  }
   for (k in 0u64 until bs.len) {
     val b = bs[k]
     val mb = mf.beginBlock(lp.depth[m.lb(b.toU64())])
@@ -692,6 +713,7 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
       if (sel.fused[m.li(i.toU64())] == 0u8) { sel.inst(m, mf, i) }
       else if (sel.fused[m.li(i.toU64())] == FU_ROOT) { sel.condReg(m, mf, i) }
       else if (sel.fused[m.li(i.toU64())] == FU_ROW) { sel.rowInst(m, mf, i) }
+      else if (sel.fused[m.li(i.toU64())] == FU_PAT) { sel.wideInst(m, mf, i) }
       else if (sel.fused[m.li(i.toU64())] == 2u8) { sel.regs[IS_CMP] = NONE.toU64() }
       i = nx
     }
@@ -711,7 +733,7 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
 // does IR value v get a register of its own? Not when it was fused into its single user
 // (shifted operands, madd, flag-only compares, csinc increments); constants are materialized at
 // each use
-partial fun Isel.hasReg(&this, m: &M, v: U32): Bool = this.fused[m.li(v.toU64())] == 0u8 || m.iOp[v.toU64()] == O_CONST
+partial fun Isel.hasReg(&this, m: &M, v: U32): Bool = this.fused[m.li(v.toU64())] == 0u8 || this.fused[m.li(v.toU64())] == FU_PAT || m.iOp[v.toU64()] == O_CONST
 
 // is IR value v defined by an instruction we may fuse into user u (single use, same block)?
 partial fun Isel.fusable(&this, m: &M, v: U32, u: U32): Bool =
@@ -741,7 +763,12 @@ partial fun Isel.phiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
     }
     j = m.iNext[j.toU64()]
   }
-  for (k in 0u64 until dsts.len) { this.mov(mf, dsts[k], tmps[k]) }
+  var vecs = 0u64
+  for (k in 0u64 until dsts.len) { if (mf.vClass[dsts[k].toU64()] == 1u8) { vecs = vecs + 1u64 } }
+  for (k in 0u64 until dsts.len) {
+    this.mov(mf, dsts[k], tmps[k])
+    if (vecs >= 24u64 && mf.vClass[dsts[k].toU64()] == 1u8) { mf.mAux[mf.mOp.len - 1u64] = MOV_APART }
+  }
 }
 
 partial fun Isel.useTrap(&mut this, code: U64): U32 {
@@ -811,6 +838,19 @@ partial fun Isel.emitCmp(&mut this, m: &M, mf: &mut Mf, a: U32, b: U32, cc0: U64
         this.regs[IS_CMP] = NONE.toU64()
         return AC_LO
       }
+    }
+  }
+  // the difference of what is compared, right before it: subs (compareOnce), good for any condition
+  if ((t == T_I64 || t == T_I32) && mf.mOp.len > 0u64 && !this.isConst(m, a) && !this.isConst(m, b)) {
+    val li = mf.mOp.len - 1u64
+    val va = this.vr[m.li(a.toU64())]
+    val vb = this.vr[m.li(b.toU64())]
+    if (mf.mOp[li] == A_SUB && mf.mAux[li] == sfOf(t) && va != NONE && vb != NONE && va != vb && mf.mD[li] != NONE && mf.mD[li] >= RG_FIRSTV &&
+        (mf.mA[li] == va && mf.mB[li] == vb || mf.mA[li] == vb && mf.mB[li] == va)) {
+      mf.mOp[li] = A_SUBS
+      this.regs[IS_FLAGS] = NONE.toU64()
+      this.regs[IS_CMP] = NONE.toU64()
+      return a64cc(if (mf.mA[li] == va) cc else swapCC(cc))
     }
   }
   var x = a
@@ -1307,6 +1347,12 @@ partial fun Isel.selStore(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val szl = sizeLog(t)
   val aux = szl | (if (clsOf(t) == 1u8) 8u64 else 0u64)
   var rv = 31u32
+  if (this.fused[m.li(v.toU64())] == FU_GONE) {
+    // lane 0 of a vector (prepLane)
+    rv = this.reg(m, mf, m.iA[v.toU64()])
+    this.memOp(m, mf, A_STR, A_STRR, NONE, rv, m.iB[ii], m.iImm[ii], szl, szl | 8u64, i)
+    return
+  }
   if (!(this.isConst(m, v) && this.cval(m, v) == 0u64 && clsOf(t) == 0u8 && this.vr[m.li(v.toU64())] == NONE)) {
     rv = this.reg(m, mf, v)
   }
@@ -1326,7 +1372,7 @@ partial fun sizeLog(t: U8): U64 {
 partial fun Isel.memOp(&mut this, m: &M, mf: &mut Mf, opI: U8, opR: U8, d: U32, sv: U32, addr: U32, off0: U64, szl: U64, aux: U64, user: U32) {
   var am = Buf<U32>()
   val kind = addrMode(m, addr, off0, szl, am)
-  if (kind == 1u64 && !(this.hasReg(m, am[0]) && this.hasReg(m, am[1]))) {
+  if (kind == 1u64 && (!(this.hasReg(m, am[0]) && this.hasReg(m, am[1])) || (this.based.len != 0u64 && this.based[m.li(addr.toU64())] == 1u8 && this.fused[m.li(addr.toU64())] == 0u8))) {
     // an operand of the add was fused into it (and so has no register): address through the
     // add's own result
     am.clear()

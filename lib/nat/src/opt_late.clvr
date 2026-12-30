@@ -11,21 +11,27 @@ partial fun M.lowerLate(&mut this, f: U32): U64 {
   var n = this.knownBranches(f)
   val bs = this.liveBlocks(f)
   var vecs = false
+  var pairs = Buf<U32>()
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     var mem = 0u64
+    var traps = 0u64
     while (i != NONE) {
       val ii = i.toU64()
       val op = this.iOp[ii]
       if (op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_ROTL || op == O_ROTR) { n = n + this.shiftAmount(i) }
       else if (op == O_LOAD || op == O_STORE) { mem = mem + 1u64 }
+      else if (op == O_ICMP) { n = n + this.compareOnce(i) }
       else if (op == O_ADCO) { n = n + this.carryNext(i) }
+      else if (op == O_TRAPIF) { traps = traps + 1u64 }
       else if (op == O_SPLAT || op == O_INSERT) { vecs = true }
       if (op == O_LSHR && this.bitCount(i)) { n = n + 1u64 }
       i = this.iNext[ii]
     }
     if (mem >= 2u64) { n = n + this.shareBases(bs[k]) }
+    if (traps >= 2u64) { pairs.push(bs[k]) }
   }
+  if (pairs.len > 0u64 && this.regs[R_TARGET] != 1u64) { n = n + this.trapsOnce(f, pairs) }
   if (vecs && !this.isRtFn(f)) { n = n + this.poolVectors(f, bs) }
   n
 }
@@ -149,7 +155,10 @@ partial fun M.poolVectors(&mut this, f: U32, bs: &Buf<U32>): U64 {
       if ((op == O_SPLAT || op == O_INSERT) && uses[this.li(ii)] != 0u32 && !this.partOfVector(i)) {
         var lo = 0u64
         var hi = 0u64
-        if (this.vecBytes(i, lo, hi) && (lo | hi) != 0u64) {
+        if (!this.vecBytes(i, lo, hi) || (lo | hi) == 0u64) { }
+        // (one movi, which needs no table)
+        else if (op == O_SPLAT && lo == hi && this.regs[R_TARGET] != 1u64 && vecImmA64(lo) != NONE) { }
+        else {
           at.push(i)
           los.push(lo)
           his.push(hi)
@@ -243,6 +252,173 @@ partial fun M.sumWith(&this, v: U32, op: U8, k: U64): (U32, U32) {
   if (this.isShr(b, a, k)) { return (a, a) }
   if (this.isShr(a, b, k)) { return (b, b) }
   (NONE, NONE)
+}
+
+// ---- compares ----
+// Unsigned x <= 0 and x < 1 are x == 0, which needs no flags to branch on. And a difference of what
+// is compared (`i <= n` before `n - i`) comes right before the compare, from behind it or from the
+// block that only it leads to: selection makes the two one `subs` (emitCmp).
+partial fun M.compareOnce(&mut this, i: U32): U64 {
+  val ii = i.toU64()
+  val a = this.iA[ii]
+  val b = this.iB[ii]
+  val t = this.iTy[a.toU64()]
+  if (isFltTy(t) || isVecTy(t)) { return 0u64 }
+  if (this.isC(a) && !this.isC(b)) {
+    // 0 < x and 0 >= x
+    val cc = this.iImm[ii]
+    if ((this.cv(a) & tyMask(t)) != 0u64 || (cc != CC_ULT && cc != CC_UGE)) { return 0u64 }
+    this.iA[ii] = b
+    this.iB[ii] = a
+    this.iImm[ii] = if (cc == CC_ULT) CC_NE else CC_EQ
+    return 1u64
+  }
+  if (this.isC(b) && !this.isC(a)) {
+    val cc = this.iImm[ii]
+    val c = this.cv(b) & tyMask(t)
+    if (c == 0u64 && (cc == CC_ULE || cc == CC_UGT)) {
+      this.iImm[ii] = if (cc == CC_ULE) CC_EQ else CC_NE
+      return 1u64
+    }
+    if (c == 1u64 && (cc == CC_ULT || cc == CC_UGE)) {
+      val zero = this.before(i, O_CONST, t, NONE, NONE, 0u64)
+      this.iB[ii] = zero
+      this.iImm[ii] = if (cc == CC_ULT) CC_EQ else CC_NE
+      return 1u64
+    }
+    return 0u64
+  }
+  if (this.regs[R_TARGET] == 1u64 || (t != T_I64 && t != T_I32) || this.isC(a) || a == b) { return 0u64 }
+  val u = this.iNext[ii]
+  if (u == NONE || this.iA[u.toU64()] != i || (this.iOp[u.toU64()] != O_TRAPIF && this.iOp[u.toU64()] != O_CBR)) { return 0u64 }
+  // one that is there already does
+  val p = this.iPrev[ii]
+  if (p != NONE && this.diffOf(p, a, b)) { return 0u64 }
+  var x = this.iNext[u.toU64()]
+  var steps = 0u64
+  if (this.iOp[u.toU64()] == O_CBR) {
+    // the likely way: a block that nothing else leads to
+    x = NONE
+    for (side in 0u64 until 2u64) {
+      val s = if (side == 0u64) this.iB[u.toU64()] else this.iC[u.toU64()]
+      if (x == NONE && this.iB[u.toU64()] != this.iC[u.toU64()]) {
+        var y = this.bFirst[s.toU64()]
+        var k = 0u64
+        while (y != NONE && k < 8u64 && x == NONE) {
+          if (this.diffOf(y, a, b)) { x = y }
+          y = this.iNext[y.toU64()]
+          k = k + 1u64
+        }
+        if (x != NONE && !this.onlyFrom(s)) { x = NONE }
+      }
+    }
+  } else {
+    while (x != NONE && steps < 12u64 && !this.diffOf(x, a, b)) {
+      x = this.iNext[x.toU64()]
+      steps = steps + 1u64
+    }
+    if (steps == 12u64) { return 0u64 }
+  }
+  if (x == NONE || !this.diffOf(x, a, b)) { return 0u64 }
+  this.unlink(x)
+  this.insertBefore(i, x)
+  1u64
+}
+partial fun M.diffOf(&this, x: U32, a: U32, b: U32): Bool {
+  val xi = x.toU64()
+  this.iOp[xi] == O_SUB && (this.iA[xi] == a && this.iB[xi] == b || this.iA[xi] == b && this.iB[xi] == a)
+}
+// does only one branch lead to block s?
+partial fun M.onlyFrom(&this, s: U32): Bool {
+  val f = this.bFn[s.toU64()]
+  val bs = this.blocksOf(f)
+  if (bs.len > 512u64) { return false }
+  var n = 0u64
+  for (k in 0u64 until bs.len) {
+    val t = this.bLast[bs[k].toU64()]
+    if (t == NONE) { continue }
+    val op = this.iOp[t.toU64()]
+    if (op == O_BR && this.iB[t.toU64()] == s) { n = n + 1u64 }
+    if (op == O_CBR && (this.iB[t.toU64()] == s || this.iC[t.toU64()] == s)) { n = n + 1u64 }
+  }
+  n == 1u64
+}
+
+// ---- traps ----
+// Two checks with the same trap and only register work between them are one: trap if either holds,
+// which AArch64 decides with `ccmp` and a single branch. The first check moves down to the second,
+// never the other way, and never past a load, store or call: what it guards stays behind it.
+partial fun M.trapsOnce(&mut this, f: U32, bs: &Buf<U32>): U64 {
+  val uses = this.useCounts(f)
+  val old = uses.len
+  var n = 0u64
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    var depth = 0u64
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      if (this.iOp[i.toU64()] == O_TRAPIF) {
+        val j = if (depth < 3u64) this.trapAfter(i, uses, old) else NONE
+        if (j == NONE) { depth = 0u64 }
+        else {
+          val either = this.before(j, O_OR, T_I1, this.iA[i.toU64()], this.iA[j.toU64()], 0u64)
+          this.iA[j.toU64()] = either
+          this.unlink(i)
+          depth = depth + 1u64
+          n = n + 1u64
+        }
+      }
+      i = nx
+    }
+  }
+  n
+}
+// the check that check i can join, or NONE
+partial fun M.trapAfter(&this, i: U32, uses: &Buf<U32>, old: U64): U32 {
+  val c = this.iA[i.toU64()]
+  val ci = c.toU64()
+  // (a condition made here has one use, and is no compare)
+  if (this.li(ci) < old && (uses[this.li(ci)] != 1u32 || !this.flagTest(c) || this.iBlk[ci] != this.iBlk[i.toU64()])) { return NONE }
+  var j = this.iNext[i.toU64()]
+  var work = 0u64
+  var steps = 0u64
+  while (j != NONE && steps < 8u64 && this.iOp[j.toU64()] != O_TRAPIF) {
+    val op = this.iOp[j.toU64()]
+    val scalar = op == O_ADD || op == O_SUB || (op >= O_AND && op <= O_ROTL) || op == O_ZEXT || op == O_SEXT || op == O_TRUNC
+    if ((!scalar && op != O_CONST && op != O_ICMP) || isVecTy(this.iTy[j.toU64()])) { return NONE }
+    if (scalar) { work = work + 1u64 }
+    j = this.iNext[j.toU64()]
+    steps = steps + 1u64
+  }
+  if (j == NONE || this.iOp[j.toU64()] != O_TRAPIF || this.iImm[j.toU64()] != this.iImm[i.toU64()]) { return NONE }
+  val d = this.iA[j.toU64()]
+  val di = d.toU64()
+  if (d == c || this.li(di) >= old || uses[this.li(di)] != 1u32 || !this.flagTest(d) || this.iBlk[di] != this.iBlk[j.toU64()]) { return NONE }
+  // an add or sub that sets the flags itself needs no compare to join
+  if (this.setsFlags(d) || (work > 0u64 && this.li(ci) < old && this.setsFlags(c))) { return NONE }
+  if (this.isC(this.iB[di])) {
+    val t = this.iTy[this.iA[di].toU64()]
+    val k = this.cv(this.iB[di]) & tyMask(t)
+    val cc = this.iImm[di]
+    if (k > 32u64 || (k == 32u64 && cc != CC_ULT && cc != CC_UGE)) { return NONE }
+  }
+  j
+}
+// a compare of integers that needs the flags (one with 0 is a cbz)
+partial fun M.flagTest(&this, c: U32): Bool {
+  val ci = c.toU64()
+  if (this.iOp[ci] != O_ICMP) { return false }
+  val t = this.iTy[this.iA[ci].toU64()]
+  if ((t != T_I64 && t != T_I32) || this.isC(this.iA[ci])) { return false }
+  !this.isC(this.iB[ci]) || (this.cv(this.iB[ci]) & tyMask(t)) != 0u64
+}
+partial fun M.setsFlags(&this, c: U32): Bool {
+  val ci = c.toU64()
+  val a = this.iA[ci]
+  val b = this.iB[ci]
+  val p = this.iPrev[ci]
+  if (p != NONE && this.diffOf(p, a, b)) { return true }
+  this.iImm[ci] == CC_ULT && this.iOp[a.toU64()] == O_ADD && (this.iA[a.toU64()] == b || this.iB[a.toU64()] == b)
 }
 
 // x + carry, with the carry of co: to right behind co if x is there already. Selection makes it one
