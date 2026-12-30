@@ -650,7 +650,7 @@ private def ownFuncs (ast : Syntax.Program) (r : Resolved) (core : Core.Program)
 /-- One program by one backend: the result, or why `rq.native`, not asked for by name, cannot
 build it. -/
 private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
-    (mark : IO.Ref (Option FilePath)) : IO (Except String Result) := do
+    (mark : IO.Ref (Option FilePath)) (late : IO.Ref (IO Unit)) : IO (Except String Result) := do
   let t0 ← IO.monoNanosNow
   let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
   let root ← cacheRoot
@@ -900,6 +900,7 @@ private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
           try writeAtomic (entryPath flowDir k "") (Flow.Cache.fileOf b) catch _ => pure ()
       if !snapNew.isEmpty && fst.hits > 0 then
         writeSnap snapDir snapOld snapNew (← cpuCount)
+  late.set (discard <| IO.wait writes)
   -- this process ends with the build: freeing the lowered module would only delay it
   Runtime.forget lw
   let core ← phase timing "front-end checks (joined)" joinFront
@@ -908,9 +909,11 @@ private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
   let base ← IO.asTask (prio := Task.Priority.dedicated) (started.keep checked fun _ =>
     if rq.optimize then none else
       Flow.Relower.of core0 m placed (Flow.Relower.settings opts.debugLines opts.seed))
-  let joinWrites : IO Unit := phase timing "cache writes (joined)" do
+  let waitWrites : IO Unit := do
     discard <| IO.wait writes
     discard <| IO.wait base
+  late.set waitWrites
+  let joinWrites : IO Unit := phase timing "cache writes (joined)" waitWrites
   if noabort then
     match Driver.checkNoAbortBuild core m with
     | .ok _ => pure ()
@@ -1048,19 +1051,29 @@ private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
   return .ok { out := made, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
                flow := fst, ms := ← elapsedMs t0, singleTU }
 
-/-- `buildOnce`. One that was read in the lines of the last (`Pkg.Align`) and fails, whatever for, is
+/-- `buildOnce`, which is over only when the tasks it started beside the back end are, however it
+ends: with a result, an error, or a program left to C. They start tasks of their own (`Par`), and
+Lean runs none that is started once `main` has returned: one still at work then would wait for them
+forever, and the process for it. -/
+private def buildJoined (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
+    (mark : IO.Ref (Option FilePath)) : IO (Except String Result) := do
+  let late ← IO.mkRef (pure () : IO Unit)
+  try buildOnce rq align aligned mark late
+  finally (← late.get)
+
+/-- `buildJoined`. One that was read in the lines of the last (`Pkg.Align`) and fails, whatever for, is
 done again in its own: the message says where the source is. (Not what `CLEVER_INCR_VERIFY`
 found: that is an error of this compiler, which another try would hide.) -/
 def buildBy (rq : Request) : IO (Except String Result) := do
   let aligned ← IO.mkRef false
   let mark ← IO.mkRef none
   let r ←
-    try buildOnce rq true aligned mark
+    try buildJoined rq true aligned mark
     catch e =>
       if Driver.incrVerifyFound (toString e) || !(← aligned.get) then
         Build.AutoGc.built (← mark.get)
         throw e
-      try buildOnce rq false aligned mark
+      try buildJoined rq false aligned mark
       catch e =>
         Build.AutoGc.built (← mark.get)
         throw e
