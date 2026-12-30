@@ -1,18 +1,136 @@
 package nat
 
 // =============================================================================================
-// Scalar replacement of aggregates: a stack array whose every access is a load / store at a
-// constant offset (of one element type, never escaping into a call or a stored pointer) becomes
-// one variable per element; mem2reg then puts them in SSA registers.
+// Scalar replacement of aggregates: a stack slot whose every access is a load / store at a constant
+// offset, or a fill / copy of a constant range (the calls Flow makes for a zeroed local and for a
+// struct assignment), and whose address never escapes, becomes one variable per element; mem2reg
+// then puts them in SSA registers.
+//
+// The elements of a slot are the distinct (offset, type) pairs that its loads and stores use. A copy
+// between two slots gives each side the elements of the other. A copy to other memory reads every
+// byte, so the bytes in no element get elements of their own. A slot with overlapping elements, or
+// with a range that ends inside of one, stays in memory, and so its copies are accesses to memory for
+// the slot at their other end.
 // =============================================================================================
+
+const SROA_BYTES: U64 = 512u64   // the largest slot
+const SROA_ELEMS: U64 = 32u64    // the most elements of one
+// fills and copies of at most this many bytes that are left become loads and stores
+const SMALL_FILL: U64 = 64u64
+const SMALL_COPY: U64 = 64u64
+
+// what a call does: 1 fills (__rt_memset), 2 copies (__rt_memmove, __rt_memcpy) memory; 0 otherwise
+partial fun M.memCall(&this, i: U32): U64 {
+  if (this.iOp[i.toU64()] != O_CALL) { return 0u64 }
+  val s = this.fName[this.iImm[i.toU64()]].toU64()
+  val n = this.symLen[s].toU64()
+  val at = this.symOff[s].toU64()
+  if (n < 11u64 || n > 12u64 || this.symPool[at + 5u64] != 109u8 || this.symPool[at] != 95u8) { return 0u64 }
+  val nm = this.symBytes(this.fName[this.iImm[i.toU64()]])
+  if (nm == b"__rt_memset") 1u64 else if (nm == b"__rt_memmove" || nm == b"__rt_memcpy") 2u64 else 0u64
+}
+
+data Elems(
+  val head: Buf<U32>,    // per slot: its latest element, then nx (NONE at the end)
+  val cnt: Buf<U32>,
+  val off: Buf<U64>,     // per element: offset, type, the previous one of its slot
+  val ty: Buf<U8>,
+  val nx: Buf<U32>,
+  val bad: Buf<U8>       // per slot: stays in memory
+)
+
+// the element (off, t) of slot sl, new if there is none; NONE marks the slot bad
+partial fun Elems.at(&mut this, sl: U64, off: U64, t: U8): U32 {
+  val sz = tySize(t)
+  var e = this.head[sl]
+  while (e != NONE) {
+    val ei = e.toU64()
+    if (this.off[ei] == off && this.ty[ei] == t) { return e }
+    if (off < this.off[ei] + tySize(this.ty[ei]) && this.off[ei] < off + sz) {
+      this.bad[sl] = 1u8
+      return NONE
+    }
+    e = this.nx[ei]
+  }
+  if (this.cnt[sl].toU64() >= SROA_ELEMS) {
+    this.bad[sl] = 1u8
+    return NONE
+  }
+  val k = this.off.len.truncU32()
+  this.off.push(off)
+  this.ty.push(t)
+  this.nx.push(this.head[sl])
+  this.head[sl] = k
+  this.cnt[sl] = this.cnt[sl] + 1u32
+  k
+}
+
+// does no element of slot sl lie across an end of [lo, hi)?
+partial fun Elems.whole(&this, sl: U64, lo: U64, hi: U64): Bool {
+  var e = this.head[sl]
+  while (e != NONE) {
+    val a = this.off[e.toU64()]
+    val z = a + tySize(this.ty[e.toU64()])
+    if (a < hi && lo < z && (a < lo || z > hi)) { return false }
+    e = this.nx[e.toU64()]
+  }
+  true
+}
+
+// elements for the bytes of [lo, hi) in slot sl that are in none
+partial fun Elems.fill(&mut this, sl: U64, lo: U64, hi: U64) {
+  var p = lo
+  while (p < hi && this.bad[sl] == 0u8) {
+    // the element that holds p, or the start of the next one
+    var end = hi
+    var skip = 0u64
+    var e = this.head[sl]
+    while (e != NONE) {
+      val a = this.off[e.toU64()]
+      val z = a + tySize(this.ty[e.toU64()])
+      if (a <= p && p < z) { skip = z }
+      if (a > p && a < end) { end = a }
+      e = this.nx[e.toU64()]
+    }
+    if (skip != 0u64) { p = skip } else {
+      val room = end - p
+      val t = if (p % 8u64 == 0u64 && room >= 8u64) T_I64 else if (p % 4u64 == 0u64 && room >= 4u64) T_I32
+        else if (p % 2u64 == 0u64 && room >= 2u64) T_I16 else T_I8
+      val k = this.at(sl, p, t)
+      p = p + tySize(t)
+    }
+  }
+}
+
+// the constant b repeated in every byte, as a value of type t, before `at`
+partial fun M.fillConst(&mut this, at: U32, t: U8, b: U64): U32 {
+  val k = ((b & 255u64) *% 0x0101010101010101u64) & tyMask(if (t == T_F32) T_I32 else t)
+  if (!isVecTy(t)) { return this.before(at, O_CONST, t, NONE, NONE, k) }
+  val x = this.before(at, O_CONST, laneTy(t), NONE, NONE, k & tyMask(if (t == T_VF32X4) T_I32 else laneTy(t)))
+  this.before(at, O_SPLAT, t, x, NONE, 0u64)
+}
+
+// a load (v == NONE) or store of type t at address p + off, before `at`
+partial fun M.accessAt(&mut this, at: U32, t: U8, p: U32, off: U64, v: U32): U32 {
+  var q = p
+  var o = off
+  if (off % tySize(t) != 0u64 || off >= 0x8000u64) {
+    val k = this.before(at, O_CONST, T_I64, NONE, NONE, off)
+    q = this.before(at, O_ADD, T_I64, p, k, 0u64)
+    o = 0u64
+  }
+  if (v == NONE) this.before(at, O_LOAD, t, q, NONE, o) else this.before(at, O_STORE, T_VOID, v, q, o)
+}
+
+partial fun M.setVar(&mut this, at: U32, x: U64, v: U32) { val i = this.before(at, O_VSET, T_VOID, v, NONE, x) }
 
 partial fun M.sroa(&mut this, f: U32): U64 {
   var promoted = 0u64
-  val bs = this.blocksOf(f)
+  val bs = this.liveBlocks(f)
   val slots = this.slotsOf(f)
   if (slots.len == 0u64) { return 0u64 }
   // per instruction (local number): the slot its value is an address in (local slot number + 1;
-  // 0: none) and the constant offset; slots of at most 512 bytes only
+  // 0: none) and the constant offset; slots of at most SROA_BYTES only
   val nl = this.nLoc(f)
   var dsl = Buf<U32>.zeros(nl)
   var dof = Buf<U64>.zeros(nl)
@@ -20,7 +138,7 @@ partial fun M.sroa(&mut this, f: U32): U64 {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
       val ii = i.toU64()
-      if (this.iOp[ii] == O_SLOTADDR && this.sSize[this.iImm[ii]] <= 512u64) { dsl[this.li(ii)] = this.sLoc[this.iImm[ii]] + 1u32 }
+      if (this.iOp[ii] == O_SLOTADDR && this.sSize[this.iImm[ii]] <= SROA_BYTES) { dsl[this.li(ii)] = this.sLoc[this.iImm[ii]] + 1u32 }
       i = this.iNext[ii]
     }
   }
@@ -44,33 +162,53 @@ partial fun M.sroa(&mut this, f: U32): U64 {
       }
     }
   }
-  // every use of an address: a load / store through it, or a derived address; anything else
-  // (a call argument, a stored pointer, a phi, arithmetic) disqualifies its slot
+  // Every use of an address: a load / store through it, a derived address, or a constant range of a
+  // fill or copy; anything else (another call, a stored pointer, a phi, arithmetic) disqualifies its
+  // slot.
   val ns = this.fNS[f.toU64()].toU64()
-  var bad = Buf<U8>.zeros(ns)
-  var acS = Buf<U32>()
-  var acI = Buf<U32>()
+  var el = Elems(Buf<U32>(), Buf<U32>.zeros(ns), Buf<U64>(), Buf<U8>(), Buf<U32>(), Buf<U8>.zeros(ns))
+  for (k in 0u64 until ns) { el.head.push(NONE) }
+  var size = Buf<U64>.zeros(ns)
+  var used = Buf<U8>.zeros(ns)
+  for (q in 0u64 until slots.len) { size[this.sLoc[slots[q]].toU64()] = this.sSize[slots[q]] }
+  var acc = Buf<U32>()      // loads and stores
+  var ranges = Buf<U32>()   // fills and copies
+  var uses = Buf<U32>()     // use counts, when there are ranges
+  var ops = Buf<U32>()
   for (q in 0u64 until bs.len) {
     var i = this.bFirst[bs[q].toU64()]
     while (i != NONE) {
       val ii = i.toU64()
       val op = this.iOp[ii]
-      val ops = this.operands(i)
+      this.operandsInto(i, ops)
+      var kind = 9u64      // of a call: not looked at yet
       for (j in 0u64 until ops.len) {
         val o = ops[j]
         if (o != NONE && dsl[this.li(o.toU64())] != 0u32) {
-          val sl = dsl[this.li(o.toU64())] - 1u32
-          if (bad[sl.toU64()] == 0u8) {
-            if (op == O_LOAD && this.iA[ii] == o) {
-              acS.push(sl)
-              acI.push(i)
-            } else if (op == O_STORE && this.iB[ii] == o && this.iA[ii] != o) {
-              acS.push(sl)
-              acI.push(i)
+          val sl = (dsl[this.li(o.toU64())] - 1u32).toU64()
+          val off = dof[this.li(o.toU64())]
+          if (el.bad[sl] == 0u8) {
+            if ((op == O_LOAD && this.iA[ii] == o) || (op == O_STORE && this.iB[ii] == o && this.iA[ii] != o)) {
+              val t = if (op == O_LOAD) this.iTy[ii] else this.iTy[this.iA[ii].toU64()]
+              val at = off +% this.iImm[ii]
+              val sz = tySize(t)
+              used[sl] = 1u8
+              if (t == T_VOID || isVecTy(t) || sz == 0u64 || at > size[sl] || size[sl] - at < sz) { el.bad[sl] = 1u8 }
+              else if (el.at(sl, at, t) != NONE) { acc.push(i) }
             } else if (op == O_ADD && this.iA[ii] == o && this.isC(this.iB[ii])) {
               // a derived address (collected above)
             } else {
-              bad[sl.toU64()] = 1u8
+              if (kind == 9u64) {
+                kind = this.memCall(i)
+                if (kind != 0u64) {
+                  if (uses.len == 0u64) { uses = this.useCounts(f) }
+                  if (uses[this.li(ii)] != 0u32 || !this.isC(ops[2u64]) || (kind == 1u64 && !this.isC(ops[1u64]))) { kind = 0u64 }
+                  else { ranges.push(i) }
+                }
+              }
+              val n = if (kind != 0u64) this.cv(ops[2u64]) else 0u64
+              if (kind == 0u64 || j == 2u64 || (j == 1u64 && kind == 1u64) || off > size[sl] || size[sl] - off < n) { el.bad[sl] = 1u8 }
+              used[sl] = 1u8
             }
           }
         }
@@ -78,80 +216,262 @@ partial fun M.sroa(&mut this, f: U32): U64 {
       i = this.iNext[ii]
     }
   }
-  var aStart = Buf<U32>()
-  var aList = Buf<U32>()
-  csrGroup(acS, acI, ns, aStart, aList)
-  // the slots in creation order (their local numbers ascend)
-  for (q0 in 0u64 until slots.len) {
-    val s = slots[q0]
-    val sl = this.sLoc[s].toU64()
-    var ok = bad[sl] == 0u8 && this.sSize[s] <= 512u64
-    val a0 = aStart[sl].toU64()
-    val a1 = aStart[sl + 1u64].toU64()
-    // Collect distinct non-overlapping (offset, type) scalar slices (handles heterogeneous
-    // structs, tuples, enums, T?, Result as well as homogeneous stack arrays).
-    var fOff = Buf<U64>()
-    var fTy = Buf<U8>()
-    var accField = Buf<U64>()
-    if (ok && a1 > a0) {
-      for (q in a0 until a1) {
-        val a = aList[q].toU64()
-        val t = if (this.iOp[a] == O_LOAD) this.iTy[a] else this.iTy[this.iA[a].toU64()]
-        val adr = if (this.iOp[a] == O_LOAD) this.iA[a] else this.iB[a]
-        val off = dof[this.li(adr.toU64())] + this.iImm[a]
-        val sz = tySize(t)
-        if (t == T_VOID || isVecTy(t) || sz == 0u64 || off + sz > this.sSize[s]) {
-          ok = false
-        } else {
-          var hit = 0xFFFFFFFFFFFFFFFFu64
-          for (fi in 0u64 until fOff.len) {
-            val o2 = fOff[fi]
-            val s2 = tySize(fTy[fi])
-            if (o2 == off && fTy[fi] == t) {
-              hit = fi
-            } else if (!(off + sz <= o2 || o2 + s2 <= off)) {
-              ok = false
-            }
-          }
-          if (ok && hit == 0xFFFFFFFFFFFFFFFFu64) {
-            if (fOff.len >= 20u64) { ok = false }
-            else {
-              hit = fOff.len
-              fOff.push(off)
-              fTy.push(t)
-            }
-          }
-          accField.push(hit)
+  // elements through copies, until nothing changes; then those that a copy to other memory needs
+  if (ranges.len != 0u64) {
+    var filled = false
+    var more = true
+    while (more) {
+      more = false
+      for (r in 0u64 until ranges.len) {
+        val l = this.iX[ranges[r].toU64()]
+        val d = this.li(this.listAt(l, 0u64).toU64())
+        val s = this.li(this.listAt(l, 1u64).toU64())
+        val n = this.cv(this.listAt(l, 2u64))
+        val copy = !this.isFill(ranges[r])
+        val ds = if (dsl[d] != 0u32 && el.bad[(dsl[d] - 1u32).toU64()] == 0u8) (dsl[d] - 1u32).toU64() else ns
+        val ss = if (copy && dsl[s] != 0u32 && el.bad[(dsl[s] - 1u32).toU64()] == 0u8) (dsl[s] - 1u32).toU64() else ns
+        val before = el.off.len
+        if (ds != ns && (ds == ss || !el.whole(ds, dof[d], dof[d] + n))) { el.bad[ds] = 1u8; more = true }
+        else if (ss != ns && !el.whole(ss, dof[s], dof[s] + n)) { el.bad[ss] = 1u8; more = true }
+        else if (ds != ns && ss != ns) {
+          el.join(ds, dof[d], ss, dof[s], n)
+          el.join(ss, dof[s], ds, dof[d], n)
+          if (el.bad[ds] != 0u8 || el.bad[ss] != 0u8 || el.off.len != before) { more = true }
+        } else if (ss != ns && filled) {
+          el.fill(ss, dof[s], dof[s] + n)
+          if (el.bad[ss] != 0u8 || el.off.len != before) { more = true }
         }
+      }
+      if (!more && !filled) {
+        filled = true
+        more = true
       }
     }
-    if (ok && a1 > a0 && fOff.len > 0u64) {
-      val v0 = this.vTy.len
-      for (fi in 0u64 until fOff.len) {
-        this.vTy.push(fTy[fi])
-        this.vFn.push(f)
-      }
-      for (q in a0 until a1) {
-        val ai = aList[q].toU64()
-        val var0 = v0 + accField[q - a0]
-        if (this.iOp[ai] == O_LOAD) {
-          this.iOp[ai] = O_VGET
-          this.iA[ai] = NONE
-          this.iImm[ai] = var0
-        } else {
-          this.iOp[ai] = O_VSET
-          this.iB[ai] = NONE
-          this.iImm[ai] = var0
-        }
-      }
-      this.sSize[s] = 0u64
+  }
+  val v0 = this.vTy.len
+  for (q in 0u64 until slots.len) {
+    val sl = this.sLoc[slots[q]].toU64()
+    if (el.bad[sl] == 0u8 && used[sl] != 0u8 && size[sl] <= SROA_BYTES) {
+      this.sSize[slots[q]] = 0u64
       promoted = promoted + 1u64
+    } else { el.bad[sl] = 1u8 }
+  }
+  if (promoted == 0u64) { return 0u64 }
+  for (e in 0u64 until el.off.len) {
+    this.vTy.push(el.ty[e])
+    this.vFn.push(f)
+  }
+  for (q in 0u64 until acc.len) {
+    val ai = acc[q].toU64()
+    val load = this.iOp[ai] == O_LOAD
+    val a = this.li((if (load) this.iA[ai] else this.iB[ai]).toU64())
+    val sl = (dsl[a] - 1u32).toU64()
+    if (el.bad[sl] == 0u8) {
+      val t = if (load) this.iTy[ai] else this.iTy[this.iA[ai].toU64()]
+      val e = el.at(sl, dof[a] +% this.iImm[ai], t)
+      this.iOp[ai] = if (load) O_VGET else O_VSET
+      if (load) { this.iA[ai] = NONE } else { this.iB[ai] = NONE }
+      this.iImm[ai] = v0 + e.toU64()
     }
   }
-  if (promoted > 0u64) {
-    this.mem2reg(f)
-    val c = this.simplifyPhis(f)
-    val d = this.dce(f)
+  for (r in 0u64 until ranges.len) {
+    val i = ranges[r]
+    val l = this.iX[i.toU64()]
+    val dp = this.listAt(l, 0u64)
+    val sp = this.listAt(l, 1u64)
+    val d = this.li(dp.toU64())
+    val s = this.li(sp.toU64())
+    val n = this.cv(this.listAt(l, 2u64))
+    val copy = !this.isFill(i)
+    val ds = if (d < dsl.len && dsl[d] != 0u32 && el.bad[(dsl[d] - 1u32).toU64()] == 0u8) (dsl[d] - 1u32).toU64() else ns
+    val ss = if (copy && s < dsl.len && dsl[s] != 0u32 && el.bad[(dsl[s] - 1u32).toU64()] == 0u8) (dsl[s] - 1u32).toU64() else ns
+    if (ds != ns || ss != ns) {
+      // (all the values are read before the first one is written: the memory may overlap itself)
+      var es = Buf<U32>()
+      var vs = Buf<U32>()
+      val sl = if (ds != ns) ds else ss
+      val lo = if (ds != ns) dof[d] else dof[s]
+      var e = el.head[sl]
+      while (e != NONE) {
+        val ei = e.toU64()
+        if (el.off[ei] >= lo && el.off[ei] + tySize(el.ty[ei]) <= lo + n) {
+          val at = el.off[ei] - lo
+          val t = el.ty[ei]
+          es.push(e)
+          if (!copy) { val v = this.fillConst(i, t, this.cv(sp)); vs.push(v) }
+          else if (ss == ns) { val v = this.accessAt(i, t, sp, at, NONE); vs.push(v) }
+          else {
+            val x = if (ds == ns) e else el.at(ss, dof[s] + at, t)
+            val v = this.before(i, O_VGET, t, NONE, NONE, v0 + x.toU64())
+            vs.push(v)
+          }
+        }
+        e = el.nx[ei]
+      }
+      for (k in 0u64 until es.len) {
+        val ei = es[k].toU64()
+        if (ds != ns) { this.setVar(i, v0 + ei, vs[k]) }
+        else { val w = this.accessAt(i, el.ty[ei], dp, el.off[ei] - lo, vs[k]) }
+      }
+      this.remove(i)
+    }
   }
+  this.mem2reg(f)
+  val c = this.simplifyPhis(f)
+  val d = this.dce(f)
   promoted
+}
+
+partial fun M.isFill(&this, i: U32): Bool = this.memCall(i) == 1u64
+
+// the elements of [ao, ao + n) in slot a, also in slot b from bo
+partial fun Elems.join(&mut this, a: U64, ao: U64, b: U64, bo: U64, n: U64) {
+  var e = this.head[a]
+  while (e != NONE && this.bad[b] == 0u8) {
+    val o = this.off[e.toU64()]
+    if (o >= ao && o + tySize(this.ty[e.toU64()]) <= ao + n) { val k = this.at(b, bo + (o - ao), this.ty[e.toU64()]) }
+    e = this.nx[e.toU64()]
+  }
+}
+
+// ---- what is left of the fills and copies ----
+
+// Is the memory [off, off + n) of slot s written again after instruction i, before anything may read
+// it? Looks at the rest of the block, at most 96 instructions.
+partial fun M.filledAgain(&this, i: U32, s: U64, off: U64, n: U64): Bool {
+  if (n > 512u64) { return this.coveredBy(i, s, off, n) }
+  var left = n
+  var seen = Buf<U8>.zeros(n)
+  var j = this.iNext[i.toU64()]
+  for (steps in 0u64 until 96u64) {
+    if (j == NONE) { return false }
+    val ji = j.toU64()
+    val op = this.iOp[ji]
+    var to = NONE
+    var len = 0u64
+    var at = 0u64
+    if (op == O_LOAD) {
+      if (this.maySlot(this.iA[ji], s)) { return false }
+    } else if (op == O_STORE) {
+      to = this.iB[ji]
+      at = this.iImm[ji]
+      len = tySize(this.iTy[this.iA[ji].toU64()])
+    } else if (op == O_CALL) {
+      val kind = this.memCall(j)
+      if (kind == 0u64) { return false }
+      val l = this.iX[ji]
+      if (kind == 2u64 && this.maySlot(this.listAt(l, 1u64), s)) { return false }
+      to = this.listAt(l, 0u64)
+      len = if (this.isC(this.listAt(l, 2u64))) this.cv(this.listAt(l, 2u64)) else 0u64
+    } else if (wmemBarrier(op) || isTerm(op) || op == O_TRAPIF) { return false }
+    if (to != NONE && len != 0u64) {
+      var b = to
+      if (this.iOp[b.toU64()] == O_ADD && this.isC(this.iB[b.toU64()])) {
+        at = at +% this.cv(this.iB[b.toU64()])
+        b = this.iA[b.toU64()]
+      }
+      if (this.iOp[b.toU64()] == O_SLOTADDR && this.iImm[b.toU64()] == s && at < 0x100000u64 && len < 0x100000u64) {
+        val a = if (at > off) at else off
+        val z = if (at + len < off + n) at + len else off + n
+        if (a < z) {
+          for (k in a until z) {
+            if (seen[k - off] == 0u8) {
+              seen[k - off] = 1u8
+              left = left - 1u64
+            }
+          }
+          if (left == 0u64) { return true }
+        }
+      }
+    }
+    j = this.iNext[ji]
+  }
+  false
+}
+
+// filledAgain for a long range: by one later fill or copy
+partial fun M.coveredBy(&this, i: U32, s: U64, off: U64, n: U64): Bool {
+  var j = this.iNext[i.toU64()]
+  for (steps in 0u64 until 96u64) {
+    if (j == NONE) { return false }
+    val ji = j.toU64()
+    val op = this.iOp[ji]
+    if (op == O_LOAD) {
+      if (this.maySlot(this.iA[ji], s)) { return false }
+    } else if (op == O_CALL) {
+      val kind = this.memCall(j)
+      if (kind == 0u64) { return false }
+      val l = this.iX[ji]
+      if (kind == 2u64 && this.maySlot(this.listAt(l, 1u64), s)) { return false }
+      val b = this.listAt(l, 0u64).toU64()
+      if (off == 0u64 && this.iOp[b] == O_SLOTADDR && this.iImm[b] == s && this.isC(this.listAt(l, 2u64)) && this.cv(this.listAt(l, 2u64)) >= n) { return true }
+    } else if (wmemBarrier(op) || isTerm(op) || op == O_TRAPIF) { return false }
+    j = this.iNext[ji]
+  }
+  false
+}
+
+// may address p be in slot s?
+partial fun M.maySlot(&this, p: U32, s: U64): Bool {
+  val r = this.rootOf(p).toU64()
+  val op = this.iOp[r]
+  if (op == O_SLOTADDR) { return this.iImm[r] == s }
+  // (the memory of a parameter or a constant is never a slot of this function)
+  !(op == O_PARAM || (op == O_GADDR && !this.isMutGlobal(this.rootOf(p))))
+}
+
+// drop the fills that are written over, and make the small fills and copies loads and stores
+partial fun M.expandMem(&mut this, f: U32): U64 {
+  var n = 0u64
+  var uses = Buf<U32>()
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      val kind = this.memCall(i)
+      if (kind != 0u64) {
+        val l = this.iX[i.toU64()]
+        val d = this.listAt(l, 0u64)
+        val s = this.listAt(l, 1u64)
+        val c = this.listAt(l, 2u64)
+        if (uses.len == 0u64) { uses = this.useCounts(f) }
+        if (this.isC(c) && uses[this.li(i.toU64())] == 0u32) {
+          val len = this.cv(c)
+          if (len == 0u64 || (kind == 1u64 && this.iOp[d.toU64()] == O_SLOTADDR && this.filledAgain(i, this.iImm[d.toU64()], 0u64, len))) {
+            this.remove(i)
+            n = n + 1u64
+          } else if (kind == 1u64 && len <= SMALL_FILL && this.isC(s)) {
+            this.smallRange(i, d, NONE, this.cv(s), len)
+            n = n + 1u64
+          } else if (kind == 2u64 && len <= SMALL_COPY) {
+            this.smallRange(i, d, s, 0u64, len)
+            n = n + 1u64
+          }
+        }
+      }
+      i = nx
+    }
+  }
+  n
+}
+
+// fill (s == NONE) or copy len bytes at d instead of call i
+partial fun M.smallRange(&mut this, i: U32, d: U32, s: U32, b: U64, len: U64) {
+  var ts = Buf<U8>()
+  var os = Buf<U64>()
+  var vs = Buf<U32>()
+  var p = 0u64
+  while (p < len) {
+    val r = len - p
+    val t = if (r >= 16u64) T_V64X2 else if (r >= 8u64) T_I64 else if (r >= 4u64) T_I32 else if (r >= 2u64) T_I16 else T_I8
+    ts.push(t)
+    os.push(p)
+    if (s != NONE) { val v = this.accessAt(i, t, s, p, NONE); vs.push(v) }
+    else if (p >= 16u64 && t == T_V64X2) { vs.push(vs[0u64]) }
+    else { val v = this.fillConst(i, t, b); vs.push(v) }
+    p = p + tySize(t)
+  }
+  for (k in 0u64 until ts.len) { val w = this.accessAt(i, ts[k], d, os[k], vs[k]) }
+  this.remove(i)
 }

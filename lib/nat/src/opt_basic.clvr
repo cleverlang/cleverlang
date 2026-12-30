@@ -7,8 +7,8 @@ package nat
 partial fun M.dce(&mut this, f: U32): U64 {
   var ops = Buf<U32>()
   var live = Buf<U8>.zeros(this.nLoc(f))
-  var work = Buf<U32>()
-  val bs = this.blocksOf(f)
+  var work = Buf<U32>.withCapacity(this.nLoc(f))
+  val bs = this.liveBlocks(f)
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
@@ -47,8 +47,26 @@ partial fun M.dce(&mut this, f: U32): U64 {
   removed
 }
 
-// replace phis whose inputs are all one value (or the phi itself) by that value; copies by their
-// source. Returns true when something changed.
+// a phi before phi i in its block with the same inputs, or NONE
+partial fun M.samePhi(&this, i: U32): U32 {
+  val l = this.iX[i.toU64()]
+  val n = this.listLen(l)
+  var p = this.iPrev[i.toU64()]
+  for (steps in 0u64 until 32u64) {
+    if (p == NONE || this.iOp[p.toU64()] != O_PHI) { return NONE }
+    val m = this.iX[p.toU64()]
+    if (this.iTy[p.toU64()] == this.iTy[i.toU64()] && this.listLen(m) == n) {
+      var q = 0u64
+      while (q < n && this.listAt(l, q) == this.listAt(m, q)) { q = q + 1u64 }
+      if (q == n) { return p }
+    }
+    p = this.iPrev[p.toU64()]
+  }
+  NONE
+}
+
+// replace phis whose inputs are all one value (or the phi itself), or those of another phi of the
+// block, by that value; copies by their source. Returns true when something changed.
 partial fun M.simplifyPhis(&mut this, f: U32): Bool {
   var changed = false
   var again = true
@@ -56,7 +74,7 @@ partial fun M.simplifyPhis(&mut this, f: U32): Bool {
     again = false
     // replacements are forwarded (M.fwdSet): one walk and one fix-up per round
     var fw = this.fwdNew(f)
-    val bs = this.blocksOf(f)
+    val bs = this.liveBlocks(f)
     for (k in 0u64 until bs.len) {
       var i = this.bFirst[bs[k].toU64()]
       while (i != NONE) {
@@ -72,6 +90,10 @@ partial fun M.simplifyPhis(&mut this, f: U32): Bool {
             if (v != i) {
               if (same == NONE) { same = v } else if (same != v) { ok = false }
             }
+          }
+          if (!ok) {
+            same = this.samePhi(i)
+            ok = same != NONE
           }
           if (ok && same != NONE) {
             this.fwdSet(fw, i, same)

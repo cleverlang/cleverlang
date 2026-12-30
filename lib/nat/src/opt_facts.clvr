@@ -213,10 +213,30 @@ partial fun M.bValSet(&this, bVal: &mut Buf<U8>, bUndo: &mut Buf<U32>, v: U32, c
   }
 }
 
-partial fun M.factsElim(&mut this, f: U32): U64 {
+// The facts of a condition that is known to hold (yes) or not: of both sides of a conjunction that
+// holds and of a disjunction that does not.
+partial fun M.condFacts(&this, fa: &mut Facts, bVal: &mut Buf<U8>, bUndo: &mut Buf<U32>, v: U32, yes: Bool, depth: U64) {
+  this.bValSet(bVal, bUndo, v, if (yes) 2u8 else 1u8)
+  val vi = v.toU64()
+  val op = this.iOp[vi]
+  if (op == (if (yes) O_AND else O_OR) && this.iTy[vi] == T_I1 && depth < 16u64) {
+    this.condFacts(fa, bVal, bUndo, this.iA[vi], yes, depth + 1u64)
+    this.condFacts(fa, bVal, bUndo, this.iB[vi], yes, depth + 1u64)
+  }
+  if (op != O_ICMP) { return }
+  val cc = this.iImm[vi]
+  val x = this.iA[vi]
+  val y = this.iB[vi]
+  // normalize to x < y (strict) or x <= y
+  if (cc == CC_ULT) { if (yes) { this.factAdd(fa, x, y, 1u8) } else { this.factAdd(fa, y, x, 0u8) } }
+  if (cc == CC_UGT) { if (yes) { this.factAdd(fa, y, x, 1u8) } else { this.factAdd(fa, x, y, 0u8) } }
+  if (cc == CC_ULE) { if (yes) { this.factAdd(fa, x, y, 0u8) } else { this.factAdd(fa, y, x, 1u8) } }
+  if (cc == CC_UGE) { if (yes) { this.factAdd(fa, y, x, 0u8) } else { this.factAdd(fa, x, y, 1u8) } }
+}
+
+// (c: the blocks of f)
+partial fun M.factsElim(&mut this, f: U32, c: &Cfg): U64 {
   var ops = Buf<U32>()
-  var c = newCfg()
-  this.computeCfg(f, c)
   var fa = Facts(Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
   var bVal = Buf<U8>.zeros(this.nLoc(f))
   var bUndo = Buf<U32>()
@@ -250,26 +270,7 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
         val t = this.bLast[p.toU64()]
         if (t != NONE && this.iOp[t.toU64()] == O_CBR && this.iB[t.toU64()] != this.iC[t.toU64()]) {
           val cndV = this.iA[t.toU64()]
-          val cnd = cndV.toU64()
-          val onTrue = this.iB[t.toU64()] == b
-          this.bValSet(bVal, bUndo, cndV, if (onTrue) 2u8 else 1u8)
-          if (this.iOp[cnd] == O_ICMP) {
-            val cc = this.iImm[cnd]
-            val x = this.iA[cnd]
-            val y = this.iB[cnd]
-            // normalize to x < y (strict) or x <= y
-            if (onTrue) {
-              if (cc == CC_ULT) { this.factAdd(fa, x, y, 1u8) }
-              if (cc == CC_UGT) { this.factAdd(fa, y, x, 1u8) }
-              if (cc == CC_ULE) { this.factAdd(fa, x, y, 0u8) }
-              if (cc == CC_UGE) { this.factAdd(fa, y, x, 0u8) }
-            } else {
-              if (cc == CC_ULT) { this.factAdd(fa, y, x, 0u8) }
-              if (cc == CC_UGT) { this.factAdd(fa, x, y, 0u8) }
-              if (cc == CC_ULE) { this.factAdd(fa, y, x, 1u8) }
-              if (cc == CC_UGE) { this.factAdd(fa, x, y, 1u8) }
-            }
-          }
+          this.condFacts(fa, bVal, bUndo, cndV, this.iB[t.toU64()] == b, 0u64)
         }
       }
       // Coalesce consecutive bounds/overflow checks `base + K` inside every call-free run:
