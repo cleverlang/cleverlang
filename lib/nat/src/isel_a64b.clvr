@@ -1329,3 +1329,237 @@ partial fun Isel.switchA64(&mut this, m: &M, mf: &mut Mf, k: U64) {
     val z2 = mf.add(A_JTE, SH_BR, NONE, NONE, NONE, NONE, to.toU64(), if (j == span) 0u64 else 1u64)
   }
 }
+
+// ---- rows of a long multiplication ----
+// Schoolbook multiplication adds the row a * b[0 .. n) to x[0 .. n), limb by limb, with a carry word k:
+//   lo = a *% b[j]; hi = mulHi(a, b[j]); u = x[j] + lo (carry c1); s[j] = u + k (carry c2); k = hi + c1 + c2
+// Limb by limb that takes four additions, and k goes through all of them. But the row is one sum,
+//   x + lo[..] + (hi[..] << 64) + k0,
+// and any order of adding gives the same limbs: u[j] = x[j] + lo[j] is one chain of carries in the flags
+// (adds, adcs, ..: the multiplications between do not touch them), s[j] = u[j] + hi[j - 1] another one behind
+// it. The last k is hi[n - 1] plus the last carry of each; it cannot overflow, being the same number as before.
+// 2n + 1 instructions instead of 4n - 2. A row with nothing to add to (s[j] = lo[j] + k) is one chain as it is.
+//
+// All steps are in one block, with nothing between them that writes the flags or reads a limb s[j] that
+// the second chain, which stands where the last k did, has yet to compute; else the row ends earlier.
+// The operations do not depend on values, so this is as constant-time as what it replaces.
+
+const ROW_LIMBS: U64 = 16u64
+const ROW_STEP: U64 = 11u64
+// a limb: u, c1, z1, w = hi + c1, hi, lo, x; and when k is added separately: s, c2, z2, k = w + c2 (else NONE)
+const RS_U: U64 = 0u64
+const RS_W: U64 = 3u64
+const RS_HI: U64 = 4u64
+const RS_LO: U64 = 5u64
+const RS_X: U64 = 6u64
+const RS_S: U64 = 7u64
+const RS_K: U64 = 10u64
+const FU_IN: U8 = 13u8      // (only inside prepRow) a step of the row; one that the second chain computes
+const FU_LATE: U8 = 14u8
+
+// the first user of v behind it in its block, when it is an op
+partial fun Isel.nextUser(&this, m: &M, v: U32, op: U8): U32 {
+  var j = m.iNext[v.toU64()]
+  var steps = 0u64
+  while (j != NONE && steps < 64u64) {
+    val ji = j.toU64()
+    if (m.iA[ji] == v || m.iB[ji] == v || m.iC[ji] == v) { return if (m.iOp[ji] == op) j else NONE }
+    j = m.iNext[ji]
+    steps = steps + 1u64
+  }
+  NONE
+}
+partial fun Isel.used(&this, m: &M, v: U32, n: U32): Bool = v != NONE && this.uses[m.li(v.toU64())] == n
+partial fun Isel.plainSum(&this, m: &M, s: U32): Bool {
+  val i = s.toU64()
+  m.iOp[i] == O_ADC && m.iTy[i] == T_I64 && this.isConst(m, m.iC[i]) && this.cval(m, m.iC[i]) == 0u64
+}
+
+// u = x + lo with its carry in w = hi + c1: push the limb (without the k part)
+partial fun Isel.limb(&this, m: &M, u: U32, out: &mut Buf<U32>): Bool {
+  if (u == NONE || !this.plainSum(m, u)) { return false }
+  val c1 = this.partner(m, u, O_ADCO)
+  if (!this.used(m, c1, 1u32)) { return false }
+  val z1 = this.nextUser(m, c1, O_ZEXT)
+  if (!this.used(m, z1, 1u32)) { return false }
+  val w = this.nextUser(m, z1, O_ADD)
+  if (w == NONE) { return false }
+  val hi = if (m.iA[w.toU64()] == z1) m.iB[w.toU64()] else m.iA[w.toU64()]
+  val h = hi.toU64()
+  if (m.iOp[h] != O_UMULH || m.iTy[h] != T_I64 || !this.used(m, hi, 1u32)) { return false }
+  var lo = m.iB[u.toU64()]
+  var x = m.iA[u.toU64()]
+  for (side in 0u64 until 2u64) {
+    val l = lo.toU64()
+    if (m.iOp[l] == O_MUL && ((m.iA[l] == m.iA[h] && m.iB[l] == m.iB[h]) || (m.iA[l] == m.iB[h] && m.iB[l] == m.iA[h]))) {
+      out.push(u); out.push(c1); out.push(z1); out.push(w); out.push(hi); out.push(lo); out.push(x)
+      out.push(NONE); out.push(NONE); out.push(NONE); out.push(NONE)
+      return true
+    }
+    lo = m.iA[u.toU64()]
+    x = m.iB[u.toU64()]
+  }
+  false
+}
+// complete the last limb of out: s = u + k0, k = w + c2; returns k0 (NONE: it has no such part)
+partial fun Isel.limbK(&this, m: &M, out: &mut Buf<U32>): U32 {
+  val at = out.len - ROW_STEP
+  val u = out[at + RS_U]
+  val w = out[at + RS_W]
+  if (!this.used(m, u, 2u32) || !this.used(m, w, 1u32)) { return NONE }
+  val s = this.nextUser(m, u, O_ADC)
+  if (s == NONE || !this.plainSum(m, s) || m.iA[s.toU64()] == m.iB[s.toU64()]) { return NONE }
+  val c2 = this.partner(m, s, O_ADCO)
+  if (!this.used(m, c2, 1u32)) { return NONE }
+  val z2 = this.nextUser(m, c2, O_ZEXT)
+  if (!this.used(m, z2, 1u32)) { return NONE }
+  val k = this.nextUser(m, w, O_ADD)
+  if (k == NONE || (m.iA[k.toU64()] != z2 && m.iB[k.toU64()] != z2)) { return NONE }
+  out[at + RS_S] = s
+  out[at + RS_S + 1u64] = c2
+  out[at + RS_S + 2u64] = z2
+  out[at + RS_K] = k
+  if (m.iA[s.toU64()] == u) m.iB[s.toU64()] else m.iA[s.toU64()]
+}
+
+partial fun Isel.prepRows(&mut this, m: &M, f: U32, bs: &Buf<U32>) {
+  this.row.clear()
+  this.rows.clear()
+  for (b in 0u64 until bs.len) {
+    var i = m.bFirst[bs[b].toU64()]
+    while (i != NONE) {
+      if (m.iOp[i.toU64()] == O_ADC && this.fused[m.li(i.toU64())] == 0u8 && this.plainSum(m, i)) { this.prepRow(m, f, i) }
+      i = m.iNext[i.toU64()]
+    }
+  }
+}
+
+// the longest row that starts with u0
+partial fun Isel.prepRow(&mut this, m: &M, f: U32, u0: U32) {
+  var r = Buf<U32>()
+  if (!this.limb(m, u0, r)) { return }
+  val k0 = this.limbK(m, r)
+  var two = k0 != NONE                 // are there two chains?
+  var n = 1u64
+  while (n < ROW_LIMBS) {
+    val at = r.len - ROW_STEP
+    val k = if (r[at + RS_K] != NONE) r[at + RS_K] else r[at + RS_W]
+    if (!this.used(m, k, 2u32)) { break }
+    val s = this.nextUser(m, k, O_ADC)
+    if (s == NONE || !this.plainSum(m, s)) { break }
+    if (!two && this.limb(m, s, r)) {
+      if (r[r.len - ROW_STEP + RS_X] != k) { this.dropLimb(r); break }
+    } else {
+      val u = if (m.iA[s.toU64()] == k) m.iB[s.toU64()] else m.iA[s.toU64()]
+      if ((!two && n > 1u64) || !this.limb(m, u, r)) { break }
+      if (this.limbK(m, r) != k) { this.dropLimb(r); break }
+      two = true
+    }
+    n = n + 1u64
+  }
+  while (n >= 2u64) {
+    if (this.rowFits(m, r, n, two, k0 != NONE)) {
+      if (this.row.len == 0u64) { for (q in 0u64 until m.nLoc(f)) { this.row.push(0u32) } }
+      this.keepRow(m, r, n, two, k0)
+      return
+    }
+    n = n - 1u64
+  }
+}
+partial fun Isel.dropLimb(&this, r: &mut Buf<U32>) { for (q in 0u64 until ROW_STEP) { r.pop() } }
+
+// may the first n limbs of r be done as a row? Then its steps are marked FU_IN / FU_LATE.
+partial fun Isel.rowFits(&mut this, m: &M, r: &Buf<U32>, n: U64, two: Bool, k0: Bool): Bool {
+  for (q in 0u64 until n * ROW_STEP) {
+    val v = r[q]
+    val part = q % ROW_STEP
+    if (v != NONE && part != RS_HI && part != RS_LO && part != RS_X && this.fused[m.li(v.toU64())] != 0u8) { return false }
+  }
+  val late = (n - 1u64) * ROW_STEP
+  val end = if (r[late + RS_K] != NONE) r[late + RS_K] else r[late + RS_W]
+  this.markRow(m, r, n, FU_IN, FU_LATE)
+  var link = 0u64                      // the next limb whose first sum comes
+  var i = r[RS_U]
+  var ok = true
+  while (ok && i != end) {
+    if (i == NONE) { ok = false; break }
+    val ii = i.toU64()
+    val fu = this.fused[m.li(ii)]
+    if (fu != FU_IN && fu != FU_LATE) {
+      val op = m.iOp[ii]
+      if (!(op == O_CONST || op == O_LOAD || op == O_ZEXT || op == O_GADDR || op == O_ADD || op == O_MUL || op == O_UMULH)) { ok = false }
+      if (this.isLate(m, m.iA[ii]) || this.isLate(m, m.iB[ii]) || this.isLate(m, m.iC[ii])) { ok = false }
+    } else if (link < n && r[link * ROW_STEP + RS_U] == i) {
+      if (this.isLate(m, r[link * ROW_STEP + RS_LO]) || this.isLate(m, r[link * ROW_STEP + RS_X])) { ok = false }
+      link = link + 1u64
+    }
+    i = m.iNext[ii]
+  }
+  if (link != n) { ok = false }
+  if (!ok) { this.markRow(m, r, n, 0u8, 0u8) }
+  ok
+}
+partial fun Isel.isLate(&this, m: &M, v: U32): Bool = v != NONE && this.fused[m.li(v.toU64())] == FU_LATE
+partial fun Isel.markRow(&mut this, m: &M, r: &Buf<U32>, n: U64, inside: U8, late: U8) {
+  for (q in 0u64 until n * ROW_STEP) {
+    val part = q % ROW_STEP
+    if (r[q] != NONE && part != RS_HI && part != RS_LO && part != RS_X) { this.fused[m.li(r[q].toU64())] = if (part == RS_S) late else inside }
+  }
+}
+
+// record it: a first sum has 1, first?, x, lo; the last k has 2, its hi, how many s, then u, addend, s of each
+partial fun Isel.keepRow(&mut this, m: &M, r: &Buf<U32>, n: U64, two: Bool, k0: U32) {
+  this.markRow(m, r, n, 1u8, 1u8)
+  for (j in 0u64 until n) {
+    val at = j * ROW_STEP
+    this.row[m.li(r[at + RS_U].toU64())] = this.rows.len.truncU32()
+    this.fused[m.li(r[at + RS_U].toU64())] = FU_ROW
+    this.rows.push(1u32)
+    this.rows.push(if (j == 0u64) 1u32 else 0u32)
+    // (in a single chain x is the k before it, whose carry is in the flags: what is left is its hi)
+    this.rows.push(if (!two && j > 0u64) r[at - ROW_STEP + RS_HI] else r[at + RS_X])
+    this.rows.push(r[at + RS_LO])
+  }
+  val last = (n - 1u64) * ROW_STEP
+  val end = if (r[last + RS_K] != NONE) r[last + RS_K] else r[last + RS_W]
+  this.row[m.li(end.toU64())] = this.rows.len.truncU32()
+  this.fused[m.li(end.toU64())] = FU_ROW
+  this.rows.push(2u32)
+  this.rows.push(r[last + RS_HI])
+  val from = if (k0 != NONE) 0u64 else 1u64
+  this.rows.push(if (two) (n - from).truncU32() else 0u32)
+  if (two) {
+    for (j in from until n) {
+      this.rows.push(r[j * ROW_STEP + RS_U])
+      this.rows.push(if (j == 0u64) k0 else r[(j - 1u64) * ROW_STEP + RS_HI])
+      this.rows.push(r[j * ROW_STEP + RS_S])
+    }
+  }
+}
+
+partial fun Isel.rowInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
+  val at = this.row[m.li(i.toU64())].toU64()
+  if (this.rows[at] == 1u32) {
+    val x = this.regZ(m, mf, this.rows[at + 2u64])
+    val lo = this.reg(m, mf, this.rows[at + 3u64])
+    val d = this.reg(m, mf, i)
+    val z = this.e(mf, if (this.rows[at + 1u64] == 1u32) A_ADDS else A_ADCS, d, x, lo, 0u64, 1u64)
+    return
+  }
+  val hi = this.reg(m, mf, this.rows[at + 1u64])
+  val n = this.rows[at + 2u64].toU64()
+  val d = this.reg(m, mf, i)
+  if (n == 0u64) {
+    val z = this.e(mf, A_ADC, d, hi, 31u32, 0u64, 1u64)
+    return
+  }
+  val t = mf.newVreg(0u8)
+  val z1 = this.e(mf, A_ADC, t, hi, 31u32, 0u64, 1u64)
+  for (k in 0u64 until n) {
+    val u = this.reg(m, mf, this.rows[at + 3u64 + 3u64 * k])
+    val y = this.regZ(m, mf, this.rows[at + 4u64 + 3u64 * k])
+    val s = this.reg(m, mf, this.rows[at + 5u64 + 3u64 * k])
+    val z2 = this.e(mf, if (k == 0u64) A_ADDS else A_ADCS, s, u, y, 0u64, 1u64)
+  }
+  val z3 = this.e(mf, A_ADC, d, t, 31u32, 0u64, 1u64)
+}
