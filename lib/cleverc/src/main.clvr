@@ -243,6 +243,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   var program = mfEmptyModule(Bytes())
   var keys = Buf<U32>()
   var args = Buf<Bytes>()
+  if (have && !snap.only && !snap.fill(opts.jobs)) { have = false; note.why = "a damaged snapshot" }
   if (!have) {
     val u = mirrorUnitOf(fs,src.share(),opts,c,t)?
     val full = u.full.share()
@@ -272,7 +273,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   }
 
   val dtinput = n.keys
-  val pack = readBinary(fs,"$file.pack")
+  val pack = natReadPack(fs,"$file.pack",opts.jobs)
   var inc = NatIncr(newIncr())
   val tmp = "${r.out}.tmp${c.now()}"
   var clone = 0u64
@@ -292,13 +293,15 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   if (overlap) {
     val snapshot = snap.share()
     val stamps = snap.encodeStamps()
+    // the back end has the others
+    val few = (opts.jobs+2)/3
     scope {
-      val job = spawn { snapshot.encode(config,stamps) }
-      built = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,if (pack is Ok) pack.value.share() else Bytes(),inc)
+      val job = spawn { snapshot.encode(config,stamps,few) }
+      built = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,pack,inc)
       encoded = job.await()
     }
   } else {
-    built = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,if (pack is Ok) pack.value.share() else Bytes(),inc)
+    built = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,pack,inc)
   }
   val result = built
   if (result is Err) {
@@ -312,7 +315,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   // Ticket.save rejects files too recent to timestamp safely. Avoid a
   // second source expansion and hash when the index already proves this.
   for (j in 0u64 until snap.files.len) { if (snap.files[j].time == 0) { n.recent = true } }
-  val saved = natPublish(fs,c,"$file.pack",inc.pack,384)
+  val saved = natPublishPack(fs,c,"$file.pack",inc.pack,opts.jobs)
   val dtpack = c.now()
   if (r.pages) {
     val kept = natPublish(fs,c,"$file.pages",inc.x.dev.next,384)
@@ -322,9 +325,9 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     val stamps = snap.indexFiles(fs,r,wall)
     if (stamps != null) { snap.files = stamps }
   }
-  if (have && !overlap) { encoded = snap.encode(config,snap.encodeStamps()) }
+  if (have && encoded.len == 0) { encoded = snap.written(config,opts.jobs) }
   val dtencoded = c.now()
-  if (have) { val kept = natPublish(fs,c,"$file.snap",encoded,384) }
+  if (have && encoded.len != 0) { val kept = natPublish(fs,c,"$file.snap",encoded,384) }
   val dtend = c.now()
   val dtsave = t.tick(c)
   if (r.timing) {

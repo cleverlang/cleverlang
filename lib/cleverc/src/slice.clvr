@@ -2,7 +2,8 @@ package cleverc
 
 import self.pkg.*
 import self.flow.*
-import nat.{incrDigest,icSum,icSumTo,icSumJobs,IC_PATCH}
+import self.base.{SLAB_COPY,slabIs,slabPack,slabRead,slabWhole}
+import nat.{incrDigest,icSum,icSumTo,IC_PATCH}
 
 // The front end of an incremental build (`cleverc exe --cache DIR`).
 //
@@ -314,7 +315,8 @@ data Snap(
   val slice: Bytes,
   val said: Bytes,
   // Immutable storage for packed bodies. Nonempty bodies[j] overrides its range.
-  val backing: Bytes = Bytes(), val offsets: Buf<U64> = Buf<U64>(),val files: Buf<SourceStamp> = Buf<SourceStamp>(),
+  // file: if `backing` ends before the code of the functions, the compressed file, which has all (fill).
+  val backing: Bytes = Bytes(), val file: Bytes = Bytes(), val offsets: Buf<U64> = Buf<U64>(),val files: Buf<SourceStamp> = Buf<SourceStamp>(),
   // Absolute record, call list and stub offsets, then a final sentinel.
   val meta: Buf<U64> = Buf<U64>(),
   // Of the file this came from: the end of its first part, or 0, and what that has: where its source
@@ -530,8 +532,19 @@ partial fun Snap.changes(&this,stamps: &Bytes,whole: Bool,code: Bool): Bytes {
   }
   b
 }
-// The file, or the patch that makes it of the one this came from (natPublish).
-partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
+// Get the rest of `backing`. false: the file is damaged.
+suspend fun Snap.fill(&mut this,jobs: U64): Bool {
+  if (this.file.len == 0) { return true }
+  val file = this.file.share()
+  val have = this.backing.share()
+  val all = slabRead(file,have,true,jobs)
+  this.backing = all.share()
+  this.file = Bytes()
+  all.len == this.base
+}
+// The file, compressed (base/slab.clvr), or the patch that makes it of the one this came from (natPublish).
+// Empty: that takes all of `backing` (written).
+suspend fun Snap.encode(&this,config: &Bytes,stamps: &Bytes,jobs: U64): Bytes {
   if (this.base != 0) {
     var tail = this.changes(stamps,false,false)
     if (tail.len <= this.base/4+SNAP_SLACK) {
@@ -545,6 +558,7 @@ partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
       return p
     }
   }
+  if (this.file.len != 0) { return Bytes() }
   var size = this.src.len+1000000+this.backing.len
   for (j in 0u64 until this.bodies.len) { size += this.bodies[j].len+this.stubs[j].len+80 }
   var b = Buf<U8>.withCapacity(size)
@@ -614,7 +628,12 @@ partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
   var tail = this.changes(stamps,true,false)
   patch64(tail,0,icSum(tail,SNAP_TAIL) ^ b.loadLe64(24))
   b.append(tail)
-  b
+  slabPack(b,end,table+8*(this.bodies.len+1),jobs)
+}
+suspend fun Snap.written(&mut this,config: &Bytes,jobs: U64): Bytes {
+  val b = this.encode(config,this.encodeStamps(),jobs)
+  if (b.len != 0 || this.file.len == 0 || !this.fill(jobs)) { return b }
+  this.encode(config,this.encodeStamps(),jobs)
 }
 partial fun patch64(b: &mut Buf<U8>,at: U64,x: U64) { for (k in 0u64 until 8u64) { b[at+k] = (x >> (8*k)).truncU8() } }
 partial fun FReader.readBlobs(&mut this): Buf<Bytes> {
@@ -623,15 +642,21 @@ partial fun FReader.readBlobs(&mut this): Buf<Bytes> {
   for (j in 0u64 until n) { if (this.failed()) { break }; xs.push(this.readBlob()) }
   xs
 }
-suspend fun snapDecode(b: Bytes,config: &Bytes): Snap? {
-  if (b.len < SNAP_HEAD || !scIs(b,0,b"CLVSNAP7") || !scIs(b,8,config)) { return null }
-  val end = b.loadLe64(32)
-  if (end < SNAP_HEAD || end > b.len || b.len-end < SNAP_TAIL || b.loadLe64(end) != (icSumTo(b,end+SNAP_TAIL,b.len) ^ b.loadLe64(24))) { return null }
-  if (icSumJobs(b,SNAP_HEAD,end,6) != b.loadLe64(24)) { return null }
-  val tail = lpart(b,end,b.len)
-  snapRead(b,end,tail)
+// Each block of the file has its checksum, so there is none of the uncompressed first part to compare.
+suspend fun snapDecode(b: Bytes,config: &Bytes,jobs: U64): Snap? {
+  if (!slabWhole(b) || !scIs(b,SLAB_COPY,b"CLVSNAP7") || !scIs(b,SLAB_COPY+8,config)) { return null }
+  val end = b.loadLe64(SLAB_COPY+32)
+  val at = b.loadLe64(8)
+  if (end < SNAP_HEAD || end != b.loadLe64(16) || b.len-at < SNAP_TAIL+8 || b.loadLe64(at) != (icSumTo(b,at+SNAP_TAIL,b.len) ^ b.loadLe64(SLAB_COPY+24))) { return null }
+  val first = slabRead(b,Bytes(),false,jobs)
+  if (first.len < SNAP_HEAD) { return null }
+  val more = first.len < end
+  val tail = lpart(b,at,b.len)
+  var s = snapRead(first,end,tail) ?: return null
+  if (more) { s.file = b }
+  Some(s)
 }
-// b: the first part, up to `end`, and maybe more
+// b: the first part, up to `end`, or what is before the code of its functions
 partial fun snapRead(b: Bytes,end: U64,tail: &Bytes): Snap? {
   var r = mfReader(b)
   r.pos[0] = SNAP_HEAD
@@ -639,7 +664,7 @@ partial fun snapRead(b: Bytes,end: U64,tail: &Bytes): Snap? {
   s.base = end
   s.size = r.readCount()
   s.from = r.pos[0]
-  if (r.failed() || s.size > end-s.from) { return null }
+  if (r.failed() || s.size > r.bytes.len-s.from) { return null }
   r.pos[0] += s.size
   // the tail says what to replace in the source
   var t = mfReader(tail.toBuf())
@@ -724,7 +749,7 @@ partial fun snapRead(b: Bytes,end: U64,tail: &Bytes): Snap? {
   }
   s.know.push(r.pos[0])
   val table = r.pos[0]
-  if (r.failed() || table > end || n+1 > (end-table)/8) { return null }
+  if (r.failed() || table > r.bytes.len || n+1 > (r.bytes.len-table)/8) { return null }
   var prev = table+8*(n+1)
   for (j in 0u64 until n+1) {
     val off = r.bytes.loadLe64(table+8*j)
@@ -815,10 +840,12 @@ partial fun Snap.input(&mut this,keys: &mut Buf<U32>): FModule {
   m
 }
 fun putWord(w: &mut Buf<U32>,x: U64) { w.push(x.truncU32()); w.push((x >> 32).truncU32()) }
-partial fun snapWhole(m: &FModule,keys: &mut Buf<U32>): FModule? {
+suspend fun snapWhole(m: &FModule,keys: &mut Buf<U32>,jobs: U64): FModule? {
   if (m.packed.len < 2) { return null }
   val first = m.packed[m.packed.len-2].share()
-  val s = snapRead(first.code.share(),first.offset,m.packed[m.packed.len-1].code) ?: return null
+  val code = if (slabIs(first.code)) slabRead(first.code,Bytes(),true,jobs) else first.code.share()
+  if (code.len < SNAP_HEAD) { return null }
+  val s = snapRead(code,first.offset,m.packed[m.packed.len-1].code) ?: return null
   val all = s.all(keys)
   Some(all)
 }
@@ -861,7 +888,7 @@ partial fun Snap.few(&this,keys: &mut Buf<U32>): FModule {
     m.funcs.push(f)
     for (q in 0u64 until 4u64) { keys.push(this.keys[4*j+q]) }
   }
-  m.packed.push(FPacked(this.backing.share(),0,this.base))
+  m.packed.push(FPacked(if (this.file.len != 0) this.file.share() else this.backing.share(),0,this.base))
   m.packed.push(FPacked(this.changes(b"\x00",false,true),0))
   m
 }

@@ -417,7 +417,7 @@ suspend fun incrFront(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut
   x.note = SliceNote("no snapshot")
   val old = readBinary(fs,"${x.file}.snap")
   if (old is Ok) {
-    val s = snapDecode(old.value.share(),x.config)
+    val s = snapDecode(old.value.share(),x.config,opts.jobs)
     if (s != null) { x.snap = s; x.have = true }
   }
   x.opened = t.tick(c)
@@ -453,7 +453,7 @@ partial fun IncrFront.show(&this,err: &mut Out) {
   err.println("[source] indexed=${this.snap.files.len} reused=${this.indexed}".utf8)
   err.println("[slice] ${this.note.why}: funcs=${this.note.funcs} changed=${this.note.changed} bytes=${this.note.bytes} of ${this.src.len} stubs=${this.note.stubs}".utf8)
 }
-partial fun IncrFront.save(&mut this,fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,wall: U64,n: &mut NatStats) {
+suspend fun IncrFront.save(&mut this,fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,wall: U64,n: &mut NatStats) {
   // as in incrCommand: a ticket would refuse files as recent as these
   for (j in 0u64 until this.snap.files.len) { if (this.snap.files[j].time == 0) { n.recent = true } }
   if (!this.have) { return }
@@ -461,7 +461,9 @@ partial fun IncrFront.save(&mut this,fs: &mut Fs,r: &MirrorRequest,c: &mut Clock
     val stamps = this.snap.indexFiles(fs,r,wall)
     if (stamps != null) { this.snap.files = stamps }
   }
-  val kept = natPublish(fs,c,"${this.file}.snap",this.snap.encode(this.config,this.snap.encodeStamps()),384)
+  val config = this.config.share()
+  val b = this.snap.written(config,r.opts.jobs)
+  if (b.len != 0) { val kept = natPublish(fs,c,"${this.file}.snap",b,384) }
 }
 // The program for the LLVM route. After an edit the front end compiles a slice, and all else is from the
 // snapshot. At --dev and -O0 every pass on Flow works on one function, so the snapshot has the code that
@@ -477,7 +479,7 @@ suspend fun llvmUnit(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut 
   var u = MirrorUnit(front.src.share(),main,mfEmptyModule(Bytes()),env.core.share(),PassFacts(false))
   if (front.same) { return Ok(u) }
   if (front.have) {
-    u.full = front.snap.unit()
+    if (front.snap.fill(opts.jobs)) { u.full = front.snap.unit() }
     if (u.full.funcs.len == 0) { front.have = false; front.note.why = "a damaged snapshot" }
   }
   if (!front.have) {
