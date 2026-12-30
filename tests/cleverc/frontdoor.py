@@ -108,7 +108,8 @@ exit 37
     lean = root / "libexec/clever-lean"
     lean.parent.mkdir()
     shutil.copy2(mock, lean)
-    delegate("lsp", binary=link)
+    delegate("lsp", binary=link, CLEVER_ENGINE="lean")
+    delegate("prove", binary=link)
     lean.rename(front.with_name("clever-lean"))
     delegate("test", binary=front)
     fallback = root / ".lake/build/bin/clever"
