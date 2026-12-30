@@ -206,7 +206,8 @@ chmod 755 "$new/bin/"* || die 'could not make the programs executable'
 # The native front door and Lean CLI travel together. Older archives only
 # have bin/clever and no clever-lean checksum.
 if grep -q '^clever-lean =' "$new/toolchain.toml"; then
-    [ -x "$new/libexec/clever-lean" ] || die 'missing libexec/clever-lean'
+    [ -f "$new/libexec/clever-lean" ] || die 'missing libexec/clever-lean'
+    chmod 755 "$new/libexec/clever-lean" || die 'could not make libexec/clever-lean executable'
 fi
 version=$("$new/bin/clever" --version) || die 'clever --version failed'
 case "$version" in 'clever '[0-9]*) ;; *) die 'unexpected clever --version output' ;; esac
@@ -229,13 +230,16 @@ tilde() {
         *) printf '%s' "$1" ;;
     esac
 }
-std=${version##*std }
+case "$version" in
+    *'std '*) std=${version##*std }; std=${std%)} ;;
+    *) std=$(sed -n 's/^std = "\([^"]*\)"/\1/p' "$dest/toolchain.toml" | sed 's/^sha256://' | cut -c1-12) ;;
+esac
 v_inst=${top#clever-}
 v_inst=${v_inst%-"$platform"}
 ok "${version%% (*} installed in $(tilde "$dest")"
 if [ "$made_default" = 1 ]; then ok "clever and cleverc in $(tilde "$bin_dir") run it (the default toolchain)"
 else ok "the default toolchain stays $(readlink "$home/toolchains/current" | sed 's|.*/||'); run this one with clever +$v_inst"; fi
-ok "std ${std%)}, one version per toolchain"
+ok "std ${std:-bundled}, one version per toolchain"
 
 # ---- clever and cleverc in the bin directory: the toolchain shim -----------------------------
 # `clever` there is a small script that runs the toolchain the directory asks for (a
