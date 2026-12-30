@@ -203,6 +203,11 @@ fi
 # ---- into place -------------------------------------------------------------------------------
 [ -f "$new/bin/clever" ] && [ -f "$new/toolchain.toml" ] || die 'the archive is not a clever toolchain'
 chmod 755 "$new/bin/"* || die 'could not make the programs executable'
+# The native front door and Lean CLI travel together. Older archives only
+# have bin/clever and no clever-lean checksum.
+if grep -q '^clever-lean =' "$new/toolchain.toml"; then
+    [ -x "$new/libexec/clever-lean" ] || die 'missing libexec/clever-lean'
+fi
 version=$("$new/bin/clever" --version) || die 'clever --version failed'
 case "$version" in 'clever '[0-9]*) ;; *) die 'unexpected clever --version output' ;; esac
 

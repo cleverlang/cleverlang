@@ -4,12 +4,14 @@
 #   INSTALLER_DIR=../clever-install tools/release/pack.sh ...   also builds clever-install
 #
 #   clever-VERSION-PLATFORM/
-#     bin/clever          the Lean compiler and trust root (check, prove, run, build, ...)
+#     bin/clever          native front door (cleverc-nat)
+#     libexec/clever-lean Lean compiler and trust root (prove, build, ...)
 #     bin/cleverc         the self-hosted compiler's driver
 #     bin/cleverc-core    the self-hosted compiler (CleverLang compiled to native code)
 #     bin/cadical         the SAT solver of `proof by bv` (CaDiCaL, MIT, as Lean ships it)
 #     lib/std/            the standard library: one version per toolchain (SPEC-v3 §8.1)
 #     lib/runtime/        the C runtime
+#     Clever/Prelude/     native compiler inputs
 #     lib/prelude/        the intrinsic prelude, as source (cleverc --prelude)
 #     lib/tools/          proof_audit.lean (`clever prove --verify`)
 #     lib/cleverc.wasm    cleverc for the package registry and the browser
@@ -21,7 +23,8 @@
 # Writes OUT_DIR/clever-PLATFORM.tar.gz (+ .sha256: `HASH SIZE TOP`), the archive install.sh
 # installs, and a copy named with the version. With INSTALLER_DIR (the clever-install
 # package) it also writes OUT_DIR/clever-install-PLATFORM (+ .sha256), built by this
-# toolchain's clever with its kernel sandbox (`@sandbox`). `bin/clever` must be built (`lake build clever`); cleverc's
+# toolchain's clever with its kernel sandbox (`@sandbox`). Requires .lake/build/bin/clever
+# and lib/cleverc/out/cleverc-nat (override with CLEVERC_NAT). The legacy cleverc
 # core and wasm come from CLEVERC_DIR (out/stage2 or out/dev, out/wasm).
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -39,6 +42,8 @@ version=$(sed -n 's/^def version : String := "\(.*\)"$/\1/p' "$here/Clever/Toolc
 
 clever=$here/.lake/build/bin/clever
 [ -x "$clever" ] || { echo "pack: build it first: lake build clever" >&2; exit 2; }
+native=${CLEVERC_NAT:-$here/lib/cleverc/out/cleverc-nat}
+[ -x "$native" ] || { echo "pack: missing native front door: $native" >&2; exit 2; }
 core=$CC_DIR/out/stage2/cleverc-core
 [ -x "$core" ] || core=$CC_DIR/out/dev/cleverc-core
 [ -x "$core" ] || { echo "pack: no cleverc core in $CC_DIR/out/{stage2,dev}" >&2; exit 2; }
@@ -50,17 +55,20 @@ mkdir -p "$OUT"
 stage=$(mktemp -d "$OUT/.stage.XXXXXX")
 trap 'rm -rf "$stage"' 0
 T=$stage/$name
-mkdir -p "$T/bin" "$T/lib/std" "$T/lib/runtime" "$T/lib/prelude" "$T/lib/tools"
+mkdir -p "$T/bin" "$T/libexec" "$T/Clever/Prelude" "$T/lib/std" "$T/lib/runtime" "$T/lib/prelude" "$T/lib/tools"
 
-cp "$clever" "$T/bin/clever"
+cp "$native" "$T/bin/clever"
+cp "$clever" "$T/libexec/clever-lean"
 cp "$core" "$T/bin/cleverc-core"
 cp "$CC_DIR/bin/cleverc" "$T/bin/cleverc"
-strip -x "$T/bin/clever" "$T/bin/cleverc-core" 2>/dev/null || true
-chmod 755 "$T/bin/"*
+strip -x "$T/libexec/clever-lean" "$T/bin/cleverc-core" 2>/dev/null || true
+chmod 755 "$T/bin/"* "$T/libexec/clever-lean"
 cp "$here/lib/std/clever.toml" "$T/lib/std/"
 cp -R "$here/lib/std/src" "$T/lib/std/src"
 cp "$here"/runtime/* "$T/lib/runtime/"
 cp "$here"/Clever/Prelude/*.clvr "$T/lib/prelude/"
+# Native compiler inputs retain their checkout paths. Fs rejects symlinks.
+cp "$here"/Clever/Prelude/*.clvr "$T/Clever/Prelude/"
 cp "$here/tools/proof_audit.lean" "$T/lib/tools/"
 cp "$wasm" "$T/lib/cleverc.wasm"
 # the target packs of `--platform` (Clever/Cross.lean): both Linux targets and clang's
@@ -115,17 +123,17 @@ emb=$stage/embedded
 "$T/bin/clever" runtime "$emb" > /dev/null
 (cd "$emb/std" && find . -type f | sort) | while read -r rel; do
   rel=${rel#./}
-  cmp -s "$emb/std/$rel" "$T/lib/std/$rel" || { echo "pack: bin/clever embeds a different std/$rel: rebuild it (touch the module that include_str's it)" >&2; exit 1; }
+  cmp -s "$emb/std/$rel" "$T/lib/std/$rel" || { echo "pack: libexec/clever-lean embeds a different std/$rel: rebuild it (touch the module that include_str's it)" >&2; exit 1; }
 done
 (cd "$T/lib/std" && find . -type f | sort) | while read -r rel; do
   rel=${rel#./}
-  [ -f "$emb/std/$rel" ] || { echo "pack: bin/clever does not embed std/$rel: update Clever/Cli/Runtime.lean" >&2; exit 1; }
+  [ -f "$emb/std/$rel" ] || { echo "pack: libexec/clever-lean does not embed std/$rel: update Clever/Cli/Runtime.lean" >&2; exit 1; }
 done
 # The private I/O implementation is generated for this platform by the compiler.
 cp "$emb/clever_sys.inc" "$T/lib/runtime/"
 for f in "$emb"/*; do
   [ -f "$f" ] || continue
-  cmp -s "$f" "$T/lib/runtime/$(basename "$f")" || { echo "pack: bin/clever embeds a different runtime/$(basename "$f"): rebuild it" >&2; exit 1; }
+  cmp -s "$f" "$T/lib/runtime/$(basename "$f")" || { echo "pack: libexec/clever-lean embeds a different runtime/$(basename "$f"): rebuild it" >&2; exit 1; }
 done
 
 # the content hash of a package directory, as `clever` pins dependencies (Pkg.Load.contentHash)
@@ -168,6 +176,7 @@ lean = "$(sed -n 's|^leanprover/lean4:||p' "$here/lean-toolchain")"
 
 [sha256]
 clever = "$(sha "$T/bin/clever")"
+clever-lean = "$(sha "$T/libexec/clever-lean")"
 cleverc-core = "$(sha "$T/bin/cleverc-core")"
 cleverc-wasm = "$(sha "$T/lib/cleverc.wasm")"
 EOF
