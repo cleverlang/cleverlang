@@ -1,0 +1,141 @@
+// Programs for lib/nat's shrink-wrapped frames on AArch64 (shrinkFrameA64 in src/emit_a64.clvr): functions
+// that return early, before the calls that need callee-saved registers and a frame. Every one is called so
+// that each way through it is taken, from a caller that has its own values in callee-saved registers.
+
+// opaque enough to stay a call
+fun mix(a: U64, n: U64): U64 decreases (n) {
+  if (n == 0u64) { return a *% 0x9E3779B97F4A7C15u64 }
+  mix((a ^ (a >> 7u64)) +% n, n - 1u64) ^ n
+}
+fun fill(n: U64): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(mix(i, 3u64) & 0xFFFFu64) }
+  b
+}
+
+// the drop worker: the test of the loop is the early return, and calls come back to it
+partial fun drain(work: &mut Buf<U64>, seen: &mut U64): U64 {
+  var s = 0u64
+  while (work.len != 0u64) {
+    val x = work[work.len - 1u64]
+    work.pop()
+    seen = seen + 1u64
+    s = s ^ mix(x, 2u64)
+    if (x > 40u64 && (x & 3u64) == 0u64) { work.push(x / 2u64); work.push(x / 3u64) }
+  }
+  s
+}
+// returns nothing, so that nothing but the arguments is set up before the test
+partial fun drainAll(work: &mut Buf<U64>, seen: &mut Buf<U64>) {
+  while (work.len != 0u64) {
+    val x = work[work.len - 1u64]
+    work.pop()
+    seen.push(mix(x, 2u64))
+    if (x > 40u64) { work.push(x / 3u64) }
+  }
+}
+
+// one test, a constant result
+partial fun constant(a: U64, b: U64): U64 {
+  if (a == 0u64) { return 7u64 }
+  val x = mix(a, 4u64)
+  val y = mix(b, 5u64)
+  x ^ y ^ a ^ (b << 1u64)
+}
+// the early result is an argument that is not the first
+partial fun argument(a: U64, b: U64, c: U64): U64 {
+  if (a > b) { return c }
+  val x = mix(c, 4u64)
+  x +% mix(x ^ a, 3u64) +% a *% b +% c
+}
+// several tests in a row, some on values that are read again behind the calls
+partial fun guards(b: &Buf<U64>, i: U64, k: U64): U64 {
+  if (i >= b.len) { return 1u64 }
+  val x = b[i]
+  if (x == k) { return x +% 2u64 }
+  if (i + 1u64 >= b.len) { return x ^ k }
+  val y = b[i + 1u64]
+  if (y > x) { return y - x }
+  mix(x, 3u64) ^ mix(y, 4u64) ^ mix(k, 2u64) ^ x ^ (y << 3u64) ^ b.len
+}
+// a value loaded before the test and used after the calls
+partial fun loaded(b: &mut Buf<U64>, k: U64): U64 {
+  val n = b.len
+  if (n < 3u64) { return n }
+  val a = mix(k, 3u64)
+  b.push(a)
+  val c = mix(a, 2u64)
+  b.push(c)
+  a ^ c ^ n ^ (b.len << 8u64) ^ k
+}
+// a loop with calls, its counter and sum behind a test
+partial fun looped(n: U64, k: U64): U64 {
+  if (n == k) { return 0u64 }
+  var s = k
+  for (i in 0u64 until n) { s = s ^ mix(s +% i, i & 3u64) }
+  s +% n
+}
+// both ways reach the same end, with a result of their own
+partial fun ends(a: U64, b: U64, c: U64): U64 {
+  var r = 0u64
+  if (a != 0u64) {
+    r = 5u64
+    if (mix(a, 3u64) & 1u64 != 0u64) {
+      r = mix(b, 2u64) ^ mix(c, 1u64) ^ b
+      if (r & 2u64 == 0u64) { r = 0u64 }
+    }
+  }
+  r
+}
+partial fun floats(a: F64, b: F64, k: U64): F64 {
+  if (k == 0u64) { return b }
+  val x = mix(k, 3u64) & 1023u64
+  val y = mix(x, 2u64) & 1023u64
+  a * x.toF64() + b * y.toF64() + a
+}
+// many arguments, so that few registers are free
+partial fun crowded(a: U64, b: U64, c: U64, d: U64, e: U64, f: U64, g: U64, h: U64): U64 {
+  if (a ^ b == c) { return d }
+  if (e < f) { return g +% h }
+  val x = mix(a, 1u64) ^ mix(b, 2u64) ^ mix(c, 3u64) ^ mix(d, 4u64)
+  x ^ a ^ (b << 1u64) ^ (c << 2u64) ^ (d << 3u64) ^ (e << 4u64) ^ (f << 5u64) ^ (g << 6u64) ^ (h << 7u64)
+}
+
+export partial fun drops(n: U64, k: U64): U64 {
+  var b = fill(n)
+  var seen = 0u64
+  var log = Buf<U64>()
+  var s = k
+  for (i in 0u64 until 4u64) {
+    s = s *% 31u64 +% drain(b, seen)
+    if ((i & 1u64) == 0u64) { for (j in 0u64 until k) { b.push(s & 0xFFFu64) } }
+    drainAll(b, log)
+    s = s ^ (i << 9u64) ^ log.len
+  }
+  for (i in 0u64 until log.len) { s = s *% 33u64 ^ log[i] }
+  s +% seen
+}
+// live across every call: what the callees must keep
+export partial fun callers(n: U64, k: U64): U64 {
+  var b = fill(n)
+  var s1 = k; var s2 = n; var s3 = 3u64; var s4 = 4u64; var s5 = 5u64
+  for (i in 0u64 until 6u64) {
+    s1 = s1 *% 3u64 +% constant(i & 1u64, k)
+    s2 = s2 *% 5u64 +% argument(i, k, s1)
+    s3 = s3 *% 7u64 +% guards(b, i, k)
+    s4 = s4 *% 9u64 +% loaded(b, i)
+    s5 = s5 *% 11u64 +% looped(i, k)
+    s1 = s1 ^ ends(i & 3u64, s2, s3)
+    s2 = s2 ^ crowded(i, k, i ^ (k & 3u64), s1, n, i, s3, s4)
+  }
+  s1 ^ (s2 *% 3u64) ^ (s3 *% 5u64) ^ (s4 *% 7u64) ^ (s5 *% 11u64) ^ b.len
+}
+export partial fun fcallers(n: U64, k: U64): U64 {
+  var s = 1.5f64
+  var t = 0.25f64
+  for (i in 0u64 until n) {
+    s = s + floats(t, s, (i +% k) & 1u64)
+    t = t * 0.5f64 + floats(s, t, i & 2u64) * 0.125f64
+  }
+  s.toBits() ^ t.toBits()
+}
