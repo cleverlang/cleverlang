@@ -8,6 +8,7 @@ import Clever.Flow.CoWHoist
 import Clever.Flow.PushStrip
 import Clever.Flow.ByteLoop
 import Clever.Flow.SmallAgg
+import Clever.Flow.ParConstProp
 import Clever.Flow.PostCheck
 import Clever.Par
 import Std.Data.HashMap
@@ -3236,6 +3237,21 @@ def optimizeFull (m : Module) (wasm : Bool := false) (opts : Options := {}) :
         match PostCheck.check f g with
         | .ok _ => none
         | .error e => some s!"translation validation: {g.name}: after SmallAgg: {e}"
+      if let some e := bad then
+        if opts.tvStrict then throw e else pure m
+      else if changed.isEmpty then pure m'
+      else
+        let facts : Facts := { boolSelect := wasm, useFacts := opts.on "facts" }
+        pure { m' with funcs := m'.funcs.map fun f =>
+            if changed.contains f.name then prune (foldFunc facts f).1 else f }
+  -- Propagate constant `par for` captures into single-site worker thunks
+  let m ← if !opts.on "fold" then pure m else
+      let (m', changed) := ParConstProp.runModule m
+      let bad := if !opts.validate then none else (m.funcs.zip m'.funcs).findSome? fun (f, g) =>
+        if !changed.contains g.name then none else
+        match PostCheck.check f g with
+        | .ok _ => none
+        | .error e => some s!"translation validation: {g.name}: after ParConstProp: {e}"
       if let some e := bad then
         if opts.tvStrict then throw e else pure m
       else if changed.isEmpty then pure m'

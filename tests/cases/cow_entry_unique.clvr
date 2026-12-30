@@ -1,0 +1,158 @@
+// Interprocedural entry-unique `&mut Buf` and `&mut Record.<Buf field>` propagation:
+// - unique callers elide CoW checks inside internal helpers (including while loops and rehash moves)
+// - mixed unique + shared callers, internal `.share()`, and shared record fields MUST keep CoW.
+
+data PairBuf(val ks: Buf<U64>, val vs: Buf<U64>)
+
+partial fun fillUnique(a: &mut Buf<U64>, step: U64) {
+  var i = 0u64
+  while (i < a.len) {
+    a[i] = i *% step +% 1u64
+    i = i +% 1u64
+  }
+}
+
+partial fun fillMaybeShared(a: &mut Buf<U64>, add: U64) {
+  var i = 0u64
+  while (i < a.len) {
+    a[i] = a[i] +% add
+    i = i +% 1u64
+  }
+}
+
+partial fun shareInsideAndMut(a: &mut Buf<U64>): U64 {
+  val snap = a.share()
+  if (a.len > 0u64) { a[0u64] = 999u64 }
+  if (snap.len > 0u64) { snap[0u64] } else { 0u64 }
+}
+
+partial fun rehashPair(p: &mut PairBuf, newCap: U64) {
+  var nk = Buf<U64>.zeros(newCap)
+  var nv = Buf<U64>.zeros(newCap)
+  val n = if (p.ks.len < newCap) { p.ks.len } else { newCap }
+  for (i in 0u64 until n) {
+    nk[i] = p.ks[i]
+    nv[i] = p.vs[i]
+  }
+  p.ks = nk
+  p.vs = nv
+}
+
+partial fun mutatePair(p: &mut PairBuf, idx: U64, k: U64, v: U64) {
+  if (idx >= p.ks.len) { rehashPair(p, idx +% 1u64) }
+  p.ks[idx] = k
+  p.vs[idx] = v
+}
+
+partial fun mutatePairMaybeShared(p: &mut PairBuf, idx: U64, k: U64) {
+  if (idx < p.ks.len) { p.ks[idx] = k }
+}
+
+fun sumBuf(a: &Buf<U64>): U64 {
+  var s = 0u64
+  for (i in 0u64 until a.len) { s = s +% a[i] }
+  s
+}
+
+export partial fun testUnique(n: U64): U64 {
+  var a = Buf<U64>.zeros(n)
+  fillUnique(a, 3u64)
+  sumBuf(a)
+}
+
+export partial fun testMixedShared(n: U64): U64 {
+  var a = Buf<U64>.zeros(n)
+  fillUnique(a, 2u64)
+  // Unique call site
+  fillMaybeShared(a, 1u64)
+  // Shared call site: snap must stay unchanged!
+  val snap = a.share()
+  fillMaybeShared(a, 100u64)
+  sumBuf(snap) *% 10000u64 +% sumBuf(a)
+}
+
+export partial fun testCalleeShares(n: U64): U64 {
+  var a = Buf<U64>.zeros(n)
+  fillUnique(a, 5u64)
+  val before = shareInsideAndMut(a)
+  before *% 10000u64 +% (if (a.len > 0u64) { a[0u64] } else { 0u64 })
+}
+
+export partial fun testRecordRehash(n: U64): U64 {
+  var p = PairBuf(Buf<U64>.zeros(2u64), Buf<U64>.zeros(2u64))
+  for (i in 0u64 until n) {
+    mutatePair(p, i, i +% 10u64, i *% 2u64)
+  }
+  sumBuf(p.ks) *% 1000u64 +% sumBuf(p.vs)
+}
+
+export partial fun testRecordFieldShared(n: U64): U64 {
+  var p = PairBuf(Buf<U64>.zeros(n), Buf<U64>.zeros(n))
+  for (i in 0u64 until n) { p.ks[i] = i +% 1u64 }
+  val snap = p.ks.share()
+  mutatePairMaybeShared(p, 0u64, 500u64)
+  sumBuf(snap) *% 10000u64 +% sumBuf(p.ks)
+}
+
+partial fun mutateAfterBreak(a: &mut Buf<U64>) {
+  if (a.len > 0u64) { a[0u64] = 777u64 }
+}
+
+export partial fun testBreakAfterShare(n: U64): U64 {
+  var a = Buf<U64>.zeros(n)
+  for (i in 0u64 until n) { a[i] = i +% 1u64 }
+  var snap = Buf<U64>()
+  var i = 0u64
+  while (i < n) {
+    if (i == 2u64) {
+      snap = a.share()
+      break
+    }
+    a[0u64] = a[0u64] +% 10u64
+    i = i +% 1u64
+  }
+  mutateAfterBreak(a)
+  val s0 = if (snap.len > 0u64) { snap[0u64] } else { 0u64 }
+  val a0 = if (a.len > 0u64) { a[0u64] } else { 0u64 }
+  s0 *% 10000u64 +% a0
+}
+
+partial fun mutateAfterForBreak(a: &mut Buf<U64>) {
+  if (a.len > 0u64) { a[0u64] = 888u64 }
+}
+
+export partial fun testForBreakAfterShare(n: U64): U64 {
+  var a = Buf<U64>.zeros(n)
+  for (i in 0u64 until n) { a[i] = i +% 5u64 }
+  var snap = Buf<U64>()
+  for (i in 0u64 until n) {
+    if (i == 1u64) {
+      snap = a.share()
+      break
+    }
+    var j = 0u64
+    while (j < 2u64) {
+      a[0u64] = a[0u64] +% 1u64
+      j = j +% 1u64
+      break
+    }
+  }
+  mutateAfterForBreak(a)
+  val s0 = if (snap.len > 0u64) { snap[0u64] } else { 0u64 }
+  val a0 = if (a.len > 0u64) { a[0u64] } else { 0u64 }
+  s0 *% 10000u64 +% a0
+}
+
+partial fun bumpUniqueAfterBreak(a: &mut Buf<U64>) {
+  if (a.len > 0u64) { a[0u64] = a[0u64] +% 100u64 }
+}
+
+export partial fun testBreakWithoutShare(n: U64): U64 {
+  var a = Buf<U64>.zeros(n)
+  for (i in 0u64 until n) {
+    if (i == 2u64) { break }
+    a[0u64] = a[0u64] +% 3u64
+  }
+  bumpUniqueAfterBreak(a)
+  if (a.len > 0u64) { a[0u64] } else { 0u64 }
+}

@@ -1,0 +1,361 @@
+package cleverc
+
+// ParConstProp: propagate compile-time constant captures (scalars, rodata addresses, and
+// constant read-only stack aggregates) from a unique `FI.Par` site into its `$thunk` body.
+// Because `parRegion` outlines the thunk before `opt_fold` runs, folded constants like
+// `val aaF = AA.toF64()` or `val cam = Vec3(...)` would otherwise cross the runtime
+// `par` boundary as opaque loads from `parctx`.
+
+// kind: 1 = scalar immediate (val v), 2 = existing DataAddr (val data), 3 = constant alloca (val agg)
+data MfParCap(val off: U64,val w: U64,val kind: U8,val v: FOp,val seg: Bytes,val agg: U64)
+data MfParSite(val caller: U64,val thunk: U64,val body: U64,val idx: U64,val ctx: U64)
+
+partial fun mfCountParRefs(bs: &Buf<Buf<FI>>,id: U64,names: &FlowIndex,parCnt: &mut Buf<U64>,dirCnt: &mut Buf<U64>,
+    caller: U64,sites: &mut Buf<MfParSite>) {
+  val xs = bs[id].share()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Par) {
+      val z = names.find(i.name)
+      if (z != 0) {
+        parCnt[z-1] += 1
+        if (i.ctx.w == 0) { sites.push(MfParSite(caller,z-1,id,j,i.ctx.v.truncU64())) }
+      }
+    } else if (i is FI.Direct) {
+      val z = names.find(i.name)
+      if (z != 0) { dirCnt[z-1] += 1 }
+    } else if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { mfCountParRefs(bs,ids[k],names,parCnt,dirCnt,caller,sites) }
+    }
+  }
+}
+
+// Check that `ctx` (param 0 of thunk) is ONLY used as base of fixed-offset FI.Load instructions.
+partial fun mfCtxLoadsOnly(bs: &Buf<Buf<FI>>,id: U64,ctx: U64): Bool {
+  val xs = bs[id].share()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Load) {
+      if (i.d == ctx || lis(i.addr.index,ctx)) { return false }
+      if (lis(i.addr.base,ctx) && (i.addr.index.w != 255 || i.addr.scale != 0)) { return false }
+    } else if (mfIsCompound(i)) {
+      if ((i is FI.Ite && lis(i.cond,ctx)) || (i is FI.Switch && lis(i.cond,ctx))) { return false }
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { if (!mfCtxLoadsOnly(bs,ids[k],ctx)) { return false } }
+    } else {
+      var ids = Buf<U64>()
+      mfReadsI(i,ids)
+      mfWritesI(i,ids)
+      if (mfHas(ids,ctx)) { return false }
+    }
+  }
+  true
+}
+
+// Collect unique DataAddr definitions and Alloca info (size, align) in a caller function.
+data MfCallerDefs(val isAlloca: Bytes,val allocSize: Buf<U64>,val allocAlign: Buf<U64>,
+  val hasData: Bytes,val dataName: Buf<Bytes>)
+partial fun mfScanCallerDefsGo(bs: &Buf<Buf<FI>>,id: U64,d: &mut MfCallerDefs,writeCnt: &mut Buf<U64>) {
+  val xs = bs[id].share()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    var ws = Buf<U64>()
+    mfWritesI(i,ws)
+    for (k in 0u64 until ws.len) { if (ws[k] < writeCnt.len) { writeCnt[ws[k]] += 1 } }
+    if (i is FI.Alloca) {
+      if (i.d < d.isAlloca.len) {
+        d.isAlloca[i.d] = 1
+        d.allocSize[i.d] = i.size
+        d.allocAlign[i.d] = i.align
+      }
+    } else if (i is FI.DataAddr) {
+      if (i.d < d.hasData.len) {
+        d.hasData[i.d] = 1
+        d.dataName[i.d] = i.name.share()
+      }
+    } else if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { mfScanCallerDefsGo(bs,ids[k],d,writeCnt) }
+    }
+  }
+}
+partial fun mfScanCallerDefs(bs: &Buf<Buf<FI>>,f: &FFunc): MfCallerDefs {
+  val n = mfNext(f)
+  var d = MfCallerDefs(Bytes.zeros(n),Buf<U64>.zeros(n),Buf<U64>.zeros(n),Bytes.zeros(n),Buf<Bytes>())
+  for (j in 0u64 until n) { d.dataName.push(Bytes()) }
+  var writeCnt = Buf<U64>.zeros(n)
+  mfScanCallerDefsGo(bs,f.body,d,writeCnt)
+  for (j in 0u64 until n) {
+    if (writeCnt[j] != 1) { d.isAlloca[j] = 0; d.hasData[j] = 0 }
+  }
+  d
+}
+
+partial fun mfParPureBetween(i: &FI,defs: &MfCallerDefs,ctx: U64): Bool {
+  if ((i is FI.Bin) || (i is FI.Not) || (i is FI.Zext) || (i is FI.Trunc) || (i is FI.Sext) ||
+      (i is FI.Select) || (i is FI.Mov) || (i is FI.DataAddr) || (i is FI.Addr) ||
+      (i is FI.Load) || (i is FI.Vload) || (i is FI.Assume) || (i is FI.Alloca)) { return true }
+  if (i is FI.Store) {
+    if (i.addr.base.w == 0) {
+      val b = i.addr.base.v.truncU64()
+      if (b != ctx && b < defs.isAlloca.len && defs.isAlloca[b] != 0) { return true }
+    }
+  }
+  false
+}
+
+partial fun mfHasCapOff(caps: &Buf<MfParCap>,off: U64): Bool {
+  for (j in 0u64 until caps.len) { if (caps[j].off == off) { return true } }
+  false
+}
+
+// Collect constant captures stored to `[ctx + off]` immediately preceding `FI.Par` in `bs[body]`.
+partial fun mfCollectParCaps(bs: &Buf<Buf<FI>>,site: &MfParSite,defs: &MfCallerDefs): Buf<MfParCap> {
+  var caps = Buf<MfParCap>()
+  var seen = Buf<U64>()
+  val xs = bs[site.body].share()
+  var j = site.idx
+  while (j > 0) {
+    j -= 1
+    val i = xs[j].share()
+    if (i is FI.Store && lis(i.addr.base,site.ctx)) {
+      if (i.addr.index.w != 255 || i.addr.scale != 0) { break }
+      val off = i.addr.offset
+      if (!mfHas(seen,off)) {
+        seen.push(off)
+        if (i.v.w != 0 && i.v.w != 255) {
+          caps.push(MfParCap(off,i.w,1,i.v,Bytes(),0))
+        } else if (i.w == 64 && i.v.w == 0) {
+          val id = i.v.v.truncU64()
+          if (id < defs.hasData.len && defs.hasData[id] != 0) {
+            caps.push(MfParCap(off,64,2,mfAbsent(),defs.dataName[id].share(),0))
+          } else if (id < defs.isAlloca.len && defs.isAlloca[id] != 0 &&
+              defs.allocSize[id] > 0 && defs.allocSize[id] <= 1024) {
+            caps.push(MfParCap(off,64,3,mfAbsent(),Bytes(),id))
+          }
+        }
+      }
+    } else if (!mfParPureBetween(i,defs,site.ctx)) {
+      break
+    }
+  }
+  caps
+}
+
+// Try to reconstruct exact constant bytes of stack alloca `agg` from the caller's top-level body
+// (entering linear `FI.Block` wrappers from inlining) up to the `FI.Par` site.
+partial fun mfFindData(m: &FModule,name: &Bytes): U64 {
+  for (j in 0u64 until m.datas.len) { if (feq(m.datas[j].name,name)) { return j+1 } }
+  0
+}
+partial fun mfWriteLe(bytes: &mut Bytes,off: U64,w: U64,v: U128) {
+  val nb = mfBytes(w)
+  var x = v
+  for (k in 0u64 until nb) {
+    bytes[off+k] = (x & 255u128).truncU8()
+    x = x >> 8u128
+  }
+}
+partial fun mfMentionsId(bs: &Buf<Buf<FI>>,id: U64,target: U64): Bool {
+  val xs = bs[id].share()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    var ids = Buf<U64>()
+    mfReadsI(i,ids)
+    mfWritesI(i,ids)
+    if (mfHas(ids,target)) { return true }
+    if (mfIsCompound(i)) {
+      val ch = mfChildren(i)
+      for (k in 0u64 until ch.len) { if (mfMentionsId(bs,ch[k],target)) { return true } }
+    }
+  }
+  false
+}
+// Returns: 0 = failed (non-constant / escaped), 1 = ok (continue), 2 = reached FI.Par site.
+partial fun mfEvalConstAgg(m: &FModule,bs: &Buf<Buf<FI>>,bid: U64,site: &MfParSite,defs: &MfCallerDefs,
+    agg: U64,sz: U64,bytes: &mut Bytes,inBlock: Bool,blkLabel: &Bytes): U8 {
+  val xs = bs[bid].share()
+  for (j in 0u64 until xs.len) {
+    if (bid == site.body && j == site.idx) { return 2 }
+    val i = xs[j].share()
+    if (i is FI.Alloca && i.d == agg) { continue }
+    if (i is FI.Store && lis(i.addr.base,agg)) {
+      if (i.addr.index.w != 255 || i.addr.scale != 0 || i.v.w == 0 || i.v.w == 255) { return 0 }
+      val nb = mfBytes(i.w)
+      if (nb == 0 || i.addr.offset+nb > sz) { return 0 }
+      mfWriteLe(bytes,i.addr.offset,i.w,i.v.v)
+      continue
+    }
+    if (i is FI.Store && lis(i.addr.base,site.ctx) && lis(i.v,agg)) { continue }
+    if (i is FI.Memset && lis(i.dst.base,agg)) {
+      if (i.dst.index.w != 255 || i.dst.scale != 0 || i.dst.offset+i.size > sz) { return 0 }
+      for (k in 0u64 until i.size) { bytes[i.dst.offset+k] = i.byte.truncU8() }
+      continue
+    }
+    if (i is FI.Memcpy && lis(i.dst.base,agg)) {
+      if (i.dst.index.w != 255 || i.dst.scale != 0 || i.src.index.w != 255 || i.src.scale != 0) { return 0 }
+      if (i.dst.offset+i.size > sz || i.src.base.w != 0) { return 0 }
+      val sid = i.src.base.v.truncU64()
+      if (sid >= defs.hasData.len || defs.hasData[sid] == 0) { return 0 }
+      val di = mfFindData(m,defs.dataName[sid])
+      if (di == 0) { return 0 }
+      val srcBytes = m.datas[di-1].bytes.share()
+      if (i.src.offset+i.size > srcBytes.len) { return 0 }
+      for (k in 0u64 until i.size) { bytes[i.dst.offset+k] = srcBytes[i.src.offset+k] }
+      continue
+    }
+    if (i is FI.Block) {
+      if (!mfMentionsId(bs,i.body,agg) && !(i.body == site.body)) {
+        // does not mention agg; still check if site.body is inside it
+        if (!mfMentionsId(bs,i.body,site.ctx)) { continue }
+      }
+      val r = mfEvalConstAgg(m,bs,i.body,site,defs,agg,sz,bytes,true,i.label)
+      if (r != 1) { return r }
+      continue
+    }
+    if (inBlock && i is FI.Br && feq(i.label,blkLabel) && j+1 == xs.len) { return 1 }
+    if (mfIsCompound(i)) {
+      val ch = mfChildren(i)
+      for (k in 0u64 until ch.len) { if (mfMentionsId(bs,ch[k],agg)) { return 0 } }
+      continue
+    }
+    var ids = Buf<U64>()
+    mfReadsI(i,ids)
+    mfWritesI(i,ids)
+    if (mfHas(ids,agg)) {
+      // Allow pure loads from agg (does not mutate agg)
+      if (i is FI.Load && lis(i.addr.base,agg) && i.d != agg && !lis(i.addr.index,agg)) { continue }
+      return 0
+    }
+  }
+  1
+}
+
+// Check that every local `dest` loaded from `[ctx + off]` in `thunk` is read-only & non-escaping.
+partial fun mfCollectSlotDests(bs: &Buf<Buf<FI>>,id: U64,ctx: U64,off: U64,out: &mut Buf<U64>) {
+  val xs = bs[id].share()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Load && i.w == 64 && lis(i.addr.base,ctx) && i.addr.index.w == 255 && i.addr.scale == 0 && i.addr.offset == off) {
+      if (!mfHas(out,i.d)) { out.push(i.d) }
+    } else if (mfIsCompound(i)) {
+      val ch = mfChildren(i)
+      for (k in 0u64 until ch.len) { mfCollectSlotDests(bs,ch[k],ctx,off,out) }
+    }
+  }
+}
+partial fun mfSlotReadOnly(sets: &MfParamSets,bs: &Buf<Buf<FI>>,thunk: &FFunc,dests: &Buf<U64>): Bool {
+  if (dests.len == 0) { return false }
+  val n = mfNext(thunk)
+  var taint = Bytes.zeros(n)
+  for (j in 0u64 until dests.len) { if (dests[j] < n) { taint[dests[j]] = 1 } }
+  val uses = mfUses(sets.names,bs,thunk.body)
+  var ch = true
+  while (ch) {
+    ch = false
+    for (j in 0u64 until uses.len) {
+      val u = uses[j]
+      if (u.kind == 2 && u.id < n && taint[u.id] != 0 && u.target < n && taint[u.target] == 0) {
+        taint[u.target] = 1
+        ch = true
+      }
+    }
+  }
+  for (j in 0u64 until uses.len) {
+    val u = uses[j]
+    if (u.id >= n || taint[u.id] == 0) { continue }
+    if (u.kind == 1 || u.kind == 4) { return false }
+    if (u.kind == 3) {
+      if (mfMay(sets.written,u.extra,u.target) || mfMay(sets.kept,u.extra,u.target)) { return false }
+    }
+  }
+  true
+}
+
+partial fun mfRewriteParLoads(bs: &mut Buf<Buf<FI>>,id: U64,ctx: U64,caps: &Buf<MfParCap>,did: &mut Bool): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Load && lis(i.addr.base,ctx) && i.addr.index.w == 255 && i.addr.scale == 0) {
+      var hit = false
+      for (k in 0u64 until caps.len) {
+        val c = caps[k].share()
+        if (c.off == i.addr.offset && c.w == i.w) {
+          if (c.kind == 1) { out.push(FI.Mov(i.d,c.v)); hit = true; did = true; break }
+          if (c.kind == 2) { out.push(FI.DataAddr(i.d,c.seg.share())); hit = true; did = true; break }
+        }
+      }
+      if (!hit) { out.push(i) }
+    } else if (mfIsCompound(i)) {
+      var ch = mfChildren(i)
+      for (k in 0u64 until ch.len) { ch[k] = mfRewriteParLoads(bs,ch[k],ctx,caps,did) }
+      out.push(mfRebuild(i,ch))
+    } else {
+      out.push(i)
+    }
+  }
+  mfBody(bs,out)
+}
+
+partial fun mfParConstProp(m: &mut FModule): Bytes {
+  val n = m.funcs.len
+  var changed = Bytes.zeros(n)
+  val names = mfNames(m)
+  var parCnt = Buf<U64>.zeros(n)
+  var dirCnt = Buf<U64>.zeros(n)
+  var sites = Buf<MfParSite>()
+  for (j in 0u64 until n) {
+    mfCountParRefs(m.bodies,m.funcs[j].body,names,parCnt,dirCnt,j,sites)
+  }
+  if (sites.len == 0) { return changed }
+  var setsReady = false
+  var sets = MfParamSets(flowIndex(0),Buf<Bytes>(),Buf<Bytes>())
+  for (si in 0u64 until sites.len) {
+    val site = sites[si]
+    val tj = site.thunk
+    if (parCnt[tj] != 1 || dirCnt[tj] != 0) { continue }
+    var thunk = m.funcs[tj].share()
+    if (thunk.exportName.present || thunk.hw.present || thunk.params.len == 0) { continue }
+    val ctxParam = thunk.params[0]
+    if (!mfCtxLoadsOnly(m.bodies,thunk.body,ctxParam)) { continue }
+    val caller = m.funcs[site.caller].share()
+    val defs = mfScanCallerDefs(m.bodies,caller)
+    if (site.ctx >= defs.isAlloca.len || defs.isAlloca[site.ctx] == 0) { continue }
+    val rawCaps = mfCollectParCaps(m.bodies,site,defs)
+    if (rawCaps.len == 0) { continue }
+    var caps = Buf<MfParCap>()
+    for (k in 0u64 until rawCaps.len) {
+      val c = rawCaps[k].share()
+      if (c.kind == 1 || c.kind == 2) {
+        caps.push(c)
+      } else if (c.kind == 3) {
+        var dests = Buf<U64>()
+        mfCollectSlotDests(m.bodies,thunk.body,ctxParam,c.off,dests)
+        if (dests.len == 0) { continue }
+        if (!setsReady) { sets = mfParamSets(m); setsReady = true }
+        if (!mfSlotReadOnly(sets,m.bodies,thunk,dests)) { continue }
+        val sz = defs.allocSize[c.agg]
+        var bytes = Bytes.zeros(sz)
+        val res = mfEvalConstAgg(m,m.bodies,caller.body,site,defs,c.agg,sz,bytes,false,Bytes())
+        if (res == 2) {
+          val al = if (defs.allocAlign[c.agg] < 8) 8u64 else defs.allocAlign[c.agg]
+          val dname = ll2(b"clv$parconst$",lnum(m.datas.len))
+          m.datas.push(FData(dname.share(),bytes,al))
+          caps.push(MfParCap(c.off,64,2,mfAbsent(),dname,0))
+        }
+      }
+    }
+    if (caps.len == 0) { continue }
+    var did = false
+    val body = mfRewriteParLoads(m.bodies,thunk.body,ctxParam,caps,did)
+    if (did) {
+      thunk.body = body
+      mfRefold(m.bodies,thunk)
+      m.funcs[tj] = thunk
+      changed[tj] = 1
+    }
+  }
+  changed
+}
