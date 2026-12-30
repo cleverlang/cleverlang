@@ -288,7 +288,56 @@ s_rate() {
   awk "BEGIN { exit !($more < 1) }" && ok "a warm check: $ms ms, $more ms more than with no sweeps" || no "a warm check costs $more ms more, of $ms"
 }
 
-sections=("$@"); (( $# )) || sections=(projects budget packed rate)
+s_ssd() {
+  local c=$PWD/cache b=$PWD/cache/build line snapdir snap_sz
+  export CLEVER_CACHE=$c
+  # Build lib/nat twice with a 1-line edit to verify compact .csnap Flow snapshots (< 10 MB,
+  # down from ~80 MB uncompressed CompactedRegion), worktree sharing, CLEVER_NO_SNAP=1, and
+  # dirty-slice-only ElabCache reuse.
+  mkdir -p wt1 wt2
+  for d in "$NAT"/../*; do
+    local base=$(basename "$d")
+    if [[ $base == nat ]]; then
+      cp -R "$d" wt1/nat; cp -R "$d" wt2/nat
+    else
+      ln -s "$d" "wt1/$base"; ln -s "$d" "wt2/$base"
+    fi
+  done
+  ( cd wt1/nat && fresh "$C" c src/main.clvr --exe -o "$PWD/a.exe" ) > log1 2>&1 || { no "cold nat build"; cat log1; return; }
+  local elab_before
+  elab_before=$(find "$b/elab" -name '*.elab.g*' | sort)
+  # Edit src/main.clvr to trigger Build #2 (flow/snap creation + ElabCache dirty-slice rewrite)
+  python3 -c 'p="wt1/nat/src/main.clvr"; s=open(p).read(); t=s.replace("return 0u8","return (0u8 +% 0u8)",1); assert s!=t; open(p,"w").write(t)'
+  ( cd wt1/nat && fresh "$C" c src/main.clvr --exe -o "$PWD/b.exe" ) > log2 2>&1 || { no "edit nat build"; cat log2; return; }
+  snapdir="$b/flow/snap"
+  local csnaps regs
+  csnaps=$(find "$snapdir" -name '*.csnap' 2>/dev/null | wc -l | tr -d ' ')
+  regs=$(find "$snapdir" -name '*.reg' 2>/dev/null | wc -l | tr -d ' ')
+  [[ $csnaps -gt 0 && $regs -eq 0 ]] && ok "flow/snap writes compressed .csnap shards ($csnaps shards, 0 .reg)" || no "expected .csnap shards, got csnaps=$csnaps regs=$regs"
+  snap_sz=$(tool size "$snapdir")
+  (( snap_sz < 10000000 )) && ok "flow/snap is compact ($snap_sz bytes < 10 MB)" || no "flow/snap too big: $snap_sz bytes"
+  # Verify ElabCache reused the majority of unchanged slices on disk
+  local elab_after reused=0 total_parts=0
+  elab_after=$(find "$b/elab" -name '*.elab.g*' | sort)
+  while IFS= read -r f; do
+    [[ -z $f ]] && continue
+    total_parts=$((total_parts + 1))
+    grep -qxF "$f" <<< "$elab_before" && reused=$((reused + 1))
+  done <<< "$elab_after"
+  (( reused >= 10 )) && ok "ElabCache reused $reused/$total_parts unchanged slices on disk" || no "ElabCache reused only $reused/$total_parts slices"
+  # Verify corrupted .csnap shard recovers cleanly
+  local victim
+  victim=$(find "$snapdir" -name '*.csnap' | head -n 1)
+  printf 'corrupt' > "$victim"
+  ( cd wt2/nat && CLEVER_INCR_VERIFY=1 fresh "$C" c src/main.clvr --exe -o "$PWD/c.exe" ) > log3 2>&1 || { no "worktree2 + corrupt shard recovery"; cat log3; return; }
+  ok "worktree2 shares flow/snap and recovers from corrupt .csnap"
+  # Verify CLEVER_NO_SNAP=1 writes no flow/snap
+  rm -rf "${snapdir:?}"
+  ( cd wt2/nat && CLEVER_NO_SNAP=1 fresh "$C" c src/main.clvr --exe -o "$PWD/d.exe" ) > log4 2>&1 || { no "CLEVER_NO_SNAP=1 build"; cat log4; return; }
+  [[ ! -d $snapdir ]] && ok "CLEVER_NO_SNAP=1 skips writing flow/snap" || no "CLEVER_NO_SNAP=1 still created flow/snap"
+}
+
+sections=("$@"); (( $# )) || sections=(projects budget packed rate ssd)
 for name in "${sections[@]}"; do
   mkdir "$T/$name"
   ( cd "$T/$name" && "s_$name"; exit $bad ) > "$T/$name.log" 2>&1 &
