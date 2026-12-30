@@ -180,7 +180,6 @@ fun natWideCfg(): MfCfg = MfCfg(64,true,true,false,true,true,true)
 partial fun natTidy(p: &NatPar,own: &mut FModule,q: U64,piece: &mut Buf<U8>): Bool {
   if (p.hits[q].len != 0) {
     var r = mfReader(lcopy(p.hits[q]))
-    val key = r.readNat()
     val f = r.readFunc(512)
     if (!r.failed()) {
       own.funcs[0] = f
@@ -567,17 +566,19 @@ suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: 
   val queue = plan.queue(Bytes(),weight)
   val width = natWidth(jobs,weight,queue.len)
   var keys = Buf<U64>()
+  var store = pieceStore(fs,if (p.keep) dir.share() else "",jobs)
   if (p.keep) {
     keys = natKeys(m,p,width)
     for (q in 0u64 until n) {
       if ((p.flags[q] & NS_TRAPS) != 0) {
-        val b = mfLoadImage(fs,"$dir/n-${keys[q]}.bin",keys[q])
+        val b = store.find(keys[q])
         if (b.len != 0) { p.hits[q] = b; stats.hits += 1 }
       }
     }
   }
   val parts = natBuildRun(m,p,g,queue,width)
-  natJoinPacked(fs,c,g,p,parts,keys,dir,stats)?
+  natJoinPacked(g,p,parts,keys,store,stats)?
+  store.save(fs,".tmp${c.now()}",jobs)
   plan.finish(g,args.len)
 }
 // The records in the order of the functions, so g and the error do not depend on the workers.
@@ -597,7 +598,7 @@ partial fun natPlaces(parts: &Buf<Buf<U32>>,n: U64): NatPlace {
   r
 }
 // the declaration of function q from its record, and the piece to cache; the position of putRefs
-partial fun natTakeHead(fs: &mut Fs,g: &mut M,p: &NatPar,src: &Buf<U32>,q: U64,start: U64,keys: &Buf<U64>,dir: &String,suffix: &String,stats: &mut MfStats): U64 {
+partial fun natTakeHead(g: &mut M,p: &NatPar,src: &Buf<U32>,q: U64,start: U64,keys: &Buf<U64>,store: &mut PieceStore,stats: &mut MfStats): U64 {
   val id = p.u.first+q
   g.fDefined[id] = 1
   g.fFlags[id] = natGet64(src,start+3)
@@ -614,7 +615,8 @@ partial fun natTakeHead(fs: &mut Fs,g: &mut M,p: &NatPar,src: &Buf<U32>,q: U64,s
   if (src[start+10+count] == 0) { return start+11+count }
   var piece = Bytes()
   val at = takeWords(src,start+10+count,piece)
-  if (mfStoreImage(fs,"$dir/n-${keys[q]}.bin",keys[q],piece,suffix)) { stats.stored += 1 }
+  mfAddPacked(store,keys[q],piece)
+  stats.stored += 1
   at
 }
 partial fun natTakeError(src: &Buf<U32>,start: U64): String {
@@ -622,7 +624,7 @@ partial fun natTakeError(src: &Buf<U32>,start: U64): String {
   val at = takeWords(src,start+3,msg)
   String(msg)
 }
-partial fun natJoin(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<Buf<U32>>,keys: &Buf<U64>,dir: &String,skip: &Bytes,stats: &mut MfStats): Result<Bool,String> {
+partial fun natJoin(g: &mut M,p: &NatPar,parts: &Buf<Buf<U32>>,skip: &Bytes,stats: &mut MfStats): Result<Bool,String> {
   val n = p.heads.funcs.len
   val x = natPlaces(parts,n)
   // the instructions of all functions; growing copies them again and again
@@ -638,27 +640,28 @@ partial fun natJoin(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<B
     }
   }
   g.reserveInsts(count+1000)   // and main
-  val suffix = ".tmp${c.now()}"
+  // no function has a key, so none is kept
+  val keys = Buf<U64>()
+  var store = PieceStore("",Buf<String>(),Buf<Bytes>(),flowIndex(0),Buf<U64>(),Buf<U8>(),Buf<U64>())
   for (q in 0u64 until n) {
     if (skip.len != 0 && skip[q] != 0) { continue }
     if (x.part[q] == 0) { return Err("NatIR: a function is missing") }
     val k = x.part[q]-1
     if (parts[k][x.start[q]+2] == 0) { return Err(natTakeError(parts[k],x.start[q])) }
-    val refs = natTakeHead(fs,g,p,parts[k],q,x.start[q],keys,dir,suffix,stats)
+    val refs = natTakeHead(g,p,parts[k],q,x.start[q],keys,store,stats)
     g.unpackFn(parts[k],refs+1+parts[k][refs].toU64())
   }
   Ok(true)
 }
-partial fun natJoinPacked(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<Buf<U32>>,keys: &Buf<U64>,dir: &String,stats: &mut MfStats): Result<Bool,String> {
+partial fun natJoinPacked(g: &mut M,p: &NatPar,parts: &Buf<Buf<U32>>,keys: &Buf<U64>,store: &mut PieceStore,stats: &mut MfStats): Result<Bool,String> {
   val n = p.heads.funcs.len
   val x = natPlaces(parts,n)
   g.pk.recs = parts.share()
-  val suffix = ".tmp${c.now()}"
   for (q in 0u64 until n) {
     if (x.part[q] == 0) { return Err("NatIR: a function is missing") }
     val k = x.part[q]-1
     if (parts[k][x.start[q]+2] == 0) { return Err(natTakeError(parts[k],x.start[q])) }
-    val refs = natTakeHead(fs,g,p,parts[k],q,x.start[q],keys,dir,suffix,stats)
+    val refs = natTakeHead(g,p,parts[k],q,x.start[q],keys,store,stats)
     g.keepPacked(p.u.first+q,k,refs,refs+1+parts[k][refs].toU64())
   }
   Ok(true)

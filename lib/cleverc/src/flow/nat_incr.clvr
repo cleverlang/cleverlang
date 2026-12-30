@@ -1,8 +1,9 @@
 package cleverc
 
-import nat.{DevMap,machoLinked,M,Obj,Incr,incrOpen,incrDigest,incrText,natNewModule,natImage,newObj,synthStart,buildModuleIncr}
+import nat.{DevMap,machoLinked,M,Obj,Incr,incrOpen,incrText,natNewModule,natImage,newObj,synthStart,buildModuleIncr}
 import nat.{ncDeclareImports,ncMerge,ncVerifyImage,IB_FAILED,IB_AGAIN,IR_HEAD,IR_FLAGS}
 import nat.{NONE,fewOpen,buildFew,pagesPlaces,pagesSeal,pagesSize,icShort}
+import self.base.shaWords
 import self.snapWhole
 import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
 
@@ -37,10 +38,17 @@ const NI_LISTS: U64 = 5
 
 // ---- keys ----
 
-partial fun nk64(w: &mut Buf<U32>,x: U64) { w.push(x.truncU32()); w.push((x >> 32).truncU32()) }
+// One word for a small number, else three: the first is none of the former. Most numbers are small, and the digest of a word
+// costs more than all else here.
+partial fun nk64(w: &mut Buf<U32>,x: U64) {
+  if (x < 0x80000000) { w.push(x.truncU32()) }
+  else { w.push(0xffffffffu32); w.push(x.truncU32()); w.push((x >> 32).truncU32()) }
+}
 partial fun nkText(w: &mut Buf<U32>,b: &Bytes) { incrText(b,w) }
 partial fun nkOp(w: &mut Buf<U32>,x: FOp) {
-  w.push(x.w.truncU32())
+  // width and value in one word, below 2^31
+  if (x.w < 256 && x.v < 0x800000) { w.push((x.w | (x.v.truncU64() << 8)).truncU32()); return }
+  w.push(0x80000000u32 | x.w.truncU32())
   nk64(w,x.v.truncU64())
   if (x.w > 64 && x.w != 255) { nk64(w,(x.v >> 64).truncU64()) }
 }
@@ -70,7 +78,7 @@ partial fun nkBody(w: &mut Buf<U32>,bs: &Buf<Buf<FI>>,id: U64,datas: &FlowIndex,
 }
 partial fun nkInst(w: &mut Buf<U32>,bs: &Buf<Buf<FI>>,i: &FI,datas: &FlowIndex,digests: &Buf<U32>,site: &mut U64) {
   when (i) {
-    is FI.Bin -> { w.push(0); nk64(w,i.d); w.push(i.op.toU32()); nk64(w,i.w); nkOp(w,i.a); nkOp(w,i.b) }
+    is FI.Bin -> { w.push(i.op.toU32() << 8); nk64(w,i.d); nk64(w,i.w); nkOp(w,i.a); nkOp(w,i.b) }
     is FI.Not -> { w.push(1); nk64(w,i.d); nk64(w,i.w); nkOp(w,i.a) }
     is FI.Zext -> { w.push(2); nk64(w,i.d); nk64(w,i.w); nk64(w,i.to); nkOp(w,i.a) }
     is FI.Trunc -> { w.push(3); nk64(w,i.d); nk64(w,i.w); nk64(w,i.to); nkOp(w,i.a) }
@@ -161,37 +169,44 @@ partial fun nkFunc(w: &mut Buf<U32>,bs: &Buf<Buf<FI>>,f: &FFunc,secret: Bool,dat
   var site = 0u64
   nkBody(w,bs,f.body,datas,digests,site)
 }
-// function, digest (4 words), function, digest, ..
+// function, digest (4 words), function, digest, .. names: if it is not empty, that of the functions, and behind each digest is
+// what natFoldWork (nat_fold.clvr) finds out: the digest for folding, number of calls, calls.
 const NK_BATCH: U64 = 16
-partial fun nkWork(m: &FModule,secret: &Bytes,next: &Atomic<U64>,datas: &FlowIndex,digests: &Buf<U32>): Buf<U32> {
+partial fun nkWork(m: &FModule,secret: &Bytes,next: &Atomic<U64>,datas: &FlowIndex,digests: &Buf<U32>,names: &FlowIndex): Buf<U32> {
   var out = Buf<U32>()
+  var c = natCanon()
   var w = Buf<U32>()
   var j = next.fetchAdd(NK_BATCH)
   while (j < m.funcs.len) {
     for (k in j until mfMin64(j+NK_BATCH,m.funcs.len)) {
-      if (m.funcs[k].packed == 0) { nkFunc(w,m.bodies,m.funcs[k],secret[k] != 0,datas,digests) }
+      if (m.funcs[k].packed == 0) {
+        nkFunc(w,m.bodies,m.funcs[k],secret[k] != 0,datas,digests)
+        if (names.keys.len != 0) { c.func(m.bodies,m.funcs[k],m.funcs[k],secret[k] != 0,names,datas,digests) }
+      }
       else {
         var own = natOwn(m,k)
         // a damaged one has no digest, and the build reports it
         if (own.funcs.len == 0) { continue }
         own.funcs[0].secretParams = ownIds(m.funcs[k].secretParams)
         nkFunc(w,own.bodies,own.funcs[0],secret[k] != 0,datas,digests)
+        if (names.keys.len != 0) { c.func(own.bodies,own.funcs[0],m.funcs[k],secret[k] != 0,names,datas,digests) }
       }
       out.push(k.truncU32())
-      incrDigest(w,0,out)
+      shaWords(w,out)
+      if (names.keys.len != 0) { c.put(out) }
     }
     j = next.fetchAdd(NK_BATCH)
   }
   out
 }
-suspend fun nkRun(m: &FModule,datas: &FlowIndex,digests: &Buf<U32>,jobs: U64): Buf<Buf<U32>> {
+suspend fun nkRun(m: &FModule,datas: &FlowIndex,digests: &Buf<U32>,names: &FlowIndex,jobs: U64): Buf<Buf<U32>> {
   var parts = Buf<Buf<U32>>()
   val next = Atomic<U64>(0u64)
   val secret = natSecrets(m)
-  if (jobs <= 1) { parts.push(nkWork(m,secret,next,datas,digests)); return parts }
+  if (jobs <= 1) { parts.push(nkWork(m,secret,next,datas,digests,names)); return parts }
   scope {
     val done = Channel<Buf<U32>>(jobs)
-    for (j in 0u64 until jobs) { spawn { val r = nkWork(m,secret,next,datas,digests); done.send(r) } }
+    for (j in 0u64 until jobs) { spawn { val r = nkWork(m,secret,next,datas,digests,names); done.send(r) } }
     for (j in 0u64 until jobs) { val r = done.receive(); parts.push(r) }
   }
   parts
@@ -212,7 +227,7 @@ partial fun natDataDigests(datas: &Buf<FData>): Buf<U32> {
     if (!lprefix(datas[j].name,b"clv$bytes") && !lprefix(datas[j].name,b"vec$lut")) { nkText(w,datas[j].name) }
     nk64(w,datas[j].align)
     nkText(w,datas[j].bytes)
-    incrDigest(w,0,out)
+    shaWords(w,out)
   }
   out
 }
@@ -239,8 +254,25 @@ partial fun natOldCalls(x: &Incr,s: U64,k: U64,at: &Buf<U64>,host: U64,out: &mut
     if (g != 0) { out.push(2*(g-1)+host) }
   }
 }
+// What natDigests has found out for folding: of the functions with these names. calls are places in them.
+data NatKnown(val names: FlowIndex,val folds: NatFolds)
+fun natUnknown(): NatKnown = NatKnown(FlowIndex(Buf<Bytes>(),Buf<U64>.zeros(1)),NatFolds(Bytes(),Buf<U32>(),Buf<NatScan>()))
+// for function j of r, if all that it calls is in the module. place: by name in this, 1 + the function
+partial fun NatKnown.give(&this,k: U64,place: &Buf<U64>,j: U64,r: &mut NatFolds): Bool {
+  if (this.folds.on[k] == 0) { return false }
+  var cs = Buf<U64>()
+  for (q in 0u64 until this.folds.scan[k].calls.len) {
+    val x = this.folds.scan[k].calls[q]
+    if (place[x/2] == 0) { return false }
+    cs.push(2*(place[x/2]-1)+x%2)
+  }
+  r.on[j] = 1
+  for (q in 0u64 until 4u64) { r.key[4*j+q] = this.folds.key[4*k+q] }
+  r.scan[j].calls = cs
+  true
+}
 // The digests and callees for folding. A valid record has those of its function.
-suspend fun natFoldIncr(x: &Incr,m: &FModule,names: &FlowIndex,sids: &Buf<U32>,jobs: U64): NatFolds {
+suspend fun natFoldIncr(x: &Incr,m: &FModule,names: &FlowIndex,sids: &Buf<U32>,more: &NatKnown,jobs: U64): NatFolds {
   val n = m.funcs.len
   var at = Buf<U64>.zeros(x.rec.len)
   for (j in 0u64 until n) { at[sids[j].toU64()] = j+1 }
@@ -248,6 +280,8 @@ suspend fun natFoldIncr(x: &Incr,m: &FModule,names: &FlowIndex,sids: &Buf<U32>,j
   for (j in 0u64 until n) { none.push(NatScan(0,0,Buf<U64>())) }
   var r = natFolds(n,none)
   var todo = Buf<U32>()
+  var place = Buf<U64>()
+  for (k in 0u64 until more.names.keys.len) { place.push(names.find(more.names.keys[k])) }
   for (j in 0u64 until n) {
     val s = sids[j].toU64()
     var known = false
@@ -263,6 +297,10 @@ suspend fun natFoldIncr(x: &Incr,m: &FModule,names: &FlowIndex,sids: &Buf<U32>,j
         for (k in 0u64 until 4u64) { r.key[4*j+k] = x.rw(o,c+1+k) }
         r.scan[j].calls = cs
       }
+    }
+    if (!known && place.len != 0) {
+      val k = more.names.find(m.funcs[j].name)
+      if (k != 0) { known = more.give(k-1,place,j,r) }
     }
     if (!known) { todo.push(j.truncU32()) }
   }
@@ -282,10 +320,10 @@ partial fun natSameCalls(x: &Incr,s: U64,at: &Buf<U64>,sids: &Buf<U32>,rep: &Buf
   }
   true
 }
-data NatIncr(val x: Incr,val pack: Bytes = Bytes(),val total: U64 = 0,val hits: U64 = 0,val tries: U64 = 0,val folded: U64 = 0,val places: Bytes = Bytes())
+data NatIncr(val x: Incr,val pack: Bytes = Bytes(),val total: U64 = 0,val hits: U64 = 0,val tries: U64 = 0,val folded: U64 = 0,val places: Bytes = Bytes(),val known: NatKnown = natUnknown())
 partial fun natConfig(rt: &NatRuntime,m: &FModule,platform: &String,level: U64): Buf<U32> {
   var w = Buf<U32>()
-  nkText(w,b"incr-v4")
+  nkText(w,b"incr-v5")
   nkText(w,natBuildId().utf8)
   nkText(w,platform.utf8)
   nkText(w,m.triple)
@@ -296,21 +334,35 @@ partial fun natConfig(rt: &NatRuntime,m: &FModule,platform: &String,level: U64):
   // of the runtime's object: ABI hash, checksum
   for (k in 0u64 until rt.view.h.len) { nk64(w,rt.view.h[k]) }
   var d = Buf<U32>()
-  incrDigest(w,0,d)
+  shaWords(w,d)
   d
 }
 // the digests of all functions, 4 words each
 suspend fun natDigests(input: &FModule,jobs: U64): Buf<U32> {
+  var none = natUnknown()
+  natDigestsWith(input,jobs,false,none)
+}
+// fold: a build without a pack follows. It needs the digests for folding too, of the same code.
+suspend fun natDigestsWith(input: &FModule,jobs: U64,fold: Bool,known: &mut NatKnown): Buf<U32> {
   val digests = natDataDigests(input.datas)
   var datas = flowIndex(input.datas.len)
   for (j in 0u64 until input.datas.len) { datas.add(input.datas[j].name) }
-  val parts = nkRun(input,datas,digests,mfMin64(mfMin64(jobs,12),input.funcs.len/64+1))
-  var keys = Buf<U32>.zeros(4*input.funcs.len)
+  val n = input.funcs.len
+  if (fold) {
+    var none = Buf<NatScan>.withCapacity(n)
+    for (j in 0u64 until n) { none.push(NatScan(0,0,Buf<U64>())) }
+    known = NatKnown(mfNames(input),natFolds(n,none))
+  }
+  val names = known.names.share()
+  val parts = nkRun(input,datas,digests,names,mfMin64(mfMin64(jobs,12),n/64+1))
+  var keys = Buf<U32>.zeros(4*n)
   for (p in 0u64 until parts.len) {
     var at = 0u64
     while (at < parts[p].len) {
-      for (k in 0u64 until 4u64) { keys[4*parts[p][at].toU64()+k] = parts[p][at+1+k] }
+      val j = parts[p][at].toU64()
+      for (k in 0u64 until 4u64) { keys[4*j+k] = parts[p][at+1+k] }
       at += 5
+      if (names.keys.len != 0) { at = known.folds.take(parts[p],at,j) }
     }
   }
   keys
@@ -363,7 +415,7 @@ suspend fun natAllIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program: &FModu
     x.setKey(s,keys,4*j)
   }
   val names = mfNames(program)
-  val folds = natFoldIncr(x,program,names,sids,jobs)
+  val folds = natFoldIncr(x,program,names,sids,inc.known,jobs)
   val rep = folds.classes(program,names)
   inc.folded = natFolded(rep)
   inc.total = program.funcs.len-inc.folded
@@ -572,7 +624,7 @@ suspend fun natFew(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,m: &FModule,keys: &
   val parts = natBuildRun(own,p,mods,queue,natWidth(jobs,few*100,few))
   var none = MfStats(0,0,0,0)
   // an error is for the build that sees all
-  if (natJoin(fs,c,mods,p,parts,Buf<U64>(),"",virt,none) is Err) { return null }
+  if (natJoin(mods,p,parts,virt,none) is Err) { return null }
   var fns = Buf<U32>()
   x.folds = Buf<U64>.zeros(mods.fName.len)
   for (q in 0u64 until count) {
@@ -710,7 +762,7 @@ suspend fun natTry(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,m: &FModule,args: &
   val queue = plan.queue(virt,weight)
   val parts = natBuildRun(m,p,mods,queue,natWidth(jobs,weight,queue.len))
   var none = MfStats(0,0,0,0)
-  natJoin(fs,c,mods,p,parts,Buf<U64>(),"",virt,none)?
+  natJoin(mods,p,parts,virt,none)?
   for (q in 0u64 until count) {
     val id = p.u.first+q
     if (virt[q] == 0) {

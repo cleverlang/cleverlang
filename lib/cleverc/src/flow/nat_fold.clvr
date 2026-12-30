@@ -1,6 +1,7 @@
 package cleverc
 
-import nat.{incrDigest,FF_SECRET}
+import nat.FF_SECRET
+import self.base.shaWords
 
 // Functions with the same code: `Buf<A>.push` and `Buf<B>.push` after lowering. Only the first of
 // them is built, and its callers and those of the others call it, so the rest costs nothing after
@@ -171,6 +172,13 @@ partial fun NatCanon.inst(&mut this,bs: &Buf<Buf<FI>>,f: &FFunc,names: &FlowInde
     }
   }
 }
+partial fun natCanon(): NatCanon = NatCanon(Buf<U32>(),Buf<U32>(),Buf<U32>(),0,Buf<Bytes>(),Buf<U32>(),0,0,Buf<U64>(),Buf<U64>())
+// digest (4 words), number of calls, calls
+partial fun NatCanon.put(&this,out: &mut Buf<U32>) {
+  shaWords(this.w,out)
+  out.push(this.calls.len.truncU32())
+  for (k in 0u64 until this.calls.len) { out.push(this.calls[k].truncU32()) }
+}
 fun natBit(x: Bool,k: U32): U32 = if (x) 1u32 << k else 0u32
 // head: f as the module has it; the serial form is without the secret parameters
 partial fun NatCanon.func(&mut this,bs: &Buf<Buf<FI>>,f: &FFunc,head: &FFunc,secret: Bool,names: &FlowIndex,datas: &FlowIndex,digests: &Buf<U32>) {
@@ -204,7 +212,7 @@ partial fun NatCanon.func(&mut this,bs: &Buf<Buf<FI>>,f: &FFunc,head: &FFunc,sec
 // Of the functions with 1 in todo. Records: function, digest (4 words), number of calls, calls.
 partial fun natFoldWork(m: &FModule,names: &FlowIndex,datas: &FlowIndex,digests: &Buf<U32>,secret: &Bytes,todo: &Buf<U32>,next: &Atomic<U64>): Buf<U32> {
   var out = Buf<U32>()
-  var c = NatCanon(Buf<U32>(),Buf<U32>(),Buf<U32>(),0,Buf<Bytes>(),Buf<U32>(),0,0,Buf<U64>(),Buf<U64>())
+  var c = natCanon()
   while (true) {
     val lo = next.fetchAdd(16)
     if (lo >= todo.len) { return out }
@@ -218,9 +226,7 @@ partial fun natFoldWork(m: &FModule,names: &FlowIndex,datas: &FlowIndex,digests:
         c.func(own.bodies,own.funcs[0],m.funcs[j],secret[j] != 0,names,datas,digests)
       }
       out.push(todo[t])
-      incrDigest(c.w,0,out)
-      out.push(c.calls.len.truncU32())
-      for (k in 0u64 until c.calls.len) { out.push(c.calls[k].truncU32()) }
+      c.put(out)
     }
   }
   out
@@ -228,6 +234,16 @@ partial fun natFoldWork(m: &FModule,names: &FlowIndex,datas: &FlowIndex,digests:
 // on: by function, 1 if it has a digest, in key. scan: the calls of all functions
 data NatFolds(val on: Bytes,val key: Buf<U32>,val scan: Buf<NatScan>)
 partial fun natFolds(n: U64,scan: Buf<NatScan>): NatFolds = NatFolds(Bytes.zeros(n),Buf<U32>.zeros(4*n),scan)
+// what NatCanon.put wrote of function j; the place behind it
+partial fun NatFolds.take(&mut this,b: &Buf<U32>,at: U64,j: U64): U64 {
+  this.on[j] = 1
+  for (k in 0u64 until 4u64) { this.key[4*j+k] = b[at+k] }
+  val n = b[at+4].toU64()
+  var cs = Buf<U64>()
+  for (k in 0u64 until n) { cs.push(b[at+5+k].toU64()) }
+  this.scan[j].calls = cs
+  at+5+n
+}
 suspend fun NatFolds.run(&mut this,m: &FModule,names: &FlowIndex,todo: &Buf<U32>,weight: U64,jobs: U64) {
   if (todo.len == 0) { return }
   val digests = natDataDigests(m.datas)
@@ -256,14 +272,7 @@ suspend fun NatFolds.run(&mut this,m: &FModule,names: &FlowIndex,todo: &Buf<U32>
   for (p in 0u64 until parts.len) {
     var at = 0u64
     while (at < parts[p].len) {
-      val j = parts[p][at].toU64()
-      this.on[j] = 1
-      for (k in 0u64 until 4u64) { this.key[4*j+k] = parts[p][at+1+k] }
-      val n = parts[p][at+5].toU64()
-      var cs = Buf<U64>()
-      for (k in 0u64 until n) { cs.push(parts[p][at+6+k].toU64()) }
-      this.scan[j].calls = cs
-      at += 6+n
+      at = this.take(parts[p],at+1,parts[p][at].toU64())
     }
   }
 }
