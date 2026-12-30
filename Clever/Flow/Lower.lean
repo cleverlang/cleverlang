@@ -207,6 +207,8 @@ structure Ctx where
   optNotes : Bool := false
   /-- The copy-on-write summary of every function (`cowSummaries`). -/
   cowSums : Std.HashMap String CowSum := {}
+  /-- Interprocedural entry-unique `&mut` buffer keys (`cowEntryUnique`). -/
+  cowEntry : Std.HashMap String (List CowKey) := {}
   /-- Inside a statement: everything the enclosing statements may kill. No fact on such a
   place is added (`none`: outside every statement, none is added at all). -/
   cowPoison : Option CowKill := none
@@ -1351,8 +1353,58 @@ def cowAdds (look : CowLook) : Core.Stmt → List CowKey
     | _ => []
   | _ => []
 
+def isFreshBuf : Core.Expr → Bool
+  | .sliceOp _ _ op [] _ _ => (op matches .bufNew | .bufWithCap | .bufZeros)
+  | _ => false
+
+def isFreshOrMovedBuf (pre : List CowKey) : Core.Expr → Bool
+  | e =>
+    if isFreshBuf e then true
+    else match e with
+      | .var _ n .own => pre.contains [n]
+      | _ => false
+
+def freshKeysForValue (env : Core.RecordEnv) (look : CowLook) (base : CowKey) (ty : Ty)
+    (e : Core.Expr) (pre : List CowKey) : List CowKey :=
+  if ty.isBuf then
+    if isFreshOrMovedBuf pre e then [base] else []
+  else match ty, e with
+    | .record rn, .record _ _ fs =>
+      match env.find? rn with
+      | none => []
+      | some d =>
+        (d.fields.zip fs).zipIdx.filterMap fun ((fd, fe), j) =>
+          if !fd.ty.isBuf then none
+          else if isFreshBuf fe then some (base ++ [fd.name])
+          else match fe with
+            | .var _ vn .own =>
+              let vk := [vn]
+              let killed := fs.zipIdx.any fun (oe, q) => q != j && (cowE look {} oe).hits vk
+              if pre.contains vk && !killed then some (base ++ [fd.name]) else none
+            | _ => none
+    | _, _ => []
+
+def freshAssignKeys (env : Core.RecordEnv) (look : CowLook) (s : Core.Stmt)
+    (pre : List CowKey) : List CowKey :=
+  match s with
+  | .let _ n ty _ init => freshKeysForValue env look [n] ty init pre
+  | .assign _ p v =>
+    match cowChainP p with
+    | some key => freshKeysForValue env look key p.ty v pre
+    | none => []
+  | _ => []
+
+partial def collectBoundStmts (ss : List Core.Stmt) : List String :=
+  ss.flatMap fun
+    | .let _ n .. => [n]
+    | .letTuple _ ns _ => ns.filterMap (·.1)
+    | .forRange _ v _ _ _ b => v :: collectBoundStmts b
+    | .forChunks _ _ idx srcs b => idx :: srcs.map (·.name) ++ collectBoundStmts b
+    | .while _ _ _ b => collectBoundStmts b
+    | _ => []
+
 /-- The summary of `f` (a function with a body), from those of its callees (`look`). -/
-def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
+def cowSummary (env : Core.RecordEnv) (look : CowLook) (f : Core.Func) : CowSum := Id.run do
   let some body := f.body | return { top := true }
   if f.isSuspend || f.isExtern then return { top := true }
   let k := cowE look {} body
@@ -1360,9 +1412,11 @@ def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
   let ps := f.params.filter (·.mode != .own)
   let kills := k.keys.filter fun key => ps.any fun q => key.head? == some q.name
   let .block _ ss r := body | return { kills }
+  let bound := collectBoundStmts ss
   let mut est : List CowKey := []
   let mut cap : Option (List CowKey) := none
   for s in ss do
+    let pre := est
     let ks := cowS look {} s
     est := est.filter (!ks.hits ·)
     if cowRetS s then cap := some ((cap.getD est).filter est.contains)
@@ -1371,6 +1425,8 @@ def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
     -- not enough: uniqueness of a buffer says nothing about nested buffers.
     for key in cowAdds look s do
       unless ks.hits key || est.contains key do est := key :: est
+    for key in freshAssignKeys env look s pre do
+      unless est.contains key do est := key :: est
   let kr := cowE look {} r
   est := est.filter (!kr.hits ·)
   if cowRetE r then cap := some ((cap.getD est).filter est.contains)
@@ -1378,14 +1434,14 @@ def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
     | some c => est.filter c.contains
     | none => est
   -- `&mut` parameters only, and not names a binding inside reuses
-  let bound := (k.keys.filter (·.length == 1)).filterMap (·.head?)
   let est' := atExit.filter fun key => f.params.any fun q =>
     q.mode == .refMut && key.head? == some q.name && !bound.contains q.name
-  return { kills, est := est' }
+  let kills' := if est'.isEmpty then kills else kills.filter (!est'.contains ·)
+  return { kills := kills', est := est' }
 
 /-- Summarize `n` after its callees (a callee still being summarized, i.e. a recursive call,
 counts as `top`). -/
-partial def cowVisit (funcs : Std.HashMap String Core.Func) (n : String)
+partial def cowVisit (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func) (n : String)
     (st : Std.HashMap String CowSum × Std.HashSet String) :
     Std.HashMap String CowSum × Std.HashSet String :=
   if st.1.contains n || st.2.contains n then st else
@@ -1396,16 +1452,265 @@ partial def cowVisit (funcs : Std.HashMap String Core.Func) (n : String)
     let cs := match f.body with
       | some b => b.callees
       | none => []
-    let st := cs.foldl (fun st c => cowVisit funcs c st) st
+    let st := cs.foldl (fun st c => cowVisit env funcs c st) st
     let look : CowLook := fun g => do
       let gf ← funcs[g]?
       let s ← st.1[g]?
       pure (gf.params, s)
-    (st.1.insert n (cowSummary look f), st.2)
+    (st.1.insert n (cowSummary env look f), st.2)
 
 /-- The summaries of every function. -/
-def cowSummaries (funcs : Std.HashMap String Core.Func) : Std.HashMap String CowSum :=
-  (funcs.fold (fun st n _ => cowVisit funcs n st) ({}, {})).1
+def cowSummaries (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func) :
+    Std.HashMap String CowSum :=
+  (funcs.fold (fun st n _ => cowVisit env funcs n st) ({}, {})).1
+
+private def cowEntryEligible (f : Core.Func) : Bool :=
+  f.body.isSome && !f.isExport && !f.isExtern && !f.isSuspend && !f.isKernel &&
+  f.hostSymbol.isNone && f.name != "main" && !f.name.startsWith "clv$" && !f.name.startsWith "clever_"
+
+private def cowEntryCandidates (env : Core.RecordEnv) (look : CowLook) (f : Core.Func) :
+    List CowKey := Id.run do
+  let reqKill := f.requires.foldl (fun k r => cowE look k r.clause) {}
+  let mut out : List CowKey := []
+  for p in f.params do
+    if p.mode != .refMut then continue
+    if p.ty.isBuf then
+      let k := [p.name]
+      unless reqKill.hits k do out := out ++ [k]
+    else if let .record rn := p.ty then
+      if let some d := env.find? rn then
+        for fd in d.fields do
+          if fd.ty.isBuf then
+            let k := [p.name, fd.name]
+            unless reqKill.hits k do out := out ++ [k]
+  out
+
+private def cowEntryArgKills (look : CowLook) (args : List Core.CallArg) (skip : Nat)
+    (key : CowKey) : Bool := Id.run do
+  let mut k : CowKill := {}
+  for (a, j) in args.zipIdx do
+    if j == skip then continue
+    match a with
+    | .val e | .refTemp e => k := cowE look k e
+    | .ref p | .refMut p => k := cowPl look k p
+  k.hits key
+
+private def cowPushKey (xs : List CowKey) (k : CowKey) : List CowKey :=
+  if xs.contains k then xs else xs ++ [k]
+
+private abbrev EntryMap := Std.HashMap String (List CowKey)
+
+mutual
+private partial def cowEntryWalkPl (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
+    (look : CowLook) (track : Bool) (p : Core.Place)
+    (st : List CowKey × EntryMap × Bool) : List CowKey × EntryMap × Bool :=
+  match p with
+  | .index _ _ b i _ =>
+    let st := cowEntryWalkPl env funcs look track b st
+    cowEntryWalkE env funcs look track i st
+  | .field _ b .. | .variantField _ b .. => cowEntryWalkPl env funcs look track b st
+  | .sub _ _ b o n _ | .records _ _ b o n _ =>
+    let st := cowEntryWalkPl env funcs look track b st
+    let st := cowEntryWalkE env funcs look track o st
+    cowEntryWalkE env funcs look track n st
+  | _ => st
+
+private partial def cowEntryWalkE (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
+    (look : CowLook) (track : Bool) (e : Core.Expr)
+    (st : List CowKey × EntryMap × Bool) : List CowKey × EntryMap × Bool :=
+  match e with
+  | .call _ _ callee args =>
+    let (known, entry, changed) := args.foldl (fun st a => match a with
+      | .val x | .refTemp x => cowEntryWalkE env funcs look track x st
+      | .ref p | .refMut p => cowEntryWalkPl env funcs look track p st) st
+    let (entry, changed) := match funcs[callee]?, entry[callee]? with
+      | some cf, some cur =>
+        if cur.isEmpty then (entry, changed)
+        else
+          let (kept, ch) := cur.foldl (fun (kept, ch) ck =>
+            let ok := if !track then false else match ck with
+              | pName :: rest =>
+                (cf.params.zip args).zipIdx.any fun ((q, a), j) =>
+                  if q.mode == Core.BorrowMode.refMut && q.name == pName then
+                    match a with
+                    | Core.CallArg.refMut p => match cowChainP p with
+                      | some base =>
+                        let ckey := base ++ rest
+                        known.contains ckey && !cowEntryArgKills look args j ckey
+                      | none => false
+                    | _ => false
+                  else false
+              | [] => false
+            if ok then (kept ++ [ck], ch) else (kept, true)) ([], changed)
+          (entry.insert callee kept, ch)
+      | _, _ => (entry, changed)
+    let k := cowCall look {} callee args
+    let known := known.filter (!k.hits ·)
+    let known := if track then (cowAdds look (.expr {} e)).foldl cowPushKey known else known
+    (known, entry, changed)
+  | .block _ ss res =>
+    let (known, entry, changed) := cowEntryWalkStmts env funcs look track ss st
+    let (known, entry, changed) := cowEntryWalkE env funcs look track res (known, entry, changed)
+    let bound := ss.flatMap fun
+      | .let _ n .. => [[n]]
+      | .letTuple _ ns _ => ns.filterMap fun x => x.1.map ([·])
+      | _ => []
+    let k : CowKill := { keys := bound }
+    (known.filter (!k.hits ·), entry, changed)
+  | .ite _ c t f =>
+    let (known, entry, changed) := cowEntryWalkE env funcs look track c st
+    let (kt, entry, changed) := cowEntryWalkE env funcs look track t (known, entry, changed)
+    let (kf, entry, changed) := cowEntryWalkE env funcs look track f (known, entry, changed)
+    (kt.filter kf.contains, entry, changed)
+  | .cases _ scrut arms fb =>
+    let (base, entry, changed) := cowEntryWalkE env funcs look track scrut st
+    let (merged?, entry, changed) := arms.foldl (fun (acc, entry, changed) a =>
+      let (ka, entry, changed) := cowEntryWalkE env funcs look track a.body (base, entry, changed)
+      let acc' := match acc with
+        | none => some ka
+        | some prev => some (prev.filter ka.contains)
+      (acc', entry, changed)) (none, entry, changed)
+    let (merged?, entry, changed) := match fb with
+      | some fbe =>
+        let (kf, entry, changed) := cowEntryWalkE env funcs look track fbe (base, entry, changed)
+        let acc' := match merged? with
+          | none => some kf
+          | some prev => some (prev.filter kf.contains)
+        (acc', entry, changed)
+      | none => (merged?, entry, changed)
+    (merged?.getD base, entry, changed)
+  | .binary _ _ op l r =>
+    let (known, entry, changed) := cowEntryWalkE env funcs look track l st
+    if op matches .and | .or then
+      let (kr, entry, changed) := cowEntryWalkE env funcs look track r (known, entry, changed)
+      (known.filter kr.contains, entry, changed)
+    else cowEntryWalkE env funcs look track r (known, entry, changed)
+  | .field _ x .. | .unary _ _ x | .cast _ _ x | .arrayRepeat _ x _ | .variantField _ x .. =>
+    let (known, entry, changed) := cowEntryWalkE env funcs look track x st
+    let k := cowE look {} e
+    (known.filter (!k.hits ·), entry, changed)
+  | .index _ _ a i _ =>
+    let st := if (cowChainE a).isNone then cowEntryWalkE env funcs look track a st else st
+    let (known, entry, changed) := cowEntryWalkE env funcs look track i st
+    let k := cowE look {} e
+    (known.filter (!k.hits ·), entry, changed)
+  | .ofPlace _ p =>
+    let (known, entry, changed) := cowEntryWalkPl env funcs look track p st
+    let k := cowE look {} e
+    (known.filter (!k.hits ·), entry, changed)
+  | .sliceOp _ _ _ ps as _ =>
+    let st := ps.foldl (fun st p => cowEntryWalkPl env funcs look track p st) st
+    let (known, entry, changed) := as.foldl (fun st a => cowEntryWalkE env funcs look track a st) st
+    let k := cowE look {} e
+    (known.filter (!k.hits ·), entry, changed)
+  | .intrinsic _ _ xs | .record _ _ xs | .arrayLit _ xs | .prim _ _ xs | .tuple _ xs | .construct _ _ xs =>
+    let (known, entry, changed) := xs.foldl (fun st a => cowEntryWalkE env funcs look track a st) st
+    let k := cowE look {} e
+    (known.filter (!k.hits ·), entry, changed)
+  | _ =>
+    let k := cowE look {} e
+    (st.1.filter (!k.hits ·), st.2.1, st.2.2)
+
+private partial def cowEntryWalkLoop (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
+    (look : CowLook) (track : Bool) (cond? : Option Core.Expr) (ss : List Core.Stmt)
+    (st : List CowKey × EntryMap × Bool) : List CowKey × EntryMap × Bool :=
+  let (before, entry, changed) := st
+  let st1 := match cond? with
+    | some c => cowEntryWalkE env funcs look track c (before, entry, changed)
+    | none => (before, entry, changed)
+  let (cur, entry, changed) := cowEntryWalkStmts env funcs look track ss st1
+  let next := before.filter cur.contains
+  if next.length == before.length then (next, entry, changed)
+  else cowEntryWalkLoop env funcs look track cond? ss (next, entry, changed)
+
+private partial def cowEntryWalkStmts (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
+    (look : CowLook) (track : Bool) (ss : List Core.Stmt)
+    (st : List CowKey × EntryMap × Bool) : List CowKey × EntryMap × Bool :=
+  ss.foldl (fun st s => match s with
+    | .let _ n _ _ init =>
+      let pre := st.1
+      let (known, entry, changed) := cowEntryWalkE env funcs look track init st
+      let k : CowKill := { keys := [[n]] }
+      let known := known.filter (!k.hits ·)
+      let known := if track then (freshAssignKeys env look s pre).foldl cowPushKey known else known
+      (known, entry, changed)
+    | .letTuple _ ns init =>
+      let (known, entry, changed) := cowEntryWalkE env funcs look track init st
+      let k : CowKill := { keys := ns.filterMap fun x => x.1.map ([·]) }
+      (known.filter (!k.hits ·), entry, changed)
+    | .assign _ p v =>
+      let pre := st.1
+      let (known, entry, changed) := match selfCopy? p v with
+        | some (_, news) => news.foldl (fun st (_, e) => cowEntryWalkE env funcs look track e st) st
+        | none =>
+          let st := cowEntryWalkPl env funcs look track p st
+          let (known, entry, changed) := cowEntryWalkE env funcs look track v st
+          let known := match cowChainP p with
+            | some path => known.filter (!({ keys := [path] } : CowKill).hits ·)
+            | none => known
+          (known, entry, changed)
+      let known := if track then
+        let known := match cowWriteChain p with
+          | some wc => cowPushKey known wc
+          | none => known
+        (freshAssignKeys env look s pre).foldl cowPushKey known
+      else known
+      (known, entry, changed)
+    | .forRange _ v _ lo hi body =>
+      let st := cowEntryWalkE env funcs look track lo st
+      let (known, entry, changed) := cowEntryWalkE env funcs look track hi st
+      let known := known.filter (!({ keys := [[v]] } : CowKill).hits ·)
+      cowEntryWalkLoop env funcs look track none body (known, entry, changed)
+    | .while _ cond _ body =>
+      cowEntryWalkLoop env funcs look track (some cond) body st
+    | .forChunks _ par idx srcs body =>
+      let (known, entry, changed) := srcs.foldl (fun st b => cowEntryWalkPl env funcs look track b.src st) st
+      let k : CowKill := { keys := [idx] :: srcs.map (fun b => [b.name]) }
+      let known := known.filter (!k.hits ·)
+      if par == .cpu then
+        let (_, entry, changed) := cowEntryWalkStmts env funcs look false body ([], entry, changed)
+        let pk : CowKill := body.foldl (cowS look) {}
+        (known.filter (!pk.hits ·), entry, changed)
+      else cowEntryWalkLoop env funcs look track none body (known, entry, changed)
+    | .ret _ v => cowEntryWalkE env funcs look track v st
+    | .expr _ e =>
+      let (known, entry, changed) := cowEntryWalkE env funcs look track e st
+      let known := if track then (cowAdds look s).foldl cowPushKey known else known
+      (known, entry, changed)
+    | .brk _ => st) st
+end
+
+/-- Interprocedural entry-unique `&mut Buf` (and `&mut Record.<Buf field>`) propagation. -/
+def cowEntryUnique (env : Core.RecordEnv) (funcs : Std.HashMap String Core.Func)
+    (sums : Std.HashMap String CowSum) : EntryMap := Id.run do
+  let look : CowLook := fun g => do
+    let gf ← funcs[g]?
+    let s ← sums[g]?
+    pure (gf.params, s)
+  let mut called : Std.HashSet String := {}
+  for (_, f) in funcs do
+    if let some b := f.body then
+      for c in b.callees do called := called.insert c
+  let mut entry : EntryMap := {}
+  let mut any := false
+  for (n, f) in funcs do
+    if called.contains n && cowEntryEligible f then
+      let cs := cowEntryCandidates env look f
+      unless cs.isEmpty do
+        any := true
+        entry := entry.insert n cs
+  if !any then return {}
+  let mut changed := true
+  while changed do
+    changed := false
+    for (n, f) in funcs do
+      if let some b := f.body then
+        let track := !f.isSuspend
+        let known := if track then entry.getD n [] else []
+        let (_, entry', ch) := cowEntryWalkE env funcs look track b (known, entry, changed)
+        entry := entry'
+        changed := ch
+  entry
 
 mutual
 /-- Can evaluating `e` write a local slot? (`false` is conservative: calls and blocks.)
@@ -3442,11 +3747,14 @@ partial def stmt (s : Core.Stmt) : M Unit := do
       emit (.block lab body)
     else atSite s.pos text (stmt1 s)
   if !(← read).cowOn then return ← lower
-  cowScope (cowS (← cowLookM) {} s) (lenScope s lower)
-  -- `var b = Buf<T>()`, `withCapacity(n)`, `zeros(n)`: a new block (or the empty one)
-  if let .let _ n ty _ (.sliceOp _ _ op [] _ _) := s then
-    if ty.isBuf && (op matches .bufNew | .bufWithCap | .bufZeros) then
-      withReader ({ · with cowPoison := some (outer.getD {}) }) (cowAdd (some [n]))
+  let preFacts := (← get).cowFacts
+  let look ← cowLookM
+  cowScope (cowS look {} s) (lenScope s lower)
+  -- `var b = Buf<T>()`, `withCapacity(n)`, `zeros(n)`, or moved unique `Buf` / `Record` init
+  let fresh := freshAssignKeys (← read).env look s preFacts
+  unless fresh.isEmpty do
+    withReader ({ · with cowPoison := some (outer.getD {}) }) do
+      for key in fresh do cowAdd (some key)
 
 /-- A block expression: its statements, then its result `k r`; its bindings end with it. -/
 partial def cowBlock {α : Type} (ss : List Core.Stmt) (r : Core.Expr) (k : Core.Expr → M α) :
@@ -4137,6 +4445,10 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
       | _ => fail s!"parameter {p.name}: unsupported type {p.ty}"
     match part with
     | .body b =>
+      if (← read).cowOn then
+        let entries := (← read).cowEntry.getD f.name []
+        unless entries.isEmpty do
+          modify fun s => { s with cowFacts := entries ++ s.cowFacts }
       -- the `Buf` parameters whose length the body never changes: one length for the whole
       -- body (`assumeStableLen`), so a `requires` on it reaches every loop
       -- §6.4 item 2: every path into `f$impl` passed the checks (or a discharged copy), so
@@ -4477,19 +4789,25 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   -- the analyses of the whole program are independent of each other: side by side
   let inlineT := Task.spawn fun _ => if unroll then ExpandCost.inlineCosts p else {}
   let callT := Task.spawn fun _ => if unroll then ExpandCost.callCosts p else {}
+  let funcMap := p.funcs.foldl (fun m f => m.insert f.name f) {}
   let cowT := Task.spawn fun _ =>
-    if assumes then cowSummaries (p.funcs.foldl (fun m f => m.insert f.name f) {}) else {}
+    if assumes then
+      let sums := cowSummaries env funcMap
+      (sums, cowEntryUnique env funcMap sums)
+    else ({}, {})
   let litsT := Task.spawn fun _ => (bytesLiterals p).zipIdx.map fun (bs, k) => (bs, s!"clv$bytes{k}")
   let heapT := Task.spawn fun _ => heapTables p
   let secretT := Task.spawn fun _ => secretFuncs p
+  let (cowSums_, cowEntry_) := cowT.get
   let ctx : Ctx := {
     env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines, optNotes
     inlineCost := inlineT.get
     callCost := callT.get
     loopHints := p.loopHints.foldl (fun m (q, u) =>
       m.insert q (if u then ExpandCost.Hint.unroll else .rolled)) {}
-    funcs := p.funcs.foldl (fun m f => m.insert f.name f) {}
-    cowSums := cowT.get
+    funcs := funcMap
+    cowSums := cowSums_
+    cowEntry := cowEntry_
     consts := p.consts.foldl (fun m c => m.insert c.name c) {}
     lits := litsT.get
     litNames := litsT.get.foldl (fun m (bs, n) => m.insert bs n) {}

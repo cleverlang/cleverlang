@@ -1,0 +1,41 @@
+// Constant capture propagation into `par for` thunks (`ParConstProp`):
+// - scalar constants, constant structs, and constant arrays defined outside `par for`
+//   are propagated into the thunk
+// - runtime values and post-`par` mutations of captured aggregates stay exact.
+
+data ScaleCfg(val bias: F64, val scale: F64)
+
+fun makeWeights(): Array<F64, 4> = [0.25f64, 0.5f64, 1.0f64, 2.0f64]
+
+fun weighted(ws: &Array<F64, 4>, cfg: &ScaleCfg, x: F64): F64 {
+  var acc = cfg.bias
+  for (k in 0u64 until 4u64) {
+    acc = acc + ws[k] * x
+  }
+  acc * cfg.scale
+}
+
+export fun runParConst(n: U64, dynBias: U64): U64 {
+  val total = n *% 4u64
+  var out = Buf<F64>.zeros(total)
+  val div = 4.0f64
+  val cfg = ScaleCfg(1.5f64, 2.0f64)
+  val ws = makeWeights()
+  var postMut = ScaleCfg(0.5f64, 1.0f64)
+  val dynF = dynBias.toF64()
+
+  par for (t, slot in out.chunksExact(4u64)) {
+    for (j in 0u64 until 4u64) {
+      val x = ((t *% 4u64 +% j).toF64() + dynF) / div
+      slot[j] = weighted(ws, cfg, x) + postMut.bias
+    }
+  }
+
+  // Mutate after par for finishes: must not affect the parallel pass above.
+  postMut = ScaleCfg(999.0f64, 999.0f64)
+
+  var sum = 0.0f64
+  for (i in 0u64 until total) { sum = sum + out[i] }
+  val extra = if (postMut.bias > 100.0f64) { 1u64 } else { 0u64 }
+  (sum * 100.0f64 + 0.5f64).truncU64() +% extra
+}
