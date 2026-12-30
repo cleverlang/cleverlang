@@ -513,46 +513,70 @@ in shards by function name, each a `Lean.CompactedRegion` mapped back in. A shar
 for the compiler that wrote it, which the directory's name covers; as in `Build.AstCache`, its
 bytes' hash is beside it and is checked before it is mapped. -/
 
-private structure SnapShard where
-  snaps : Array Flow.Cache.Snap
+@[extern "clever_zlib_compress"]
+private opaque snapZlibCompress (bytes : @& ByteArray) : ByteArray
 
-private unsafe def readShardImpl (path : FilePath) : IO SnapShard :=
-  return (← Lean.CompactedRegion.read (α := SnapShard) path #[]).1
+@[extern "clever_zlib_decompress"]
+private opaque snapZlibDecompress (bytes : @& ByteArray) : Option ByteArray
 
-@[implemented_by readShardImpl] private opaque readShard (path : FilePath) : IO SnapShard :=
-  throw (IO.userError "unreachable")
+private def encodeSnapShard (entries : Array (String × ByteArray)) : ByteArray := Id.run do
+  let mut b := Flow.Serial.pushStr .empty "CFS1"
+  b := Flow.Serial.pushNat b entries.size
+  for (k, v) in entries do
+    b := Flow.Serial.pushStr b k
+    b := Flow.Serial.pushNat b v.size
+    b := b.append v
+  let z := snapZlibCompress b
+  if z.size < b.size then z else Util.Lz4.pack b
 
-private unsafe def writeShardImpl (path : FilePath) (name : String) (s : SnapShard) : IO Unit := do
-  discard <| Lean.CompactedRegion.save path (.str .anonymous name) s #[] none
-
-@[implemented_by writeShardImpl] private opaque writeShard (path : FilePath) (name : String)
-    (s : SnapShard) : IO Unit
+private def decodeSnapShard (raw : ByteArray) : Option (Array (String × ByteArray)) := do
+  let b ←
+    if raw.size ≥ 4 && raw.extract 0 4 == "CLZ1".toUTF8 then snapZlibDecompress raw
+    else if Util.Lz4.isPacked raw then Util.Lz4.unpack? raw
+    else some raw
+  let d : Flow.Serial.D (Array (String × ByteArray)) := do
+    let magic ← Flow.Serial.str b
+    unless magic == "CFS1" do throw "bad magic"
+    let n ← Flow.Serial.nat b
+    let mut out := Array.mkEmpty n
+    for _ in [:n] do
+      let k ← Flow.Serial.str b
+      let len ← Flow.Serial.nat b
+      let pos ← get
+      if pos + len > b.size then throw "truncated"
+      set (pos + len)
+      out := out.push (k, b.extract pos (pos + len))
+    return out
+  match d.run 0 with
+  | .ok r _ => some r
+  | .error _ _ => none
 
 def snapShards (funcs : Nat) : Nat := max 1 (min 64 ((funcs + 31) / 32))
 
 def shardOf (n : Nat) (name : String) : Nat := (hash name).toNat % n
 
-/-- The shards of `dir` that are there and whole (`#[]` for the others). -/
-def readSnap (dir : FilePath) (n jobs : Nat) : IO (Array (Array Flow.Cache.Snap)) :=
+/-- The compressed binary Flow snapshot shards of `dir` that are present and intact (`#[]` for the
+others). Each entry holds `(key, rawCFC3Entry)`. -/
+def readSnap (dir : FilePath) (n jobs : Nat) : IO (Array (Array (String × ByteArray))) :=
   pool jobs (Array.range n) fun i => do
-    let path := dir / s!"{i}.reg"
+    let path := dir / s!"{i}.csnap"
     try
-      let sum ← IO.FS.readFile (dir / s!"{i}.sum")
-      unless sum == toString (Build.AstCache.sum64 (← IO.FS.readBinFile path)) do return #[]
-      return (← readShard path).snaps
+      return (decodeSnapShard (← IO.FS.readBinFile path)).getD #[]
     catch _ => return #[]
 
-/-- Write the shards whose keys changed. `snap` holds the build's entries in module order. -/
-def writeSnap (dir : FilePath) (old : Array (Array Flow.Cache.Snap))
-    (snap : Array Flow.Cache.Snap) (jobs : Nat) : IO Unit := do
+/-- Write the compressed shards whose keys changed. `snap` holds `(funcName, key, rawCFC3Entry)` in
+module order. Skips writing when `CLEVER_NO_SNAP=1`. -/
+def writeSnap (dir : FilePath) (old : Array (Array (String × ByteArray)))
+    (snap : Array (String × String × ByteArray)) (jobs : Nat) : IO Unit := do
+  if (← IO.getEnv "CLEVER_NO_SNAP") == some "1" then return
   let n := old.size
-  let mut new : Array (Array Flow.Cache.Snap) := Array.replicate n #[]
-  for s in snap do
-    new := new.modify (shardOf n s.func.name) (·.push s)
-  let dirty := (Array.range n).filter fun i => (old[i]!).map (·.key) != (new[i]!).map (·.key)
+  if n == 0 then return
+  let mut new : Array (Array (String × ByteArray)) := Array.replicate n #[]
+  for (fn, key, bytes) in snap do
+    new := new.modify (shardOf n fn) (·.push (key, bytes))
+  let dirty := (Array.range n).filter fun i => (old[i]!).map (·.1) != (new[i]!).map (·.1)
   if dirty.isEmpty then return
-  -- `dir` is one compiler's: the snapshots other compilers left of this program are tens of
-  -- megabytes each and no build of theirs is likely to come again
+  -- `dir` is one compiler's: the snapshots other compilers left of this program are not read again
   unless ← dir.pathExists do
     if let some parent := dir.parent then
       try
@@ -563,11 +587,8 @@ def writeSnap (dir : FilePath) (old : Array (Array Flow.Cache.Snap))
   discard <| pool jobs dirty fun i => do
     try
       let tmp := dir / s!"{i}.tmp{pid}"
-      writeShard tmp (Hash.Fast.hexStr s!"{dir} {i}") { snaps := new[i]! }
-      let sum := toString (Build.AstCache.sum64 (← IO.FS.readBinFile tmp))
-      IO.FS.rename tmp (dir / s!"{i}.reg")
-      IO.FS.writeFile tmp sum
-      IO.FS.rename tmp (dir / s!"{i}.sum")
+      IO.FS.writeBinFile tmp (encodeSnapShard new[i]!)
+      IO.FS.rename tmp (dir / s!"{i}.csnap")
     catch _ => pure ()
 
 def elapsedMs (t0 : Nat) : IO Nat := do return ((← IO.monoNanosNow) - t0) / 1000000
@@ -793,10 +814,13 @@ private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
     | .ok l => pure { l with module := place l.notes.placed l.module }
     | .error e => failLate e
   let flowDir := root / "flow"
-  let entryPath_ := ((Pkg.segments rq.src).1.find? (·.isEntry)).map (·.path) |>.getD ""
-  -- one directory per program and profile, one below it per compiler (`writeSnap`)
+  let entrySeg? := (Pkg.segments rq.src).1.find? (·.isEntry)
+  let entryPkg := (entrySeg?.map (·.pkg)).getD ""
+  let entryMod := (entrySeg?.map (·.mod)).getD ""
+  let entryBase := (((entrySeg?.map (·.path)).getD "") : FilePath).fileName.getD ""
+  -- one directory per program and profile (shared across worktrees), one below it per compiler
   let snapDir := flowDir / "snap" /
-    Hash.Fast.hexStr s!"snap1\n{rq.name}\n{entryPath_}\n{reprStr rq.profile}" / Hash.Fast.hexStr cid
+    Hash.Fast.hexStr s!"snap2\n{rq.name}\n{entryPkg}\n{entryMod}\n{entryBase}\n{reprStr rq.profile}" / Hash.Fast.hexStr cid
   let (m, fst, entries, snapOld, snapNew) ← if lw.enabled then do
       let prep ← phase timing "flow keys" (IO.lazyPure fun _ =>
         -- the optimizer leaves the functions that handle secrets alone (`Module.secretFns`),
@@ -804,22 +828,32 @@ private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
         let secret := "\n".intercalate lw.module.secretFns
         Flow.Cache.prepare lw.module lw.wasmLike lw.opts (cid ++ " secret " ++ Hash.Fast.hexStr secret)
           (sched := lw.opts.sched))
-      let (snapOld, snaps, hits) ← phase timing "flow cache read" do
-        if !rq.useCache then pure (#[], {}, {}) else
+      let (snapOld, hits) ← phase timing "flow cache read" do
+        if !rq.useCache then pure (#[], {}) else
         let jobs ← cpuCount
         let old ← readSnap snapDir (snapShards prep.m.funcs.length) jobs
-        let snaps : Std.HashMap String Flow.Cache.Snap :=
-          old.foldl (fun h a => a.foldl (fun h s => h.insert s.key s) h) {}
-        pure (old, snaps, ← readFlowHits flowDir (prep.keys.filter (!snaps.contains ·)) jobs)
+        let snapHits : Std.HashMap String ByteArray :=
+          old.foldl (fun h a => a.foldl (fun h (k, b) => h.insert k b) h) {}
+        let diskHits ← readFlowHits flowDir (prep.keys.filter (!snapHits.contains ·)) jobs
+        let allHits := diskHits.fold (fun h k v => h.insert k v) snapHits
+        pure (old, allHits)
       -- `CLEVER_FLOW_SEQUENTIAL=1`: optimize the misses one after the other (to compare)
       let par := (← IO.getEnv "CLEVER_FLOW_SEQUENTIAL") != some "1"
       let r ← phase timing "optimize" (IO.lazyPure fun _ =>
-        Flow.Cache.optimizeCached prep hits par snaps)
+        Flow.Cache.optimizeCached prep hits par)
       match r with
       | .error e => failLate e
-      | .ok (m, _, _, st, store, snap) =>
+      | .ok (m, _, _, st, store, _) =>
+        let storeMap : Std.HashMap String ByteArray :=
+          store.foldl (fun h (k, b) => h.insert k b) {}
+        let snapNew : Array (String × String × ByteArray) := Id.run do
+          let mut out := Array.mkEmpty prep.keys.size
+          for (f, key) in prep.m.funcs.toArray.zip prep.keys do
+            if let some b := storeMap.get? key <|> hits.get? key then
+              out := out.push (f.name, key, b)
+          return out
         Runtime.forget prep
-        pure (m, st, store, snapOld, snap)
+        pure (m, st, store, snapOld, snapNew)
     else pure (lw.module, {}, #[], #[], #[])
   let m ← if let some m := relowered.filter fun _ => !verify then pure m else
     phase timing "sched+legalize" do

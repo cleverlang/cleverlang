@@ -82,7 +82,7 @@ def Loaded.keep (l : Loaded) (c : Driver.Checked)
     (flow : Unit → Option Flow.Relower.Base := fun _ => none) : IO Unit := do
   l.report c
   if let some p := l.snapPath then
-    if let some b := c.base then ElabCache.write p { b () with flow := flow () }
+    if let some b := c.base then ElabCache.write p { b () with flow := flow () } l.snap
 
 /-- `Driver.frontWarnings` of `src`, which `l` was loaded for. -/
 def Loaded.warnings (l : Loaded) (file src : String) (core : Core.Program) : List String :=

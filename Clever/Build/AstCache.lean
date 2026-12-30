@@ -59,6 +59,7 @@ private def one (dir : FilePath) (compiler : String) (s : Pkg.Seg) (i : Nat) :
   if let some r ← kept? dir key name then return some r
   let .ok (file, toks) := Pkg.parseFile s i | return none
   let file := { file with key := name }
+  if (← IO.getEnv "CLEVER_AST_CACHE") == some "0" then return some (file, toks)
   Region.write (pathOf dir name) name ({ key, file, toks } : Entry)
   return (← kept? dir key name) <|> some (file, toks)
 
