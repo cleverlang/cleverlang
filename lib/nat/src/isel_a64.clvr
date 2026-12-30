@@ -211,7 +211,9 @@ data Isel(
   val order: Buf<U32>,      // IR blocks in layout order
   val trapBlk: Buf<U32>,    // MIR stub block per trap code
   val low: Buf<U8>,         // 0: a narrow value that may have dirty upper bits (empty: none does; isel_a64b.clvr)
-  val sw: Sw                // the switches of the function (isel_a64b.clvr)
+  val sw: Sw,               // the switches of the function (isel_a64b.clvr)
+  val row: Buf<U32>,        // per value with FU_ROW: where its record in rows is (empty: no rows; isel_a64b.clvr)
+  val rows: Buf<U32>
 )
 
 // Isel.fused: 0 selected by itself; 1 a shifted operand, multiply or address of its user; 2 a
@@ -222,6 +224,7 @@ data Isel(
 const FU_DONE: U8 = 8u8     // a constant that a switch moved to its head block (selected there, in a register)
 const FU_COND: U8 = 10u8
 const FU_ROOT: U8 = 11u8
+const FU_ROW: U8 = 12u8     // a step of a row of a long multiplication that emits something (rowInst)
 
 const IS_FLAGS: U64 = 0u64      // the IR carry value currently held in the C flag (NONE)
 const IS_FN: U64 = 1u64
@@ -232,7 +235,7 @@ const IS_CMP: U64 = 5u64        // the IR compare whose result the flags hold (N
 partial fun newIsel(): Isel {
   var regs = Buf<U64>()
   for (i in 0u64 until 8u64) { regs.push(0u64) }
-  Isel(regs, Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), newSw())
+  Isel(regs, Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), newSw(), Buf<U32>(), Buf<U32>())
 }
 
 partial fun setupA64(mf: &mut Mf, target: U64) {
@@ -341,6 +344,10 @@ partial fun Isel.reg(&mut this, m: &M, mf: &mut Mf, v: U32): U32 {
   r
 }
 
+// the same where register 31 reads as zero
+partial fun Isel.regZ(&mut this, m: &M, mf: &mut Mf, v: U32): U32 =
+  if (this.isConst(m, v) && this.cval(m, v) == 0u64) 31u32 else this.reg(m, mf, v)
+
 partial fun Isel.matConst(&mut this, m: &M, mf: &mut Mf, r: U32, t: U8, v: U64) {
   if (isVecTy(t)) {
     // a vector constant: splat of the low lane bits
@@ -429,7 +436,8 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
           var pos = 9u64
           if (m.iA[i.toU64()] == v) { pos = 0u64 } else if (m.iB[i.toU64()] == v) { pos = 1u64 }
           val zeroSel = op == O_SELECT && m.iA[i.toU64()] != v && m.iImm[v.toU64()] == 0u64 && clsOf(m.iTy[i.toU64()]) == 0u8
-          if (!zeroSel && (op == O_PHI || isCallOp(op) || op == O_RET || pos == 9u64 || !immForm(m, i, pos))) {
+          val zeroCarry = (op == O_ADC || op == O_ADCO || op == O_SBC || op == O_SBCO) && m.iImm[v.toU64()] == 0u64 && m.iTy[m.iA[i.toU64()].toU64()] >= T_I32
+          if (!zeroSel && !zeroCarry && (op == O_PHI || isCallOp(op) || op == O_RET || pos == 9u64 || !immForm(m, i, pos))) {
             this.needReg[m.li(v.toU64())] = 1u8
           }
         }
@@ -630,6 +638,7 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
   for (c in 0u64 until 16u64) { sel.trapBlk.push((bs.len + c).truncU32()) }
   sel.findSwitches(m, f, bs)
   sel.prepLow(m, bs)
+  if (m.regs[R_OPT] >= 2u64) { sel.prepRows(m, f, bs) }
   for (k in 0u64 until bs.len) {
     val b = bs[k]
     val mb = mf.beginBlock(lp.depth[m.lb(b.toU64())])
@@ -663,6 +672,7 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
       val nx = m.iNext[i.toU64()]
       if (sel.fused[m.li(i.toU64())] == 0u8) { sel.inst(m, mf, i) }
       else if (sel.fused[m.li(i.toU64())] == FU_ROOT) { sel.condReg(m, mf, i) }
+      else if (sel.fused[m.li(i.toU64())] == FU_ROW) { sel.rowInst(m, mf, i) }
       else if (sel.fused[m.li(i.toU64())] == 2u8) { sel.regs[IS_CMP] = NONE.toU64() }
       i = nx
     }
@@ -1363,10 +1373,10 @@ partial fun Isel.selCarry(&mut this, m: &M, mf: &mut Mf, i: U32) {
   if (m.iOp[cin.toU64()] == O_ZEXT) { cinBool = m.iA[cin.toU64()] }
   val sf = sfOf(t)
   val pt = this.partner(m, i, if (add) O_ADCO else O_SBCO)
-  val ra = this.reg(m, mf, a)
-  val rb = this.reg(m, mf, b)
-  val d = this.reg(m, mf, i)
   val zeroIn = this.isConst(m, cinBool) && this.cval(m, cinBool) == 0u64
+  val ra = if (t == T_I64 || t == T_I32) this.regZ(m, mf, a) else this.reg(m, mf, a)
+  val rb = if (t == T_I64 || t == T_I32) this.regZ(m, mf, b) else this.reg(m, mf, b)
+  val d = this.reg(m, mf, i)
   if (t != T_I64 && t != T_I32) {
     // narrow limbs: plain arithmetic in 32 bits
     this.selCarryNarrow(m, mf, i, pt)
