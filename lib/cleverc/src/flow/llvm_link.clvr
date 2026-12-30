@@ -7,8 +7,9 @@ import std.strings.*
 //
 // The tools, their flags and the linker's are those of Clever/Cli/LLVM.lean: `opt` and `llc` for
 // each module, then /usr/bin/ld on a Mac or ld.lld. With `--cache DIR` the object of a module is
-// DIR/llvm-<hash>.o. The hash is of the module's text, the tools and their flags, so an object is
-// never out of date, and one that is there need not be compiled.
+// DIR/llvm-<hash>.o. The hash is of all that the module's text depends on (LlvmUnits.keys), the
+// tools and their flags, so an object is never out of date, and for one that is there the module is
+// neither printed nor compiled.
 //
 // Fs reaches only the files below its directory, and the tools are elsewhere: a shell script finds
 // and identifies them. They get the names of our files relative to that directory. The linker
@@ -168,7 +169,7 @@ partial fun llvmLoad(p: &mut Proc,lib: &String): Bool {
   val r = p.run(llvmInside,a)
   r != null && r.status >= 18
 }
-// Modules to compile, and how: module `unit[j]` into `obj[j]`, in this process, or with the tools
+// Modules to compile, and how: the text number `unit[j]` into `obj[j]`, in this process, or with the tools
 // from the file `ll[j]`. Tasks read it and may not share what is in it, so it has only bytes,
 // which they copy.
 data LlvmJobs(val inside: Bool,val insideArgs: Buf<Bytes>,val unit: Buf<U64>,val opt: Bytes,val optArgs: Buf<Bytes>,val llc: Bytes,val llcArgs: Buf<Bytes>,val cwd: Bytes,val ll: Buf<Bytes>,val obj: Buf<Bytes>)
@@ -180,12 +181,12 @@ partial fun llvmArgs(flags: &Buf<Bytes>,from: &Bytes,to: &Bytes): Buf<Bytes> {
   a.push(lcopy(to))
   a
 }
-partial fun LlvmJobs.compile(&this,units: &Buf<Bytes>,p: &mut Proc,j: U64): Bytes {
+partial fun LlvmJobs.compile(&this,texts: &Buf<Bytes>,p: &mut Proc,j: U64): Bytes {
   if (this.inside) {
     var a = Buf<Bytes>()
     a.push(lcopy(this.obj[j]))
     for (k in 0u64 until this.insideArgs.len) { a.push(lcopy(this.insideArgs[k])) }
-    a.push(lcopy(units[this.unit[j]]))
+    a.push(lcopy(texts[this.unit[j]]))
     val r = p.runIn(llvmInside,a,this.cwd,procForever)
     if (r == null) { return b"cannot run libLLVM" }
     return if (r.status == 0) Bytes() else ll2(b"libLLVM: ",r.err)
@@ -199,25 +200,25 @@ partial fun LlvmJobs.compile(&this,units: &Buf<Bytes>,p: &mut Proc,j: U64): Byte
 }
 // Compile what `next` gives until nothing is left. For each: its number and the length of the
 // error, 8 bytes each (low first), and the error.
-partial fun llvmWork(proc: Proc,jobs: &LlvmJobs,units: &Buf<Bytes>,next: &Atomic<U64>): Bytes {
+partial fun llvmWork(proc: Proc,jobs: &LlvmJobs,texts: &Buf<Bytes>,next: &Atomic<U64>): Bytes {
   var p = proc
   var out = Bytes()
   while (true) {
     val j = next.fetchAdd(1)
     if (j >= jobs.obj.len) { return out }
-    val bad = jobs.compile(units,p,j)
+    val bad = jobs.compile(texts,p,j)
     out.pushLe64(j)
     out.pushLe64(bad.len)
     out.append(bad)
   }
   out
 }
-suspend fun llvmWorkers(proc: Proc,jobs: &LlvmJobs,units: &Buf<Bytes>,next: &Atomic<U64>,width: U64): Bytes {
-  if (width <= 1) { return llvmWork(proc,jobs,units,next) }
+suspend fun llvmWorkers(proc: Proc,jobs: &LlvmJobs,texts: &Buf<Bytes>,next: &Atomic<U64>,width: U64): Bytes {
+  if (width <= 1) { return llvmWork(proc,jobs,texts,next) }
   val (p,q) = proc.split()
   scope {
-    val a = spawn { llvmWorkers(p,jobs,units,next,width/2) }
-    val b = spawn { llvmWorkers(q,jobs,units,next,width-width/2) }
+    val a = spawn { llvmWorkers(p,jobs,texts,next,width/2) }
+    val b = spawn { llvmWorkers(q,jobs,texts,next,width-width/2) }
     var out = a.await()
     out.append(b.await())
     out
@@ -226,42 +227,34 @@ suspend fun llvmWorkers(proc: Proc,jobs: &LlvmJobs,units: &Buf<Bytes>,next: &Ato
 
 // ---- a build ----
 
-// What a build did, and what the linker printed. inside: with libLLVM in this process
-data LlvmStats(val units: U64 = 0,val cached: U64 = 0,val compiled: U64 = 0,val bytes: U64 = 0,val keys: U64 = 0,val codegen: U64 = 0,val link: U64 = 0,val note: Bytes = Bytes(),val inside: Bool = false)
+// What a build did, and what the linker printed. bytes: of the modules that were printed. inside: with
+// libLLVM in this process
+data LlvmStats(val units: U64 = 0,val cached: U64 = 0,val compiled: U64 = 0,val bytes: U64 = 0,val keys: U64 = 0,val print: U64 = 0,val codegen: U64 = 0,val link: U64 = 0,val note: Bytes = Bytes(),val inside: Bool = false)
 partial fun llvmThere(fs: &mut Fs,path: &String): Bool { val n = fs.size(path.utf8); n != fsFail && n != 0 }
 
 // Where the objects of the modules are: in `cache` under their keys, or in `work`.
-partial fun llvmObjects(units: &Buf<Bytes>,stamp: &Bytes,cache: &String,work: &String): Buf<String> {
+partial fun llvmObjects(units: &LlvmUnits,stamp: &Bytes,cache: &String,work: &String): Buf<String> {
   var objs = Buf<String>()
-  for (j in 0u64 until units.len) {
+  for (j in 0u64 until units.count) {
     if (cache == "") { objs.push("$work/$j.o") }
     else {
-      var b = Buf<U8>.withCapacity(stamp.len+units[j].len)
+      var b = Buf<U8>.withCapacity(stamp.len+units.keys[j].len)
       b.append(stamp)
-      b.append(units[j])
+      b.append(units.keys[j])
       objs.push("$cache/llvm-${hexBytes(b)}.o")
     }
   }
   objs
 }
-// The modules to compile, the longest first: one that starts last keeps the link waiting.
-partial fun llvmMissing(fs: &mut Fs,units: &Buf<Bytes>,objs: &Buf<String>,cache: &String): Buf<U64> {
-  var need = Buf<U64>()
-  var size = Buf<U64>()
-  for (j in 0u64 until units.len) {
-    if (cache != "" && llvmThere(fs,objs[j])) { continue }
-    need.push(j)
-    size.push(units[j].len)
-  }
-  val order = cguSortDesc(size)
-  var out = Buf<U64>()
-  for (j in 0u64 until order.len) { out.push(need[order[j]]) }
-  out
+partial fun llvmMissing(fs: &mut Fs,objs: &Buf<String>,cache: &String): Buf<U64> {
+  var ids = Buf<U64>()
+  for (j in 0u64 until objs.len) { if (cache == "" || !llvmThere(fs,objs[j])) { ids.push(j) } }
+  ids
 }
 
 // Compile the modules that have no object in `cache` (empty: all of them) with at most `width`
 // tasks at a time, and link the objects into `out`.
-suspend fun llvmBuild(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &Buf<Bytes>,out: &String,cache: &String,cwd: &Bytes,width: U64,n: &mut LlvmStats): Result<Bool,String> {
+suspend fun llvmBuild(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &LlvmUnits,out: &String,cache: &String,cwd: &Bytes,width: U64,n: &mut LlvmStats): Result<Bool,String> {
   val work = "$out.tmp${c.now()}"
   if (fs.mkdir(work.utf8) != 0) { return Err("cannot create $out") }
   var files = Buf<String>()
@@ -274,18 +267,15 @@ suspend fun llvmBuild(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,tar
   r
 }
 // files: everything that may be left in `work`
-suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &Buf<Bytes>,out: &String,cache: &String,cwd: &Bytes,width: U64,work: &String,files: &mut Buf<String>,n: &mut LlvmStats): Result<Bool,String> {
+suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,target: &LlvmTarget,units: &LlvmUnits,out: &String,cache: &String,cwd: &Bytes,width: U64,work: &String,files: &mut Buf<String>,n: &mut LlvmStats): Result<Bool,String> {
   var last = c.now()
   var rest = proc
   n.inside = tools.lib != "" && llvmCan(rest)
   var loaded = false
   var objs = llvmObjects(units,target.stamp(tools,n.inside),cache,work)
-  n.units = units.len
-  for (j in 0u64 until units.len) {
-    n.bytes += units[j].len
-    if (cache == "") { files.push(objs[j].share()) }
-  }
-  val dtkeys = c.now(); n.keys = dtkeys-last; last = dtkeys
+  n.units = units.count
+  if (cache == "") { for (j in 0u64 until objs.len) { files.push(objs[j].share()) } }
+  val dtkeys = c.now(); n.keys += dtkeys-last; last = dtkeys
   // the linker's output has the name of the program: the signature of a Mach-O file holds it
   val image = "$work/out/${fileName(out)}"
   if (fs.mkdir("$work/out".utf8) != 0) { return Err("cannot create $out") }
@@ -293,30 +283,37 @@ suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,t
   var bad = Bytes()
   // `cache-gc` may take an object between the look and the link: then look again, once
   for (round in 0u64 until 2u64) {
-    var todo = llvmMissing(fs,units,objs,cache)
-    if (n.inside && !loaded && todo.len != 0) {
+    var ids = llvmMissing(fs,objs,cache)
+    if (n.inside && !loaded && ids.len != 0) {
       loaded = llvmLoad(rest,tools.lib)
       if (!loaded) {
         // the tools' objects have other keys
         n.inside = false
         objs = llvmObjects(units,target.stamp(tools,false),cache,work)
-        todo = llvmMissing(fs,units,objs,cache)
+        ids = llvmMissing(fs,objs,cache)
       }
     }
+    val dtload = c.now(); n.codegen += dtload-last; last = dtload
+    val texts = units.print(ids)?
+    val dtprint = c.now(); n.print += dtprint-last; last = dtprint
+    // the longest first: one that starts last keeps the link waiting
+    var sizes = Buf<U64>()
+    for (k in 0u64 until ids.len) { sizes.push(texts[k].len); n.bytes += texts[k].len }
+    val order = cguSortDesc(sizes)
     var from = Buf<Bytes>()
     var to = Buf<Bytes>()
     var made = Buf<String>()
     var into = Buf<String>()
-    for (k in 0u64 until todo.len) {
-      val j = todo[k]
+    for (k in 0u64 until ids.len) {
+      val j = ids[order[k]]
       if (!n.inside) {
         val ll = "$work/$round-$j.ll"
         files.push(ll.share())
         files.push("$ll.bc")
         val h = fs.create(ll.utf8,384)
         if (h == 0) { return Err("cannot create $ll") }
-        val put = fs.write(h,units[j])
-        if (fs.close(h) != 0 || put != units[j].len) { return Err("cannot write $ll") }
+        val put = fs.write(h,texts[order[k]])
+        if (fs.close(h) != 0 || put != texts[order[k]].len) { return Err("cannot write $ll") }
         from.push(llvmArg(ll))
       }
       val obj = if (cache == "") objs[j].share() else "${objs[j]}.tmp${last}-$j"
@@ -324,14 +321,14 @@ suspend fun llvmBuildIn(fs: &mut Fs,proc: Proc,c: &mut Clock,tools: &LlvmTools,t
       made.push(obj)
       into.push(objs[j].share())
     }
-    if (round == 0) { n.compiled = into.len; n.cached = units.len-into.len }
+    if (round == 0) { n.compiled = into.len; n.cached = units.count-into.len }
     else if (into.len == 0) { break }
     if (into.len != 0) {
       val (p,q) = rest.split()
       rest = q
-      val jobs = LlvmJobs(n.inside,target.insideArgs(),todo,tools.opt.utf8,target.optArgs(),tools.llc.utf8,target.llcArgs(),lcopy(cwd),from,to)
+      val jobs = LlvmJobs(n.inside,target.insideArgs(),order,tools.opt.utf8,target.optArgs(),tools.llc.utf8,target.llcArgs(),lcopy(cwd),from,to)
       val next = Atomic<U64>(0u64)
-      val done = llvmWorkers(p,jobs,units,next,mfMin64(if (width == 0) 1u64 else width,into.len))
+      val done = llvmWorkers(p,jobs,texts,next,mfMin64(if (width == 0) 1u64 else width,into.len))
       var fault = Bytes()
       var at = 0u64
       while (at+16 <= done.len) {

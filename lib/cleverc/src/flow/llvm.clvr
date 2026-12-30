@@ -43,7 +43,23 @@ partial fun lscanOne(u: &mut LUnit,m: &FModule,f: U64,i: &FI) {
   }
 }
 
-partial fun lunit(m: &FModule, p: &LL, system: Bool, shards: Bool, ok: &mut Bool): LUnit {
+// What the bodies say (lscan), if they were scanned before.
+partial fun LUnit.scanned(&mut this, s: &LScan) {
+  for (j in 0u64 until s.flags.len) {
+    if ((s.flags[j] & LS_FMA) != 0u32) { this.fma[j] = 1u8 }
+    if ((s.flags[j] & LS_VEC) != 0u32) { this.vecs[j] = 1u8 }
+    for (k in 0u64 until s.calls[j].len) {
+      val c = s.calls[j][k]
+      if (c % 4u32 == 2u32) { continue }
+      val d = (c / 4u32).toU64()
+      if (c % 4u32 == 1u32) { this.callbacks[d] = 1u8 }
+      this.callees[j].push(d)
+    }
+    for (k in 0u64 until s.externs[j].len) { this.used[s.externs[j][k].toU64()] = 1u8 }
+  }
+}
+
+partial fun lunit(m: &FModule, p: &LL, system: Bool, shards: Bool, scan: &LScan, ok: &mut Bool): LUnit {
   val n = m.funcs.len
   val tag = if (system) b"os" else b"app"
   var u = LUnit(flowIndex(n),flowIndex(m.datas.len),flowIndex(m.imports.len),Buf<Bytes>(),Buf<Bytes>(),
@@ -73,7 +89,8 @@ partial fun lunit(m: &FModule, p: &LL, system: Bool, shards: Bool, ok: &mut Bool
         (system && (feq(name,b"die") || feq(name,b"mapPages") || feq(name,b"unmap")))) { u.cold[j] = 1u8 }
     if (p.crypto && !system && !p.darwin && lgroup(p.arm,m.funcs[j].hw.text) != 0u8) { u.leaves[j] = 1u8 }
   }
-  for (j in 0u64 until n) { lscan(u,m,j,m.funcs[j].body) }
+  if (scan.flags.len != 0u64) { u.scanned(scan) }
+  else { for (j in 0u64 until n) { lscan(u,m,j,m.funcs[j].body) } }
   var counter = 0u64
   val edges = u.callees.share()
   for (j in 0u64 until n) { if (u.graph.numbers[j] == 0u64) { u.graph.visit(edges,j,counter) } }
@@ -209,7 +226,7 @@ partial fun LL.preamble(&mut this, m: &FModule, u: &LUnit) {
 }
 partial fun LL.unit(&mut this, m: &FModule, system: Bool, shards: Bool): LUnit {
   var ok = true
-  val u = lunit(m,this,system,shards,ok)
+  val u = lunit(m,this,system,shards,LScan(),ok)
   if (!ok) { this.fail() }
   for (j in 0u64 until m.datas.len) {
     this.out.append(ll7(b"@", u.tag, b".d", lnum(j), b" = private unnamed_addr constant [", lnum(m.datas[j].bytes.len), b" x i8] c\""))

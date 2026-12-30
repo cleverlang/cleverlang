@@ -391,24 +391,47 @@ suspend fun llvmCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOp
   val u = unit?
   val tools = llvmTools(probe,darwin)?
   val waited = t.tick(c)
-  val m = mfNativeUnit(u.full)
-  val bundle = mirrorBundle(fs,u.core,u.full,m,opts,c)?
-  val runtime = t.tick(c)
-  val code = lexpanded(m)?
-  val cgu = if (r.cgu == 0) cguAutoShards(code) else r.cgu
-  var ok = true
-  // inlining across units costs an edit more units
-  val units = emitExecutableUnits(code,bundle.system,bundle.rt,cgu,r.level > 1,65536,ok)
-  if (!ok) { return Err("executable LLVM emission failed") }
-  val dtemit = t.tick(c); t.emit = dtemit
-  if (opts.cache != "") { createDirAll(fs,opts.cache)? }
+  val jobs = mfMin64(opts.jobs,r.cores)
+  val m = llvmProgram(u.full,jobs)?
+  val scanned = t.tick(c)
+  val cgu = if (r.cgu == 0) cguAutoShards(m.scan) else r.cgu
+  val keyed = opts.cache != "" && cgu > 1
+  // digest the functions beside the runtime and the plan; llvm_keys has the time spent waiting
+  var planning: Result<LlvmUnits,String> = Err("")
+  var digests = Buf<U32>()
+  var key = Bytes()
+  var runtime = 0u64
+  var planned = 0u64
+  scope {
+    val job = spawn { if (keyed) natDigests(m.module,jobs) else Buf<U32>() }
+    val found = mirrorBundle(fs,u.core,u.full,m,opts,c)
+    runtime = t.tick(c)
+    if (found is Err) { planning = Err(found.error.share()) }
+    else {
+      val b = found!!
+      key = b.key.share()
+      val code = m.module.share()
+      // inlining across units costs an edit more units
+      planning = llvmUnits(code,m.scan,b.system.share(),b.rt.share(),cgu,r.level > 1)
+    }
+    planned = t.tick(c)
+    digests = job.await()
+  }
+  var units = planning?
   var n = LlvmStats()
-  llvmBuild(fs,compilers,c,tools,target,units,r.out,opts.cache,r.base,mfMin64(opts.jobs,r.cores),n)?
+  if (opts.cache != "") {
+    createDirAll(fs,opts.cache)?
+    units.name(key,digests)
+    n.keys = t.tick(c)
+  }
+  llvmBuild(fs,compilers,c,tools,target,units,r.out,opts.cache,r.base,jobs,n)?
+  t.emit = planned+n.print
   if (n.note.len != 0) { err.write(n.note) }
   val total = t.tick(c)
   if (r.timing) {
     t.show(err)
     printMs(err,"llvm_tools",waited)
+    printMs(err,"llvm_scan",scanned)
     printMs(err,"llvm_runtime",runtime)
     printMs(err,"llvm_keys",n.keys)
     printMs(err,"llvm_codegen",n.codegen)
@@ -557,7 +580,7 @@ suspend fun mirrorCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,c: &mut Clock
     return Ok(true)
   }
   if (cmd == "bundle") {
-    val bundle = mirrorBundle(fs,core,full,m,opts,c)?
+    val bundle = mirrorBundle(fs,core,full,llvmProgram(full,opts.jobs)?,opts,c)?
     val code = lexpanded(m)?
     var ok = true
     if (r.cgu > 1u64) {
@@ -656,6 +679,8 @@ partial fun cacheCategory(name: &String): U64 {
       return 5
     }
   }
+  // cleverlibc as Flow, for the LLVM route (bundle.clvr)
+  if (b.len == 44 && name.startsWith("rt-llvm-") && cacheHex(b,8,32) && name.endsWith(".bin")) { return 3 }
   if (b.len == 39 && name.startsWith("llvm-") && cacheHex(b,5,32) && name.endsWith(".o")) { return 6 }
   // the Flow cache of the routes through LLVM (flow/cache.clvr): f-<decimal key>.bin
   if (b.len > 6 && name.startsWith("f-") && name.endsWith(".bin")) {

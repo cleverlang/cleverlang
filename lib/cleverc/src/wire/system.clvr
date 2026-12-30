@@ -9,15 +9,31 @@ data WireSystem(val ast: Parsed,val globals: Buf<LGlobal>)
 // What the runtime is specialized to (LinuxInputs of Clever/Driver.lean).
 data WireHost(val arm: Bool,val darwin: Bool,val heap: U64,val shared: Bool,val guarded: Bool,
   val ringPoller: Bool,val addon: Bool,val domains: Bool)
-partial fun wireSystem(fs: &mut Fs,root: &String,host: &WireHost,store: &PreludeStore): Result<WireSystem,String> {
-  val base = "${root}lib/std/src/sys"
+// Its modules, in order.
+partial fun wireSystemFiles(host: &WireHost): String {
   val platform = if (host.darwin) "darwin_arm64/system darwin_arm64/events" else "linux"
   // guard defines the signal entry of signals, with the recovery of guarded code.
   val domains = if (host.domains) " domains" else ""
   val addon = if (host.addon) " addon" else ""
   val signals = if (host.guarded) "" else " signals"
   val extra = if (host.guarded) " guard" else ""
-  val files = "$platform abi bytes sync laws mem threads$domains io jit$addon fs mapping scan net uring proc$signals dns math memory console clock args$extra".split(" ")
+  "$platform abi bytes sync laws mem threads$domains io jit$addon fs mapping scan net uring proc$signals dns math memory console clock args$extra"
+}
+partial fun wireSystemPath(root: &String,name: &String): String {
+  val base = "${root}lib/std/src/sys"
+  val direct = name == "memory" || name == "console" || name == "clock" || name == "args"
+  if (direct) "$base/$name.clvr" else "$base/cleverlibc/$name.clvr"
+}
+// Every file that wireSystem reads.
+partial fun wireSystemInputs(root: &String,host: &WireHost): Buf<String> {
+  var out = Buf<String>()
+  val files = wireSystemFiles(host).split(" ")
+  for (j in 0u64 until files.size()) { out.push(wireSystemPath(root,files.at(j))) }
+  out.push("${root}Clever/Prelude/unsafe.clvr")
+  out
+}
+partial fun wireSystem(fs: &mut Fs,root: &String,host: &WireHost,store: &PreludeStore): Result<WireSystem,String> {
+  val files = wireSystemFiles(host).split(" ")
   val limits = "const heapLimit: U64 = ${host.heap}u64\nconst sharedHeap: Bool = ${host.shared}\nconst ringPoller: Bool = ${host.ringPoller}\nconst dynamicHost: Bool = ${host.addon}\nconst withDomains: Bool = ${host.domains}"
   var p = parseTokens(tokenize(limits)?)?
   var entry = ""
@@ -26,9 +42,7 @@ partial fun wireSystem(fs: &mut Fs,root: &String,host: &WireHost,store: &Prelude
   for (i in 0u64 until files.size()) {
     val name = files.at(i)
     val file = "$name.clvr"
-    val direct = name == "memory" || name == "console" || name == "clock" || name == "args"
-    val path = if (direct) "$base/$file" else "$base/cleverlibc/$file"
-    val src = readText(fs,path)?
+    val src = readText(fs,wireSystemPath(root,name))?
     val lines = src.split("\n")
     var code = Buf<String>()
     for (j in 0u64 until lines.size()) {

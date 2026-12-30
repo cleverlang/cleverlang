@@ -12,15 +12,17 @@ import self.pkg.hexBytes
 // linker resolves them cleanly without exporting them to the dynamic table.
 // Each shard is printed by its own task; the result does not depend on their order.
 //
-// `exe --backend=llvm` caches the object of each shard by the shard's text (llvm_link.clvr), so
-// there an edit must change few texts. emitExecutableUnits prints such shards, as
-// Clever/Backend/LLVM/CGU.lean does; `bundle`, `llvm` and `both` keep the partition above:
+// `exe --backend=llvm` caches the object of each shard (llvm_link.clvr), so there an edit must
+// change few texts. The shards of llvmUnits are such, as those of
+// Clever/Backend/LLVM/CGU.lean are; `bundle`, `llvm` and `both` keep the partition above:
 // - shard 0 is the runtime and the entry alone;
 // - a function goes to the shard that a hash of its name picks (a @musttail cycle together);
 // - functions and data are named by content, not by their place in the module, and every shard
 //   has its own copy of the data it reads, of which the linker keeps one;
 // - with `mirror`, small functions are also printed where they are called (available_externally),
-//   so that LLVM inlines them across shards.
+//   so that LLVM inlines them across shards;
+// - the key of a shard is a digest of all that its text depends on, so a shard whose object is
+//   cached is not printed (cguKeys).
 
 partial fun cguCountBody(m: &FModule, body: U64): U64 {
   var total = m.bodies[body].len
@@ -146,7 +148,7 @@ partial fun cguFuncParams(f: &FFunc): Bytes {
   ll3(b"(", r, b")")
 }
 
-// Is this a shard of emitExecutableUnits? cguShard adds a register to its printer to say so.
+// Is this a shard of llvmUnits? cguShard adds a register to its printer to say so.
 partial fun LL.cguStable(&this): Bool = this.reg.len > 4u64
 // Declare a function of the runtime; the attributes are only in stable shards.
 partial fun LL.cguDeclareSys(&mut this, own: &Bytes, sig: &Bytes, attrs: &Bytes) {
@@ -313,25 +315,21 @@ partial fun LL.cguEmitDatas(&mut this, m: &FModule, tag: &Bytes) {
   }
 }
 
-// ---- shards that an edit leaves alone (emitExecutableUnits) ----
+// ---- shards that an edit leaves alone (llvmUnits) ----
 
 // How many shards a program gets: Clever/Backend/LLVM/CGU.lean, autoShards. One for a small
 // program, else the runtime's and a power of two of others, about 24 functions each and at most
 // 64; past 1024 functions, 128. A power of two, so that the number, which decides where every
 // function goes, rarely changes.
-partial fun cguAutoShards(m: &FModule): U64 {
+partial fun cguAutoShards(s: &LScan): U64 {
   var weight = 0u64
-  for (j in 0u64 until m.funcs.len) { weight = weight + cguWeight(m, m.funcs[j]) }
+  val n = s.weight.len
+  for (j in 0u64 until n) { weight = weight + lalign(s.weight[j]) }
   if (weight < 4000u64) { return 1u64 }
-  val n = m.funcs.len
   if (n > 1024u64) { return 129u64 }
   var k = 4u64
   while (k < 64u64 && k * 24u64 < n) { k = 2u64 * k }
   k + 1u64
-}
-partial fun cguWeight(m: &FModule, f: &FFunc): U64 {
-  val w = cguCountBody(m, f.body)
-  if (w == 0u64) 1u64 else w
 }
 
 partial fun cguNameHash(s: &Bytes): U64 {
@@ -376,13 +374,14 @@ partial fun cguDataSymbol(d: &FData): Bytes {
   ll2(b"@app.d.", hexBytes(b).utf8)
 }
 
+// weight: the number of its instructions.
 // May other shards print a copy of function j? A small, plain one, whose text is one definition.
-partial fun cguMirrorable(m: &FModule, u: &LUnit, crypto: Bool, arm: Bool, j: U64): Bool {
+partial fun cguMirrorable(m: &FModule, u: &LUnit, crypto: Bool, arm: Bool, weight: U64, j: U64): Bool {
   val f = m.funcs[j].share()
   if (f.exportName.present || f.musttail || f.noinlineHint || u.cold[j] != 0u8 || u.guarded[j] != 0u8 ||
       u.callbacks[j] != 0u8 || u.fresh[j] != 0u8 || (crypto && lgroup(arm, f.hw.text) != 0u8) ||
       lprefix(f.name, b"clv$sched$") || lprefix(f.name, b"clv$locked$")) { return false }
-  if (cguWeight(m, f) > (if (f.alwaysInline) 200u64 else 40u64) || lsecret(m, f.name)) { return false }
+  if (weight > (if (f.alwaysInline) 200u64 else 40u64) || lsecret(m, f.name)) { return false }
   for (k in 0u64 until u.callees[j].len) { if (u.leaves[u.callees[j][k]] != 0u8) { return false } }
   true
 }
@@ -423,6 +422,128 @@ partial fun LL.cguNameDatas(&mut this, m: &FModule, p: &CguPlan, text: &Bytes): 
 // function, whether it may be mirrored.
 data CguPlan(val u: LUnit, val shardOf: Buf<U64>, val sysExports: FlowIndex, val sysExportIdx: Buf<U64>,
   val crypto: Bool, val mainIdx: U64, val stable: Bool, val order: Buf<U64>, val dataNames: Buf<Bytes>, val small: Bytes)
+
+// By function: does shard `k` print a copy of it? Small callees of other shards, and theirs.
+partial fun cguCopied(p: &CguPlan, k: U64): Bytes {
+  var copied = Bytes.zeros(p.shardOf.len)
+  if (p.small.len == 0u64 || k == 0u64) { return copied }
+  var last = Buf<U64>()
+  for (j in 0u64 until p.order.len) { if (p.shardOf[p.order[j]] == k) { last.push(p.order[j]) } }
+  for (round in 0u64 until 2u64) {
+    var more = Buf<U64>()
+    for (i in 0u64 until last.len) {
+      for (c in 0u64 until p.u.callees[last[i]].len) {
+        val d = p.u.callees[last[i]][c]
+        if (p.shardOf[d] != k && p.small[d] != 0u8 && copied[d] == 0u8) { copied[d] = 1u8; more.push(d) }
+      }
+    }
+    last = more
+  }
+  copied
+}
+
+// ---- keys ----
+// The key of a shard has all that cguShard reads for it: keep the two in step. natBuildId stands
+// for the printer itself, and llvm_link.clvr adds the tools and their flags.
+
+// What the text of any function that names function j can depend on, beside its own body: its
+// symbol and signature and what lunit found out.
+partial fun cguFacts(m: &FModule, p: &CguPlan, arm: Bool, secrets: &FlowIndex, j: U64): Bytes {
+  val f = m.funcs[j].share()
+  var b = Bytes()
+  putBlob(b, f.name)
+  putBlob(b, p.u.symbols[j])
+  putBlob(b, p.u.cc[j])
+  putBlob(b, lresult(f.results))
+  putBlob(b, cguFuncParams(f))
+  b.push(p.u.cold[j])
+  b.push(p.u.callbacks[j])
+  b.push(p.u.guarded[j])
+  b.push(p.u.limited[j])
+  b.push(p.u.fresh[j])
+  b.push(p.u.aligned[j])
+  b.push(p.u.leaves[j])
+  b.push(p.u.vecs[j])
+  b.push(p.u.fma[j])
+  b.push(lgroup(arm, f.hw.text))
+  putBool(b, f.musttail)
+  putBool(b, secrets.find(f.name) != 0u64 || secrets.find(natStem(f.name)) != 0u64)
+  b
+}
+partial fun cguHead(m: &FModule, rt: &LRuntime): Bytes {
+  var b = b"cleverc-llvm-unit v1"
+  putBlob(b, natBuildId().utf8)
+  putBlob(b, m.triple)
+  putBool(b, rt.single)
+  b
+}
+partial fun cguRuntimeKey(b: &mut Buf<U8>, rt: &LRuntime, runtime: &Bytes) {
+  // (its globals are part of `runtime`)
+  putBlob(b, runtime)
+  b.push(rt.sandbox)
+  putNat(b, rt.args.len)
+  for (j in 0u64 until rt.args.len) { putBlob(b, rt.args[j]) }
+}
+// The keys of the shards of a stable plan. runtime: names `system` and the globals of `rt`.
+// digests: natDigests of `m`. One has the body with the contents of its data, types, attributes and
+// borrow facts.
+partial fun cguKeys(m: &FModule, system: &FModule, rt: &LRuntime, p: &CguPlan, numShards: U64,
+    runtime: &Bytes, digests: &Buf<U32>): Buf<Bytes> {
+  var keys = Buf<Bytes>()
+  var head = cguHead(m, rt)
+  putBool(head, p.crypto)
+  var first = head.share()
+  first.append(b"runtime")
+  cguRuntimeKey(first, rt, runtime)
+  putBlob(first, lresult(m.funcs[p.mainIdx].results))
+  putBlob(first, cguFuncParams(m.funcs[p.mainIdx]))
+  keys.push(first)
+  // The runtime's exports as a shard may declare them: the same for nearly every program.
+  var abi = Bytes()
+  for (j in 0u64 until p.sysExportIdx.len) {
+    putBlob(abi, p.sysExports.keys[j])
+    putBlob(abi, lresult(system.funcs[p.sysExportIdx[j]].results))
+    putBlob(abi, cguFuncParams(system.funcs[p.sysExportIdx[j]]))
+  }
+  head.append(b"program")
+  putBlob(head, hexBytes(abi).utf8)
+  val arm = !feq(m.triple, b"x86_64-unknown-linux-gnu")
+  var secrets = flowIndex(m.secretFns.len)
+  for (j in 0u64 until m.secretFns.len) { secrets.add(m.secretFns[j]) }
+  var facts = Buf<Bytes>.withCapacity(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) { facts.push(cguFacts(m, p, arm, secrets, j)) }
+  val dispatch = p.u.names.find(b"clv$dispatch")
+  // by function, the last shard that has its facts
+  var told = Buf<U64>.zeros(m.funcs.len)
+  for (k in 1u64 until numShards) {
+    val copied = cguCopied(p, k)
+    var b = head.share()
+    for (i in 0u64 until p.order.len) {
+      val j = p.order[i]
+      if (p.shardOf[j] != k && copied[j] == 0u8) { continue }
+      b.push(1u8 + copied[j])
+      for (q in 0u64 until 4u64) { b.pushLe32(digests[4u64 * j + q]) }
+      cguTell(b, p, copied, facts, told, k, j)
+      for (c in 0u64 until p.u.callees[j].len) {
+        val d = p.u.callees[j][c]
+        cguTell(b, p, copied, facts, told, k, d)
+        // is the call a tail call?
+        if (m.funcs[j].musttail) { putBool(b, p.u.graph.group[d] == p.u.graph.group[j]) }
+      }
+      if (dispatch != 0u64 && feq(m.funcs[j].name, b"clv$sched$run")) { cguTell(b, p, copied, facts, told, k, dispatch - 1u64) }
+    }
+    keys.push(b)
+  }
+  keys
+}
+// In the order in which they are first needed, not that of the module: there another function
+// moves them.
+partial fun cguTell(b: &mut Buf<U8>, p: &CguPlan, copied: &Bytes, facts: &Buf<Bytes>, told: &mut Buf<U64>, k: U64, j: U64) {
+  if (told[j] == k) { return }
+  told[j] = k
+  b.push(if (p.shardOf[j] == k) 3u8 else 4u8 + copied[j])
+  b.append(facts[j])
+}
 
 // The text of shard `k`. It depends on the inputs alone, so shards can be printed at the same time.
 partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime, p: &CguPlan,
@@ -468,23 +589,8 @@ partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
   if (p.stable) {
     // cguNameDatas defines the data
     for (j in 0u64 until m.datas.len) { seenData[j] = 1u8 }
-    // small callees of other shards, and theirs: copied, not declared
-    var last = Buf<U64>()
-    for (j in 0u64 until p.order.len) { if (p.shardOf[p.order[j]] == k) { last.push(p.order[j]) } }
-    val own = last.share()
-    if (p.small.len != 0u64) {
-      for (round in 0u64 until 2u64) {
-        var more = Buf<U64>()
-        for (i in 0u64 until last.len) {
-          for (c in 0u64 until p.u.callees[last[i]].len) {
-            val d = p.u.callees[last[i]][c]
-            if (p.shardOf[d] != k && p.small[d] != 0u8 && seenFunc[d] == 0u8) { seenFunc[d] = 1u8; more.push(d) }
-          }
-        }
-        last = more
-      }
-    }
-    val copied = seenFunc.share()
+    val copied = cguCopied(p, k)
+    seenFunc = copied.share()
     for (i in 0u64 until p.order.len) {
       if (s.reg[3] != 0u64) { break }
       val j = p.order[i]
@@ -515,13 +621,13 @@ partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
   s.finish(ok)
 }
 
-// Shards lo until hi, each as an ok byte, its length in 8 bytes (low first) and its text: a task
+// Shards ids[lo until hi], each as an ok byte, its length in 8 bytes (low first) and its text: a task
 // returns one buffer of bytes.
 suspend fun cguWorkers(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime, p: &CguPlan,
-    lo: U64, hi: U64, capacity: U64): Bytes {
+    ids: &Buf<U64>, lo: U64, hi: U64, capacity: U64): Bytes {
   if (hi - lo == 1u64) {
     var ok = true
-    val text = cguShard(m, hasSys, system, rt, p, lo, capacity, ok)
+    val text = cguShard(m, hasSys, system, rt, p, ids[lo], capacity, ok)
     var out = Bytes.withCapacity(text.len + 9u64)
     out.push(if (ok) 1u8 else 0u8)
     for (j in 0u64 until 8u64) { out.push((text.len >> (8u64 * j)).truncU8()) }
@@ -530,8 +636,8 @@ suspend fun cguWorkers(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
   }
   val mid = (lo + hi) / 2u64
   scope {
-    val a = spawn { cguWorkers(m, hasSys, system, rt, p, lo, mid, capacity) }
-    val b = spawn { cguWorkers(m, hasSys, system, rt, p, mid, hi, capacity) }
+    val a = spawn { cguWorkers(m, hasSys, system, rt, p, ids, lo, mid, capacity) }
+    val b = spawn { cguWorkers(m, hasSys, system, rt, p, ids, mid, hi, capacity) }
     var out = a.await()
     out.append(b.await())
     out
@@ -539,9 +645,18 @@ suspend fun cguWorkers(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
 }
 
 suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
-    numShards: U64, capacity: U64, stable: Bool, mirror: Bool, ok: &mut Bool): Buf<Bytes> {
-  var shards = Buf<Bytes>()
-  if (numShards == 0u64) { ok = false; return shards }
+    numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
+  val plan = cguPlan(m, LScan(), hasSys, system, rt, numShards, false, false)
+  if (plan == null) { ok = false; return Buf<Bytes>() }
+  var ids = Buf<U64>()
+  for (k in 0u64 until numShards) { ids.push(k) }
+  cguPrint(m, hasSys, system, rt, plan, ids, capacity, ok)
+}
+// scan: of `m`; a stable plan needs it.
+// null: not a program that can be printed
+partial fun cguPlan(m: &FModule, scan: &LScan, hasSys: Bool, system: &FModule, rt: &LRuntime,
+    numShards: U64, stable: Bool, mirror: Bool): CguPlan? {
+  if (numShards == 0u64) { return null }
   val plain = lprinter(m, 0u64, hasSys, rt, laccelerated(m) && (hasSys || feq(m.triple, b"arm64-apple-macos15.0")))
   var mainIdx = 0u64
   var hasMain = false
@@ -553,11 +668,11 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
         break
       }
     }
-    if (!hasMain) { ok = false; return shards }
+    if (!hasMain) { return null }
   }
   var unitOk = true
-  var u = lunit(m, plain, false, true, unitOk)
-  if (!unitOk) { ok = false; return shards }
+  var u = lunit(m, plain, false, true, scan, unitOk)
+  if (!unitOk) { return null }
   val shardOf = if (stable) cguPartitionByName(m, u, numShards) else cguPartition(m, u, numShards)
   var order = Buf<U64>()
   var dataNames = Buf<Bytes>()
@@ -565,7 +680,7 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
   if (stable) {
     for (j in 0u64 until m.funcs.len) {
       if (lprefix(u.symbols[j], b"@app.f")) { u.symbols[j] = cguFuncSymbol(m.funcs[j].name) }
-      if (mirror) { small.push(if (cguMirrorable(m, u, plain.crypto, plain.arm, j)) 1u8 else 0u8) }
+      if (mirror) { small.push(if (cguMirrorable(m, u, plain.crypto, plain.arm, scan.weight[j], j)) 1u8 else 0u8) }
     }
     order = lsorted(u.symbols)
     for (j in 0u64 until m.datas.len) { dataNames.push(cguDataSymbol(m.datas[j])) }
@@ -583,8 +698,14 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
       }
     }
   }
-  val plan = CguPlan(u, shardOf, sysExports, sysExportIdx, plain.crypto, mainIdx, stable, order, dataNames, small)
-  val all = cguWorkers(m, hasSys, system, rt, plan, 0u64, numShards, capacity)
+  Some(CguPlan(u, shardOf, sysExports, sysExportIdx, plain.crypto, mainIdx, stable, order, dataNames, small))
+}
+// The texts of the shards `ids`, printed side by side.
+suspend fun cguPrint(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime, plan: &CguPlan,
+    ids: &Buf<U64>, capacity: U64, ok: &mut Bool): Buf<Bytes> {
+  var shards = Buf<Bytes>()
+  if (ids.len == 0u64) { return shards }
+  val all = cguWorkers(m, hasSys, system, rt, plan, ids, 0u64, ids.len, capacity)
   var allOk = true
   var at = 0u64
   while (at + 9u64 <= all.len) {
@@ -602,22 +723,49 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
 suspend fun emitLLVMShards(m: &FModule, numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
   val emptySys = FModule(Bytes(), Buf<Bytes>(), Buf<FImport>(), Buf<FData>(), Buf<FSite>(), FLimits(0u64, 0u64, 0u64), Buf<Bytes>(), Buf<FFunc>(), Buf<Buf<FI>>())
   val rt = LRuntime(false, 0u8, Buf<LGlobal>(), Buf<Bytes>())
-  cguEmitAll(m, false, emptySys, rt, numShards, capacity, false, false, ok)
+  cguEmitAll(m, false, emptySys, rt, numShards, capacity, ok)
 }
 
 suspend fun emitExecutableShards(m: &FModule, system: &FModule, rt: &LRuntime,
     numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
-  cguEmitAll(m, true, system, rt, numShards, capacity, false, false, ok)
+  cguEmitAll(m, true, system, rt, numShards, capacity, ok)
 }
 
-// An executable as modules to compile and cache one by one: the runtime and `numShards - 1`
-// (but no more than there are functions) of the program; one module if `numShards` is 1.
-suspend fun emitExecutableUnits(m: &FModule, system: &FModule, rt: &LRuntime,
-    numShards: U64, mirror: Bool, capacity: U64, ok: &mut Bool): Buf<Bytes> {
-  if (numShards <= 1u64 || m.funcs.len == 0u64) {
-    var one = Buf<Bytes>()
-    one.push(emitExecutable(m, system, rt, capacity, ok))
-    return one
-  }
-  cguEmitAll(m, true, system, rt, 1u64 + mfMin64(numShards - 1u64, m.funcs.len), capacity, true, mirror, ok)
+// An executable as modules to compile and cache one by one: the runtime and `count - 1` of the
+// program, or one module if there is no plan. They are printed on demand (print): with keys, the
+// text of a module is needed only if no object has its key.
+data LlvmUnits(val code: FModule, val system: FModule, val rt: LRuntime, val plan: CguPlan?, val count: U64,
+  val keys: Buf<Bytes> = Buf<Bytes>())
+// At most `numShards` modules, and no more of the program than it has functions. mirror: inline
+// across modules.
+partial fun llvmUnits(code: FModule, scan: &LScan, system: FModule, rt: LRuntime, numShards: U64, mirror: Bool): Result<LlvmUnits,String> {
+  if (numShards <= 1u64 || code.funcs.len == 0u64) { return Ok(LlvmUnits(code, system, rt, null, 1u64)) }
+  val count = 1u64 + mfMin64(numShards - 1u64, code.funcs.len)
+  val plan = cguPlan(code, scan, true, system, rt, count, true, mirror)
+  if (plan == null) { return Err("executable LLVM emission failed") }
+  Ok(LlvmUnits(code, system, rt, plan, count))
+}
+// Give every module its key. runtime: names `system` and the globals of `rt`. digests: natDigests of
+// `code`, which one module alone does not need.
+partial fun LlvmUnits.name(&mut this, runtime: &Bytes, digests: &Buf<U32>) {
+  val plan = this.plan.share()
+  if (plan != null) { this.keys = cguKeys(this.code, this.system, this.rt, plan, this.count, runtime, digests); return }
+  var b = cguHead(this.code, this.rt)
+  b.append(b"one")
+  cguRuntimeKey(b, this.rt, runtime)
+  // functions and data are named by their numbers here; the lines of trap sites are not printed
+  var m = this.code.share()
+  m.sites = Buf<FSite>()
+  b.append(encodeFlow(m, 65536u64))
+  this.keys = Buf<Bytes>()
+  this.keys.push(b)
+}
+suspend fun LlvmUnits.print(&this, ids: &Buf<U64>): Result<Buf<Bytes>,String> {
+  var ok = true
+  var texts = Buf<Bytes>()
+  val plan = this.plan.share()
+  if (plan != null) { texts = cguPrint(this.code, true, this.system, this.rt, plan, ids, 65536u64, ok) }
+  else { for (j in 0u64 until ids.len) { texts.push(emitExecutable(this.code, this.system, this.rt, 65536u64, ok)) } }
+  if (!ok) { return Err("executable LLVM emission failed") }
+  Ok(texts)
 }
