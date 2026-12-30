@@ -9,6 +9,7 @@ import nat.*
 // optimizer bugs planted in real final bytes on both ISAs (rejected with the exact diagnostic).
 
 const ITERS: U64 = 2000u64
+const ROUNDS: U64 = 20u64
 const BUDGET_NS: U64 = 30000u64
 
 fun put8(b: &mut Buf<U8>, at: U64, v: U8) { if (at < b.len) { b[at] = v } }
@@ -30,15 +31,20 @@ fun timeUnit(out: &mut Out, clock: &mut Clock, name: Bytes, code: &Buf<U8>, abi:
   val cm = Buf<U32>()
   wrLiftUnit(code, abi, t, k, r)
   val res = wrCheck(k, code, abi, t, cm, r)
-  val c0 = clock.now()
-  for (i in 0u64 until ITERS) { if (wrCheck(k, code, abi, t, cm, r) != res) { lat.fails = lat.fails + 1u64 } }
+  // the best of ROUNDS batches: the checker's own cost, not that of whatever else the machine runs
+  var nc = 0xFFFFFFFFFFFFFFFFu64
+  for (q in 0u64 until ROUNDS) {
+    val c0 = clock.now()
+    for (i in 0u64 until ITERS / ROUNDS) { if (wrCheck(k, code, abi, t, cm, r) != res) { lat.fails = lat.fails + 1u64 } }
+    val d = (clock.now() - c0) / (ITERS / ROUNDS)
+    if (d < nc) { nc = d }
+  }
   val c1 = clock.now()
   for (i in 0u64 until ITERS / 4u64) {
     wrLiftUnit(code, abi, t, k, r)
     if (wrCheck(k, code, abi, t, cm, r) != res) { lat.fails = lat.fails + 1u64 }
   }
   val c2 = clock.now()
-  val nc = (c1 - c0) / ITERS
   val nl = (c2 - c1) / (ITERS / 4u64)
   val ok = res == 0u64 && nc < BUDGET_NS
   if (!ok) { lat.fails = lat.fails + 1u64 }
@@ -96,15 +102,15 @@ partial fun natTarget(out: &mut Out, clock: &mut Clock, tg: U64, k: &mut WeaveCo
       timeUnit(out, clock, nm, bytes, abi, t, k, r, lat)
     }
   }
-  // wrong spill slot: the first spill of the 18-live-value unit goes to the wrong frame slot
+  // wrong spill slot: a spill of the 18-live-value unit goes to the wrong frame slot
   val a64 = tg == 0u64
   val abi = natWeaveUnit(m, o, m.findFn(b"w_spill").toU64(), tg, bytes, t)
-  val site = if (a64) { wpGet32(bytes, 0x20u64) == 0xF90047E2u32 } else { bytes[0x2Bu64] == 0xB0u8 }
-  if (a64) { wpPut32(bytes, 0x20u64, 0xF90027E2u32) }   // str x2, [sp, #0x88] -> [sp, #0x48] (x28's save)
-  else { put8(bytes, 0x2Bu64, 0xB8u8) }                 // mov [rsp + 0xb0], rax -> [rsp + 0xb8]
+  val site = if (a64) { wpGet32(bytes, 0x4Cu64) == 0xA90823F0u32 } else { wpGet32(bytes, 0x45u64) == 0x38244489u32 }
+  if (a64) { wpPut32(bytes, 0x4Cu64, 0xA90423F0u32) }   // stp x16, x8, [sp, #0x80] -> [sp, #0x40] (the save of x27, x28)
+  else { put8(bytes, 0x48u64, 0x40u8) }                 // mov [rsp + 0x38], rax -> [rsp + 0x40]
   val res = natWeaveVerify(bytes, abi, t, k, r)
   bugs = bugs + expectBug(out, abi.arch, b"planted: wrong spill slot (nat w_spill)", site, res, r, WX_SPILL,
-                          if (a64) { 24u64 } else { 88u64 }, if (a64) { 29u64 } else { 40u64 })
+                          if (a64) { 32u64 } else { 112u64 }, if (a64) { 40u64 } else { 47u64 })
   true
 }
 

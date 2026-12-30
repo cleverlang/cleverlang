@@ -144,17 +144,17 @@ fun wrMaskHas(m: U64, loc: U32): Bool = loc < 64u32 && ((m >> loc.toU64()) & 1u6
 
 // ---- the convention of one call ----------------------------------------------------------------------
 // A WE_CALL effect may state its callee's results and saved registers in its argument word (0: the
-// unit's default convention): bits 0..4 integer results, bits 5..9 vector results, bit 16 a cold
-// arm64 helper that saves x3..x15 and v0..v31, bit 17 an arm64 function that leaves v0..v31 as they
-// were, bit 31 the word is present. The callee is checked
-// against the same statement (wrAbiResults / wrAbiPreserve), so neither side is taken on trust.
+// unit's default convention): bits 0..4 integer results, bits 5..9 vector results, bit 31 the word is
+// present. A WE_KEEP effect at the same site, right behind it, adds the callee's keep set: caller-saved
+// arm64 registers that hold after the call what they held before it, one bit per location. The callee is
+// checked against the same statements (wrAbiResults / wrAbiKeep), so neither side is taken on trust.
 const WCC_PRESENT: U32 = 0x80000000u32
-const WCC_PRESERVE: U32 = 0x10000u32
-const WCC_NOVEC: U32 = 0x20000u32
 @noabort(strict)
-fun wccPack(nInt: U32, nVec: U32, preserve: Bool, noVec: Bool): U32 =
-  WCC_PRESENT | (nInt & 31u32) | ((nVec & 31u32) << 5u32) | (if (preserve) { WCC_PRESERVE } else { 0u32 }) |
-    (if (noVec) { WCC_NOVEC } else { 0u32 })
+fun wccPack(nInt: U32, nVec: U32): U32 = WCC_PRESENT | (nInt & 31u32) | ((nVec & 31u32) << 5u32)
+
+// what a keep set may name: x0..x17 and v0..v31. Not x18 (the platform's) nor x30 (the call writes it).
+const WR_KEEPABLE: U64 = 0xFFFFFFFF0003FFFFu64
+const WR_LR: U64 = 0x40000000u64
 
 // the registers holding nInt integer and nVec vector results: x0.. / v0.., rax rdx rcx rsi rdi r8.. / xmm0..
 fun wrResultMask(arch: U32, nInt: U32, nVec: U32): U64 {
@@ -163,13 +163,9 @@ fun wrResultMask(arch: U32, nInt: U32, nVec: U32): U64 {
   for (i in 0u32 until nInt) { if (i < 9u32) { m = m | (1u64 << ((0xBA9876120u64 >> (4u32 * i).toU64()) & 15u64)) } }
   m
 }
-// x3..x15, v0..v31
-const WR_PRESERVED: U64 = 0xFFFFFFFF0000FFF8u64
-const WR_ALLVEC: U64 = 0xFFFFFFFF00000000u64
 
 fun wrAbiResults(a: &mut WrAbi, nInt: U32, nVec: U32) { a.retMask = wrResultMask(a.arch, nInt, nVec) }
-fun wrAbiPreserve(a: &mut WrAbi) { if (a.arch == ARCH_A64) { a.calleeMask = a.calleeMask | WR_PRESERVED } }
-fun wrAbiNoVec(a: &mut WrAbi) { if (a.arch == ARCH_A64) { a.calleeMask = a.calleeMask | WR_ALLVEC } }
+fun wrAbiKeep(a: &mut WrAbi, keep: U64) { if (a.arch == ARCH_A64) { a.calleeMask = a.calleeMask | (keep & WR_KEEPABLE) } }
 fun wrAbiStackArgs(a: &mut WrAbi, bytes: U32) { a.stackArgs = bytes }
 fun wrAbiObjects(a: &mut WrAbi, lo: U32, hi: U32) {
   a.objLo = lo
@@ -361,6 +357,13 @@ fun wrCallEffect(r: &mut ReplayState, t: &WeaveTables, pc: U64): U64 {
     return e
   }
   0xFFFFFFFFu64
+}
+
+// the keep set stated for the call effect e
+fun wrCallKeep(r: &ReplayState, t: &WeaveTables, e: U64): U64 {
+  val k = e + 1u64
+  if (r.arch != ARCH_A64 || k >= wtNumEffects(t) || weKind(weTail(t, k)) != WE_KEEP || weSite(t, k) != weSite(t, e)) { return 0u64 }
+  (weResource(t, k).toU64() | (weOffset(t, k).toU64() << 32u64)) & WR_KEEPABLE
 }
 
 // is there a call-kind effect at `pc` (the lifter and the tail-call test; no cursor movement)
@@ -571,9 +574,15 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
   } else if (cls == UC_B) {
     if (wrHasCallAt(r, t, pc)) {
       // a tail call: a declared call site that leaves like RET
-      wrCallEffect(r, t, pc)
+      val c = wrCallEffect(r, t, pc)
       val e = wrLeave(r, abi)
       if (e != WE_OK) { return e }
+      if (c == 0xFFFFFFFFu64) { return wrFail(r, WX_EFFECT, 0u32, 0u32, 0u32) }
+      // the unit answers for its own keep set after the callee ran, too
+      if (weKind(weTail(t, c)) != WE_EXIT) {
+        val lost = abi.calleeMask & abi.callKillMask & ~WR_LR & ~wrCallKeep(r, t, c)
+        for (l in 0u32 until 64u32) { if (wrMaskHas(lost, l)) { return wrFail(r, WX_CALLEE, l, WT_UNDEF, wIncoming(l)) } }
+      }
       r.ws.term = TERM_RET
     } else {
       r.ws.term = TERM_B
@@ -620,11 +629,7 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
     // the callee's own convention, when the effect states it
     val cc = if (kind == WE_CALL) { weOffset(t, e) } else { 0u32 }
     val stated = (cc & WCC_PRESENT) != 0u32
-    var kills = abi.callKillMask
-    if (stated && r.arch == ARCH_A64) {
-      if ((cc & WCC_PRESERVE) != 0u32) { kills = kills & ~WR_PRESERVED }
-      if ((cc & WCC_NOVEC) != 0u32) { kills = kills & ~WR_ALLVEC }
-    }
+    val kills = if (kind == WE_CALL) { abi.callKillMask & ~wrCallKeep(r, t, e) } else { abi.callKillMask }
     val defs = if (stated) { wrResultMask(r.arch, cc & 31u32, (cc >> 5u32) & 31u32) } else { abi.callDefMask }
     for (l in 0u32 until 64u32) { if (wrMaskHas(kills, l)) { wrKill(r, l) } }
     for (f in 0u32 until 4u32) { wrSetFlag(r, f, WT_UNDEF) }
@@ -678,8 +683,8 @@ fun wrMem(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, r: &mut ReplayState
           pd: U32, pa: U32, pb: U32, px: U32): U64 {
   val mk = u.mk
   if (mk == MK_PRFM) { return WE_OK }
-  val load = mk == MK_LOAD || mk == MK_LDP || mk == MK_LOADOP || mk == MK_RMW
-  val store = mk == MK_STORE || mk == MK_STP || mk == MK_RMW
+  val load = mk == MK_LOAD || mk == MK_LDP || mk == MK_LOADOP || mk == MK_RMW || mk == MK_ATOMIC
+  val store = mk == MK_STORE || mk == MK_STP || mk == MK_RMW || mk == MK_ATOMIC
   val pair = mk == MK_LDP || mk == MK_STP
   val width = if (pair) { u.mw * 2u32 } else { u.mw }
   // register operands
@@ -693,9 +698,15 @@ fun wrMem(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, r: &mut ReplayState
       e = wrUse(r, u.u1, if (np >= 2u64) { wrPlan(k, op + 1u64, 3u64) } else { 0u32 })
       if (e != WE_OK) { return e }
     }
-  } else if (mk == MK_LOADOP || mk == MK_RMW) {
+  } else if (mk == MK_LOADOP || mk == MK_RMW || mk == MK_ATOMIC) {
     e = wrUse(r, u.u0, pb)
     if (e != WE_OK) { return e }
+    if (mk == MK_ATOMIC) {
+      e = wrUse(r, u.u1, 0u32)
+      if (e != WE_OK) { return e }
+      // both a read and a write: no planned effect describes it
+      if (px != 0u32) { return wrFail(r, WX_EFFECT, u.mb, 0u32, 0u32) }
+    }
     if (u.fr != 0u32) {
       e = wrFlagsRead(r, u.fr, 0u32)
       if (e != WE_OK) { return e }
@@ -716,6 +727,8 @@ fun wrMem(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, r: &mut ReplayState
     return WE_OK
   }
   if (frameBase && !object) {
+    // saved registers and spill slots are no thread's but this one's
+    if (mk == MK_ATOMIC) { return wrFail(r, WX_FRAME, u.mb, dist0, width) }
     if (u.mi != NOREG) { return wrFail(r, WX_FRAME, u.mi, 0u32, 0u32) }
     if (u.mb != LOC_SP && pa != 0u32) { return wrFail(r, WX_OPERAND, u.mb, baseTok, pa) }
     // pre-index writeback moves SP first
@@ -813,7 +826,8 @@ fun wrMem(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, r: &mut ReplayState
   if (store && !pair && lane != 255u32 && u.mi == NOREG) {
     val n = cm.len / CM_WORDS
     if (r.cutCur < n && cmKind(cm[r.cutCur * CM_WORDS + 1u64]) == CM_PACKET && cm[r.cutCur * CM_WORDS + 2u64] == baseTok) {
-      r.lTok[lane.toU64()] = wrTok(r, u.u0)
+      // (a read-modify-write leaves a value of its own there, no register's)
+      r.lTok[lane.toU64()] = if (mk == MK_STORE) { wrTok(r, u.u0) } else { wrLift(step) }
       r.lBase[lane.toU64()] = baseTok
       r.lGen[lane.toU64()] = r.ws.gen
     }
