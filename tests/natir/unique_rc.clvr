@@ -1,0 +1,340 @@
+// Programs for lib/nat's reference count elision (src/opt_sccp.clvr, privateBufs) and for the loads that
+// GVN keeps across stores (src/opt_simplify.clvr, quiet). Buffers that nobody else has are written without
+// a test; a write to a shared one must still copy it. unique_rc.py compares the results of every
+// level, and that the tests are gone where they can go.
+
+fun sum(b: &Buf<U64>): U64 {
+  var s = b.len
+  for (i in 0u64 until b.len) { s = s *% 31u64 +% b[i] }
+  s
+}
+
+// ---- private buffers ----
+partial fun local(n: U64, y: U64): U64 {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(i *% y) }
+  b[0u64] = y
+  b[n - 1u64] = b[0u64] + 1u64
+  var s = 0u64
+  for (i in 0u64 until b.len) { s = s *% 31u64 +% b[i] }
+  s
+}
+// a worklist: the buffer is empty again and again
+partial fun worklist(n: U64): U64 {
+  var w = Buf<U32>()
+  var seen = Buf<U8>.zeros(n + 1u64)
+  w.push(n.truncU32())
+  var s = 0u64
+  while (w.len > 0u64) {
+    val x = w[w.len - 1u64].toU64()
+    w.pop()
+    if (seen[x] == 0u8) {
+      seen[x] = 1u8
+      s = s *% 7u64 +% x
+      if (x > 0u64) { w.push((x / 2u64).truncU32()); w.push((x / 3u64).truncU32()) }
+    }
+  }
+  s
+}
+// written while it may still be the empty literal: the check has to trap, not to write to the literal
+partial fun emptyWrite(n: U64, k: U64): U64 {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(i) }
+  b[k] = 7u64
+  sum(b)
+}
+partial fun popEmpty(n: U64, k: U64): U64 {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(i) }
+  for (i in 0u64 until k) { b.pop() }
+  b.push(5u64)
+  sum(b)
+}
+// two buffers take turns
+partial fun swapRoles(n: U64): U64 {
+  var a = Buf<U64>()
+  var b = Buf<U64>()
+  a.push(1u64)
+  for (i in 0u64 until n) {
+    b.clear()
+    for (j in 0u64 until a.len) { b.push(a[j] *% 3u64 +% i); if (j == 0u64) { b.push(i) } }
+    a.clear()
+    for (j in 0u64 until b.len) { a.push(b[j] + 1u64) }
+  }
+  sum(a) *% 31u64 +% sum(b)
+}
+
+// ---- shared buffers: every write has to copy ----
+partial fun shareThenPush(n: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  val b = a.share()
+  a.push(100u64)
+  a[0u64] = 55u64
+  sum(a) *% 31u64 +% sum(b)
+}
+partial fun shareThenSet(n: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  a[0u64] = 9u64
+  var b = a.share()
+  b[0u64] = 77u64
+  a[1u64] = 78u64
+  b[1u64] = 79u64
+  sum(a) *% 31u64 +% sum(b)
+}
+// alone before the loop, shared inside of it
+partial fun shareInLoop(n: U64): U64 {
+  var a = Buf<U64>()
+  a.push(1u64)
+  var keep = Buf<Buf<U64>>()
+  var s = 0u64
+  for (i in 0u64 until n) {
+    a[0u64] = i
+    if (i % 3u64 == 1u64) { keep.push(a.share()) }
+    a.push(i)
+    a[0u64] = a[0u64] + 1u64
+  }
+  for (i in 0u64 until keep.len) { s = s *% 31u64 +% sum(keep[i]) }
+  s *% 31u64 +% sum(a)
+}
+// one side of a branch shares it
+partial fun shareOnBranch(n: U64, c: Bool): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  var b = Buf<U64>()
+  if (c) { b = a.share() }
+  a[0u64] = 40u64
+  a.push(41u64)
+  b.push(42u64)
+  sum(a) *% 31u64 +% sum(b)
+}
+// an empty but allocated buffer that is shared: clv_buf_reserve(h, 0) returns it as it is
+partial fun shareEmpty(n: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  a.clear()
+  var b = a.share()
+  b.clear()
+  a.push(3u64)
+  b.push(4u64)
+  b.push(5u64)
+  sum(a) *% 31u64 +% sum(b)
+}
+
+// ---- buffers of a record ----
+data Two(val a: Buf<U64>, val b: Buf<U64>, val n: U64)
+partial fun Two.step(&mut this, i: U64) {
+  this.a[i] = this.n
+  this.b[i] = this.a[i] + 1u64
+  this.a[i] = this.b[i] + this.a[0u64]
+  this.a.push(i)
+  this.b.push(this.a[i])
+  this.n = this.n + this.a.len
+  this.a[0u64] = this.n
+}
+partial fun recordAlone(n: U64): U64 {
+  var t = Two(Buf<U64>.zeros(n), Buf<U64>.zeros(n), 1u64)
+  for (i in 0u64 until n) { t.step(i) }
+  sum(t.a) *% 31u64 +% sum(t.b)
+}
+// both fields hold one block
+partial fun recordSame(n: U64): U64 {
+  val z = Buf<U64>.zeros(n)
+  var t = Two(z.share(), z.share(), 1u64)
+  for (i in 0u64 until n) { t.step(i) }
+  (sum(t.a) *% 31u64 +% sum(t.b)) *% 31u64 +% sum(z)
+}
+partial fun Two.leak(&mut this, i: U64): Buf<U64> {
+  this.a[i] = 5u64
+  val old = this.a.share()
+  this.a[i] = 6u64
+  this.b[i] = old[i] + this.a[i]
+  this.a[i] = 7u64
+  old
+}
+partial fun recordShared(n: U64, i: U64): U64 {
+  var t = Two(Buf<U64>.zeros(n), Buf<U64>.zeros(n), 1u64)
+  val o1 = t.leak(i)
+  val o2 = t.leak(i)
+  ((sum(t.a) *% 31u64 +% sum(t.b)) *% 31u64 +% sum(o1)) *% 31u64 +% sum(o2)
+}
+partial fun put(b: &mut Buf<U64>, c: &mut Buf<U64>, i: U64) {
+  b[i] = 1u64
+  c[i] = 2u64
+  b[i] = b[i] + c[i]
+  c.push(b[i])
+  b.push(c.len)
+  b[i] = b[i] + b.len
+}
+partial fun sameTwice(n: U64, i: U64): U64 {
+  var a = Buf<U64>.zeros(n)
+  var b = a.share()
+  put(a, b, i)
+  put(b, a, i)
+  sum(a) *% 31u64 +% sum(b)
+}
+
+// ---- elements that are buffers ----
+partial fun nested(n: U64, k: U64): U64 {
+  var g = Buf<Buf<U64>>()
+  for (i in 0u64 until n) { g.push(Buf<U64>.zeros(i)) }
+  val h = g.share()
+  g[k].push(9u64)
+  var one = g[k].share()
+  g[k].push(10u64)
+  one.push(11u64)
+  val q = g.share()
+  g[k][0u64] = 12u64
+  (((sum(g[k]) *% 31u64 +% sum(h[k])) *% 31u64) +% sum(one)) *% 31u64 +% sum(q[k])
+}
+// a text that is only read stays a literal; one that grows is copied
+fun text(n: U64): U64 {
+  var s = b"abc"
+  val t = s.share()
+  for (i in 0u64 until n) { s.push(100u8) }
+  var h = 0u64
+  for (i in 0u64 until s.len) { h = h *% 31u64 +% s[i].toU64() }
+  for (i in 0u64 until t.len) { h = h *% 31u64 +% t[i].toU64() }
+  h
+}
+
+// ---- one rule of the analysis each (every handle stays in the function: no borrow of the whole buffer) ----
+// a write, a share, a write to the same variable: the second has to copy
+partial fun writeShareWrite(n: U64, k: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  a[k] = 9u64
+  val b = a.share()
+  a[k] = 78u64
+  var s = 0u64
+  for (i in 0u64 until a.len) { s = s *% 31u64 +% a[i] }
+  for (i in 0u64 until b.len) { s = s *% 31u64 +% b[i] }
+  s
+}
+partial fun pushSharePush(n: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  a.push(5u64)
+  var b = a.share()
+  a.push(6u64)
+  b.push(7u64)
+  var s = 0u64
+  for (i in 0u64 until a.len) { s = s *% 31u64 +% a[i] }
+  for (i in 0u64 until b.len) { s = s *% 31u64 +% b[i] }
+  s
+}
+// the same for the variable of a caller
+partial fun cellShare(a: &mut Buf<U64>, k: U64): U64 {
+  a[k] = 9u64
+  val b = a.share()
+  a[k] = 78u64
+  b[k] *% 31u64 +% a[k]
+}
+partial fun cellWriteShareWrite(n: U64, k: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  cellShare(a, k) *% 31u64 +% sum(a)
+}
+// resized to the length it has, 0: clv_buf_reserve gives the shared block back as it is
+partial fun sharedNothing(n: U64, k: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  a.truncate(0u64)
+  var b = a.share()
+  a.truncate(0u64)
+  a.push(k)
+  b.push(k + 1u64)
+  var s = a.len *% 31u64 +% b.len
+  for (i in 0u64 until a.len) { s = s *% 31u64 +% a[i] }
+  for (i in 0u64 until b.len) { s = s *% 31u64 +% b[i] }
+  s
+}
+// the literal and a block of its own meet
+partial fun maybeLiteral(n: U64, k: U64): U64 {
+  var a = Buf<U64>()
+  if (n > 3u64) { a.push(n) }
+  a.truncate(0u64)
+  for (i in 0u64 until k) { a.push(i) }
+  var s = a.len
+  for (i in 0u64 until a.len) { s = s *% 31u64 +% a[i] }
+  var fresh = Buf<U64>()
+  s = s *% 31u64 +% fresh.len
+  fresh.push(s)
+  s +% fresh[0u64]
+}
+
+// makeUnique of an empty buffer asks for no room: the shared block stays shared
+partial fun uniqueNothing(n: U64, k: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  a.clear()
+  var b = a.share()
+  a.makeUnique()
+  a.push(k)
+  b.push(k + 1u64)
+  (a[0u64] *% 31u64 +% b[0u64]) *% 31u64 +% a.len
+}
+// dropped in a loop, now and then as the literal: that must not be freed
+partial fun loopDrop(n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) {
+    var t = Buf<U64>()
+    if (i % 3u64 == 1u64) { t.push(i) }
+    s = s *% 3u64 +% t.len
+  }
+  s
+}
+// shared as a part of an enum: the helper gets the variable, not the handle
+enum Held {
+  Has(val b: Buf<U64>),
+  Num(val x: U64)
+}
+partial fun enumShare(n: U64, i: U64): U64 {
+  var a = Buf<U64>.zeros(n)
+  a[i] = 9u64
+  val e = Held.Has(a)
+  val o = e.share()
+  var s = 0u64
+  if (e is Held.Has) {
+    var c = e.b.share()
+    c[i] = 78u64
+    s = c[i]
+  }
+  if (o is Held.Has) { s = s *% 31u64 +% o.b[i] }
+  s
+}
+
+// a buffer of its own or, on one side, a shared one out of a record: the join is not private
+partial fun takeEither(t: &mut Two, c: Bool): U64 {
+  var b = Buf<U64>()
+  b.push(1u64)
+  if (c) { b = t.a.share() }
+  val old = b[0u64]        // so it is not the empty literal
+  b[0u64] = 42u64
+  (b[0u64] *% 31u64 +% t.a[0u64]) *% 31u64 +% old
+}
+partial fun either(n: U64, c: Bool): U64 {
+  var t = Two(Buf<U64>.zeros(n), Buf<U64>(), 1u64)
+  takeEither(t, c) *% 31u64 +% sum(t.a)
+}
+
+// ---- raw pointers may be equal wherever they come from ----
+// (only at offset 40, and the pointers not in the first word of the record: no store looks like one to a count)
+data Raws(val n: U64, val p: RawPtr, val q: RawPtr)
+@cold
+unsafe fun rawTwo(r: &Raws, x: U64): U64 {
+  val perm = Perm()
+  store<U64>(r.p, 40u64, x, perm)
+  val a = load<U64>(r.p, 40u64, perm)
+  store<U64>(r.q, 40u64, x +% 2u64, perm)
+  a *% 31u64 +% load<U64>(r.p, 40u64, perm) *% 7u64 +% r.n
+}
+unsafe fun rawSum(x: U64): U64 {
+  val (p, perm) = alloc(64u64)
+  val r = Raws(x, p, p)
+  val s = rawTwo(r, x)
+  free(p, perm)
+  s
+}
+fun rawBoth(x: U64): U64 = unsafe { rawSum(x) }
