@@ -564,6 +564,12 @@ partial fun Mf.allocateLinear(&mut this): Bool {
 //              block, a piece that finds none into one per call-free run, and then into one per
 //              instruction, which always fits. The pieces of one slot ask for the same register,
 //              and Mf.forwardSlots drops the reloads between pieces that got it;
+//   constants  a copy of a one-instruction constant is that instruction, so constants do not join variables
+//              (Mf.rematCopies); constants and addresses are computed again instead of spilled;
+//   saves      a callee-saved register whose ranges cost less in memory than its save and restore is
+//              given up (Mf.closeCallee);
+//   loops      what a loop still reloads afterwards moves to its entry, where a register is free in the
+//              whole loop (Mf.hoistReloads);
 //   copies     a range takes the register most of its copies ask for, and moves there later if it
 //              was placed first; Mf.bridgeReloads does the same for the pieces of a slot.
 // =============================================================================================
@@ -996,11 +1002,58 @@ partial fun Mf.greedyColor(&mut this, g: &mut Gr, o: &mut Occ, spilled: &mut Buf
       g.occupy(v, 1u64 << chosen.toU64(), o)
     }
   }
+  if (spilled.len == 0u64 && this.regs[MR_ROUNDS] <= CLOSE_ROUNDS) { this.closeCallee(g, callee & clsAll[0], opened, order, spilled) }
   if (spilled.len == 0u64) {
     this.recolorCopies(g, o, clsAll, order, mvS, mvO, mvW)
     if (this.regs[MR_NSPILL] > 0u64) { this.bridgeReloads(g, o, clsAll, opened | ~callee) }
   }
   true
+}
+
+const CLOSE_ROUNDS: U64 = 2u64       // rounds that may still give up a callee-saved register
+
+// A callee-saved register costs a store and a load in every run of the function (half of each when it is
+// saved as one of a pair). Where the ranges in it cost less than that in memory, they are spilled instead.
+// (`order` only has ranges with a color.)
+partial fun Mf.closeCallee(&this, g: &Gr, callee: U64, opened: U64, order: &Buf<U64>, spilled: &mut Buf<U32>) {
+  if ((opened & callee) == 0u64) { return }
+  var total = Buf<U64>.zeros(64u64)
+  var most = Buf<U64>.zeros(64u64)       // the heaviest block of each: the save may be wrapped around it
+  for (q in 0u64 until order.len) {
+    val v = order[q]
+    val r = this.color[v].toU64()
+    if (((callee >> r) & 1u64) == 1u64) {
+      if (this.vNoSpill[v] == 1u8 || g.slot[v] != NONE) { total[r] = 0x100000000u64 }
+      total[r] = total[r] + (if (this.vRemat[v] == 1u8) g.cost[v] / 2u64 else g.cost[v])
+      for (k in g.off[v].toU64() until (g.off[v] + g.len[v]).toU64()) {
+        val w = g.weight[(g.sgB[k] & 0x7FFFFFFFu32).toU64()]
+        if (w > most[r]) { most[r] = w }
+      }
+    }
+  }
+  // the registers by what their ranges cost
+  var keys = Buf<U64>()
+  var regs = Buf<U64>()
+  for (r in 0u64 until 32u64) { if (((opened & callee) >> r & 1u64) == 1u64) { keys.push(total[r]); regs.push(r) } }
+  sortKV(keys, regs)
+  var close = 0u64
+  var k = 0u64
+  while (k < regs.len) {
+    // the one without a partner, or two
+    val n = if (((regs.len - k) & 1u64) == 1u64) 1u64 else 2u64
+    var sum = 0u64
+    var w = 0u64
+    for (j in k until k + n) {
+      sum = sum + keys[j]
+      if (most[regs[j]] > w) { w = most[regs[j]] }
+    }
+    if (w > BW_ONE) { w = BW_ONE }
+    if (sum >= 2u64 * w) { break }
+    for (j in k until k + n) { close = close | (1u64 << regs[j]) }
+    k = k + n
+  }
+  if (close == 0u64) { return }
+  for (q in 0u64 until order.len) { if (((close >> this.color[order[q]].toU64()) & 1u64) == 1u64) { spilled.push(order[q].truncU32()) } }
 }
 
 // ranges placed before the other sides of their copies: move them to the register that saves the
@@ -1588,7 +1641,79 @@ partial fun Mf.pinPieces(&mut this, first: U64) {
   for (v in first until nv) { if (touch[v] <= 1u32 && lo[v] != NONE && hi[v] - lo[v] <= 5u32) { this.vNoSpill[v] = 1u8 } }
 }
 
+// Values that are cheaper to compute again than to keep. Addresses of globals and functions join the
+// constants and slot addresses that instruction selection marked. And a copy of a value that takes one
+// instruction to make becomes that instruction: a constant shared by many copies (the arms of a phi)
+// would otherwise be coalesced into one of them and need a register, then a slot, like any variable.
+partial fun Mf.rematCopies(&mut this) {
+  val nv = this.vClass.len
+  val arm = this.regs[MR_LOADOP] == A_LDR.toU64() && this.isCaller(30u32)
+  var defs = Buf<U32>.zeros(nv)
+  var ds = Buf<U32>()
+  for (i in 0u64 until this.mOp.len) {
+    this.defsOf(i, ds)
+    for (k in 0u64 until ds.len) { defs[ds[k].toU64()] = defs[ds[k].toU64()] + 1u32 }
+  }
+  for (i in 0u64 until this.mOp.len) {
+    val op = this.mOp[i]
+    val d = this.mD[i]
+    if (this.mShape[i] == SH_DEF && d != NONE && d >= RG_FIRSTV && defs[d.toU64()] == 1u32 && this.vRemat[d.toU64()] == 0u8 &&
+        this.mAux[i] == 0u64 && this.mA[i] == NONE && this.mB[i] == NONE && this.mC[i] == NONE &&
+        (if (arm) (op == A_ADRG || op == A_ADRF) else (op == X_LEARIP || op == X_LEAFN))) {
+      this.vRemat[d.toU64()] = 1u8
+      this.vRematOp[d.toU64()] = op
+      this.vRematImm[d.toU64()] = this.mImm[i]
+    }
+  }
+  var changed = false
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_MOV && this.mA[i] >= RG_FIRSTV && this.mA[i] != this.mD[i]) {
+      val a = this.mA[i].toU64()
+      if (this.vRemat[a] == 1u8 && (if (arm) (this.vRematOp[a] == A_MOVI && oneMovA64(this.vRematImm[a])) else this.vRematOp[a] == X_MOVI)) {
+        this.mOp[i] = this.vRematOp[a]
+        this.mShape[i] = SH_DEF
+        this.mA[i] = NONE
+        this.mImm[i] = this.vRematImm[a]
+        this.mAux[i] = 0u64
+        val d = this.mD[i].toU64()
+        if (d >= 64u64 && defs[d] == 1u32) {
+          this.vRemat[d] = 1u8
+          this.vRematOp[d] = this.vRematOp[a]
+          this.vRematImm[d] = this.vRematImm[a]
+        }
+        changed = true
+      }
+    }
+  }
+  if (!changed) { return }
+  // definitions left without a use
+  var used = Buf<U8>.zeros(nv)
+  for (i in 0u64 until this.mOp.len) {
+    this.usesOf(i, ds)
+    for (k in 0u64 until ds.len) { used[ds[k].toU64()] = 1u8 }
+  }
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_DEF && this.mD[i] != NONE && this.mD[i] >= RG_FIRSTV) {
+      val d = this.mD[i].toU64()
+      if (used[d] == 0u8 && this.vRemat[d] == 1u8) { this.emptyInst(i) }
+    }
+  }
+}
+
+// does emitMovImm make this constant with one instruction?
+partial fun oneMovA64(v: U64): Bool {
+  var zeros = 0u64
+  var ones = 0u64
+  for (h in 0u64 until 4u64) {
+    val part = (v >> (16u64 * h)) & 0xFFFFu64
+    if (part == 0u64) { zeros = zeros + 1u64 }
+    if (part == 0xFFFFu64) { ones = ones + 1u64 }
+  }
+  zeros >= 3u64 || ones >= 3u64
+}
+
 partial fun Mf.allocateGreedy(&mut this): Bool {
+  this.rematCopies()
   val nv = this.vClass.len
   var loStart = Buf<U32>()
   var loList = Buf<U32>()
