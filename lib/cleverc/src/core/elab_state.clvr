@@ -13,7 +13,9 @@ data SyntaxDecl(val id: U64, val pos: Pos, val name: Bytes, val kind: DeclKind, 
 data DeclIndex(val name: Bytes, val id: U64)
 data Platform(val os: Bytes, val arch: Bytes)
 data ScriptLoop(val start: Pos,val stop: Pos)
-data ScriptInfo(val uses: Buf<PosName>,val loops: Buf<ScriptLoop>)
+// preludes: the functions that come from a prelude, by their names there. A position in one of them
+// says nothing about the script's text.
+data ScriptInfo(val uses: Buf<PosName>,val loops: Buf<ScriptLoop>,val preludes: Buf<PosName> = Buf<PosName>())
 data TraitInfo(val pos: Pos,val name: Bytes,val methods: Buf<TraitMethod>,val supers: Buf<Bytes>,val consts: Buf<Bytes>)
 data ImplInfo(val pos: Pos,val traitName: Bytes,val head: Bytes,val tparams: Buf<Bytes>,
   val bounds: Buf<Bounds>,val headTy: U64,val headName: Bytes)
@@ -99,7 +101,9 @@ data FState(val scopes: Buf<Buf<NamedLocal>>,
   val roLocals: Buf<NamedConst>,
   val inferTermination: Bool = false,
   // the number of the next lambda: an edit above one renames none
-  val lamNext: U64 = 0)
+  val lamNext: U64 = 0,
+  // the function comes from a prelude of a script
+  val inPrelude: Bool = false)
 
 data FunSig(val params: Buf<Param>, val ret: U64, val tparams: Buf<Bytes>, val retLabels: U64)
 
@@ -748,4 +752,20 @@ partial fun St.staticTarget(&this,sx: &SyntaxArena,id: U64): Bool? {
   val a = this.targetTest(sx,id)
   if (a != null) { if (a.query) { return Some(a.value) } }
   null
+}
+// The relaxations of a script, for the function at hand.
+fun St.scriptHere(&this): ScriptInfo? = if (this.f.inPrelude) null else this.script.share()
+fun nameEnds(n: &Bytes,e: &Bytes): Bool {
+  if (n.len < e.len) { return false }
+  for (i in 0u64 until e.len) { if (n[n.len-e.len+i] != e[i]) { return false } }
+  true
+}
+// `Out$write` and `Show.show<U64>` are `write` and `show` in the text
+fun ScriptInfo.isPrelude(&this,pos: Pos,name: &Bytes): Bool {
+  var cut = name.len
+  for (i in 0u64 until name.len) { if (name[i] == 60) { cut = i; break } }
+  for (i in 0u64 until this.preludes.len) {
+    if (this.preludes[i].pos == pos && nameEnds(corePart(name,0,cut),this.preludes[i].name)) { return true }
+  }
+  false
 }

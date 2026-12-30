@@ -382,7 +382,90 @@ suspend fun mpCapsRun(input: McWorld, host: Bool, jobs: U64): Result<McWorld, St
     if (mpHas(w.worldCaps, p.caps[i].name)) { world.push(p.caps[i].share()) }
     else { caps.push(p.caps[i].share()) }
   }
+  if (w.audit) { w.uses = mcUses(p, caps) }
   val sub = mcApply(jobs, p, if (host) "host" else "model", caps, empty, links)?
   val result = mcApply(jobs, sub, "world", world, empty, links)?
-  Ok(McWorld(result, w.worldCaps.share(), links))
+  Ok(McWorld(result, w.worldCaps.share(), links, w.audit, w.uses.share()))
+}
+
+// Caps.uses: the custom capabilities that each function uses, itself or through what it calls, with
+// their names sorted. Asked before the models take the place of the capabilities.
+data McUse(val func: String, val caps: Buf<String>)
+partial fun mcUses(p: &MpProgram, caps: &Buf<MpPair>): Buf<McUse> {
+  var out = Buf<McUse>()
+  if (caps.len == 0) { return out }
+  // a `spawn` calls the extern that stands for starting the body of the task
+  var names = Buf<String>()
+  var spawns = Buf<Bool>()
+  for (i in 0u64 until p.funcs.len) {
+    val n = p.funcs[i].name.share()
+    val spawn = p.funcs[i].flags.isExtern && mpEnds(n, "\$spawn")
+    names.push(n)
+    spawns.push(spawn)
+  }
+  val at = mpNameMap(names.share())
+  var called = Buf<Buf<String>>()
+  var callers = Buf<Buf<U64>>()
+  for (i in 0u64 until p.funcs.len) { callers.push(Buf<U64>()) }
+  for (i in 0u64 until p.funcs.len) {
+    var cs = mpCallees(p.ir, mpCode(p.funcs[i], false))
+    val native = p.funcs[i].flags.native.share()
+    if (native != null) { cs.push(native) }
+    for (j in 0u64 until cs.len) {
+      val k = at.find(cs[j])
+      if (k != 0 && spawns[k - 1]) {
+        val n = mpPart(cs[j].utf8, 0, cs[j].utf8.len - 6)
+        cs[j] = n
+      }
+      val g = at.find(cs[j])
+      if (g != 0) { callers[g - 1].push(i) }
+    }
+    called.push(cs)
+  }
+  var order = Buf<String>()
+  for (c in 0u64 until caps.len) {
+    val n = caps[c].name.share()
+    if (!mpHas(order, n)) { order.push(n) }
+  }
+  mcSortNames(order)
+  var all = Buf<Buf<String>>()
+  for (i in 0u64 until p.funcs.len) { all.push(Buf<String>()) }
+  for (c in 0u64 until order.len) {
+    val prefix = "${order[c]}\$"
+    var one = Buf<MpPair>()
+    one.push(MpPair(order[c].share(), ""))
+    val held = mcHolders(p, one)
+    var todo = Buf<U64>()
+    for (i in 0u64 until p.funcs.len) {
+      var direct = mcCapIn(p.ir, held, p.funcs[i].ret) != "" || mpStarts(names[i], prefix)
+      for (j in 0u64 until p.funcs[i].params.len) { direct = direct || mcCapIn(p.ir, held, p.funcs[i].params[j].ty) != "" }
+      for (j in 0u64 until called[i].len) { direct = direct || mpStarts(called[i][j], prefix) }
+      if (direct) { todo.push(i) }
+    }
+    var seen = Buf<Bool>.zeros(p.funcs.len)
+    while (todo.len > 0) {
+      val i = todo[todo.len - 1]
+      todo.truncate(todo.len - 1)
+      if (seen[i]) { continue }
+      seen[i] = true
+      all[i].push(order[c].share())
+      for (j in 0u64 until callers[i].len) { todo.push(callers[i][j]) }
+    }
+  }
+  for (i in 0u64 until p.funcs.len) {
+    if (all[i].len != 0 && !spawns[i]) {
+      val name = if (names[i] == "main" && mcIo(p.ir, p.funcs[i])) "clever_main" else names[i].share()
+      out.push(McUse(name, all[i].share()))
+    }
+  }
+  out
+}
+partial fun mcSortNames(xs: &mut Buf<String>) {
+  for (i in 1u64 until xs.len) {
+    var j = i
+    while (j > 0 && xs[j] < xs[j - 1]) {
+      xs.swap(j, j - 1)
+      j -= 1
+    }
+  }
 }

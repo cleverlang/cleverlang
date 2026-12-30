@@ -1,0 +1,104 @@
+package cleverc
+
+import self.pkg.{envString,parentDir}
+import self.flow.nativeVersion
+import std.strings.*
+
+// Proc bridge in rt/flow_exec.clvr. An older bootstrap runtime simply
+// reports ENOTDIR, so it can still compile from the checkout root.
+partial fun frontProc(proc: &mut Proc,op: &String,path: &String): ProcOutput? {
+  var a = Buf<Bytes>()
+  a.push(op.utf8)
+  if (path != "") { a.push(path.utf8) }
+  proc.run(b"/dev/null/clever",a)
+}
+partial fun selfDir(proc: &mut Proc): String {
+  val r = frontProc(proc,"self","") ?: return "."
+  parentDir(String(r.out.share()))
+}
+partial fun frontExists(proc: &mut Proc,path: &String): Bool =
+  frontProc(proc,"test",path) != null
+
+partial fun findToolchainRoot(args: &Args,proc: &mut Proc): String {
+  val dir = selfDir(proc)
+  rootFromDir(args,dir,proc)
+}
+partial fun rootFromDir(args: &Args,self: &String,proc: &mut Proc): String {
+  val root = envString(args,"CLEVER_TOOLCHAIN") ?: ""
+  if (root != "") { return root }
+  var dir = parentDir(self)
+  if (frontExists(proc,"$dir/toolchain.toml")) { return dir }
+  while (dir != "." && dir != "/") {
+    if (frontExists(proc,"$dir/lib/std/clever.toml") && frontExists(proc,"$dir/Clever/Prelude")) { return dir }
+    dir = parentDir(dir)
+  }
+  "."
+}
+partial fun findLeanBinary(args: &Args,proc: &mut Proc): String {
+  val bin = envString(args,"CLEVER_LEAN_BIN") ?: ""
+  if (bin != "") { return bin }
+  val dir = selfDir(proc)
+  val installed = "${parentDir(dir)}/libexec/clever-lean"
+  if (frontExists(proc,installed)) { return installed }
+  if (frontExists(proc,"$dir/clever-lean")) { return "$dir/clever-lean" }
+  val toolchainRoot = rootFromDir(args,dir,proc)
+  "$toolchainRoot/.lake/build/bin/clever"
+}
+partial fun leanOnly(args: &Args): Bool {
+  if (args.len() == 0) { return false }
+  val cmd = String(args.bytes(0))
+  // the tools of cli_fmt, cli_effects and cli_script.clvr, for files that Fs can open
+  if (cmd == "fmt" || cmd == "hash" || cmd == "script" || effectsAsked(args)) { return cliOutside(args) }
+  if (cmd == "run" || cmd == "check") {
+    val flags = if (cmd == "run") "--interp --jit --calls --clock --seed --root --net --env" else "--check-stack --cache"
+    val names = flags.split(" ")
+    for (i in 1u64 until args.len()) {
+      val arg = String(args.bytes(i))
+      if (arg == "--") { break }
+      for (j in 0u64 until names.size()) {
+        val name = names.at(j)
+        if (arg == name || arg.startsWith("$name=")) { return true }
+      }
+    }
+    return false
+  }
+  cmd != "exe" && cmd != "build" && cmd != "c" && cmd != "wasm" && cmd != "cache" &&
+    cmd != "flow" && cmd != "llvm" && cmd != "natir" && cmd != "both" &&
+    cmd != "bundle" && cmd != "cache-stats" && cmd != "cache-gc" && cmd != "lsp" &&
+    cmd != "--help" && cmd != "-h" && cmd != "--version"
+}
+partial fun shouldDelegateToLean(args: &Args): Bool {
+  val engine = envString(args,"CLEVER_ENGINE") ?: ""
+  engine == "lean" || (engine != "nat" && leanOnly(args))
+}
+partial fun delegateToLean(args: &Args,proc: &mut Proc,err: &mut Out): U8 {
+  if ((envString(args,"CLEVER_ENGINE") ?: "") == "nat") {
+    err.println(b"clever: this command or option requires Lean. Use CLEVER_ENGINE=auto or lean.")
+    return 2
+  }
+  val bin = findLeanBinary(args,proc)
+  frontProc(proc,"exec",bin)
+  err.println("clever: cannot execute $bin. Install libexec/clever-lean or set CLEVER_LEAN_BIN.".utf8)
+  127
+}
+partial fun frontDoor(args: &Args,proc: &mut Proc,out: &mut Out,err: &mut Out): U8? {
+  val engine = envString(args,"CLEVER_ENGINE") ?: ""
+  if (engine != "" && engine != "auto" && engine != "nat" && engine != "lean") {
+    err.println(b"clever: expected CLEVER_ENGINE=auto|nat|lean")
+    return 2
+  }
+  if (shouldDelegateToLean(args) || (engine == "nat" && leanOnly(args))) { return delegateToLean(args,proc,err) }
+  val cmd = if (args.len() == 0) "--help" else String(args.bytes(0))
+  if (cmd == "--help" || cmd == "-h") {
+    out.println(b"Usage: clever COMMAND [OPTIONS]\n  check FILE | run FILE [-- ARGS] | exe FILE -o OUTPUT\n  flow | llvm | natir | both | bundle | cache-stats | cache-gc | lsp\n  check --effects FILE | hash FILE | fmt [--check | --stdout] FILE... | script [--native] FILE.clvs [-- ARGS]\n  Lean commands include prove, test and gate.\nSet CLEVER_ENGINE=auto|nat|lean. Use CLEVER_ENGINE=lean clever --help for all Lean commands.")
+    return 0
+  }
+  if (cmd == "--version") { out.println("clever ${nativeVersion()} (native)".utf8); return 0 }
+  null
+}
+partial fun nativeRoot(args: &Args,proc: &mut Proc,explicit: &String): String {
+  val root = if (explicit == "") findToolchainRoot(args,proc) else explicit.share()
+  if (root == "." || (!root.startsWith("/") && explicit != "")) { return root }
+  if (frontProc(proc,"mount",root) == null) { return root }
+  ".toolchain"
+}

@@ -162,9 +162,14 @@ partial fun lexFile(s: &Seg): Result<Buf<Token>,String> {
   val r = tokenizeShift(s.text,1,1,s.start-1)
   when (r) {
     is Err -> {
-      val l = r.error.split(":").at(0)
-      val n = natOf(l) ?: return Err(r.error.share())
-      return Err("${n+s.start-1}${r.error.slice(l.len,r.error.len)!!}")
+      val es = diagSplit(r.error)
+      var out = Buf<String>()
+      for (i in 0u64 until es.len) {
+        val l = es[i].split(":").at(0)
+        val n = natOf(l)
+        out.push(if (n == null) es[i].share() else "${n+s.start-1}${es[i].slice(l.len,es[i].len)!!}")
+      }
+      return Err(diagJoin(out))
     }
     is Ok -> { return Ok(r.value.share()) }
   }
@@ -956,7 +961,27 @@ partial fun RState.keepEnsures(&this, proof: &String): Bool {
   }
   true
 }
+partial fun RState.typeShadows(&mut this, e: &Env, ps: &Buf<Located>): Result<Bool,String> {
+  // Preserve the same-package shadow target before flattening (empty if unrelated).
+  if (!this.plain) {
+    for (i in 0u64 until ps.len) {
+      val p = ps[i].pos
+      val n = ps[i].name.share()
+      if (this.t.named(n).len == 0) { continue }
+      val hit = this.t.lookup(e.file,p,n,true)?
+      val id = hit.index
+      var g = ""
+      if (id != null && this.t.decls[id].pkg == this.t.files[e.file].seg.pkg) {
+        g = this.t.decls[id].gname.share()
+        this.refs.push(g.share())
+      }
+      if (g != n) { this.aliasSrc.push(LocatedPair(p,n.share(),g.share())) }
+    }
+  }
+  Ok(true)
+}
 partial fun RState.func(&mut this, e: &Env, f: &FunDecl, name: &String, keep: Bool, checkEns: Bool): Result<FunDecl,String> {
+  this.typeShadows(e,f.tparams)?
   val tenv = e.bindTypes(f.tparams,true)
   var inner = tenv.bindParams(f.params)
   inner.inThis = e.inThis || (f.params.len != 0 && f.params[0].name == "this")
@@ -1089,18 +1114,20 @@ partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nest
   }
   if (d is Decl.Data) {
     val orig = d.d.share()
+    this.typeShadows(e,orig.tparams)?
+    val tenv = e.bindTypes(orig.tparams,false)
     var dd = orig.share()
     dd.name = gn
     dd.requires = this.carryClauses(e,orig.requires)?
     dd.members = this.carryFuns(e,orig.members)?
     if (nested) {
-      dd.fields = this.fields(e,orig.fields,null)?
+      dd.fields = this.fields(tenv,orig.fields,null)?
       dd.capMembers = this.carryFuns(e,orig.capMembers)?
       dd.actorMembers = this.carryFuns(e,orig.actorMembers)?
       return Ok(Decl.Data(dd))
     }
     val lines = LineRange(f.seg.start,this.stop)
-    dd.fields = this.fields(e,orig.fields,lines)?
+    dd.fields = this.fields(tenv,orig.fields,lines)?
     dd.capModel = this.optName(e,orig.capModel.share())?
     dd.capMembers = this.methods(e,orig.capMembers,keep)?
     dd.actorMembers = Buf<FunDecl>()
@@ -1124,9 +1151,11 @@ partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nest
     return Ok(Decl.Data(dd))
   }
   if (d is Decl.Enum) {
+    this.typeShadows(e,d.d.tparams)?
+    val tenv = e.bindTypes(d.d.tparams,false)
     var x = d.d.share()
     x.name = gn
-    for (j in 0u64 until x.variants.len) { x.variants[j].fields = this.fields(e,d.d.variants[j].fields,null)? }
+    for (j in 0u64 until x.variants.len) { x.variants[j].fields = this.fields(tenv,d.d.variants[j].fields,null)? }
     x.members = this.carryFuns(e,d.d.members)?
     if (nested) {
       val was = this.plain
@@ -1180,6 +1209,7 @@ partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nest
     var tr = d.d.share()
     tr.name = gn
     tr.supers = this.names(e,d.d.pos,d.d.supers)?
+    this.typeShadows(e,d.d.tparams)?
     val inner = e.bindTypes(d.d.tparams,true)
     tr.methods = this.methods(inner,d.d.methods,keep)?
     tr.laws = this.carryLaws(e,d.d.laws)?
@@ -1188,6 +1218,7 @@ partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nest
   if (d is Decl.Impl) {
     var im = d.d.share()
     im.trait = this.name(e,d.d.pos,d.d.trait)?
+    this.typeShadows(e,d.d.tparams)?
     val tenv = e.bindTypes(d.d.tparams,false)
     im.bounds = this.bounds(e,d.d.pos,d.d.bounds)?
     im.head = this.ty(tenv,d.d.head)?

@@ -1,0 +1,838 @@
+package cleverc
+
+import self.pkg.*
+import self.syntax.{Repr,reprBuilder,FormatPart,quoteString,StringPair,natMin}
+import self.base.sha256Hex
+import self.core.*
+import self.core_passes.McUse
+import self.flow.{feq,lpart,FlowIndex,flowIndex,lsorted,MfStats}
+import self.wire.*
+import std.strings.*
+
+// `cleverc check --effects F` and `cleverc hash F`: the front end, then what it found out, as
+// Clever/Core/Effects.lean and Clever/Hash/Canon.lean print it.
+
+// ---- options ----
+
+// What the commands of cli_*.clvr have in common: files, and the options of cleverc itself.
+data CliRequest(val files: Buf<String>,val opts: MirrorOptions,val load: LoadOptions,val timing: Bool,val bad: Bool)
+partial fun cliOptions(args: &Args,proc: &mut Proc,toolchain: String,cache: String,jobs: U64): MirrorOptions {
+  val root = nativeRoot(args,proc,toolchain)
+  var r = if (root == ".") "" else root
+  if (r != "" && !r.endsWith("/")) { val s = "$r/"; r = s }
+  MirrorOptions(r,hostPlatform(),false,false,cache,false,jobs)
+}
+// Is a file of the command outside this directory? Fs has no way there.
+partial fun cliOutside(args: &Args): Bool {
+  for (i in 1u64 until args.len()) {
+    val a = String(args.bytes(i))
+    if (a == "--") { break }
+    if (a.startsWith("-")) { continue }
+    val p = cliPath(args,a)
+    if (p.startsWith("/") || p == ".." || p.startsWith("../")) { return true }
+  }
+  false
+}
+partial fun cliLoad(args: &Args,opts: &MirrorOptions): LoadOptions =
+  loadOptionsFromArgs(args,Some("${opts.root}lib/std"),false,Buf<StringPair>())
+partial fun cliRequest(args: &Args,proc: &mut Proc,skip: &String): CliRequest {
+  var files = Buf<String>()
+  var root = ""
+  var cache = ""
+  var jobs = 32u64
+  var timing = false
+  var bad = false
+  var i = 1u64
+  while (i < args.len()) {
+    val a = String(args.bytes(i))
+    i += 1
+    if (a == skip) { continue }
+    if (a == "--time") { timing = true; continue }
+    if (a == "--toolchain" || a == "--cache" || a == "--jobs") {
+      if (i == args.len()) { bad = true; break }
+      val v = String(args.bytes(i))
+      i += 1
+      if (a == "--toolchain") { root = v }
+      else if (a == "--cache") { cache = v }
+      else { jobs = parseCgu(v); if (jobs == 0) { bad = true } }
+      continue
+    }
+    if (a.startsWith("-")) { bad = true }
+    files.push(a)
+  }
+  val opts = cliOptions(args,proc,root,cache,jobs)
+  val load = cliLoad(args,opts)
+  val one = files.len == 1
+  CliRequest(files,opts,load,timing,bad || !one)
+}
+
+// ---- the front end ----
+
+// The program of a file as Lean's Driver.frontend has it. status: 0, or that of the command after
+// it said what is wrong.
+suspend fun cliFrontend(fs: &mut Fs,args: &Args,r: &CliRequest,c: &mut Clock,t: &mut PhaseTimes,facts: &mut PassFacts,err: &mut Out,status: &mut U8): ElabOutput {
+  val file = r.files[0].share()
+  val none = ElabOutput(coreProgram(),Buf<IndexEntry>(),coreArena())
+  val plain = cliRead(fs,args,file)
+  if (plain is Err) { err.println(plain.error.utf8); status = 2; return none }
+  val path = cliPath(args,file)
+  val raw = loadSource(fs,path,r.load)
+  if (raw is Err) { err.println("clever: cannot read $file: ${raw.error}".utf8); status = 2; return none }
+  val src = wireExpand(fs,path,raw!!)
+  if (src is Err) { err.println("clever: cannot read $file: ${src.error}".utf8); status = 2; return none }
+  val text = src!!
+  val dtload = t.tick(c); t.load += dtload
+  val checked = mirrorFrontend(fs,text,r.opts,c,t,facts)
+  if (checked is Err) { err.println(cliError(file,relocate(text,checked.error)).utf8); status = 1; return none }
+  val core = checked!!
+  val flow = mirrorProfile(fs,core,r.opts,c,t)
+  if (flow is Err) { err.println(cliError(file,relocate(text,flow.error)).utf8); status = 1; return none }
+  core
+}
+
+// ---- check --effects ----
+
+fun effectsAsked(args: &Args): Bool {
+  if (args.len() < 2 || !feq(args.bytes(0),b"check")) { return false }
+  for (i in 1u64 until args.len()) { if (feq(args.bytes(i),b"--effects")) { return true } }
+  false
+}
+// One line for each function: `fun name: {partial, abort, cap:C}`, with the custom capabilities
+// that it uses. The body of a `par for` has those of the function it was written in.
+partial fun effectsRender(p: &Program,uses: &Buf<McUse>): Bytes {
+  var at = flowIndex(uses.len)
+  var of = Buf<U64>()
+  for (i in 0u64 until uses.len) { if (at.add(uses[i].func.utf8) > of.len) { of.push(i) } }
+  var out = Bytes()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    out.append(if (f.isPartial) b"partial fun " else if (f.isSuspend && !f.isExtern) b"suspend fun "
+      else if (f.isExtern) b"extern fun " else b"fun ")
+    out.append(f.name)
+    out.append(b": ")
+    var eff = f.eff.render()
+    if (uses.len != 0) {
+      val name = String(f.name.share())
+      val cut = name.find("\$\$par") ?: name.len
+      val k = at.find(lpart(f.name,0,cut))
+      if (k != 0) {
+        val u = of[k-1]
+        eff.truncate(eff.len-1)
+        for (j in 0u64 until uses[u].caps.len) {
+          if (eff.len > 1) { eff.append(b", ") }
+          eff.append(b"cap:")
+          eff.append(uses[u].caps[j].utf8)
+        }
+        eff.push(125)
+      }
+    }
+    out.append(eff)
+    out.push(10)
+  }
+  out
+}
+suspend fun effectsCommand(fs: &mut Fs,proc: &mut Proc,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+  val r = cliRequest(args,proc,"--effects")
+  if (r.bad) { err.println(b"usage: cleverc check --effects FILE [--toolchain DIR] [--cache DIR] [--jobs N] [--time]"); return 2 }
+  val begin = c.now()
+  var t = PhaseTimes(begin,MfStats(0,0,0,0))
+  var facts = PassFacts(false)
+  facts.audit = true
+  var status = 0u8
+  val core = cliFrontend(fs,args,r,c,t,facts,err,status)
+  if (status != 0) { return status }
+  out.write(effectsRender(core.program,facts.uses))
+  if (r.timing) { t.show(err); printMs(err,"total",c.now()-begin) }
+  0
+}
+
+// ---- hash ----
+// The identity of a definition: SHA-256 of its elaborated Core in a canonical form. A constructor
+// is a name with its length, a number LEB128, a local its index in the order of binding, and
+// another definition its own hash. The members of a recursive group are hashed together and refer
+// to each other by index. Positions, names of fields and the text of clauses are left out.
+
+partial fun hashNum(out: &mut Buf<U8>,n: U128) {
+  var x = n
+  while (x >= 128) { out.push(((x & 127)+128).truncU8()); x = x >> 7 }
+  out.push(x.truncU8())
+}
+partial fun hashText(out: &mut Buf<U8>,s: &Bytes) { hashNum(out,s.len.toU128()); out.append(s) }
+
+// A definition in that form with holes for the references: at[i] is where the reference to
+// name refs[i] goes. locals and slot: the index of a local.
+data HashOut(val out: Buf<U8>,val at: Buf<U64>,val refs: Buf<U64>,val locals: FlowIndex,val slot: Buf<U64>,val next: U64,val tvars: Buf<Bytes>)
+partial fun hashOut(): HashOut = HashOut(Buf<U8>(),Buf<U64>(),Buf<U64>(),flowIndex(16),Buf<U64>(),0,Buf<Bytes>())
+partial fun HashOut.tag(&mut this,s: &Bytes) { hashText(this.out,s) }
+partial fun HashOut.nat(&mut this,n: U64) { hashNum(this.out,n.toU128()) }
+partial fun HashOut.bool(&mut this,b: Bool) { this.out.push(if (b) 1u8 else 0u8) }
+partial fun HashOut.name(&mut this,s: &Bytes) { hashText(this.out,s) }
+partial fun HashOut.ref(&mut this,names: &mut FlowIndex,s: &Bytes) {
+  this.at.push(this.out.len)
+  this.refs.push(names.add(s)-1)
+}
+partial fun HashOut.bind(&mut this,s: &Bytes) {
+  val k = this.locals.add(s)
+  if (k > this.slot.len) { this.slot.push(this.next) } else { this.slot[k-1] = this.next }
+  this.next += 1
+}
+partial fun HashOut.local(&mut this,s: &Bytes) {
+  var k = this.locals.find(s)
+  if (k != 0) { this.tag(b"loc"); this.nat(this.slot[k-1]); return }
+  if (s.len > 4 && corePrefix(s,b"old.")) {
+    k = this.locals.find(corePart(s,4,s.len))
+    if (k != 0) { this.tag(b"old"); this.nat(this.slot[k-1]); return }
+  }
+  this.tag(b"free")
+  this.name(s)
+}
+partial fun HashOut.opt(&mut this,x: &Bytes?) {
+  val v = x.share()
+  if (v == null) { this.nat(0) } else { this.nat(1); this.name(v) }
+}
+
+data HashCore(val a: CoreArena,val names: FlowIndex)
+partial fun HashOut.tys(&mut this,h: &mut HashCore,xs: &Buf<U64>) {
+  this.nat(xs.len)
+  for (i in 0u64 until xs.len) { this.ty(h,xs[i]) }
+}
+partial fun HashOut.ty(&mut this,h: &mut HashCore,id: U64) {
+  val t = h.a.types.ts[id].share()
+  when (t) {
+    is Ty.Bool -> this.tag(b"T.bool")
+    is Ty.Uint -> { this.tag(b"T.uint"); this.nat(t.w.bits()) }
+    is Ty.Sint -> { this.tag(b"T.sint"); this.nat(t.w.bits()) }
+    is Ty.Float -> { this.tag(if (t.fast) b"T.fastFloat" else b"T.float"); this.nat(t.w.bits()) }
+    is Ty.Unit -> this.tag(b"T.unit")
+    is Ty.Array -> { this.tag(b"T.array"); this.ty(h,t.elem); this.nat(t.len) }
+    is Ty.Record -> { this.tag(b"T.record"); this.ref(h.names,t.name) }
+    is Ty.Vec -> { this.tag(b"T.vec"); this.nat(t.lane.bits()); this.nat(t.n) }
+    is Ty.Slice -> { this.tag(b"T.slice"); this.ty(h,t.elem) }
+    is Ty.Tuple -> { this.tag(b"T.tuple"); this.tys(h,t.elems) }
+    is Ty.Adt -> { this.tag(b"T.adt"); this.ref(h.names,t.name); this.tys(h,t.args) }
+    is Ty.Buf -> { this.tag(b"T.buf"); this.ty(h,t.elem) }
+    is Ty.Tvar -> {
+      this.tag(b"T.tvar")
+      for (i in 0u64 until this.tvars.len) { if (feq(this.tvars[i],t.name)) { this.nat(i); return } }
+      this.name(t.name)
+    }
+    is Ty.Str -> this.tag(b"T.str")
+    is Ty.RawPtr -> this.tag(b"T.rawPtr")
+  }
+}
+partial fun HashOut.labels(&mut this,h: &HashCore,id: U64) {
+  val l = h.a.labels[id].share()
+  when (l) {
+    is Labels.Leaf -> { this.tag(b"L.leaf"); this.bool(l.secret) }
+    is Labels.Elems -> { this.tag(b"L.elems"); this.labels(h,l.elem) }
+    is Labels.Tuple -> {
+      this.tag(b"L.tuple")
+      this.nat(l.elems.len)
+      for (i in 0u64 until l.elems.len) { this.labels(h,l.elems[i]) }
+    }
+  }
+}
+partial fun HashOut.values(&mut this,h: &mut HashCore,xs: &Buf<U64>) {
+  this.nat(xs.len)
+  for (i in 0u64 until xs.len) { this.value(h,xs[i]) }
+}
+partial fun HashOut.value(&mut this,h: &mut HashCore,id: U64) {
+  val v = h.a.values[id].share()
+  when (v) {
+    is Value.Bool -> { this.tag(b"V.bool"); this.bool(v.b) }
+    is Value.Uint -> { this.tag(b"V.uint"); this.nat(v.w.bits()); hashNum(this.out,v.n) }
+    is Value.Sint -> { this.tag(b"V.sint"); this.nat(v.w.bits()); hashNum(this.out,v.n) }
+    is Value.Float -> { this.tag(b"V.float"); this.nat(v.w.bits()); hashNum(this.out,v.bits) }
+    is Value.Unit -> this.tag(b"V.unit")
+    is Value.Array -> { this.tag(b"V.array"); this.ty(h,v.elemTy); this.values(h,v.elems) }
+    is Value.Record -> { this.tag(b"V.record"); this.ref(h.names,v.name); this.values(h,v.fields) }
+    is Value.Slice -> { this.tag(b"V.slice"); this.ty(h,v.elemTy); this.values(h,v.elems) }
+    is Value.Tuple -> { this.tag(b"V.tuple"); this.values(h,v.elems) }
+    is Value.Variant -> { this.tag(b"V.variant"); this.ty(h,v.ty); this.name(v.variant); this.values(h,v.fields) }
+    is Value.Buf -> { this.tag(b"V.buf"); this.ty(h,v.elemTy); this.values(h,v.elems) }
+    is Value.Str -> {
+      this.tag(b"V.str")
+      this.nat(v.bytes.len)
+      for (i in 0u64 until v.bytes.len) { this.tag(coreNat(v.bytes[i])) }
+    }
+  }
+}
+
+// Enumerations without names of the program are written as Lean's `repr` prints them.
+partial fun HashOut.mode(&mut this,m: BorrowMode) {
+  this.tag(when (m) {
+    BorrowMode.Own -> b"Clever.Core.BorrowMode.own"
+    BorrowMode.Ref -> b"Clever.Core.BorrowMode.ref"
+    BorrowMode.RefMut -> b"Clever.Core.BorrowMode.refMut"
+  })
+}
+fun hashUnOp(o: UnOp): Bytes = when (o) { UnOp.Bnot -> b"Clever.Core.UnOp.bnot"; UnOp.Not -> b"Clever.Core.UnOp.not" }
+fun hashCast(o: CastKind): Bytes = when (o) {
+  CastKind.Zext -> b"Clever.Core.CastKind.zext"
+  CastKind.Trunc -> b"Clever.Core.CastKind.trunc"
+  CastKind.BoolToUInt -> b"Clever.Core.CastKind.boolToUInt"
+  CastKind.Sext -> b"Clever.Core.CastKind.sext"
+  CastKind.Checked -> b"Clever.Core.CastKind.checked"
+}
+fun hashIntrinsic(o: Intrinsic): Bytes = when (o) {
+  Intrinsic.MulHi -> b"Clever.Core.Intrinsic.mulHi"
+  Intrinsic.MulWide -> b"Clever.Core.Intrinsic.mulWide"
+  Intrinsic.Rotl -> b"Clever.Core.Intrinsic.rotl"
+  Intrinsic.Rotr -> b"Clever.Core.Intrinsic.rotr"
+  Intrinsic.SmulHi -> b"Clever.Core.Intrinsic.smulHi"
+  Intrinsic.SmulWide -> b"Clever.Core.Intrinsic.smulWide"
+  Intrinsic.Uabs -> b"Clever.Core.Intrinsic.uabs"
+}
+fun hashPar(m: ParMode): Bytes = when (m) {
+  ParMode.Seq -> b"Clever.ParMode.seq"
+  ParMode.Cpu -> b"Clever.ParMode.cpu"
+  ParMode.Gpu -> b"Clever.ParMode.gpu"
+}
+fun hashAtomic(o: AtomicOp): String = when (o) {
+  AtomicOp.Load -> "load"
+  AtomicOp.Swap -> "swap"
+  AtomicOp.Add -> "add"
+  AtomicOp.Sub -> "sub"
+  AtomicOp.And -> "and"
+  AtomicOp.Or -> "or"
+  AtomicOp.Cas -> "cas"
+}
+fun hashBinOp(o: BinOp): Bytes {
+  val s = when (o) {
+    BinOp.AddChecked -> b"addChecked"
+    BinOp.SubChecked -> b"subChecked"
+    BinOp.MulChecked -> b"mulChecked"
+    BinOp.AddWrap -> b"addWrap"
+    BinOp.SubWrap -> b"subWrap"
+    BinOp.MulWrap -> b"mulWrap"
+    BinOp.UdivChecked -> b"udivChecked"
+    BinOp.UremChecked -> b"uremChecked"
+    BinOp.UdivNZ -> b"udivNZ"
+    BinOp.UremNZ -> b"uremNZ"
+    BinOp.Band -> b"band"
+    BinOp.Bor -> b"bor"
+    BinOp.Bxor -> b"bxor"
+    BinOp.ShlChecked -> b"shlChecked"
+    BinOp.LshrChecked -> b"lshrChecked"
+    BinOp.ShlInRange -> b"shlInRange"
+    BinOp.LshrInRange -> b"lshrInRange"
+    BinOp.Eq -> b"eq"
+    BinOp.Ne -> b"ne"
+    BinOp.Ult -> b"ult"
+    BinOp.Ule -> b"ule"
+    BinOp.Ugt -> b"ugt"
+    BinOp.Uge -> b"uge"
+    BinOp.And -> b"and"
+    BinOp.Or -> b"or"
+    BinOp.SaddChecked -> b"saddChecked"
+    BinOp.SsubChecked -> b"ssubChecked"
+    BinOp.SmulChecked -> b"smulChecked"
+    BinOp.SdivChecked -> b"sdivChecked"
+    BinOp.SremChecked -> b"sremChecked"
+    BinOp.AshrChecked -> b"ashrChecked"
+    BinOp.AshrInRange -> b"ashrInRange"
+    BinOp.Slt -> b"slt"
+    BinOp.Sle -> b"sle"
+    BinOp.Sgt -> b"sgt"
+    BinOp.Sge -> b"sge"
+  }
+  coreCat(b"Clever.Core.BinOp.",s)
+}
+partial fun Repr.arg(&mut this,s: String) { this.line(); this.text(s) }
+partial fun Repr.coreWidth(&mut this,w: Width) { this.arg("(Clever.Core.Width.w${w.bits()})") }
+partial fun Repr.coreTy(&mut this,h: &HashCore,id: U64) {
+  val t = h.a.types.ts[id].share()
+  val n = when (t) {
+    is Ty.Bool -> "bool"
+    is Ty.Uint -> "uint"
+    is Ty.Sint -> "sint"
+    is Ty.Float -> "float"
+    is Ty.Unit -> "unit"
+    is Ty.Array -> "array"
+    is Ty.Record -> "record"
+    is Ty.Vec -> "vec"
+    is Ty.Slice -> "slice"
+    is Ty.Tuple -> "tuple"
+    is Ty.Adt -> "adt"
+    is Ty.Buf -> "buf"
+    is Ty.Tvar -> "tvar"
+    is Ty.Str -> "str"
+    is Ty.RawPtr -> "rawPtr"
+  }
+  this.line()
+  this.ctor("Clever.Core.Ty.$n",true)
+  when (t) {
+    is Ty.Uint -> this.coreWidth(t.w)
+    is Ty.Sint -> this.coreWidth(t.w)
+    is Ty.Float -> { this.coreWidth(t.w); this.arg("${t.fast}") }
+    is Ty.Array -> { this.coreTy(h,t.elem); this.arg("${t.len}") }
+    is Ty.Record -> this.arg(quoteString(String(t.name.share())))
+    is Ty.Vec -> { this.coreWidth(t.lane); this.arg("${t.n}") }
+    is Ty.Slice -> this.coreTy(h,t.elem)
+    is Ty.Tuple -> this.coreTys(h,t.elems)
+    is Ty.Adt -> { this.arg(quoteString(String(t.name.share()))); this.coreTys(h,t.args) }
+    is Ty.Buf -> this.coreTy(h,t.elem)
+    is Ty.Tvar -> this.arg(quoteString(String(t.name.share())))
+    else -> {}
+  }
+  this.done(true)
+}
+partial fun Repr.coreTys(&mut this,h: &HashCore,xs: &Buf<U64>) {
+  this.line()
+  if (xs.len == 0) { this.text("[]"); return }
+  this.begin("[",false)
+  for (i in 0u64 until xs.len) {
+    if (i > 0) { this.text(",") }
+    if (i == 0) { this.coreTyHead(h,xs[i]) } else { this.coreTy(h,xs[i]) }
+  }
+  this.close("]")
+}
+// the first type of a list has no line before it
+partial fun Repr.coreTyHead(&mut this,h: &HashCore,id: U64) {
+  val from = this.parts.len
+  this.coreTy(h,id)
+  var parts = Buf<FormatPart>()
+  for (i in 0u64 until this.parts.len) { if (i != from) { parts.push(this.parts[i].share()) } }
+  this.parts = parts
+  for (i in from until this.parts.len) {
+    val g = this.parts[i].share()
+    if (g is FormatPart.Group) { this.parts[i] = FormatPart.Group(g.indent,g.fill,g.stop-1,g.width) }
+  }
+  this.width -= 1
+}
+partial fun hashSliceOp(h: &HashCore,o: &SliceOp): Bytes {
+  var r = reprBuilder()
+  val n = when (o) {
+    is SliceOp.Len -> "len"
+    is SliceOp.Load -> "load"
+    is SliceOp.Store -> "store"
+    is SliceOp.CopyFrom -> "copyFrom"
+    is SliceOp.Fill -> "fill"
+    is SliceOp.Vload -> "vload"
+    is SliceOp.Vstore -> "vstore"
+    is SliceOp.Disjoint -> "disjoint"
+    is SliceOp.BufNew -> "bufNew"
+    is SliceOp.BufWithCap -> "bufWithCap"
+    is SliceOp.BufZeros -> "bufZeros"
+    is SliceOp.BufLit -> "bufLit"
+    is SliceOp.BufShare -> "bufShare"
+    is SliceOp.BufPush -> "bufPush"
+    is SliceOp.BufPushInt -> "bufPushInt"
+    is SliceOp.BufAppend -> "bufAppend"
+    is SliceOp.BufResize -> "bufResize"
+    is SliceOp.BufResizeUninit -> "bufResizeUninit"
+    is SliceOp.BufTruncate -> "bufTruncate"
+    is SliceOp.BufSwap -> "bufSwap"
+    is SliceOp.BufOfSlice -> "bufOfSlice"
+    is SliceOp.PlainTy -> "plainTy"
+    is SliceOp.WordTy -> "wordTy"
+    is SliceOp.RawAlloc -> "rawAlloc"
+    is SliceOp.RawFree -> "rawFree"
+    is SliceOp.RawLoad -> "rawLoad"
+    is SliceOp.RawStore -> "rawStore"
+    is SliceOp.RawOffset -> "rawOffset"
+    is SliceOp.Atomic -> "atomic"
+    is SliceOp.Arena -> "arena"
+  }
+  r.ctor("Clever.Core.SliceOp.$n",false)
+  when (o) {
+    is SliceOp.Load -> { r.coreWidth(o.w); r.arg("${o.bigEndian}") }
+    is SliceOp.Store -> { r.coreWidth(o.w); r.arg("${o.bigEndian}") }
+    is SliceOp.BufPushInt -> { r.coreWidth(o.w); r.arg("${o.bigEndian}") }
+    is SliceOp.Vload -> { r.coreWidth(o.lane); r.arg("${o.n}"); r.arg("${o.bigEndian}"); r.arg("${o.elems}") }
+    is SliceOp.Vstore -> { r.coreWidth(o.lane); r.arg("${o.n}"); r.arg("${o.bigEndian}"); r.arg("${o.elems}") }
+    is SliceOp.BufLit -> {
+      r.line()
+      if (o.bytes.len == 0) { r.text("[]") }
+      else {
+        r.begin("[",true)
+        for (i in 0u64 until o.bytes.len) { r.sep(i); r.text("${o.bytes[i]}") }
+        r.close("]")
+      }
+    }
+    is SliceOp.PlainTy -> r.coreTy(h,o.ty)
+    is SliceOp.WordTy -> r.coreTy(h,o.ty)
+    is SliceOp.Atomic -> r.arg("(Clever.Core.AtomicOp.${hashAtomic(o.op)})")
+    else -> {}
+  }
+  r.done(false)
+  r.render().utf8
+}
+
+partial fun HashOut.exprs(&mut this,h: &mut HashCore,xs: &Buf<U64>) {
+  this.nat(xs.len)
+  for (i in 0u64 until xs.len) { this.expr(h,xs[i]) }
+}
+partial fun HashOut.expr(&mut this,h: &mut HashCore,id: U64) {
+  val e = h.a.exprs[id].share()
+  when (e) {
+    is Expr.Lit -> { this.tag(b"E.lit"); this.ty(h,e.ty); hashNum(this.out,e.value) }
+    is Expr.BoolLit -> { this.tag(b"E.bool"); this.ty(h,e.ty); this.bool(e.value) }
+    is Expr.Unit -> { this.tag(b"E.unit"); this.ty(h,e.ty) }
+    is Expr.Var -> { this.tag(b"E.var"); this.ty(h,e.ty); this.local(e.name); this.mode(e.mode) }
+    is Expr.Const -> { this.tag(b"E.const"); this.ty(h,e.ty); this.ref(h.names,e.name) }
+    is Expr.Unary -> { this.tag(b"E.unary"); this.ty(h,e.ty); this.tag(hashUnOp(e.op)); this.expr(h,e.arg) }
+    is Expr.Binary -> { this.tag(b"E.binary"); this.ty(h,e.ty); this.tag(hashBinOp(e.op)); this.expr(h,e.lhs); this.expr(h,e.rhs) }
+    is Expr.Cast -> { this.tag(b"E.cast"); this.ty(h,e.ty); this.tag(hashCast(e.kind)); this.expr(h,e.arg) }
+    is Expr.Intrinsic -> { this.tag(b"E.intrinsic"); this.ty(h,e.ty); this.tag(hashIntrinsic(e.op)); this.exprs(h,e.args) }
+    is Expr.Call -> {
+      this.tag(b"E.call"); this.ty(h,e.ty); this.ref(h.names,e.callee)
+      this.nat(e.args.len)
+      for (i in 0u64 until e.args.len) { this.callArg(h,e.args[i]) }
+    }
+    is Expr.Field -> { this.tag(b"E.field"); this.ty(h,e.ty); this.expr(h,e.recv); this.ref(h.names,e.record); this.nat(e.index) }
+    is Expr.Index -> { this.tag(b"E.index"); this.ty(h,e.ty); this.expr(h,e.arr); this.expr(h,e.idx); this.bool(e.checked) }
+    is Expr.Record -> { this.tag(b"E.record"); this.ty(h,e.ty); this.ref(h.names,e.name); this.exprs(h,e.fields) }
+    is Expr.ArrayLit -> { this.tag(b"E.arrayLit"); this.ty(h,e.ty); this.exprs(h,e.elems) }
+    is Expr.ArrayRepeat -> { this.tag(b"E.arrayRepeat"); this.ty(h,e.ty); this.expr(h,e.elem); this.nat(e.count) }
+    is Expr.Ite -> { this.tag(b"E.ite"); this.ty(h,e.ty); this.expr(h,e.cond); this.expr(h,e.thenE); this.expr(h,e.elseE) }
+    is Expr.Block -> { this.tag(b"E.block"); this.ty(h,e.ty); this.stmts(h,e.stmts); this.expr(h,e.result) }
+    is Expr.Unreachable -> { this.tag(b"E.unreachable"); this.ty(h,e.ty) }
+    is Expr.Prim -> { this.tag(b"E.prim"); this.ty(h,e.ty); this.name(e.p.key); this.exprs(h,e.args) }
+    is Expr.Tuple -> { this.tag(b"E.tuple"); this.ty(h,e.ty); this.exprs(h,e.elems) }
+    is Expr.OfPlace -> { this.tag(b"E.ofPlace"); this.ty(h,e.ty); this.place(h,e.p) }
+    is Expr.SliceOp -> {
+      this.tag(b"E.sliceOp"); this.ty(h,e.ty); this.name(hashSliceOp(h,e.op))
+      this.nat(e.places.len)
+      for (i in 0u64 until e.places.len) { this.place(h,e.places[i]) }
+      this.exprs(h,e.args)
+      this.bool(e.checked)
+    }
+    is Expr.Construct -> { this.tag(b"E.construct"); this.ty(h,e.ty); this.nat(e.variant); this.exprs(h,e.args) }
+    is Expr.Cases -> {
+      this.tag(b"E.cases"); this.ty(h,e.ty); this.expr(h,e.scrut)
+      this.nat(e.arms.len)
+      for (i in 0u64 until e.arms.len) {
+        this.nat(e.arms[i].variants.len)
+        for (j in 0u64 until e.arms[i].variants.len) { this.nat(e.arms[i].variants[j]) }
+        this.expr(h,e.arms[i].body)
+      }
+      this.optExpr(h,e.fallback)
+    }
+    is Expr.VariantField -> { this.tag(b"E.variantField"); this.ty(h,e.ty); this.expr(h,e.e); this.nat(e.variant); this.nat(e.field) }
+    is Expr.UnwrapFail -> { this.tag(b"E.unwrapFail"); this.ty(h,e.ty) }
+  }
+}
+partial fun HashOut.optExpr(&mut this,h: &mut HashCore,x: U64?) {
+  if (x == null) { this.nat(0) } else { this.nat(1); this.expr(h,x) }
+}
+partial fun HashOut.callArg(&mut this,h: &mut HashCore,a: CallArg) {
+  when (a) {
+    is CallArg.Val -> { this.tag(b"A.val"); this.expr(h,a.e) }
+    is CallArg.Ref -> { this.tag(b"A.ref"); this.place(h,a.p) }
+    is CallArg.RefMut -> { this.tag(b"A.refMut"); this.place(h,a.p) }
+    is CallArg.RefTemp -> { this.tag(b"A.refTemp"); this.expr(h,a.e) }
+  }
+}
+partial fun HashOut.place(&mut this,h: &mut HashCore,id: U64) {
+  val p = h.a.places[id].share()
+  when (p) {
+    is Place.Var -> { this.tag(b"P.var"); this.ty(h,p.ty); this.local(p.name); this.mode(p.mode) }
+    is Place.Const -> { this.tag(b"P.const"); this.ty(h,p.ty); this.ref(h.names,p.name) }
+    is Place.Index -> { this.tag(b"P.index"); this.ty(h,p.ty); this.place(h,p.base); this.expr(h,p.idx); this.bool(p.checked) }
+    is Place.Field -> { this.tag(b"P.field"); this.ty(h,p.ty); this.place(h,p.base); this.ref(h.names,p.record); this.nat(p.index) }
+    is Place.Sub -> { this.tag(b"P.sub"); this.ty(h,p.ty); this.place(h,p.base); this.expr(h,p.off); this.expr(h,p.n); this.bool(p.checked) }
+    is Place.Records -> { this.tag(b"P.records"); this.ty(h,p.ty); this.place(h,p.base); this.expr(h,p.off); this.expr(h,p.n); this.bool(p.checked) }
+    is Place.VariantField -> { this.tag(b"P.variantField"); this.ty(h,p.ty); this.place(h,p.base); this.nat(p.variant); this.nat(p.field) }
+  }
+}
+partial fun HashOut.stmts(&mut this,h: &mut HashCore,xs: &Buf<U64>) {
+  this.nat(xs.len)
+  for (i in 0u64 until xs.len) { this.stmt(h,xs[i]) }
+}
+partial fun HashOut.stmt(&mut this,h: &mut HashCore,id: U64) {
+  val s = h.a.stmts[id].share()
+  when (s) {
+    is Stmt.Let -> { this.tag(b"S.let"); this.ty(h,s.ty); this.bool(s.mutable); this.expr(h,s.init); this.bind(s.name) }
+    is Stmt.Assign -> { this.tag(b"S.assign"); this.place(h,s.place); this.expr(h,s.value) }
+    is Stmt.ForRange -> {
+      this.tag(b"S.forRange"); this.nat(s.w.bits()); this.expr(h,s.lo); this.expr(h,s.hi); this.bind(s.varName); this.stmts(h,s.body)
+    }
+    is Stmt.Ret -> { this.tag(b"S.ret"); this.expr(h,s.value) }
+    is Stmt.Expr -> { this.tag(b"S.expr"); this.expr(h,s.e) }
+    is Stmt.LetTuple -> {
+      this.tag(b"S.letTuple"); this.expr(h,s.init)
+      this.nat(s.names.len)
+      for (i in 0u64 until s.names.len) {
+        this.ty(h,s.names[i].ty)
+        val n = s.names[i].name.share()
+        if (n == null) { this.bool(false) } else { this.bool(true); this.bind(n) }
+      }
+    }
+    is Stmt.ForChunks -> {
+      this.tag(b"S.forChunks"); this.tag(hashPar(s.parMode))
+      this.nat(s.srcs.len)
+      for (i in 0u64 until s.srcs.len) {
+        this.place(h,s.srcs[i].src); this.ty(h,s.srcs[i].elem); this.nat(s.srcs[i].n); this.mode(s.srcs[i].mode)
+      }
+      this.bind(s.idx)
+      for (i in 0u64 until s.srcs.len) { this.bind(s.srcs[i].name) }
+      this.stmts(h,s.body)
+    }
+    is Stmt.While -> { this.tag(b"S.while"); this.expr(h,s.cond); this.optExpr(h,s.measure); this.stmts(h,s.body) }
+    is Stmt.Brk -> this.tag(b"S.brk")
+  }
+}
+
+// ---- definitions ----
+
+partial fun HashOut.params(&mut this,h: &mut HashCore,ps: &Buf<Param>) {
+  this.nat(ps.len)
+  for (i in 0u64 until ps.len) { this.ty(h,ps[i].ty); this.mode(ps[i].mode); this.bind(ps[i].name) }
+}
+partial fun hashFuncCode(h: &mut HashCore,f: &Func): HashOut {
+  var o = hashOut()
+  val inst = f.instOf.share()
+  if (inst != null) { o.tag(b"D.inst"); o.ref(h.names,inst.name); o.tys(h,inst.args); return o }
+  o.tag(b"D.fun")
+  o.tvars = f.tparams.share()
+  o.nat(f.tparams.len)
+  o.nat(f.bounds.len)
+  for (i in 0u64 until f.bounds.len) {
+    val ts = f.bounds[i].traits.share()
+    o.nat(ts.len)
+    for (j in 0u64 until ts.len) { o.ref(h.names,ts[j]) }
+  }
+  o.params(h,f.params)
+  o.ty(h,f.ret)
+  o.bool(f.isExport); o.bool(f.isExtern); o.bool(f.isInline); o.bool(f.isPartial); o.bool(f.isPure); o.bool(f.isKernel)
+  if (f.isExport || f.isExtern) { o.name(f.name) }
+  val variadic = f.varArgs
+  if (variadic != null) { o.tag(b"D.variadic"); o.nat(variadic) }
+  o.opt(f.hw)
+  val model = f.models.share()
+  if (model == null) { o.nat(0) } else { o.nat(1); o.ref(h.names,model) }
+  val native = f.nativeName.share()
+  if (native != null) { o.tag(b"@native"); o.ref(h.names,native) }
+  o.nat(f.preconditions.len)
+  for (i in 0u64 until f.preconditions.len) { o.expr(h,f.preconditions[i].clause) }
+  o.exprs(h,f.decreaseBy)
+  o.optExpr(h,f.body)
+  o
+}
+partial fun hashFuncSpec(h: &mut HashCore,f: &Func): HashOut {
+  var o = hashOut()
+  o.tag(b"D.spec")
+  o.tvars = f.tparams.share()
+  o.nat(f.params.len)
+  for (i in 0u64 until f.params.len) { o.labels(h,f.params[i].labels); o.bind(f.params[i].name) }
+  o.labels(h,f.retLabels)
+  o.nat(f.bindLabels.len)
+  for (i in 0u64 until f.bindLabels.len) { o.labels(h,f.bindLabels[i].labels) }
+  o.bool(f.noabort); o.bool(f.noabortStrict)
+  o.nat(f.postconditions.len)
+  for (i in 0u64 until f.postconditions.len) { o.expr(h,f.postconditions[i].claim); o.opt(f.postconditions[i].proof) }
+  o
+}
+partial fun hashDataCode(h: &mut HashCore,d: &DataDef): HashOut {
+  var o = hashOut()
+  o.tag(b"D.data"); o.name(d.name); o.bool(d.isEnum)
+  val w = d.repr
+  if (w == null) { o.nat(0) } else { o.nat(1); o.nat(w.bits()) }
+  o.nat(d.fields.len)
+  for (i in 0u64 until d.fields.len) { o.ty(h,d.fields[i].ty) }
+  o.nat(d.variants.len)
+  for (i in 0u64 until d.variants.len) {
+    val v = d.variants[i].share()
+    o.name(v.name); o.nat(v.discr); o.nat(v.fields.len)
+    for (j in 0u64 until v.fields.len) { o.ty(h,v.fields[j].ty) }
+  }
+  o
+}
+partial fun hashDataSpec(h: &mut HashCore,d: &DataDef): HashOut {
+  var o = hashOut()
+  o.tag(b"D.spec")
+  o.nat(d.fields.len)
+  for (i in 0u64 until d.fields.len) { o.labels(h,d.fields[i].labels) }
+  o.nat(d.variants.len)
+  for (i in 0u64 until d.variants.len) {
+    val fs = d.variants[i].fields.share()
+    o.nat(fs.len)
+    for (j in 0u64 until fs.len) { o.labels(h,fs[j].labels) }
+  }
+  o
+}
+data HashDef(val name: Bytes,val code: HashOut,val spec: HashOut)
+partial fun hashDefs(h: &mut HashCore,p: &Program): Buf<HashDef> {
+  var ds = Buf<HashDef>()
+  for (i in 0u64 until p.datas.len) {
+    val code = hashDataCode(h,p.datas[i])
+    ds.push(HashDef(p.datas[i].name.share(),code,hashDataSpec(h,p.datas[i])))
+  }
+  for (i in 0u64 until p.consts.len) {
+    var code = hashOut()
+    code.tag(b"D.const"); code.ty(h,p.consts[i].ty); code.value(h,p.consts[i].value)
+    var spec = hashOut()
+    spec.tag(b"D.spec")
+    ds.push(HashDef(p.consts[i].name.share(),code,spec))
+  }
+  // `main` with Threads that runs a domain makes its two entries exports
+  var domains = false
+  for (i in 0u64 until p.funcs.len) {
+    if (!feq(p.funcs[i].name,b"clever_main")) { continue }
+    val code = hashFuncCode(h,p.funcs[i])
+    for (j in 0u64 until code.refs.len) { if (feq(h.names.keys[code.refs[j]],b"clever_domain_run")) { domains = true } }
+  }
+  for (g in 0u64 until 2) {
+    var fs = if (g == 0) p.funcs.share() else p.generics.share()
+    for (i in 0u64 until fs.len) {
+      if (domains && (feq(fs[i].name,b"domainWorker") || feq(fs[i].name,b"domainIngress"))) { fs[i].isExport = true }
+      val code = hashFuncCode(h,fs[i])
+      ds.push(HashDef(fs[i].name.share(),code,hashFuncSpec(h,fs[i])))
+    }
+  }
+  for (i in 0u64 until p.laws.len) {
+    var code = hashOut()
+    code.tag(b"D.law"); code.params(h,p.laws[i].params); code.expr(h,p.laws[i].claim)
+    var spec = hashOut()
+    spec.tag(b"D.spec"); spec.opt(p.laws[i].proof)
+    ds.push(HashDef(p.laws[i].name.share(),code,spec))
+  }
+  ds
+}
+
+// ---- hashes ----
+
+// The bytes of a definition: a reference to a member of `group` is its index there, one to another
+// definition its hash, any other the name.
+partial fun hashFill(o: &HashOut,names: &FlowIndex,code: &Buf<Bytes>,group: &Buf<U64>,out: &mut Buf<U8>) {
+  var from = 0u64
+  for (i in 0u64 until o.at.len) {
+    out.append(corePart(o.out,from,o.at[i]))
+    from = o.at[i]
+    val r = o.refs[i]
+    var member = group.len
+    for (j in 0u64 until group.len) { if (group[j] == r) { member = j; break } }
+    if (member < group.len) { hashText(out,b"rec"); hashNum(out,member.toU128()) }
+    else if (code[r].len != 0) { hashText(out,b"ref"); hashText(out,code[r]) }
+    else { hashText(out,b"name"); hashText(out,names.keys[r]) }
+  }
+  out.append(corePart(o.out,from,o.out.len))
+}
+// Tarjan's strongly connected components, each after those it refers to; the nodes are names.
+data HashGraph(val next: Buf<Buf<U64>>,val index: Buf<U64>,val low: Buf<U64>,val on: Buf<Bool>,val stack: Buf<U64>,val groups: Buf<Buf<U64>>)
+partial fun HashGraph.visit(&mut this,root: U64) {
+  var nodes = Buf<U64>()
+  var edge = Buf<U64>()
+  var count = 0u64
+  for (i in 0u64 until this.index.len) { if (this.index[i] != 0) { count += 1 } }
+  count += 1
+  nodes.push(root); edge.push(0)
+  this.index[root] = count; this.low[root] = count
+  this.stack.push(root); this.on[root] = true
+  while (nodes.len > 0) {
+    val top = nodes.len-1
+    val v = nodes[top]
+    if (edge[top] < this.next[v].len) {
+      val w = this.next[v][edge[top]]
+      edge[top] += 1
+      if (this.index[w] == 0) {
+        count += 1
+        this.index[w] = count; this.low[w] = count
+        this.stack.push(w); this.on[w] = true
+        nodes.push(w); edge.push(0)
+      } else if (this.on[w]) { this.low[v] = natMin(this.low[v],this.index[w]) }
+      continue
+    }
+    nodes.truncate(top); edge.truncate(top)
+    if (top > 0) { val u = nodes[top-1]; this.low[u] = natMin(this.low[u],this.low[v]) }
+    if (this.low[v] == this.index[v]) {
+      var g = Buf<U64>()
+      while (true) {
+        val w = this.stack[this.stack.len-1]
+        this.stack.truncate(this.stack.len-1)
+        this.on[w] = false
+        g.push(w)
+        if (w == v) { break }
+      }
+      this.groups.push(g)
+    }
+  }
+}
+partial fun hashRender(core: &ElabOutput): Bytes {
+  var h = HashCore(core.arena.share(),flowIndex(256))
+  val ds = hashDefs(h,core.program)
+  for (i in 0u64 until ds.len) { h.names.add(ds[i].name) }
+  val names = h.names.share()
+  // the definition of a name is the last one; times: how many have it
+  var def = Buf<U64>.zeros(names.keys.len)
+  var times = Buf<U64>.zeros(names.keys.len)
+  for (i in 0u64 until ds.len) { val k = names.find(ds[i].name)-1; def[k] = i+1; times[k] += 1 }
+  var next = Buf<Buf<U64>>()
+  for (k in 0u64 until names.keys.len) {
+    var to = Buf<U64>()
+    if (def[k] != 0) {
+      val d = def[k]-1
+      for (j in 0u64 until ds[d].code.refs.len) { val r = ds[d].code.refs[j]; if (def[r] != 0) { to.push(r) } }
+      for (j in 0u64 until ds[d].spec.refs.len) { val r = ds[d].spec.refs[j]; if (def[r] != 0) { to.push(r) } }
+    }
+    next.push(to)
+  }
+  var g = HashGraph(next.share(),Buf<U64>.zeros(names.keys.len),Buf<U64>.zeros(names.keys.len),Buf<Bool>.zeros(names.keys.len),Buf<U64>(),Buf<Buf<U64>>())
+  val order = lsorted(names.keys)
+  for (i in 0u64 until order.len) { if (def[order[i]] != 0 && g.index[order[i]] == 0) { g.visit(order[i]) } }
+  var rank = Buf<U64>.zeros(names.keys.len)
+  for (i in 0u64 until order.len) { rank[order[i]] = i }
+  var code = Buf<Bytes>()
+  for (k in 0u64 until names.keys.len) { code.push(Bytes()) }
+  val alone = Buf<U64>()
+  for (q in 0u64 until g.groups.len) {
+    // by name, a name as often as it is defined
+    var ms = Buf<U64>()
+    var some = g.groups[q].share()
+    for (i in 1u64 until some.len) {
+      var j = i
+      while (j > 0 && rank[some[j]] < rank[some[j-1]]) { some.swap(j,j-1); j -= 1 }
+    }
+    for (i in 0u64 until some.len) { for (j in 0u64 until times[some[i]]) { ms.push(some[i]) } }
+    var recursive = ms.len > 1
+    for (j in 0u64 until next[ms[0]].len) { if (next[ms[0]][j] == ms[0]) { recursive = true } }
+    if (!recursive) {
+      var out = Buf<U8>()
+      hashFill(ds[def[ms[0]]-1].code,names,code,alone,out)
+      code[ms[0]] = sha256Hex(out)
+      continue
+    }
+    var unit = Buf<U8>()
+    hashText(unit,b"group")
+    hashNum(unit,ms.len.toU128())
+    for (i in 0u64 until ms.len) { hashFill(ds[def[ms[i]]-1].code,names,code,ms,unit) }
+    val uh = sha256Hex(unit)
+    for (i in 0u64 until ms.len) {
+      var out = Buf<U8>()
+      hashText(out,uh)
+      hashNum(out,i.toU128())
+      code[ms[i]] = sha256Hex(out)
+    }
+  }
+  var text = Bytes()
+  for (i in 0u64 until order.len) {
+    val k = order[i]
+    if (def[k] == 0) { continue }
+    var out = Buf<U8>()
+    hashFill(ds[def[k]-1].spec,names,code,alone,out)
+    val spec = sha256Hex(out)
+    for (j in 0u64 until times[k]) {
+      text.append(names.keys[k])
+      text.append(b" sha256:")
+      text.append(code[k])
+      text.append(b" spec sha256:")
+      text.append(spec)
+      text.push(10)
+    }
+  }
+  text
+}
+suspend fun hashCommand(fs: &mut Fs,proc: &mut Proc,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+  val r = cliRequest(args,proc,"")
+  if (r.bad) { err.println(b"usage: cleverc hash FILE [--toolchain DIR] [--cache DIR] [--jobs N] [--time]"); return 2 }
+  val begin = c.now()
+  var t = PhaseTimes(begin,MfStats(0,0,0,0))
+  var facts = PassFacts(false)
+  var status = 0u8
+  val core = cliFrontend(fs,args,r,c,t,facts,err,status)
+  if (status != 0) { return status }
+  out.write(hashRender(core))
+  if (r.timing) { t.show(err); printMs(err,"total",c.now()-begin) }
+  0
+}

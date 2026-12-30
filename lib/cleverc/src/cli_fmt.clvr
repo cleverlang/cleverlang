@@ -1,0 +1,798 @@
+package cleverc
+
+import self.pkg.*
+import self.syntax.*
+import self.flow.{feq,lpart}
+import std.strings.*
+
+// `cleverc fmt`: the canonical layout, as Clever/Fmt/Format.lean writes it, byte for byte.
+//
+// It works on the tokens, not on the syntax tree. Every line is printed again with the
+// indentation its brackets give and canonical spaces; a line over 100 columns is broken; line
+// breaks are otherwise the author's. fmtFormat checks its own output: the same tokens, and new
+// line breaks only where the parser ignores them.
+
+const fmtWidth: U64 = 100
+
+// ---- classes of tokens ----
+// 1 to 19 are the tokens a long line may break after: the class less one is the precedence.
+
+const fcAssign: U64 = 1       // `=` and the compound assignments
+const fcElvis: U64 = 2
+const fcOrOr: U64 = 3
+const fcAndAnd: U64 = 4
+const fcEq: U64 = 5           // `==`, `!=`
+const fcLe: U64 = 6           // `<=`, `>=`
+const fcPipe: U64 = 7
+const fcCaret: U64 = 8
+const fcShl: U64 = 10
+const fcPlus: U64 = 11        // `+%`, `-%`
+const fcStar: U64 = 12        // `*%`, `/`, `%`
+const fcPlusOne: U64 = 13     // `+`
+const fcStarOne: U64 = 14     // `*`
+const fcSet: U64 = 15         // `+=` and the like
+const fcMinus: U64 = 20
+const fcAmp: U64 = 21
+const fcShr: U64 = 22
+const fcLt: U64 = 23
+const fcGt: U64 = 24
+const fcArrow: U64 = 25
+const fcTilde: U64 = 26
+const fcBang: U64 = 27
+const fcQuestion: U64 = 28
+const fcQuestionDot: U64 = 29
+const fcDot: U64 = 30
+const fcComma: U64 = 31
+const fcSemi: U64 = 32
+const fcColon: U64 = 33
+const fcLparen: U64 = 40
+const fcLbracket: U64 = 41
+const fcLbrace: U64 = 42
+const fcRparen: U64 = 43
+const fcRbracket: U64 = 44
+const fcRbrace: U64 = 45
+const fcIdent: U64 = 50
+const fcInt: U64 = 51
+const fcFloat: U64 = 52
+const fcBytes: U64 = 53
+const fcStr: U64 = 54
+const fcAttr: U64 = 55
+const fcProof: U64 = 56
+const fcNewline: U64 = 57
+const fcEof: U64 = 58
+const fcKw: U64 = 60          // any other keyword
+const fcFun: U64 = 61
+const fcMut: U64 = 62
+const fcCond: U64 = 63        // `if`, `for`, `while`, `when`
+const fcElse: U64 = 64
+const fcIn: U64 = 65
+const fcIs: U64 = 66
+const fcValue: U64 = 67       // `true`, `false`, `null`
+const fcNone: U64 = 99
+
+fun fmtKeyword(k: Keyword): U64 = when (k) {
+  Keyword.Fun -> fcFun
+  Keyword.Mut -> fcMut
+  Keyword.If, Keyword.For, Keyword.While, Keyword.When -> fcCond
+  Keyword.Else -> fcElse
+  Keyword.In -> fcIn
+  Keyword.Is -> fcIs
+  Keyword.True, Keyword.False, Keyword.Null -> fcValue
+  else -> fcKw
+}
+fun fmtClass(t: &Tok): U64 = when (t) {
+  is Tok.Ident -> fcIdent
+  is Tok.Kw -> fmtKeyword(t.k)
+  is Tok.IntLit -> fcInt
+  is Tok.FloatLit -> fcFloat
+  is Tok.BytesLit -> fcBytes
+  is Tok.StrLit -> fcStr
+  is Tok.Attr -> fcAttr
+  is Tok.ProofText -> fcProof
+  Tok.Assign -> fcAssign
+  Tok.PlusEq, Tok.MinusEq, Tok.StarEq, Tok.SlashEq, Tok.PercentEq, Tok.PlusWrapEq, Tok.MinusWrapEq,
+    Tok.StarWrapEq, Tok.AmpEq, Tok.PipeEq, Tok.CaretEq, Tok.ShlEq, Tok.ShrEq -> fcSet
+  Tok.Elvis -> fcElvis
+  Tok.OrOr -> fcOrOr
+  Tok.AndAnd -> fcAndAnd
+  Tok.EqEq, Tok.BangEq -> fcEq
+  Tok.Le, Tok.Ge -> fcLe
+  Tok.Pipe -> fcPipe
+  Tok.Caret -> fcCaret
+  Tok.Shl -> fcShl
+  Tok.PlusWrap, Tok.MinusWrap -> fcPlus
+  Tok.StarWrap, Tok.Slash, Tok.Percent -> fcStar
+  Tok.Plus -> fcPlusOne
+  Tok.Star -> fcStarOne
+  Tok.Minus -> fcMinus
+  Tok.Amp -> fcAmp
+  Tok.Shr -> fcShr
+  Tok.Lt -> fcLt
+  Tok.Gt -> fcGt
+  Tok.Arrow -> fcArrow
+  Tok.Tilde -> fcTilde
+  Tok.Bang -> fcBang
+  Tok.Question -> fcQuestion
+  Tok.QuestionDot -> fcQuestionDot
+  Tok.Dot -> fcDot
+  Tok.Comma -> fcComma
+  Tok.Semi -> fcSemi
+  Tok.Colon -> fcColon
+  Tok.Lparen -> fcLparen
+  Tok.Lbracket -> fcLbracket
+  Tok.Lbrace -> fcLbrace
+  Tok.Rparen -> fcRparen
+  Tok.Rbracket -> fcRbracket
+  Tok.Rbrace -> fcRbrace
+  Tok.Newline -> fcNewline
+  Tok.Eof -> fcEof
+}
+fun fmtOpener(c: U64): Bool = c >= fcLparen && c <= fcLbrace
+fun fmtCloser(c: U64): Bool = c >= fcRparen && c <= fcRbrace
+fun fmtBreaks(c: U64): Bool = c >= fcAssign && c <= fcSet
+// the lowest precedence is the first place a long line breaks
+fun fmtPrec(c: U64): U64 = if (c == fcSet) 0u64 else if (c == fcPlusOne) 10u64 else if (c == fcStarOne) 11u64 else c-1
+fun fmtBinary(c: U64): Bool = fmtBreaks(c) || c == fcMinus || c == fcAmp || c == fcShr || c == fcLt || c == fcGt || c == fcArrow
+
+// ---- tokens and comments ----
+
+// cls: the class of a token; 0 a line comment, 100 a block comment
+const fmLine: U64 = 0
+const fmBlock: U64 = 100
+fun fmtIsTok(c: U64): Bool = c != fmLine && c != fmBlock
+
+const frPlain: U8 = 0
+const frGenOpen: U8 = 1
+const frGenClose: U8 = 2
+const frPrefix: U8 = 3
+const frPostfix: U8 = 4
+const frImportOpen: U8 = 5
+const frImportClose: U8 = 6
+const frImportStar: U8 = 7
+
+// word: of an identifier, 1 `decreases`, 2 another word written with a space before its `(`,
+// 4 `ensures`, 8 a word that continues the line before, 16 begins with a capital
+data FmtItem(val cls: U64,val text: String,val sline: U64,val scol: U64,val eline: U64,val before: Bool,val word: U64,val wide: U64)
+
+fun fmtWord(s: &String): U64 {
+  val b = s.utf8
+  val c = b[0]
+  if (c >= 65 && c <= 90) { return 16 }
+  if (s == "decreases") { return 11 }
+  if (s == "requires" || s == "models") { return 10 }
+  if (s == "ensures") { return 14 }
+  if (s == "invariant") { return 2 }
+  0u64
+}
+
+// A text by its characters: off[k] is the byte where character k starts, lines[l] the character
+// where line l (from 0) starts.
+data FmtText(val src: String,val cs: Buf<U32>,val off: Buf<U64>,val lines: Buf<U64>)
+partial fun fmtText(src: &String): FmtText {
+  val cs = codeArray(src)
+  var off = Buf<U64>()
+  var lines = Buf<U64>()
+  lines.push(0)
+  val wide = cs.len != src.len
+  var at = 0u64
+  for (k in 0u64 until cs.len) {
+    val c = cs[k]
+    if (c == 10) { lines.push(k+1) }
+    if (wide) {
+      off.push(at)
+      at += if (c < 128) 1u64 else if (c < 2048) 2u64 else if (c < 65536) 3u64 else 4u64
+    }
+  }
+  if (wide) { off.push(at) }
+  FmtText(src.share(),cs,off,lines)
+}
+partial fun FmtText.slice(&this,a: U64,b: U64): String =
+  if (this.off.len == 0) this.src.slice(a,b)!! else this.src.slice(this.off[a],this.off[b])!!
+partial fun FmtText.index(&this,p: Pos): U64 = this.lines[p.line-1]+p.col-1
+// the line of character i, from 1; `from` is a line it is not before
+partial fun FmtText.lineOf(&this,i: U64,from: U64): U64 {
+  var l = from
+  while (l < this.lines.len && this.lines[l] <= i) { l += 1 }
+  l
+}
+fun fmtWs(c: U32): Bool = c == 32 || c == 9 || c == 13 || c == 10
+partial fun FmtText.at(&this,k: U64): U32 = if (k < this.cs.len) this.cs[k] else 0u32
+partial fun FmtText.spaceBefore(&this,k: U64): Bool = k == 0 || fmtWs(this.cs[k-1])
+
+// the comments of [a,b), which holds nothing else but white space
+partial fun FmtText.gap(&this,a: U64,b: U64,line: U64,out: &mut Buf<FmtItem>) {
+  var k = a
+  var l = line
+  while (k < b) {
+    val c = this.cs[k]
+    if (c != 47) { k += 1; continue }
+    l = this.lineOf(k,l)
+    val col = k-this.lines[l-1]
+    if (this.at(k+1) == 47) {
+      var e = k
+      while (e < b && this.cs[e] != 10) { e += 1 }
+      var t = e
+      while (t > k && isHSpace(this.cs[t-1])) { t -= 1 }
+      out.push(FmtItem(fmLine,this.slice(k,t),l,col,l,this.spaceBefore(k),0,t-k))
+      k = e
+    } else if (this.at(k+1) == 42) {
+      var depth = 1u64
+      var e = k+2
+      while (e < b && depth > 0) {
+        if (this.cs[e] == 42 && this.at(e+1) == 47) { depth -= 1; e += 2 }
+        else if (this.cs[e] == 47 && this.at(e+1) == 42) { depth += 1; e += 2 }
+        else { e += 1 }
+      }
+      out.push(FmtItem(fmBlock,this.slice(k,e),l,col,this.lineOf(e-1,l),this.spaceBefore(k),0,e-k))
+      k = e
+    } else { k += 1 }
+  }
+}
+partial fun fmtItems(t: &FmtText,toks: &Buf<Token>): Buf<FmtItem> {
+  var out = Buf<FmtItem>.withCapacity(toks.len)
+  var end = 0u64
+  var line = 1u64
+  for (j in 0u64 until toks.len) {
+    val c = fmtClass(toks[j].tok)
+    if (c == fcNewline) { continue }
+    if (c == fcEof) { t.gap(end,t.cs.len,line,out); break }
+    val p = toks[j].pos
+    val a = t.index(p)
+    val b = t.index(toks[j].stop)
+    if (a > end) { t.gap(end,a,line,out) }
+    // the text of `proof by` ends at a line break that is not the item's
+    var z = b
+    while (z > a && fmtWs(t.cs[z-1])) { z -= 1 }
+    val s = t.slice(a,z)
+    val word = if (c == fcIdent) fmtWord(s) else 0u64
+    line = p.line
+    out.push(FmtItem(c,s,line,p.col-1,t.lineOf(if (z > a) z-1 else a,line),t.spaceBefore(a),word,z-a))
+    end = b
+  }
+  out
+}
+
+// ---- roles ----
+
+// may this token stand between `<` and its `>`?
+fun fmtTypeTok(c: U64): Bool = c == fcIdent || c == fcInt || c == fcComma || c == fcQuestion || c == fcAmp ||
+  c == fcMut || c == fcDot || c == fcColon || c == fcPlusOne || c == fcLparen || c == fcRparen || c == fcArrow
+// the token that closes the generic `<` at toks[k]; 0: it is none
+partial fun fmtGenericEnd(its: &Buf<FmtItem>,toks: &Buf<U64>,k: U64): U64 {
+  var depth = 1u64
+  for (j in k+1 until toks.len) {
+    val c = its[toks[j]].cls
+    if (c == fcLt) { depth += 1 }
+    else if (c == fcGt || c == fcShr) {
+      val n = if (c == fcGt) 1u64 else 2u64
+      if (depth < n) { return 0 }
+      depth -= n
+      if (depth == 0) { return j }
+    }
+    else if (!fmtTypeTok(c)) { return 0 }
+  }
+  0u64
+}
+partial fun fmtRoles(its: &Buf<FmtItem>): Buf<U8> {
+  var r = Buf<U8>.zeros(its.len)
+  var toks = Buf<U64>.withCapacity(its.len)
+  for (i in 0u64 until its.len) { if (fmtIsTok(its[i].cls)) { toks.push(i) } }
+  var k = 1u64
+  while (k < toks.len) {
+    if (its[toks[k]].cls == fcLt) {
+      val p = its[toks[k-1]].cls
+      if (p == fcFun || (p == fcIdent && (!its[toks[k]].before || its[toks[k-1]].word == 16))) {
+        val e = fmtGenericEnd(its,toks,k)
+        if (e != 0) {
+          for (m in k until e+1) {
+            val c = its[toks[m]].cls
+            if (c == fcLt) { r[toks[m]] = frGenOpen }
+            else if (c == fcGt || c == fcShr) { r[toks[m]] = frGenClose }
+          }
+          k = e+1
+          continue
+        }
+      }
+    }
+    k += 1
+  }
+  // `import a.{x, y}` and `import a.*`
+  for (q in 1u64 until toks.len) {
+    if (its[toks[q-1]].cls != fcDot) { continue }
+    val c = its[toks[q]].cls
+    if (c == fcStarOne) { r[toks[q]] = frImportStar }
+    else if (c == fcLbrace) {
+      r[toks[q]] = frImportOpen
+      var j = q+1
+      while (j < toks.len && its[toks[j]].cls != fcRbrace) { j += 1 }
+      if (j < toks.len) { r[toks[j]] = frImportClose }
+    }
+  }
+  // Prefix operators and postfix `!!`. The `)` of `if (..)` ends no value: a `!` after it is the
+  // prefix one.
+  var stack = Buf<U64>()
+  var ended = false                   // does the token before end a value?
+  for (q in 0u64 until toks.len) {
+    val i = toks[q]
+    val c = its[i].cls
+    val value = ended && its[toks[q-1]].eline == its[i].sline
+    if (c == fcMinus || c == fcAmp || c == fcTilde) { if (!value) { r[i] = frPrefix } }
+    else if (c == fcBang) {
+      // `x !is T` keeps its space
+      val notIs = q+1 < toks.len && its[toks[q+1]].cls == fcIs
+      r[i] = if (value && !notIs) frPostfix else frPrefix
+    }
+    var cond = false
+    if (c == fcLparen) { stack.push(q) }
+    else if (c == fcRparen && stack.len > 0) {
+      val o = stack[stack.len-1]
+      stack.truncate(stack.len-1)
+      cond = o > 0 && its[toks[o-1]].cls == fcCond
+    }
+    ended = r[i] == frGenClose || r[i] == frPostfix || (c == fcRparen && !cond) || c == fcIdent || c == fcInt ||
+      c == fcFloat || c == fcBytes || c == fcRbracket || c == fcRbrace || c == fcValue || c == fcQuestion
+  }
+  r
+}
+
+// ---- spaces ----
+
+fun fmtSpace(a: &FmtItem,b: &FmtItem,ra: U8,rb: U8): Bool {
+  val x = a.cls
+  val y = b.cls
+  if (!fmtIsTok(x) || !fmtIsTok(y)) { return b.before || x == fmLine }
+  if (y == fcComma || y == fcSemi || y == fcRparen || y == fcRbracket) { return false }
+  if (x == fcComma || x == fcSemi) { return true }
+  if (x == fcLparen || x == fcLbracket) { return false }
+  if (x == fcDot || y == fcDot || x == fcQuestionDot || y == fcQuestionDot) { return false }
+  if (y == fcQuestion || y == fcColon) { return false }
+  if (x == fcColon) { return true }
+  if (ra == frImportOpen || rb == frImportClose || ra == frPrefix || rb == frPostfix || ra == frGenOpen || rb == frGenClose) { return false }
+  if (rb == frGenOpen) { return x >= fcKw }
+  if (ra == frGenClose) { return !(y == fcLparen || y == fcGt || y == fcShr || y == fcLbracket) }
+  if (y == fcLparen) {
+    if (x == fcIdent) { return a.word & 2 != 0 }
+    return !(x == fcRparen || x == fcRbracket || x == fcQuestion || x == fcAttr) && ra != frPostfix
+  }
+  if (y == fcLbracket) {
+    return !(x == fcIdent || x == fcRparen || x == fcRbracket || x == fcQuestion) && ra != frPostfix
+  }
+  if (x == fcLbrace) { return y != fcRbrace }
+  true
+}
+
+// ---- lines ----
+
+// the items [lo,hi) are one line of output
+data FmtSpan(val lo: U64,val hi: U64,val blank: Bool)
+partial fun fmtLines(its: &Buf<FmtItem>): Buf<FmtSpan> {
+  var out = Buf<FmtSpan>()
+  var lo = 0u64
+  var end = 0u64
+  var blank = false
+  for (i in 0u64 until its.len) {
+    val l = its[i].sline
+    if (i > lo && l != end) {
+      out.push(FmtSpan(lo,i,blank))
+      blank = l > end+1
+      lo = i
+    }
+    end = its[i].eline
+  }
+  if (its.len > lo) { out.push(FmtSpan(lo,its.len,blank)) }
+  out
+}
+fun fmtEndsOpen(c: U64): Bool = fmtBinary(c) || c == fcElse || c == fcColon || c == fcIn || c == fcIs
+fun fmtStartsCont(c: U64): Bool = c == fcDot || c == fcQuestionDot || c == fcColon || c == fcArrow || c == fcLe ||
+  (fmtBreaks(c) && c != fcSet)
+
+partial fun fmtPad(b: &mut Buf<U8>,n: U64) { for (k in 0u64 until n) { b.push(32) } }
+fun fmtBlank(c: U8): Bool = c == 32 || c == 9 || c == 13
+// A text of several lines, moved from column `from` to `to`: all lines but the first move.
+partial fun fmtShift(text: &String,from: U64,to: U64,out: &mut Buf<U8>) {
+  val b = text.utf8
+  var a = 0u64
+  var first = true
+  while (a <= b.len) {
+    var e = a
+    while (e < b.len && b[e] != 10) { e += 1 }
+    var z = e
+    if (!first) {
+      out.push(10)
+      while (z > a && fmtBlank(b[z-1])) { z -= 1 }
+      if (z > a) {
+        if (to >= from) { fmtPad(out,to-from) }
+        else {
+          var n = from-to
+          while (n > 0 && (b[a] == 32 || b[a] == 9)) { a += 1; n -= 1 }
+        }
+      }
+    }
+    for (k in a until z) { out.push(b[k]) }
+    first = false
+    a = e+1
+  }
+}
+fun fmtCont(c: U8): Bool = c >= 128 && c < 192
+// the characters of the last line of b[from..]
+partial fun fmtLastWidth(b: &Bytes,from: U64): U64 {
+  var n = 0u64
+  for (k in from until b.len) { if (b[k] == 10) { n = 0 } else if (!fmtCont(b[k])) { n += 1 } }
+  n
+}
+partial fun fmtFirstWidth(b: &Bytes): U64 {
+  var n = 0u64
+  for (k in 0u64 until b.len) { if (b[k] == 10) { return n }; if (!fmtCont(b[k])) { n += 1 } }
+  n
+}
+partial fun fmtRender(its: &Buf<FmtItem>,rs: &Buf<U8>,indent: U64,lo: U64,hi: U64,s: &mut Buf<U8>) {
+  fmtPad(s,indent)
+  var col = indent
+  for (i in lo until hi) {
+    if (i > lo) {
+      if (its[i].cls == fmLine) {
+        // a comment after code keeps its column
+        val want = if (its[i].scol > col+1) its[i].scol else col+1
+        fmtPad(s,want-col)
+        col = want
+      } else if (fmtSpace(its[i-1],its[i],rs[i-1],rs[i])) { s.push(32); col += 1 }
+    }
+    if (its[i].sline != its[i].eline) {
+      val at = s.len
+      fmtShift(its[i].text,its[i].scol,col,s)
+      col = fmtLastWidth(s,at)
+    } else { s.append(its[i].text.utf8); col += its[i].wide }
+  }
+}
+// the width of the first line of these items without a comment after them
+partial fun fmtCodeWidth(its: &Buf<FmtItem>,rs: &Buf<U8>,indent: U64,lo: U64,hi: U64): U64 {
+  var end = hi
+  while (end > lo && its[end-1].cls == fmLine) { end -= 1 }
+  var n = indent
+  for (i in lo until end) {
+    if (its[i].sline != its[i].eline) {
+      var s = Bytes()
+      fmtRender(its,rs,indent,lo,end,s)
+      return fmtFirstWidth(s)
+    }
+    if (i > lo && fmtSpace(its[i-1],its[i],rs[i-1],rs[i])) { n += 1 }
+    n += its[i].wide
+  }
+  n
+}
+
+// Where to break a line that is too wide: the ends of its parts, none to leave it. In this order:
+// after an operator of the lowest precedence so that both parts fit; at the commas of the widest
+// bracket group that has some; after an operator anyway.
+partial fun fmtSplit(its: &Buf<FmtItem>,rs: &Buf<U8>,indent: U64,cont: U64,lo: U64,hi: U64): Buf<U64> {
+  var out = Buf<U64>()
+  if (fmtCodeWidth(its,rs,indent,lo,hi) <= fmtWidth) { return out }
+  for (j in lo until hi) {
+    // a comment or a proof of several lines, or a block comment: leave the line
+    if (its[j].sline != its[j].eline || its[j].cls == fmBlock) { return out }
+  }
+  var ops = Buf<U64>()
+  var depth = 0u64
+  for (j in lo until hi) {
+    val c = its[j].cls
+    if (depth == 0 && j+1 < hi && rs[j] == frPlain && fmtBreaks(c)) { ops.push(j) }
+    if (fmtOpener(c) || rs[j] == frGenOpen) { depth += 1 }
+    else if (fmtCloser(c)) { if (depth > 0) { depth -= 1 } }
+    else if (rs[j] == frGenClose) { val n = if (c == fcShr) 2u64 else 1u64; depth = if (depth > n) depth-n else 0u64 }
+  }
+  var lowest = 99u64
+  var first = 0u64
+  for (p in 0u64 until 12) {
+    var found = false
+    var at = 0u64
+    var seen = false
+    for (o in 0u64 until ops.len) {
+      val j = ops[o]
+      if (fmtPrec(its[j].cls) != p) { continue }
+      if (lowest == 99) { lowest = p; first = j }
+      if (p == 0 && seen) { break }
+      seen = true
+      if (fmtCodeWidth(its,rs,indent,lo,j+1) <= fmtWidth && fmtCodeWidth(its,rs,cont,j+1,hi) <= fmtWidth) { found = true; at = j }
+    }
+    if (found) { out.push(at+1); out.push(hi); return out }
+  }
+  var best = 0u64
+  for (o in lo until hi) {
+    if (its[o].cls != fcLparen && its[o].cls != fcLbracket) { continue }
+    var d = 0u64
+    var commas = Buf<U64>()
+    for (j in o+1 until hi) {
+      val c = its[j].cls
+      if (fmtOpener(c) || rs[j] == frGenOpen) { d += 1 }
+      else if (fmtCloser(c)) {
+        if (d > 0) { d -= 1; continue }
+        if (commas.len > 0 && j-o > best) {
+          best = j-o
+          out = Buf<U64>()
+          out.push(o+1)
+          for (m in 0u64 until commas.len) { out.push(commas[m]+1) }
+          if (out[out.len-1] != j) { out.push(j) }
+          out.push(hi)
+        }
+        break
+      }
+      else if (rs[j] == frGenClose) { val n = if (c == fcShr) 2u64 else 1u64; d = if (d > n) d-n else 0u64 }
+      else if (c == fcComma && d == 0) { commas.push(j) }
+    }
+  }
+  if (out.len == 0 && lowest != 99) { out.push(first+1); out.push(hi) }
+  out
+}
+
+// ---- textual imports ----
+// `import "path"` is no token: such a line is a comment with a mark while the text is formatted.
+
+fun fmtMark(): String = "//\x01"
+partial fun fmtImportLine(l: &String): Bool {
+  val b = l.utf8
+  var k = 0u64
+  while (k < b.len && (b[k] == 32 || b[k] == 9)) { k += 1 }
+  if (!l.slice(k,b.len)!!.startsWith("import \"")) { return false }
+  k += 8
+  val at = k
+  while (k < b.len && b[k] != 34) { k += 1 }
+  if (k == b.len || k == at) { return false }
+  k += 1
+  for (j in k until b.len) { if (b[j] == 34) { return false } }
+  while (k < b.len && fmtBlank(b[k])) { k += 1 }
+  k == b.len || (b[k] == 47 && k+1 < b.len && b[k+1] == 47)
+}
+partial fun fmtHide(src: &String): String {
+  if (!src.contains("import \"")) { return src.share() }
+  val ls = src.split("\n")
+  var b = stringBuilder()
+  for (i in 0u64 until ls.size()) {
+    val l = ls.at(i)
+    if (i > 0) { b.add("\n") }
+    if (fmtImportLine(l)) {
+      val t = l.utf8
+      var k = 0u64
+      while (t[k] == 32 || t[k] == 9) { k += 1 }
+      b.add(fmtMark())
+      b.add(l.slice(k,l.len)!!)
+    } else { b.add(l) }
+  }
+  b.build()
+}
+partial fun fmtRestore(out: &String): String {
+  val mark = fmtMark()
+  if (!out.contains(mark)) { return out.share() }
+  val ls = out.split("\n")
+  var b = stringBuilder()
+  for (i in 0u64 until ls.size()) {
+    val l = ls.at(i)
+    if (i > 0) { b.add("\n") }
+    val t = l.utf8
+    var k = 0u64
+    while (k < t.len && t[k] == 32) { k += 1 }
+    val rest = l.slice(k,l.len)!!
+    if (rest.startsWith(mark)) { b.add(rest.slice(3,rest.len)!!) } else { b.add(l) }
+  }
+  b.build()
+}
+
+// ---- the formatter ----
+
+// An open bracket: the lines inside are indented by lineIndent+2, one that starts with the
+// closing bracket by lineIndent. header: the `(` of an `if`, `for`, `while` or `when`.
+data FmtOpen(val brace: Bool,val lineIndent: U64,val header: Bool)
+
+partial fun fmtLayout(its: &Buf<FmtItem>): Bytes {
+  val rs = fmtRoles(its)
+  val lines = fmtLines(its)
+  var out = Bytes()
+  var stack = Buf<FmtOpen>()
+  // of the last line with code: its last token, and whether that closed the header of a statement
+  var last = fcNone
+  var closed = false
+  var ensures: U64? = null
+  var stmt = 0u64
+  var parts = Buf<FmtSpan>()          // the parts of a line that was broken, last first
+  var next = 0u64
+  while (parts.len > 0 || next < lines.len) {
+    var ln = FmtSpan(0,0,false)
+    if (parts.len > 0) { ln = parts[parts.len-1]; parts.truncate(parts.len-1) }
+    else { ln = lines[next]; next += 1 }
+    val base = if (stack.len > 0) stack[stack.len-1].lineIndent+2 else 0u64
+    var ft = fcNone
+    var word = 0u64
+    for (i in ln.lo until ln.hi) { if (fmtIsTok(its[i].cls)) { ft = its[i].cls; word = its[i].word; break } }
+    var indent = base
+    var wrapped = false
+    if (ft != fcNone) {
+      if (fmtCloser(ft)) { indent = if (stack.len > 0) base-2 else 0u64 }
+      else if (ft == fcProof) { indent = (ensures ?: base)+2 }
+      else if (ft == fcLbrace && closed) {}
+      else if (fmtEndsOpen(last) || closed || fmtStartsCont(ft) || word & 8 != 0) { indent = base+2 }
+      wrapped = fmtCloser(ft) || (stack.len > 0 && !stack[stack.len-1].brace)
+      if ((!wrapped && indent == base) || fmtCloser(ft)) { stmt = indent }
+      if (word & 4 != 0) { ensures = Some(indent) }
+      else if (!wrapped && indent == base && ft != fcProof) { ensures = null }
+    }
+    val cut = fmtSplit(its,rs,indent,base+2,ln.lo,ln.hi)
+    if (cut.len > 1) {
+      var k = cut.len
+      while (k > 0) {
+        k -= 1
+        parts.push(FmtSpan(if (k == 0) ln.lo else cut[k-1],cut[k],ln.blank && k == 0))
+      }
+      continue
+    }
+    if (ln.blank && out.len > 0) { out.push(10) }
+    fmtRender(its,rs,indent,ln.lo,ln.hi,out)
+    out.push(10)
+    if (ft == fcNone) { continue }
+    var prev = fcNone
+    var prevWord = 0u64
+    for (i in ln.lo until ln.hi) {
+      val c = its[i].cls
+      if (!fmtIsTok(c)) { continue }
+      closed = false
+      if (fmtOpener(c)) {
+        val header = c == fcLparen && (prev == fcCond || prevWord == 11)
+        // a `{` on a line that wraps a parameter list belongs to the line of the statement
+        stack.push(FmtOpen(c == fcLbrace,if (c == fcLbrace && wrapped) stmt else indent,header))
+      } else if (fmtCloser(c) && stack.len > 0) {
+        closed = stack[stack.len-1].header && c == fcRparen
+        stack.truncate(stack.len-1)
+      }
+      prev = c
+      prevWord = its[i].word
+      // the `*` of an import and the `>` of a type end a line as a name does
+      last = if (rs[i] == frImportStar || rs[i] == frGenClose) fcIdent else c
+    }
+  }
+  out
+}
+
+// ---- the check of the output ----
+
+partial fun fmtNext(ts: &Buf<Token>,at: U64): U64 {
+  var k = at
+  while (k < ts.len && fmtClass(ts[k].tok) == fcNewline) { k += 1 }
+  k
+}
+partial fun fmtSame(x: &Tok,y: &Tok,a: &FmtText,b: &FmtText,p: &Token,q: &Token): Bool {
+  if (x is Tok.ProofText) { return y is Tok.ProofText && x.text == y.text }
+  // any other token is what its text says
+  fmtClass(x) == fmtClass(y) && a.slice(a.index(p.pos),a.index(p.stop)) == b.slice(b.index(q.pos),b.index(q.stop))
+}
+// The same tokens; no line break removed, and none added outside of `(..)` and `[..]` but after an
+// operator.
+partial fun fmtCheck(a: &FmtText,x: &Buf<Token>,b: &FmtText,y: &Buf<Token>): Result<Bool,String> {
+  var i = fmtNext(x,0)
+  var j = fmtNext(y,0)
+  var n = 0u64
+  var stack = Buf<U64>()
+  var fault: String? = null
+  while (i < x.len && j < y.len) {
+    val c = fmtClass(x[i].tok)
+    if (c == fcEof || fmtClass(y[j].tok) == fcEof) { break }
+    if (!fmtSame(x[i].tok,y[j].tok,a,b,x[i],y[j])) { return Err("internal error: fmt changed the tokens") }
+    if (fmtOpener(c)) { stack.push(c) }
+    else if (fmtCloser(c) && stack.len > 0) { stack.truncate(stack.len-1) }
+    val inside = stack.len > 0 && stack[stack.len-1] != fcLbrace
+    val i2 = fmtNext(x,i+1)
+    val j2 = fmtNext(y,j+1)
+    val was = i2 > i+1
+    val now = j2 > j+1
+    val more = i2 < x.len && fmtClass(x[i2].tok) != fcEof
+    if (fault == null) {
+      if (was && !now) { fault = Some("internal error: fmt removed a line break (token $n)") }
+      else if (now && !was && !inside && !fmtBreaks(c) && more) { fault = Some("internal error: fmt added a line break outside parentheses (token $n)") }
+    }
+    n += 1
+    i = i2
+    j = j2
+  }
+  if (fmtClass(x[i].tok) != fcEof || fmtClass(y[j].tok) != fcEof) { return Err("internal error: fmt changed the tokens") }
+  val found = fault.share()
+  if (found != null) { return Err(found) }
+  Ok(true)
+}
+partial fun fmtFormat(src: &String): Result<String,String> {
+  val hidden = fmtHide(src)
+  val toks = tokenizePrivate(hidden)?
+  val text = fmtText(hidden)
+  val its = fmtItems(text,toks)
+  val out = fmtRestore(String(fmtLayout(its)))
+  val again = fmtHide(out)
+  val toks2 = tokenizePrivate(again)
+  if (toks2 is Err) { return Err("internal error: fmt output does not lex: ${toks2.error}") }
+  fmtCheck(text,toks,fmtText(again),toks2!!)?
+  Ok(out)
+}
+
+// ---- the command ----
+
+// Lean's Driver.formatError: every message with the name of its file, by position, at most 25.
+partial fun cliError(file: &String,e: &String): String {
+  val ms = diagForDisplay(e)
+  var out = Buf<String>()
+  for (i in 0u64 until natMin(ms.len,diagCap)) {
+    val m = ms[i].share()
+    val head = m.split(" ").at(0)
+    val b = m.utf8
+    val c = b[0]
+    if (head.contains(".clvr:") || head.contains(".clv:")) { out.push(m) }
+    else if (c >= 48 && c <= 57) { out.push("$file:$m") }
+    else { out.push("$file: $m") }
+  }
+  if (ms.len == 0) { return "$file: error" }
+  if (ms.len > diagCap) {
+    val more = ms.len-diagCap
+    val s = if (more == 1) "" else "s"
+    out.push("$file: $more more error$s not shown")
+  }
+  strJoin(out,"\n")
+}
+// A path in the view of the file system, which is the working directory: `$PWD/a` is `a`.
+partial fun cliPath(args: &Args,path: &String): String {
+  val p = display(path)
+  val cwd = envString(args,"PWD") ?: ""
+  if (cwd != "" && cwd != "/" && p.startsWith("$cwd/")) { return p.slice(cwd.len+1,p.len)!! }
+  p
+}
+partial fun cliRead(fs: &mut Fs,args: &Args,file: &String): Result<String,String> {
+  val path = cliPath(args,file)
+  val st = fs.stat(path.utf8)
+  if (st == null) { return Err("clever: cannot read $file: no such file or directory (error code: 2)\n  file: $file") }
+  if (st.kind == fsKindDir) { return Err("clever: cannot read $file: is a directory") }
+  // Fs opens no link
+  val real = realPath(fs,path)
+  val b = readBinary(fs,real)
+  if (b is Err) { return Err("clever: cannot read $file: cannot open file") }
+  val s = String.fromUtf8(b!!)
+  if (s == null) { return Err("clever: cannot read $file: Tried to read from file '$file' containing non UTF-8 data.") }
+  Ok(s)
+}
+// The file replaced in one step, with the permissions it had. A link keeps its place: the file it
+// names is replaced.
+partial fun fmtWrite(fs: &mut Fs,c: &mut Clock,args: &Args,file: &String,text: &String): Result<Bool,String> {
+  val path = realPath(fs,cliPath(args,file))
+  val st = fs.stat(path.utf8) ?: return Err("clever: cannot write $file")
+  val tmp = "$path.fmt${c.now()}"
+  val h = fs.create(tmp.utf8,384)
+  if (h == 0) { return Err("clever: cannot write $file") }
+  val n = fs.write(h,text.utf8)
+  if (fs.close(h) != 0 || n != text.len || fs.setMode(tmp.utf8,st.mode.toU64() & 511) != 0 || fs.rename(tmp.utf8,path.utf8) != 0) {
+    val gone = fs.remove(tmp.utf8)
+    val taken = fs.takeError()
+    return Err("clever: cannot write $file")
+  }
+  Ok(true)
+}
+partial fun fmtCommand(fs: &mut Fs,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+  var check = false
+  var stdout = false
+  var files = Buf<String>()
+  for (i in 1u64 until args.len()) {
+    val a = String(args.bytes(i))
+    if (a == "--check") { check = true }
+    else if (a == "--stdout") { stdout = true }
+    else if (!a.startsWith("--")) { files.push(a) }
+  }
+  if (files.len == 0) { err.println(b"usage: clever fmt [--check | --stdout] F..."); return 2 }
+  var code = 0u8
+  for (i in 0u64 until files.len) {
+    val f = files[i].share()
+    val src = cliRead(fs,args,f)
+    if (src is Err) { err.println(src.error.utf8); return 2 }
+    val text = src!!
+    val done = fmtFormat(text)
+    if (done is Err) { err.println(cliError(f,done.error).utf8); code = 1; continue }
+    val new = done!!
+    if (stdout) { out.write(new.utf8) }
+    else if (new != text) {
+      if (check) { out.println("$f: not formatted".utf8); code = 1; continue }
+      val put = fmtWrite(fs,c,args,f,new)
+      if (put is Err) { err.println(put.error.utf8); return 1 }
+    }
+  }
+  code
+}
