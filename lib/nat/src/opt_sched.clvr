@@ -1,0 +1,196 @@
+package nat
+
+// =============================================================================================
+// Order of long straight-line blocks. Code that works on several independent values in turns (a
+// round of Keccak written lane by lane) keeps all of them alive, and what does not fit into the
+// registers goes to the stack and back. When more integer values are alive somewhere in a block
+// than there are registers, the block is ordered again: from its end up, always the instruction
+// that leaves the fewest values alive, and of equals the last one. The new order stays only if its
+// peak is lower. Loads, stores, calls and checks keep their order among themselves.
+// =============================================================================================
+
+const SCHED_MIN: U64 = 48u64          // instructions
+const SCHED_MAX: U64 = 4000u64
+const SCHED_REGS: U64 = 27u64
+
+partial fun M.lowerPressure(&mut this, f: U32): U64 {
+  var n = 0u64
+  val bs = this.liveBlocks(f)
+  var uses = Buf<U32>()
+  for (k in 0u64 until bs.len) {
+    var len = 0u64
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (this.iOp[i.toU64()] != O_PHI) { len = len + 1u64 }
+      i = this.iNext[i.toU64()]
+    }
+    if (len >= SCHED_MIN && len <= SCHED_MAX) {
+      if (uses.len == 0u64) { uses = this.useCounts(f) }
+      if (this.orderBlock(bs[k], uses)) { n = n + 1u64 }
+    }
+  }
+  n
+}
+
+// does value v take an integer register?
+partial fun M.takesReg(&this, v: U32): Bool {
+  val op = this.iOp[v.toU64()]
+  val t = this.iTy[v.toU64()]
+  isIntTy(t) && op != O_CONST && op != O_GADDR && op != O_SLOTADDR && op != O_FADDR
+}
+
+partial fun M.orderBlock(&mut this, b: U32, uses: &Buf<U32>): Bool {
+  // the instructions between the phis and the terminator, by number
+  var insts = Buf<U32>()
+  var i = this.bFirst[b.toU64()]
+  while (i != NONE && this.iOp[i.toU64()] == O_PHI) { i = this.iNext[i.toU64()] }
+  val top = i
+  val last = this.bLast[b.toU64()]
+  while (i != NONE && i != last) {
+    val op = this.iOp[i.toU64()]
+    if (op == O_ADC || op == O_ADCO || op == O_SBC || op == O_SBCO) { return false }   // (they come in pairs)
+    insts.push(i)
+    i = this.iNext[i.toU64()]
+  }
+  val n = insts.len
+  if (n < 2u64) { return false }
+  // values by number: those of the block, then those from outside
+  var num = Buf<U32>.zeros(uses.len)       // number + 1
+  for (k in 0u64 until n) {
+    val l = this.li(insts[k].toU64())
+    if (l >= uses.len) { return false }
+    num[l] = k.truncU32() + 1u32
+  }
+  var vals = n
+  var reg = Buf<U8>()
+  for (k in 0u64 until n) { reg.push(if (this.takesReg(insts[k])) 1u8 else 0u8) }
+  var oStart = Buf<U32>()
+  var oList = Buf<U32>()
+  var left = Buf<U32>.zeros(n)             // users in the block that are not placed yet
+  var ops = Buf<U32>()
+  var chain = Buf<U32>()                   // the instruction before k that has to stay before it
+  var prev = NONE
+  for (k in 0u64 until n) {
+    oStart.push(oList.len.truncU32())
+    this.operandsInto(insts[k], ops)
+    for (q in 0u64 until ops.len) {
+      val o = ops[q]
+      if (o != NONE) {
+        val l = this.li(o.toU64())
+        if (l >= num.len) { return false }
+        if (num[l] == 0u32) {
+          num[l] = vals.truncU32() + 1u32
+          vals = vals + 1u64
+          reg.push(if (this.takesReg(o)) 1u8 else 0u8)
+        }
+        val x = num[l] - 1u32
+        oList.push(x)
+        if (x.toU64() < n) { left[x.toU64()] = left[x.toU64()] + 1u32 }
+      }
+    }
+    if (this.isPure(insts[k])) { chain.push(NONE) } else {
+      chain.push(prev)
+      if (prev != NONE) { left[prev.toU64()] = left[prev.toU64()] + 1u32 }
+      prev = k.truncU32()
+    }
+  }
+  oStart.push(oList.len.truncU32())
+  // alive at the end: what is used by the terminator, phis and other blocks
+  var out = Buf<U8>.zeros(vals)
+  var inUse = Buf<U32>.zeros(n)
+  for (q in 0u64 until oList.len) { if (oList[q].toU64() < n) { inUse[oList[q].toU64()] = inUse[oList[q].toU64()] + 1u32 } }
+  var atEnd = 0u64
+  for (k in 0u64 until n) {
+    if (uses[this.li(insts[k].toU64())] > inUse[k]) {
+      out[k] = 1u8
+      atEnd = atEnd + reg[k].toU64()
+    }
+  }
+  // the peak of the order as it is
+  var alive = out.share()
+  var now = atEnd
+  var peak = now
+  var k = n
+  while (k > 0u64) {
+    k = k - 1u64
+    now = this.placeAbove(k, oStart, oList, reg, alive, now)
+    if (now > peak) { peak = now }
+  }
+  if (peak <= SCHED_REGS) { return false }
+  // from the end up
+  var ready = Buf<U32>()
+  for (q in 0u64 until n) { if (left[q] == 0u32) { ready.push(q.truncU32()) } }
+  alive = out
+  now = atEnd
+  var best = now
+  var order = Buf<U32>()
+  while (ready.len > 0u64) {
+    var at = 0u64
+    var score = 0u64
+    for (r in 0u64 until ready.len) {
+      val x = ready[r].toU64()
+      // 8 + values that start to be alive - the one that ends here
+      var s = 8u64
+      for (q in oStart[x].toU64() until oStart[x + 1u64].toU64()) {
+        val o = oList[q].toU64()
+        var twice = false
+        for (z in oStart[x].toU64() until q) { if (oList[z] == oList[q]) { twice = true } }
+        if (alive[o] == 0u8 && reg[o] == 1u8 && !twice) { s = s + 1u64 }
+      }
+      if (alive[x] == 1u8 && reg[x] == 1u8) { s = s - 1u64 }
+      if (r == 0u64 || s < score || (s == score && ready[r] > ready[at])) {
+        score = s
+        at = r
+      }
+    }
+    val x = ready[at]
+    ready[at] = ready[ready.len - 1u64]
+    ready.pop()
+    order.push(x)
+    now = this.placeAbove(x.toU64(), oStart, oList, reg, alive, now)
+    if (now > best) { best = now }
+    for (q in oStart[x.toU64()].toU64() until oStart[x.toU64() + 1u64].toU64()) {
+      val o = oList[q].toU64()
+      if (o < n) {
+        left[o] = left[o] - 1u32
+        if (left[o] == 0u32) { ready.push(o.truncU32()) }
+      }
+    }
+    val c = chain[x.toU64()]
+    if (c != NONE) {
+      left[c.toU64()] = left[c.toU64()] - 1u32
+      if (left[c.toU64()] == 0u32) { ready.push(c) }
+    }
+  }
+  if (order.len != n || best + 2u64 > peak) { return false }
+  // relink: order is from the end
+  var p = this.iPrev[top.toU64()]
+  k = n
+  while (k > 0u64) {
+    k = k - 1u64
+    val x = insts[order[k].toU64()]
+    this.iPrev[x.toU64()] = p
+    if (p == NONE) { this.bFirst[b.toU64()] = x } else { this.iNext[p.toU64()] = x }
+    p = x
+  }
+  this.iNext[p.toU64()] = last
+  this.iPrev[last.toU64()] = p
+  true
+}
+
+// alive above instruction x, when `now` integer values are alive below it
+partial fun M.placeAbove(&this, x: U64, oStart: &Buf<U32>, oList: &Buf<U32>, reg: &Buf<U8>, alive: &mut Buf<U8>, now: U64): U64 {
+  var n = now
+  if (alive[x] == 1u8) {
+    alive[x] = 0u8
+    n = n - reg[x].toU64()
+  }
+  for (q in oStart[x].toU64() until oStart[x + 1u64].toU64()) {
+    val o = oList[q].toU64()
+    if (alive[o] == 0u8) {
+      alive[o] = 1u8
+      n = n + reg[o].toU64()
+    }
+  }
+  n
+}

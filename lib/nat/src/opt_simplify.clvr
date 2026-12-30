@@ -85,7 +85,7 @@ partial fun M.cv(&this, v: U32): U64 = this.iImm[v.toU64()]
 // one pass over f; returns the number of rewrites
 partial fun M.simplify(&mut this, f: U32): U64 {
   var n = 0u64
-  val bs = this.blocksOf(f)
+  val bs = this.liveBlocks(f)
   val cons = this.isRtFn(f) || (this.fFlags[f.toU64()] & FF_MAYALIAS) != 0u64
   var fw = this.fwdNew(f)
   for (k in 0u64 until bs.len) {
@@ -141,6 +141,16 @@ partial fun M.simplify(&mut this, f: U32): U64 {
           }
         }
       }
+      if (op == O_CBR && this.iOp[this.iA[ii].toU64()] == O_XOR && this.isC(this.iB[this.iA[ii].toU64()]) &&
+          (this.cv(this.iB[this.iA[ii].toU64()]) & 1u64) == 1u64) {
+        // a branch on !x
+        this.iA[ii] = this.iA[this.iA[ii].toU64()]
+        val yes = this.iB[ii]
+        this.iB[ii] = this.iC[ii]
+        this.iC[ii] = yes
+        n = n + 1u64
+      }
+      if (op == O_CBR && this.iB[ii] != this.iC[ii]) { n = n + this.headerTest(i) }
       if (op == O_CBR && this.iB[ii] != this.iC[ii]) {
         val cnd = this.iA[ii]
         if (cnd != NONE && !this.isC(cnd) && this.iTy[cnd.toU64()] == T_I1) {
@@ -193,6 +203,23 @@ partial fun M.simplify(&mut this, f: U32): U64 {
   this.fwdFinish(f, fw)
   this.regs[R_SR] = this.regs[R_SR] + n
   n
+}
+
+// The loop passes look for `i < n` with the loop on the true side; Flow tests `i >= n` and leaves on
+// the true side. Turn the second into the first (cbr t, of a phi of its own block).
+partial fun M.headerTest(&mut this, t: U32): U64 {
+  val ti = t.toU64()
+  val c = this.iA[ti]
+  if (c == NONE || this.iOp[c.toU64()] != O_ICMP) { return 0u64 }
+  val cc = this.iImm[c.toU64()]
+  val x = this.iA[c.toU64()]
+  if ((cc != CC_UGE && cc != CC_SGE) || this.iOp[x.toU64()] != O_PHI || this.iBlk[x.toU64()] != this.iBlk[ti]) { return 0u64 }
+  val lt = this.before(t, O_ICMP, T_I1, x, this.iB[c.toU64()], if (cc == CC_UGE) CC_ULT else CC_SLT)
+  val out = this.iB[ti]
+  this.iA[ti] = lt
+  this.iB[ti] = this.iC[ti]
+  this.iC[ti] = out
+  1u64
 }
 
 // match a shifted byte load `zext(load i8 [addr]) << sh` (or unshifted if sh == 0); returns load inst, else NONE
@@ -344,6 +371,7 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
     // d >= 2^(w-1): the quotient is 0 or 1 (and magicU would need 2^w)
     if ((t == T_I64 || t == T_I32) && (bv >> (tyBits(t) - 1u64)) != 0u64) { return this.divTop(i, a, b, t) }
     if (t == T_I64 || t == T_I32) { return this.magicDiv(i, a, bv, t) }
+    if (t == T_I16 || t == T_I8) { return this.narrowDiv(i, a, bv, t) }
   }
   if (op == O_UREM && bc && bv != 0u64) {
     if (bv == 1u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
@@ -357,6 +385,28 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       // x - (x / d) * d
       val q = if ((bv >> (tyBits(t) - 1u64)) != 0u64) this.divTop(i, a, b, t) else this.magicDiv(i, a, bv, t)
       val dc = this.before(i, O_CONST, t, NONE, NONE, bv)
+      val p = this.before(i, O_MUL, t, q, dc, 0u64)
+      return this.before(i, O_SUB, t, a, p, 0u64)
+    }
+    if (t == T_I16 || t == T_I8) {
+      val q = this.narrowDiv(i, a, bv, t)
+      val p = this.before(i, O_MUL, t, q, b, 0u64)
+      return this.before(i, O_SUB, t, a, p, 0u64)
+    }
+  }
+  if ((op == O_SDIV || op == O_SREM) && bc && isIntTy(t) && t != T_I1) {
+    // |d|, and whether d < 0; d = 0 and d = -1 stay (they trap or overflow)
+    val neg = (bv >> (tyBits(t) - 1u64)) != 0u64
+    val d = if (neg) (0u64 -% bv) & mk else bv
+    if (d >= 2u64) {
+      val q = this.signedDiv(i, a, d, t)
+      if (op == O_SDIV) {
+        if (!neg) { return q }
+        val z = this.before(i, O_CONST, t, NONE, NONE, 0u64)
+        return this.before(i, O_SUB, t, z, q, 0u64)
+      }
+      // the remainder has the sign of x, whatever the sign of d
+      val dc = this.before(i, O_CONST, t, NONE, NONE, d)
       val p = this.before(i, O_MUL, t, q, dc, 0u64)
       return this.before(i, O_SUB, t, a, p, 0u64)
     }
@@ -374,6 +424,19 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       val inv = this.before(i, O_XOR, T_I1, a, k1, 0u64)
       return if (t == T_I1) inv else this.before(i, O_ZEXT, t, inv, NONE, 0u64)
     }
+  }
+  // c && x, c || x
+  if (op == O_SELECT && t == T_I1 && (this.isC(this.iB[ii]) || this.isC(this.iC[ii]))) {
+    val left = this.isC(this.iB[ii])
+    val x = if (left) this.iC[ii] else this.iB[ii]
+    val on = (this.cv(if (left) this.iB[ii] else this.iC[ii]) & 1u64) != 0u64
+    var c = a
+    if (left != on) {
+      // select(c, false, x) = !c && x; select(c, x, true) = !c || x
+      val k1 = this.before(i, O_CONST, T_I1, NONE, NONE, 1u64)
+      c = this.before(i, O_XOR, T_I1, a, k1, 0u64)
+    }
+    return this.before(i, if (on) O_OR else O_AND, T_I1, c, x, 0u64)
   }
   if ((op == O_ADC || op == O_ADCO) && this.isC(this.iC[ii]) && this.cv(this.iC[ii]) == 0u64) {
     val amk = tyMask(this.iTy[a.toU64()])
@@ -523,6 +586,69 @@ partial fun M.magicDiv(&mut this, at: U32, x: U32, d: U64, t: U8): U32 {
   this.before(at, O_TRUNC, T_I32, q, NONE, 0u64)
 }
 
+// x / d for a constant 3 <= d < 2^16, not a power of two, on 8 or 16 bits: with m = 2^32 / d + 1,
+// m * d - 2^32 <= d, and d * x < 2^32
+partial fun M.narrowDiv(&mut this, at: U32, x: U32, d: U64, t: U8): U32 {
+  val wx = this.before(at, O_ZEXT, T_I64, x, NONE, 0u64)
+  val m = this.before(at, O_CONST, T_I64, NONE, NONE, (1u64 << 32u64) / d + 1u64)
+  val p = this.before(at, O_MUL, T_I64, wx, m, 0u64)
+  val n = this.before(at, O_CONST, T_I64, NONE, NONE, 32u64)
+  val q = this.before(at, O_LSHR, T_I64, p, n, 0u64)
+  this.before(at, O_TRUNC, t, q, NONE, 0u64)
+}
+
+// x / d, rounded to zero, for a constant 2 <= d <= 2^(w-1). For x < 0 the shifts below give the
+// quotient rounded down (one less), and the sign bit of x is added back.
+partial fun M.signedDiv(&mut this, at: U32, x: U32, d: U64, t: U8): U32 {
+  // up to 32 bits: in 64-bit arithmetic
+  val wide = t == T_I64
+  val w = if (wide) 64u64 else 32u64
+  val wx = if (wide) x else this.before(at, O_SEXT, T_I64, x, NONE, 0u64)
+  var q = NONE
+  if (isPow2(d)) {
+    // add d - 1 to a negative x
+    val k = log2u(d)
+    val c63 = this.before(at, O_CONST, T_I64, NONE, NONE, 63u64)
+    val sg = this.before(at, O_ASHR, T_I64, wx, c63, 0u64)
+    val ck = this.before(at, O_CONST, T_I64, NONE, NONE, 64u64 - k)
+    val bias = this.before(at, O_LSHR, T_I64, sg, ck, 0u64)
+    val sum = this.before(at, O_ADD, T_I64, wx, bias, 0u64)
+    val sh = this.before(at, O_CONST, T_I64, NONE, NONE, k)
+    q = this.before(at, O_ASHR, T_I64, sum, sh, 0u64)
+  } else {
+    // m = floor(2^(w+s) / d) + 1 is exact for |x| <= 2^(w-1) when m * d - 2^(w+s) <= 2^(s+1);
+    // s = l - 1 always is (d < 2^l), s = l - 2 has m < 2^(w-1)
+    val l = log2u(d) + 1u64
+    var s = l - 2u64
+    var r = 0u64
+    var m = if (wide) div128(1u64 << s, 0u64, d, r) else (1u64 << (32u64 + s)) / d
+    if (!wide) { r = (1u64 << (32u64 + s)) % d }
+    val short = d - r <= (1u64 << (s + 1u64))
+    if (!short) {
+      s = s + 1u64
+      m = if (wide) div128(1u64 << s, 0u64, d, r) else (1u64 << (32u64 + s)) / d
+    }
+    val mc = this.before(at, O_CONST, T_I64, NONE, NONE, m + 1u64)
+    var hi = NONE
+    if (wide) {
+      hi = this.before(at, O_SMULH, T_I64, wx, mc, 0u64)
+      // m >= 2^63 was taken for m - 2^64
+      if (!short) { hi = this.before(at, O_ADD, T_I64, hi, wx, 0u64) }
+    } else {
+      hi = this.before(at, O_MUL, T_I64, wx, mc, 0u64)
+      s = s + 32u64
+    }
+    if (s != 0u64) {
+      val sh = this.before(at, O_CONST, T_I64, NONE, NONE, s)
+      hi = this.before(at, O_ASHR, T_I64, hi, sh, 0u64)
+    }
+    val c63 = this.before(at, O_CONST, T_I64, NONE, NONE, 63u64)
+    val sg = this.before(at, O_LSHR, T_I64, wx, c63, 0u64)
+    q = this.before(at, O_ADD, T_I64, hi, sg, 0u64)
+  }
+  if (wide) q else this.before(at, O_TRUNC, t, q, NONE, 0u64)
+}
+
 // ---- global value numbering over the dominator tree ----
 partial fun gvnHash(op: U8, ty: U8, a: U32, b: U32, c: U32, imm: U64): U64 {
   var h = 0xcbf29ce484222325u64
@@ -631,13 +757,18 @@ partial fun M.memCleanFrom(&this, c: &Cfg, blkW: &Buf<U8>, par: U32, b: U32): Bo
 }
 
 partial fun M.gvn(&mut this, f: U32): U64 {
-  var ops = Buf<U32>()
   var c = newCfg()
+  this.gvnIn(f, c)
+}
+
+// (c becomes the blocks of f; none changes)
+partial fun M.gvnIn(&mut this, f: U32, c: &mut Cfg): U64 {
+  var ops = Buf<U32>()
   this.computeCfg(f, c)
   val cowFn = this.findFn(b"__rt_buf_cow")
   val cloneFn = this.findFn(b"__rt_buf_clone")
   var blkW = Buf<U8>.zeros(this.nLocB(f))
-  val bsW = this.blocksOf(f)
+  val bsW = this.liveBlocks(f)
   for (k in 0u64 until bsW.len) {
     val bk = bsW[k]
     var j = this.bFirst[bk.toU64()]
@@ -651,11 +782,9 @@ partial fun M.gvn(&mut this, f: U32): U64 {
   val ni = this.instCount(f)
   var cap = 64u64
   while (cap < 4u64 * ni && cap < (1u64 << 26u64)) { cap = cap * 2u64 }
-  var tab = Buf<U32>()
-  for (k in 0u64 until cap) { tab.push(NONE) }
+  var tab = Buf<U32>.zeros(cap)       // instruction + 1
   var undo = Buf<U64>()   // slots filled (to clear on leaving a block)
-  var repl = Buf<U32>()
-  for (q in 0u64 until this.nLoc(f)) { repl.push(NONE) }
+  var repl = Buf<U32>.zeros(this.nLoc(f))      // value + 1
   var removed = 0u64
   var nextMemGen = 1u64
   var stB = Buf<U32>()
@@ -672,7 +801,7 @@ partial fun M.gvn(&mut this, f: U32): U64 {
     if (stMark[top] != 0xFFFFFFFFFFFFFFFFu64) {
       val mark = stMark[top]
       while (undo.len > mark) {
-        tab[undo[undo.len - 1u64]] = NONE
+        tab[undo[undo.len - 1u64]] = 0u32
         undo.pop()
       }
       stB.pop()
@@ -710,8 +839,8 @@ partial fun M.gvn(&mut this, f: U32): U64 {
         this.operandsInto(i, ops)
         for (k in 0u64 until ops.len) {
           val o = ops[k]
-          if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != NONE) {
-            val r = repl[this.li(o.toU64())]
+          if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != 0u32) {
+            val r = repl[this.li(o.toU64())] - 1u32
             this.replaceIn(i, o, r)
           }
         }
@@ -728,12 +857,12 @@ partial fun M.gvn(&mut this, f: U32): U64 {
           val sh = gvnHash(O_LOAD, sty, this.iB[ii], NONE, NONE, simm)
           var sslot = sh & (cap - 1u64)
           var sprobes = 0u64
-          while (tab[sslot] != NONE && sprobes < cap) {
+          while (tab[sslot] != 0u32 && sprobes < cap) {
             sslot = (sslot + 1u64) & (cap - 1u64)
             sprobes = sprobes + 1u64
           }
           if (sprobes < cap) {
-            tab[sslot] = i
+            tab[sslot] = i + 1u32
             undo.push(sslot)
             this.setLoadGen(ii, memGen)
           }
@@ -763,8 +892,8 @@ partial fun M.gvn(&mut this, f: U32): U64 {
               val ch = gvnHash(O_LOAD, T_I64, cb, NONE, NONE, cimm)
               var cslot = ch & (cap - 1u64)
               var cprobes = 0u64
-              while (tab[cslot] != NONE && cprobes < cap && found == NONE) {
-                val e = tab[cslot]
+              while (tab[cslot] != 0u32 && cprobes < cap && found == NONE) {
+                val e = tab[cslot] - 1u32
                 val ei = e.toU64()
                 if (this.iBlk[ei] != NONE && this.loadGen(ei) == cowGen && this.iImm[ei] == 8u64) {
                   if (this.iOp[ei] == O_LOAD && this.iTy[ei] == T_I64 && this.iA[ei] == cb) { found = e }
@@ -780,8 +909,8 @@ partial fun M.gvn(&mut this, f: U32): U64 {
           val h = gvnHash(op, this.iTy[ii], a, bb, this.iC[ii], imm)
           var slot = h & (cap - 1u64)
           var probes = 0u64
-          while (found == NONE && tab[slot] != NONE && probes < cap) {
-            val e = tab[slot]
+          while (found == NONE && tab[slot] != 0u32 && probes < cap) {
+            val e = tab[slot] - 1u32
             val ei = e.toU64()
             if (isLoad && this.iOp[ei] == O_STORE) {
               if (this.iBlk[ei] != NONE && this.loadGen(ei) == memGen && this.iImm[ei] == this.iImm[ii] &&
@@ -807,11 +936,11 @@ partial fun M.gvn(&mut this, f: U32): U64 {
             }
           }
           if (found != NONE) {
-            if (!isTrap) { repl[this.li(ii)] = found }
+            if (!isTrap) { repl[this.li(ii)] = found + 1u32 }
             this.remove(i)
             removed = removed + 1u64
           } else if (probes < cap) {
-            tab[slot] = i
+            tab[slot] = i + 1u32
             undo.push(slot)
             if (isLoad) { this.setLoadGen(ii, memGen) }
           }
@@ -829,16 +958,16 @@ partial fun M.gvn(&mut this, f: U32): U64 {
     }
   }
   // phi operands (in other blocks) through replacements
-  val bs = this.blocksOf(f)
+  val bs = this.liveBlocks(f)
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
       this.operandsInto(i, ops)
       for (q in 0u64 until ops.len) {
         var o = ops[q]
-        if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != NONE) {
-          var r = repl[this.li(o.toU64())]
-          while (this.li(r.toU64()) < repl.len && repl[this.li(r.toU64())] != NONE) { r = repl[this.li(r.toU64())] }
+        if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != 0u32) {
+          var r = repl[this.li(o.toU64())] - 1u32
+          while (this.li(r.toU64()) < repl.len && repl[this.li(r.toU64())] != 0u32) { r = repl[this.li(r.toU64())] - 1u32 }
           this.replaceIn(i, o, r)
         }
       }
@@ -857,7 +986,7 @@ partial fun M.setLoadGen(&mut this, i: U64, g: U64) { this.iX[i] = g.truncU32() 
 // but use FP registers end to end for loads used only by a reinterpretation.
 // This exposes ordinary homogeneous FP loops to vectorizeLoops.
 partial fun M.foldFloatBits(&mut this, f: U32) {
-  val bs = this.blocksOf(f)
+  val bs = this.liveBlocks(f)
   val uses = this.useCounts(f)
   var fw = this.fwdNew(f)
   for (k in 0u64 until bs.len) {
@@ -921,7 +1050,7 @@ partial fun M.balanceSum(&mut this, j: U64, uses: &Buf<U32>) {
 
 partial fun M.balanceSums(&mut this, f: U32) {
   val uses = this.useCounts(f)
-  val bs = this.blocksOf(f)
+  val bs = this.liveBlocks(f)
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {

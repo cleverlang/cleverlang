@@ -30,6 +30,24 @@ data Cfg(
 partial fun newCfg(): Cfg = Cfg(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
   Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
 
+// n times v
+partial fun filled32(n: U64, v: U32): Buf<U32> {
+  var r = Buf<U32>.withCapacity(n)
+  for (k in 0u64 until n) { r.push(v) }
+  r
+}
+
+// blocksOf without growing the list
+partial fun M.liveBlocks(&this, f: U32): Buf<U32> {
+  var r = Buf<U32>.withCapacity(this.nLocB(f))
+  var b = this.fEntry[f.toU64()]
+  while (b != NONE) {
+    if (this.bDead[b.toU64()] == 0u8) { r.push(b) }
+    b = this.bNext[b.toU64()]
+  }
+  r
+}
+
 // remove blocks unreachable from the entry (and their phi inputs)
 partial fun M.removeUnreachable(&mut this, f: U32) {
   var seen = Buf<U8>.zeros(this.nLocB(f))
@@ -40,15 +58,15 @@ partial fun M.removeUnreachable(&mut this, f: U32) {
   while (stack.len > 0u64) {
     val b = stack[stack.len - 1u64]
     stack.pop()
-    val ss = this.succs(b)
-    for (k in 0u64 until ss.len) {
-      if (seen[this.lb(ss[k].toU64())] == 0u8) {
-        seen[this.lb(ss[k].toU64())] = 1u8
-        stack.push(ss[k])
+    for (k in 0u64 until 2u64) {
+      val s = this.succAt(b, k)
+      if (s != NONE && seen[this.lb(s.toU64())] == 0u8) {
+        seen[this.lb(s.toU64())] = 1u8
+        stack.push(s)
       }
     }
   }
-  val bs = this.blocksOf(f)
+  val bs = this.liveBlocks(f)
   var any = false
   for (k in 0u64 until bs.len) {
     if (seen[this.lb(bs[k].toU64())] == 0u8) {
@@ -58,7 +76,7 @@ partial fun M.removeUnreachable(&mut this, f: U32) {
   }
   if (!any) { return }
   // drop phi inputs from dead blocks
-  val live = this.blocksOf(f)
+  val live = this.liveBlocks(f)
   for (k in 0u64 until live.len) {
     var i = this.bFirst[live[k].toU64()]
     while (i != NONE) {
@@ -73,19 +91,15 @@ partial fun M.prunePhi(&mut this, i: U32) {
   val l = this.iX[i.toU64()]
   val n = this.listLen(l) / 2u64
   val b = this.iBlk[i.toU64()]
-  var items = Buf<U32>()
+  var items = Buf<U32>.withCapacity(2u64 * n)
   for (k in 0u64 until n) {
     val p = this.listAt(l, 2u64 * k)
-    if (this.bDead[p.toU64()] == 0u8) {
-      val ss = this.succs(p)
-      var goes = false
-      for (j in 0u64 until ss.len) { if (ss[j] == b) { goes = true } }
-      if (goes) {
-        items.push(p)
-        items.push(this.listAt(l, 2u64 * k + 1u64))
-      }
+    if (this.bDead[p.toU64()] == 0u8 && (this.succAt(p, 0u64) == b || this.succAt(p, 1u64) == b)) {
+      items.push(p)
+      items.push(this.listAt(l, 2u64 * k + 1u64))
     }
   }
+  if (items.len == 2u64 * n) { return }
   val __v1 = this.newList(items)
   this.iX[i.toU64()] = __v1
 }
@@ -93,14 +107,9 @@ partial fun M.prunePhi(&mut this, i: U32) {
 // predecessors of every block of f as CSR arrays of c (pStart, pCnt, preds)
 partial fun M.predLists(&this, f: U32, c: &mut Cfg) {
   val nb = this.nLocB(f)
-  c.pStart.clear()
-  c.pCnt.clear()
-  c.preds.clear()
-  for (b in 0u64 until nb) {
-    c.pStart.push(0u32)
-    c.pCnt.push(0u32)
-  }
-  val bs = this.blocksOf(f)
+  c.pStart = Buf<U32>.zeros(nb)
+  c.pCnt = Buf<U32>.zeros(nb)
+  val bs = this.liveBlocks(f)
   for (k in 0u64 until bs.len) {
     for (j in 0u64 until 2u64) {
       val sb = this.succAt(bs[k], j)
@@ -116,7 +125,7 @@ partial fun M.predLists(&this, f: U32, c: &mut Cfg) {
     acc = acc + c.pCnt[b]
     c.pCnt[b] = 0u32
   }
-  for (b in 0u64 until acc.toU64()) { c.preds.push(NONE) }
+  c.preds = Buf<U32>.zeros(acc.toU64())
   for (k in 0u64 until bs.len) {
     for (j in 0u64 until 2u64) {
       val sb = this.succAt(bs[k], j)
@@ -136,8 +145,8 @@ partial fun M.predLists(&this, f: U32, c: &mut Cfg) {
 partial fun M.dominators(&this, c: &mut Cfg, num: &Buf<U32>, vert: &Buf<U32>, par: &mut Buf<U32>) {
   val n = vert.len
   var idom = par.share()
-  var semi = Buf<U32>()
-  var label = Buf<U32>()
+  var semi = Buf<U32>.withCapacity(n)
+  var label = Buf<U32>.withCapacity(n)
   for (k in 0u64 until n) {
     semi.push(k.truncU32())
     label.push(k.truncU32())
@@ -187,21 +196,15 @@ partial fun M.dominators(&this, c: &mut Cfg, num: &Buf<U32>, vert: &Buf<U32>, pa
 
 partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
   val nb = this.nLocB(f)
-  c.rpo.clear()
-  c.rpoIdx.clear()
-  c.idom.clear()
-  c.depth.clear()
-  for (b in 0u64 until nb) {
-    c.rpoIdx.push(NONE)
-    c.idom.push(NONE)
-    c.depth.push(0u32)
-  }
+  c.rpo = Buf<U32>.withCapacity(nb)
+  c.rpoIdx = filled32(nb, NONE)
+  c.idom = filled32(nb, NONE)
+  c.depth = Buf<U32>.zeros(nb)
   // iterative DFS: the postorder, and the preorder with each block's parent for the dominators
-  var post = Buf<U32>()
-  var num = Buf<U32>()       // preorder number by local block, NONE: not visited
-  for (b in 0u64 until nb) { num.push(NONE) }
-  var vert = Buf<U32>()      // block and parent (a number) by preorder number
-  var par = Buf<U32>()
+  var post = Buf<U32>.withCapacity(nb)
+  var num = filled32(nb, NONE)                   // preorder number by local block, NONE: not visited
+  var vert = Buf<U32>.withCapacity(nb)           // block and parent (a number) by preorder number
+  var par = Buf<U32>.withCapacity(nb)
   var stB = Buf<U32>()
   var stK = Buf<U8>()
   val e = this.fEntry[f.toU64()]
@@ -239,13 +242,8 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
   this.predLists(f, c)
   this.dominators(c, num, vert, par)
   // dominator-tree children and depth
-  c.kidStart.clear()
-  c.kidCnt.clear()
-  c.kids.clear()
-  for (b in 0u64 until nb) {
-    c.kidStart.push(0u32)
-    c.kidCnt.push(0u32)
-  }
+  c.kidStart = Buf<U32>.zeros(nb)
+  c.kidCnt = Buf<U32>.zeros(nb)
   for (k in 1u64 until c.rpo.len) {
     val b = this.lb(c.rpo[k].toU64())
     val d = this.lb(c.idom[b].toU64())
@@ -257,7 +255,7 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
     acc = acc + c.kidCnt[b]
     c.kidCnt[b] = 0u32
   }
-  for (b in 0u64 until acc.toU64()) { c.kids.push(NONE) }
+  c.kids = Buf<U32>.zeros(acc.toU64())
   for (k in 1u64 until c.rpo.len) {
     val b = c.rpo[k]
     val d = this.lb(c.idom[this.lb(b.toU64())].toU64())
@@ -266,12 +264,8 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
     c.depth[this.lb(b.toU64())] = c.depth[d] + 1u32
   }
   // preorder / postorder numbers of the dominator tree (iterative)
-  c.dPre.clear()
-  c.dPost.clear()
-  for (b in 0u64 until nb) {
-    c.dPre.push(NONE)
-    c.dPost.push(NONE)
-  }
+  c.dPre = filled32(nb, NONE)
+  c.dPost = filled32(nb, NONE)
   var clock = 0u32
   var sB = Buf<U32>()
   var sK = Buf<U32>()
@@ -313,8 +307,7 @@ partial fun M.frontiers(&this, f: U32, c: &Cfg, dfStart: &mut Buf<U32>, dfCnt: &
   val nb = this.nLocB(f)
   var pa = Buf<U32>()
   var pb = Buf<U32>()
-  var last = Buf<U32>()
-  for (b in 0u64 until nb) { last.push(NONE) }
+  var last = filled32(nb, NONE)
   for (k in 0u64 until c.rpo.len) {
     val bid = c.rpo[k]
     val b = this.lb(bid.toU64())
@@ -372,7 +365,7 @@ partial fun M.mem2reg(&mut this, f: U32) {
   var dfs = Buf<U32>()
   this.frontiers(f, c, dfStart, dfCnt, dfs)
   // the variables of f (local numbers 0.. in this.varLocal[var] - 1) and their defining blocks
-  val bs = this.blocksOf(f)
+  val bs = this.liveBlocks(f)
   var vars = Buf<U32>()
   // Grow once for the module, reset only the entries touched by this function.
   while (this.varLocal.len < this.vTy.len) { this.varLocal.push(0u32) }
@@ -447,10 +440,8 @@ partial fun M.mem2reg(&mut this, f: U32) {
   var phiMark = Buf<U8>.zeros(this.nLoc(f))
   for (k in 0u64 until phiVar.len / 2u64) { phiMark[this.li(phiVar[2u64 * k].toU64())] = 1u8 }
   // renaming: cur[local var] = the reaching definition; an undo log of (local var, previous)
-  var cur = Buf<U32>()
-  for (v in 0u64 until vars.len) { cur.push(NONE) }
-  var repl = Buf<U32>()
-  for (i in 0u64 until this.nLoc(f)) { repl.push(NONE) }
+  var cur = filled32(vars.len, NONE)
+  var repl = filled32(this.nLoc(f), NONE)
   var undoV = Buf<U32>()
   var undoP = Buf<U32>()
   // explicit DFS over the dominator tree: (block, phase)
@@ -555,7 +546,7 @@ partial fun M.mem2reg(&mut this, f: U32) {
   for (k in 0u64 until phiVar.len / 2u64) { this.iImm[phiVar[2u64 * k].toU64()] = 0u64 }
   // operands still naming removed variable reads (phis that existed before, visited before the
   // read's block): through the replacements
-  val bs2 = this.blocksOf(f)
+  val bs2 = this.liveBlocks(f)
   for (k in 0u64 until bs2.len) {
     var i = this.bFirst[bs2[k].toU64()]
     while (i != NONE) {
