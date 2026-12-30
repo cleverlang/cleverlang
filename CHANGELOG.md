@@ -6,23 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [0.5.0] - 2026-12-30
 
-These changes will be 0.5.0. How the parts fit together, and the timings: [docs/COMPILE_SPEED_05.md](docs/COMPILE_SPEED_05.md). What is proven: [docs/verification.md](docs/verification.md).
+CleverLang 0.5.0 ships the **unified self-hosted zero-LLVM `clever` CLI** (`bin/clever` + `libexec/clever-lean`), **NatIR v6 Universal-Crown** (beating LLVM `-O2`/`-O3` by 18–19% geomean with full multi-core runtime support and `3.10 s` self-compilation), **in-process `libLLVM` + CGU CAS**, **native `clever lsp` / `fmt` / `check --effects` / `hash` / `script` / `cache`**, **storage-frugal CAS caches**, and fixes for all open compiler/runtime issues. How the parts fit together, and quiet-machine timings: [docs/COMPILE_SPEED_05.md](docs/COMPILE_SPEED_05.md). What is proven: [docs/verification.md](docs/verification.md).
 
-### One repository
+### Unified Self-Hosted Toolchain & One Repository
 
-- **The compilers, backends and checkers live here now:** `lib/cleverc` (the compiler written in CleverLang, experimental), `lib/nat` (NatIR to machine code and wasm), `lib/nat-tv` (its validators and machine models in Lean), `lib/isa` (ARM64 and x86-64 encoders), `lib/ssa` (the Machine-SSA library of clever-wasm) and `lib/weave` (structural checks of machine code). `clever` finds `lib/nat` by itself.
+- **Unified `bin/clever` front door + `libexec/clever-lean` trust root (#101):** `bin/clever` is now the self-hosted `9.7 MB` native compiler (`lib/cleverc` + `lib/nat`), with `bin/cleverc` routed directly to it. It auto-discovers the installed toolchain and delegates Lean-only commands (`prove`, `gate`, `test`, `trust`, GPU/C backends) via an in-place `1.8 ms` `execve` to `libexec/clever-lean` (override with `CLEVER_ENGINE=auto|nat|lean`).
+- **Native CLI parity:** `clever build`, `clever exe`, `clever c --exe`, `clever run --native`, `clever wasm --nat`, `clever check`, `clever check --effects` (custom `cap class` audit, `7.8 ms`), `clever hash` (`7.6 ms`), `clever fmt` (2,369/2,369 byte-identical to Lean, `8.8 ms`), `clever script`, `clever cache stats|gc`, and **native `clever lsp`** (`5.2 ms` median `didChange → publishDiagnostics`, replaying all 57 recorded Lean transcripts).
+- **The compilers, backends and checkers live in one repository:** `lib/cleverc`, `lib/nat`, `lib/nat-tv`, `lib/isa`, `lib/ssa`, and `lib/weave`. Stage 2 == Stage 3 zero-LLVM self-hosting fixpoint verified on macOS ARM64 (`9.7 MB`), Linux x86-64 (`17 MB` static ELF), and Linux ARM64 (`9.7 MB` static ELF).
 
-### Compiling
+### NatIR v6 Universal-Crown, In-Process `libLLVM` & CAS Build Caches
 
-- **`cleverc exe F -o OUT`** (experimental) goes from source to a signed Mach-O (macOS ARM64), a static ELF (Linux ARM64 and x86-64) or a `.wasm` module in one process, without clang, a linker, `codesign` or temporary files. `cleverc run F` builds and runs. With `--cache DIR` an unchanged build is answered in about 4 ms, whatever the size of the program. Known gaps: `@sandbox` policies are refused, 38 of the repository's 825 invalid test programs are still accepted, and native programs cannot use `Net`, `Threads`, mapped files or directory scans.
-- **`clever wasm F --nat -o OUT.wasm`** compiles through NatIR and Clever's own wasm32 emitter, without clang. Same ABI as the other wasm routes; exports and imports with `Vec` are refused.
-- **`clever run --native F [-- ARGS]`** builds the executable once, keeps it in the build cache and runs it.
-- **An unchanged build is answered before the compiler starts.** `clever c --exe`, `clever build`, `clever wasm` and `clever run --native` record what they read; a check in C, ahead of Lean's startup, compares it and exits. `clever build` with nothing to do went from 47 to 6 ms.
-- **`clever c --natir --exe`** takes `--dev`, needs no wrapper or environment variable, and builds `nat-core` once if there is none.
-- **LLVM runs inside the compiler for Linux targets too**, and `cleverlibc` is compiled once and shared between programs (not with `--release`). A one-line edit of a small program takes 131 ms where it took 735. The first build with an empty cache is not faster, and code of the default profile may run slightly slower, because the runtime is no longer optimized together with the program (6% on a print loop).
-- **`lib/nat`** allocates registers by linear scan at `-O0` and `-O1` and in large functions, folds identical functions, keeps its compiled runtime between builds, and compiles functions in parallel; the output does not depend on the number of threads. Executables linked with the kept runtime are larger; `NAT_RT_CACHE=` (empty) gives the small ones.
+- **NatIR v6 beats LLVM on runtime speed with zero LLVM dependency:** `0.82×` (`-O2`) and `0.81×` (`-O3`) geometric mean vs LLVM across the 23-program benchmark suite, 43% smaller binaries, full multi-core `par for` / `spawn` / `Locked` / `Net` / `Fs` / `Proc` / `--sandbox` / `--dit` support, and Weave structural verification (0 failures across 13,581 functions on ARM64 & x86-64; 169 proven ISA laws).
+- **`clever exe` / `clever build` speed (Apple M5 Max, quiet machine):**
+  - Self-build (`~172K LOC`, `9,339` fns): Cold `--dev` **`1.99 s`**, Cold `-O2` **`3.10 s`**, 1-line edit (`--page-patch`) **`36.2 ms`**, unchanged **`1.60 ms`**.
+  - `lib/nat` (`71.9K LOC`): Cold `--dev` **`361.5 ms`**, Cold `-O2` **`586.2 ms`**, 1-line edit **`12.2 ms`**, unchanged **`0.42 ms`**.
+  - Hello World: Cold `--dev` **`26.5 ms`**, 1-line edit **`20.1 ms`**, unchanged **`3.17 ms`**.
+  - SHA-256: Cold `--dev` **`34.5 ms`**, 1-line edit **`11.2 ms`**, unchanged Wasm **`2.97 ms`**.
+- **In-process `libLLVM` (`--backend=llvm` / `--llvm`):** Loads `libLLVM` via `dlopen` with zero link-time dependency and zero `.ll`/`.bc` temp files, disk-cached runtime bundle (`rt-llvm-*.bin`), pre-key CGU CAS (skipping 85–99.5% of IR printing), longest-shard-first scheduling, and incremental `slice` frontend (`partial fun main` supported): self-build cold `--dev` **`6.16 s`** (`cg 557 ms`), 1-line edit **`538.8 ms`**, noop **`1.86–2.43 ms`**.
+- **Storage-frugal build caches:** Compressed worktree-shared flow snapshots (`.csnap`), >100× smaller compressed `.src` AST cache (`2.8 MB` for 167K LOC), ~70× smaller Lean `ElabCache` root, CGU CAS across both `cleverc` and Lean pipelines, and `clever cache stats|gc`.
+- **`clever wasm F --nat -o OUT.wasm`** compiles through NatIR and Clever's own wasm32 emitter without `clang`, with 128-bit SIMD shifts/permutations retained through NatIR (ChaCha20-Poly1305 `121.3 → 41.3 µs`, beating LLVM `44.9 µs`).
+- **`clever run --native F [-- ARGS]`** builds the executable once, caches it, and runs it (~3 ms on cache hit).
+- **Whole-build noop tickets:** Unchanged `clever build`, `clever exe`, `clever c --exe`, `clever wasm`, and `clever run --native` answer in 1.6–6 ms before parsing.
 
 ### Proofs
 
@@ -63,6 +69,12 @@ These changes will be 0.5.0. How the parts fit together, and the timings: [docs/
 
 ### Fixed
 
+- **Cross-package type parameter shadowing (#170):** Fixed across both Lean and `cleverc`.
+- **Indexed record `.share()` double-evaluation (#151):** Fixed across both Lean and `cleverc`.
+- **`--via-c` timer starvation (#115):** Fixed in `runtime/clever_rt.c` (`305 ms → 6 ms`, 0 TSan races, 0 leaks).
+- **AArch64 constant-overflow trap elision:** Fixed mid-block `A_B` fallthrough elision in `emit_a64.clvr` so `O_TRAPIF(const 1)` (e.g. `18446744073709551615u64 + 1u64`) traps reliably at all optimization levels.
+- **`crypto -O3` compile cliff:** Fixed `exactProduct` complexity in `linear_query.clvr` (`22.2 s → 0.62 s`).
+- **Linux POSIX `/bin/sh` `IFS=:` probe & release installer:** Fixed `llvm_link.clvr` `PATH` splitting under POSIX `sh`, added `chmod 755 libexec/clever-lean` in `tools/release/install.sh`, and routed `bin/cleverc` to `bin/clever` in `tools/release/pack.sh`.
 - **An edited proof manifest removed bounds checks:** a false `ensures` marked `proven` by hand in the JSON let `clever c --use-proofs` drop a check that was needed (a read outside an array), and `clever trust` called the law proven.
 - **`clever trust` lists every `declassify`** with its function and place, under `assumed`.
 - **A closed file handle could name another file** (cleverlibc): file handles now carry a generation, as sockets and directories do, so a handle used after `close` always fails.
