@@ -1,0 +1,608 @@
+package cleverc
+
+import self.pkg.*
+import self.syntax.{Pos,Header,Import,Tok,Token,Keyword,LocatedModifier,StringPair,Parsed,Decl,FunBody,Located,BorrowKind,ModuleOrigin,parser,syntaxArena,tokenize,tokenizeAt,checkReserved,headerCut,strJoin}
+import self.syntax.FunDecl as SourceFun
+import self.syntax.Param as SourceParam
+import self.syntax.TypeExpr as SourceType
+import self.syntax.Expr as SourceExpr
+import self.syntax.newProgram
+import self.core.{ElabOutput,IndexEntry,coreProgram,coreArena,PosName,ScriptInfo,ScriptLoop,Platform,Ty,DataDef,elabProgramJobs,syntaxArena as coreSyntax}
+import self.core.Width as CoreWidth
+import self.core_passes.*
+import self.flow.*
+import self.wire.*
+import nat.memoBuild
+import std.strings.*
+
+// `cleverc script [--native] F.clvs [-- ARGS]`: the statements of a script are its `main`, as in
+// Clever/Script/Run.lean, and the program is built through NatIR and kept like that of `run`.
+//
+// An interpreter prints the result of `main`. Here a second `main`, written for the type of the
+// result, calls the script's and prints what it returned. What that cannot do is left to the Lean
+// driver: exit status 125 (SCRIPT_LEAN) and a line on standard error that says why.
+
+const SCRIPT_LEAN: U8 = 125
+// where the text of the second `main` is, on line 1: far behind what a file has there
+const SW_COL: U64 = 100000000
+
+data ScriptArgs(val file: String,val native: Bool,val root: String,val cache: String,val jobs: U64,val timing: Bool,val args: Buf<Bytes>,val bad: Bool,val lean: String)
+partial fun scriptArgs(args: &Args): ScriptArgs {
+  var r = ScriptArgs("",false,"","",32,false,Buf<Bytes>(),false,"")
+  var i = 1u64
+  while (i < args.len()) {
+    val a = String(args.bytes(i))
+    i += 1
+    if (a == "--") { for (j in i until args.len()) { r.args.push(args.bytes(j)) }; break }
+    if (a == "--test" || a == "--interp=spec" || a == "--root" || a == "--net") { r.lean = a; return r }
+    if (a == "--native") { r.native = true; continue }
+    if (a == "--time") { r.timing = true; continue }
+    if (a == "--toolchain" || a == "--cache" || a == "--jobs") {
+      if (i == args.len()) { r.bad = true; break }
+      val v = String(args.bytes(i))
+      i += 1
+      if (a == "--toolchain") { r.root = v }
+      else if (a == "--cache") { r.cache = v }
+      else { r.jobs = parseCgu(v); if (r.jobs == 0) { r.bad = true } }
+      continue
+    }
+    if (a.startsWith("-") || r.file != "") { r.bad = true; break }
+    r.file = a
+  }
+  if (r.file == "") { r.bad = true }
+  r
+}
+
+// ---- the program of a script ----
+
+// The uses of names, and what each loop covers: its header `( .. )`, then a block or the rest of the line.
+partial fun scriptInfo(ts: &Buf<Token>): ScriptInfo {
+  var r = ScriptInfo(Buf<PosName>(),Buf<ScriptLoop>())
+  for (k in 0u64 until ts.len) {
+    val t = ts[k].tok.share()
+    if (t is Tok.Ident) { r.uses.push(PosName(wirePos(ts[k].pos),lcopy(t.name.utf8))) }
+    if (!(t is Tok.Kw && (t.k == Keyword.For || t.k == Keyword.While))) { continue }
+    var depth = 0i64
+    var started = false
+    var stop = ts[ts.len-1].pos
+    for (j in k+1 until ts.len) {
+      val u = ts[j].tok.share()
+      if (u is Tok.Lparen || u is Tok.Lbracket) { depth += 1 }
+      if (u is Tok.Rparen || u is Tok.Rbracket) { depth -= 1 }
+      if (u is Tok.Lbrace) { depth += 1; started = true }
+      if (u is Tok.Rbrace) {
+        depth -= 1
+        if (started && depth == 0) { stop = ts[j].stop; break }
+      }
+      if ((u is Tok.Newline || u is Tok.Eof) && depth == 0 && !started && j > k+1 && ts[j-1].tok.share() !is Tok.Rparen) { stop = ts[j].pos; break }
+    }
+    r.loops.push(ScriptLoop(wirePos(ts[k].pos),wirePos(stop)))
+  }
+  r
+}
+data ScriptInput(val input: WireSource,val info: ScriptInfo,val combined: Bool)
+// The declarations of a script with its statements as `fun main() { .. }`, or `main(io: Io)` when
+// one of its tokens is `io`.
+partial fun scriptInput(src: &String,jobs: U64): Result<ScriptInput,String> {
+  val combined = isCombined(src)
+  var segs = Buf<Seg>()
+  var own = src.share()
+  if (combined) {
+    segs = segments(src).segs.share()
+    if (segs[0].pkg != "") { return Err("a script that is part of a package is not supported yet (SPEC-v3 §7.9)") }
+    own = segs[0].text.share()
+  }
+  val toks = tokenize(own)?
+  checkReserved(toks)?
+  var from = 0u64
+  var hdr = Header(null,Buf<Import>())
+  if (combined) { val cut = headerCut(toks)?; from = cut.next; hdr = cut.header.share() }
+  var ps = parser(if (from == 0) toks.share() else toks.sub(from,toks.len-from).toBuf(),syntaxArena())
+  val parsed = ps.program(true)?
+  var ds = parsed.program.decls.share()
+  var a = parsed.arena.share()
+  val ss = parsed.stmts.share()
+  var usesIo = false
+  var at = Pos(1,1)
+  if (ss.len != 0) {
+    at = a.stmts[ss[0]].pos()
+    for (i in 0u64 until toks.len) { if (toks[i].tok.id("io")) { usesIo = true } }
+    for (i in 0u64 until ds.len) {
+      if (a.decls[ds[i]].name() == "main") {
+        return Err(a.decls[ds[i]].pos().errorAt("a script with top-level statements has an implicit `main`; rename this declaration"))
+      }
+    }
+    var params = Buf<SourceParam>()
+    if (usesIo) { params.push(SourceParam(at,"io",BorrowKind.Own,a.addTypeExpr(SourceType.Named(at,"Io")))) }
+    val body = a.addExpr(SourceExpr.Block(at,ss))
+    ds.push(a.addDecl(Decl.Func(SourceFun(ModuleOrigin.User,at,"main",params,null,FunBody.Expr(body)))))
+  }
+  val info = scriptInfo(toks)
+  var words = Buf<Token>()
+  if (usesIo) { words.push(Token(Tok.Ident("Io"),at,at)) }
+  if (!combined) {
+    words.append(toks)
+    val prog = newProgram(ds)
+    return Ok(ScriptInput(WireSource(Parsed(prog,a,Buf<U64>()),words,jobs),info,false))
+  }
+  words.append(toks.sub(0,toks.len-1))
+  var all = ParsedFiles(Buf<PFile>(),words,a)
+  all.files.push(PFile(segs[0].share(),0,hdr,ds,Buf<LocatedModifier>()))
+  var last = toks[toks.len-1].pos
+  for (i in 1u64 until segs.len) { last = parseFile(segs[i],i,all)? }
+  all.toks.push(Token(Tok.Eof,last,last))
+  val r = resolveParsed(src,segments(src),Options(false,false,Buf<String>()),all)?
+  Ok(ScriptInput(WireSource(Parsed(r.prog.share(),r.arena.share(),Buf<U64>()),r.toks.share(),jobs),info,true))
+}
+partial fun scriptMark(out: &mut Buf<PosName>,fs: &Buf<SourceFun>) {
+  for (i in 0u64 until fs.len) { out.push(PosName(wirePos(fs[i].pos),lcopy(fs[i].name.utf8))) }
+}
+// Elaborate, with the functions of the preludes as in any program. wrap: the tokens of the second
+// `main`, or none.
+suspend fun scriptElab(fs: &mut Fs,src: &String,s: &ScriptInput,wrap: &Buf<Token>,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<ElabOutput,String> {
+  var input = s.input.share()
+  if (wrap.len != 0) {
+    for (i in 0u64 until input.ast.program.decls.len) {
+      val id = input.ast.program.decls[i]
+      val d = input.ast.arena.decls[id].share()
+      if (d is Decl.Func && d.d.name == "main") {
+        var f = d.d.share()
+        f.name = "clever_script_main"
+        // only a function of the prelude may take an `Io` from `main`
+        if (f.params.len != 0) { f.origin = ModuleOrigin.IoPrelude }
+        input.ast.arena.decls[id] = Decl.Func(f)
+      }
+    }
+    input.tokens.append(wrap)
+  }
+  val own = input.ast.arena.decls.len
+  var p = wirePreludes(fs,opts.root,src,input,opts.store(c))?
+  val dtpreludes = t.tick(c); t.preludes += dtpreludes
+  if (wrap.len != 0) {
+    val more = wireAppend(p,wrap.share())?
+    for (i in 0u64 until more.len) {
+      val d = p.arena.decls[more[i]].share()
+      if (d is Decl.Data) { scriptTwinOf(p,d.d.capMembers[0].share()) } else { p.program.decls.push(more[i]) }
+    }
+  }
+  var info = s.info.share()
+  for (i in 0u64 until p.program.decls.len) {
+    // the arena has the program's own declarations first
+    if (p.program.decls[i] < own) { continue }
+    val d = p.arena.decls[p.program.decls[i]].share()
+    if (d is Decl.Func) { info.preludes.push(PosName(wirePos(d.d.pos),lcopy(d.d.name.utf8))) }
+    if (d is Decl.Data) { scriptMark(info.preludes,d.d.members); scriptMark(info.preludes,d.d.capMembers); scriptMark(info.preludes,d.d.actorMembers) }
+    if (d is Decl.Enum) { scriptMark(info.preludes,d.d.members) }
+    if (d is Decl.Trait) { scriptMark(info.preludes,d.d.methods) }
+    if (d is Decl.Impl) { scriptMark(info.preludes,d.d.methods) }
+  }
+  val hooks = wireSurface(p)?
+  var sx = coreSyntax()
+  val ast = wireSource(p,sx)?
+  val target = mpPlatformOfCross(opts.target) ?: return Err("invalid platform")
+  val dtparse = t.tick(c); t.parse += dtparse
+  val raw = elabProgramJobs(sx,ast,Platform(target.os.utf8,target.arch.utf8),hooks,opts.jobs,Some(info))
+  val dtelab = t.tick(c); t.elab += dtelab
+  if (raw is Err) { return Err(String(raw.error.share())) }
+  Ok(raw!!)
+}
+// Give `Out` a member that makes another of it: the script's `main` takes the first, and its result
+// goes to the second.
+partial fun scriptTwinOf(p: &mut Parsed,f: SourceFun) {
+  for (i in 0u64 until p.program.decls.len) {
+    val d = p.arena.decls[p.program.decls[i]].share()
+    if (d is Decl.Data && d.d.name == "Out" && d.d.capWorld) {
+      var a = d.d.share()
+      var m = f.share()
+      m.origin = ModuleOrigin.IoPrelude
+      a.capMembers.push(m)
+      p.arena.decls[p.program.decls[i]] = Decl.Data(a)
+      return
+    }
+  }
+}
+
+// ---- printing a result ----
+
+// The text of statements that append the rendering of a value to the buffer `scriptOut`. The name of
+// a type may be no identifier of the language, so it is written `scriptTy<n>`; names[n] is it.
+// whole: the program behind the passes, which has the instances of generic types
+data ScriptShow(val whole: ElabOutput,val code: Buf<U8>,val names: Buf<String>,val next: U64,val lean: String)
+partial fun ScriptShow.put(&mut this,s: &String) { this.code.append(s.utf8) }
+partial fun ScriptShow.text(&mut this,s: &String) {
+  this.put("scriptOut.append(b\"")
+  for (i in 0u64 until s.len) {
+    val c = s.utf8
+    if (c[i] == 34 || c[i] == 92 || c[i] == 36) { this.code.push(92) }
+    this.code.push(c[i])
+  }
+  this.put("\"); ")
+}
+partial fun ScriptShow.fresh(&mut this): String { this.next += 1; "scriptV${this.next}" }
+partial fun ScriptShow.name(&mut this,n: &Bytes): String { this.names.push(String(n.toBuf())); "scriptTy${this.names.len-1}" }
+partial fun scriptData(core: &ElabOutput,n: &Bytes): DataDef? {
+  for (i in 0u64 until core.program.datas.len) { if (feq(core.program.datas[i].name,n)) { return Some(core.program.datas[i].share()) } }
+  null
+}
+partial fun scriptSrcName(n: &Bytes): String {
+  val s = String(n.toBuf()).split("<").at(0)
+  val parts = s.split("::")
+  parts.at(parts.size()-1)
+}
+// deep: the value is a part of another, where Lean's interpreter reads no heap value
+partial fun ScriptShow.value(&mut this,core: &ElabOutput,id: U64,e: &String,deep: Bool) {
+  if (this.lean != "") { return }
+  val t = core.arena.types.ts[id].share()
+  when (t) {
+    is Ty.Bool -> this.put("strFmtBool(scriptOut, $e); ")
+    is Ty.Uint -> this.put(if (t.w == CoreWidth.W128) "strFmtU128(scriptOut, $e); " else if (t.w == CoreWidth.W64) "strFmtU64(scriptOut, $e); " else "strFmtU64(scriptOut, $e.toU64()); ")
+    is Ty.Sint -> this.put(if (t.w == CoreWidth.W128) "strFmtI128(scriptOut, $e); " else if (t.w == CoreWidth.W64) "strFmtI64(scriptOut, $e); " else "strFmtI64(scriptOut, $e.toI64()); ")
+    is Ty.Float -> {
+      val plain = if (t.fast) "$e.exact()" else e.share()
+      if (t.w == CoreWidth.W32) { this.put("clever_script_float(scriptOut, b\"f32:0x\", $plain.toBits().toU64(), 28u32, 0x7fffffffu64, 0x7f800000u64, 0x7fc00000u64); ") }
+      else { this.put("clever_script_float(scriptOut, b\"f64:0x\", $plain.toBits(), 60u32, 0x7fffffffffffffffu64, 0x7ff0000000000000u64, 0x7ff8000000000000u64); ") }
+    }
+    is Ty.Unit -> this.text("()")
+    is Ty.Array -> { this.text("["); this.items(core,t.elem,e,"${t.len}u64",t.len == 0); this.text("]") }
+    is Ty.Buf -> {
+      if (deep) { this.lean = "a heap value inside the result"; return }
+      val x = core.arena.types.ts[t.elem].share()
+      if (x is Ty.Uint && x.w == CoreWidth.W8) { this.text("x\""); this.put("strFmtHex(scriptOut, $e); "); this.text("\""); return }
+      this.text("Buf["); this.items(core,t.elem,e,"$e.len",false); this.text("]")
+    }
+    is Ty.Str -> {
+      if (deep) { this.lean = "a heap value inside the result"; return }
+      this.text("x\""); this.put("strFmtHex(scriptOut, $e.utf8); "); this.text("\"")
+    }
+    is Ty.Tuple -> this.tuple(core,t.elems,e)
+    is Ty.Record -> {
+      val d = scriptData(core,t.name) ?: return this.no(core,id)
+      this.record(core,d,e)
+    }
+    is Ty.Adt -> {
+      if (feq(t.name,b"Option") && t.args.len == 1) {
+        val v = this.fresh()
+        this.put("if ($e != null) { val $v = $e; ")
+        this.text("Some("); this.value(core,t.args[0],v,true); this.text(")")
+        this.put("} else { "); this.text("None"); this.put("}; ")
+        return
+      }
+      if (feq(t.name,b"Result") && t.args.len == 2) {
+        this.put("when ($e) { is Ok -> { ")
+        this.text("Ok("); this.part(core,t.args[0],"$e.value"); this.text(")")
+        this.put("}; is Err -> { ")
+        this.text("Err("); this.part(core,t.args[1],"$e.error"); this.text(")")
+        this.put("} }; ")
+        return
+      }
+      if (t.args.len != 0) {
+        val whole = this.whole.share()
+        val d = scriptData(whole,core.arena.types.render(id)) ?: return this.no(core,id)
+        this.record(whole,d,e)
+        return
+      }
+      val d = scriptData(core,t.name) ?: return this.no(core,id)
+      this.record(core,d,e)
+    }
+    else -> this.no(core,id)
+  }
+}
+partial fun ScriptShow.no(&mut this,core: &ElabOutput,id: U64) { this.lean = "a result of type ${String(core.arena.types.render(id))}" }
+partial fun ScriptShow.record(&mut this,core: &ElabOutput,d: &DataDef,e: &String) {
+  if (d.isEnum) { this.variants(core,d,e); return }
+  val n = scriptSrcName(d.name)
+  var tys = Buf<U64>()
+  for (i in 0u64 until d.fields.len) { tys.push(d.fields[i].ty) }
+  if (n.startsWith("Tuple\$")) { this.tuple(core,tys,e); return }
+  this.text("$n(")
+  for (i in 0u64 until d.fields.len) {
+    if (i > 0) { this.text(", ") }
+    if (d.fields[i].boxed) { this.lean = "a recursive result"; return }
+    val name = String(d.fields[i].name.share())
+    this.part(core,d.fields[i].ty,"$e.$name")
+  }
+  this.text(")")
+}
+partial fun ScriptShow.part(&mut this,core: &ElabOutput,id: U64,e: &String) {
+  val v = this.fresh()
+  this.put("val $v = $e; ")
+  this.value(core,id,v,true)
+}
+partial fun ScriptShow.items(&mut this,core: &ElabOutput,elem: U64,e: &String,n: &String,empty: Bool) {
+  if (empty) { return }
+  val i = this.fresh()
+  this.put("for ($i in 0u64 until $n) { if ($i != 0u64) { ")
+  this.text(", ")
+  this.put("}; ")
+  this.part(core,elem,"$e[$i]")
+  this.put("}; ")
+}
+partial fun ScriptShow.tuple(&mut this,core: &ElabOutput,tys: &Buf<U64>,e: &String) {
+  var vs = Buf<String>()
+  for (i in 0u64 until tys.len) { vs.push(this.fresh()) }
+  val list = strJoin(vs,", ")
+  this.put("val ($list) = $e; ")
+  this.text("(")
+  for (i in 0u64 until tys.len) { if (i > 0) { this.text(", ") }; this.value(core,tys[i],vs[i],true) }
+  this.text(")")
+}
+partial fun ScriptShow.variants(&mut this,core: &ElabOutput,d: &DataDef,e: &String) {
+  // patterns name the generic type
+  val n = this.name(String(d.name.share()).split("<").at(0).utf8)
+  val shown = scriptSrcName(d.name)
+  this.put("when ($e) { ")
+  for (i in 0u64 until d.variants.len) {
+    val v = d.variants[i].share()
+    val name = String(v.name.share())
+    this.put("is $n.$name -> { ")
+    this.text(if (v.fields.len == 0) "$shown.$name" else "$shown.$name(")
+    for (j in 0u64 until v.fields.len) {
+      if (j > 0) { this.text(", ") }
+      if (v.fields[j].boxed) { this.lean = "a recursive result"; return }
+      this.part(core,v.fields[j].ty,"$e.${String(v.fields[j].name.share())}")
+    }
+    if (v.fields.len != 0) { this.text(")") }
+    this.put("}; ")
+  }
+  this.put("}; ")
+}
+// The second `main`: a call of the first, and the rendering of what it returns.
+partial fun scriptWrap(core: &ElabOutput,whole: &ElabOutput,ret: U64,io: Bool,isPartial: Bool): Result<Buf<Token>,String> {
+  var w = ScriptShow(whole.share(),Buf<U8>(),Buf<String>(),0,"")
+  if (io) { w.put("cap class Out models OutLog { fun scriptTwin(&mut this): Out = Out(this.stream, this.bytes, this.lines) }; ") }
+  w.put("fun clever_script_float(o: &mut Buf<U8>, head: &Bytes, bits: U64, top: U32, abs: U64, inf: U64, nan: U64) { ")
+  w.put("val b = if ((bits & abs) > inf) nan else bits; ")
+  w.put("o.append(head); for (k in 0u32 until top / 4u32 + 1u32) { val d = ((b >> (top - 4u32 * k)) & 15u64).truncU8(); o.push(if (d < 10u8) 48u8 + d else 87u8 + d) } }; ")
+  w.put(if (isPartial) "partial fun main(io: Io) { " else "fun main(io: Io) { ")
+  w.put(if (io) "var scriptW = io.out.scriptTwin(); " else "var scriptW = io.out; ")
+  val call = if (io) "clever_script_main(io)" else "clever_script_main()"
+  w.put("var scriptOut = Buf<U8>(); ")
+  val ty = core.arena.types.ts[ret].share()
+  if (ty is Ty.Unit) { w.put("$call; "); w.text("()") }
+  else if (ty is Ty.Tuple) { w.value(core,ret,call,false) }
+  else { w.put("val scriptV0 = $call; "); w.value(core,ret,"scriptV0",false) }
+  if (w.lean != "") { return Err(w.lean.share()) }
+  w.put("scriptOut.push(10u8); scriptW.write(scriptOut) }")
+  var ts = tokenizeAt(String(w.code.share()),1,SW_COL)?
+  for (i in 0u64 until ts.len) {
+    val t = ts[i].tok.share()
+    if (t is Tok.Ident && t.name.startsWith("scriptTy")) {
+      val n = parseCgu(t.name.slice(8,t.name.len)!!)
+      ts[i].tok = Tok.Ident(w.names[n].share())
+    }
+  }
+  Ok(ts)
+}
+
+// ---- the command ----
+
+data ScriptUnit(val src: String,val core: ElabOutput,val wrapped: Bool)
+// What a script is as a program. status: 0, or that of the command after it said what is wrong.
+suspend fun scriptUnit(fs: &mut Fs,args: &Args,a: &ScriptArgs,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,err: &mut Out,status: &mut U8): ScriptUnit {
+  val file = a.file.share()
+  val none = ScriptUnit("",ElabOutput(coreProgram(),Buf<IndexEntry>(),coreArena()),false)
+  status = 1
+  val plain = cliRead(fs,args,file)
+  if (plain is Err) { err.println(plain.error.utf8); status = 2; return none }
+  val loaded = ticketSource(fs,r)
+  if (loaded is Err) { err.println("clever: cannot read $file: ${loaded.error}".utf8); status = 2; return none }
+  val src = loaded!!
+  val dtload = t.tick(c); t.load += dtload
+  val input = scriptInput(src,a.jobs)
+  if (input is Err) { err.println(cliError(file,relocate(src,input.error)).utf8); return none }
+  val s = input!!
+  val dtparse = t.tick(c); t.parse += dtparse
+  val plainWrap = Buf<Token>()
+  val first = scriptElab(fs,src,s,plainWrap,r.opts,c,t)
+  if (first is Err) { err.println(cliError(file,relocate(src,first.error)).utf8); return none }
+  val raw = first!!
+  var facts = PassFacts(false)
+  val at = raw.program.findFunc(b"main")
+  if (at == null) {
+    val checked = wirePasses(raw,r.opts.optimize,a.jobs,facts,t.late)
+    if (checked is Err) { err.println(cliError(file,relocate(src,checked.error)).utf8); return none }
+    if (a.native) { err.println("$file: nothing to run: no top-level statements and no `main`".utf8); return none }
+    err.println("$file: nothing to run: no top-level statements and no `main`".utf8)
+    status = 2
+    return none
+  }
+  val f = raw.program.funcs[at].share()
+  val ty = raw.arena.types.ts[f.ret].share()
+  var io = false
+  for (i in 0u64 until f.params.len) {
+    val p = raw.arena.types.ts[f.params[i].ty].share()
+    if (p is Ty.Record && feq(p.name,b"Io")) { io = true }
+  }
+  // the program as it is: its errors come first
+  var late = Buf<MpProgram>()
+  val done = wirePasses(raw.share(),r.opts.optimize,a.jobs,facts,late)
+  if (done is Err) { err.println(cliError(file,relocate(src,done.error)).utf8); return none }
+  val direct = io && (ty is Ty.Unit || (ty is Ty.Uint && ty.w == CoreWidth.W8))
+  if (direct) {
+    t.late = late
+    val dtpasses = t.tick(c); t.passes += dtpasses
+    status = 0
+    return ScriptUnit(src,done!!,false)
+  }
+  if (!io && f.params.len != 0) {
+    val why = if (a.native) "--native: `main` must take no parameters" else "`main` takes ${f.params.len} arguments, got 0"
+    err.println(cliError(file,why).utf8)
+    return none
+  }
+  val scalar = ty is Ty.Bool || ty is Ty.Unit || ty is Ty.Uint || ty is Ty.Sint
+  if (a.native && io) { err.println(cliError(file,"--exe: `main` returns Unit, or its exit status as U8").utf8); return none }
+  if (a.native && !scalar) {
+    val whole = done!!
+    val k = whole.program.findFunc(b"main")
+    val shown = if (k == null) raw.arena.types.render(f.ret) else whole.arena.types.render(whole.program.funcs[k].ret)
+    err.println(cliError(file,"--native prints results of type Bool, U8..U128, I8..I128 or Unit; this script's result is ${String(shown)} (run it without --native)").utf8)
+    return none
+  }
+  var why = "a `main` of this shape"
+  if (!f.isSuspend && (!io || f.params.len == 1)) {
+    val wrap = scriptWrap(raw,done!!,f.ret,io,f.isPartial)
+    if (wrap is Err) { why = wrap.error.share() }
+    else {
+      val second = scriptElab(fs,src,s,wrap!!,r.opts,c,t)
+      if (second is Err) { why = "the result (${second.error})" }
+      else {
+        late = Buf<MpProgram>()
+        val whole = wirePasses(second!!,r.opts.optimize,a.jobs,facts,late)
+        val dtpasses = t.tick(c); t.passes += dtpasses
+        if (whole is Err) { why = "the result (${whole.error})" }
+        else { t.late = late; status = 0; return ScriptUnit(src,whole!!,true) }
+      }
+    }
+  }
+  err.println("cleverc script: $why needs the Lean `clever`".utf8)
+  status = SCRIPT_LEAN
+  none
+}
+// how the program of a ticket is run
+enum ScriptKind { Pure, Io, Input }
+fun ScriptKind.mark(this): String = when (this) { ScriptKind.Pure -> "pure"; ScriptKind.Io -> "io"; ScriptKind.Input -> "input" }
+// The program at r.out as the last build of these sources left it.
+partial fun scriptFound(fs: &mut Fs,r: &MirrorRequest,k: ScriptKind,c: &mut Clock): Bool {
+  val key = "${r.key} kind=${k.mark()}"
+  var ticket = ticketFor(r.ticket,key)
+  val found = ticket.look(fs)
+  if (found != 2) { return found == 1 }
+  // touched, but is it different?
+  val wall = c.wallNow()
+  val again = ticketSource(fs,r)
+  if (again is Err) { return false }
+  val src = again!!
+  val root = r.opts.root.share()
+  val hash = ticketHash(fs,root,src) ?: return false
+  if (hash != ticket.source()) { return false }
+  val saved = ticket.save(fs,r,src,wall,".tmp${c.now()}")
+  true
+}
+suspend fun scriptBuild(fs: &mut Fs,args: &Args,a: &ScriptArgs,r: &MirrorRequest,c: &mut Clock,err: &mut Out,kind: &mut ScriptKind): U8 {
+  val wall = c.wallNow()
+  var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
+  var n = NatStats()
+  var status = 0u8
+  val u = scriptUnit(fs,args,a,r,c,t,err,status)
+  if (status != 0) { return status }
+  val built = scriptEmit(fs,u.core,r,c,t,n,err,kind,u.wrapped)
+  if (built is Err) { err.println(cliError(a.file,relocate(u.src,built.error)).utf8); return 1 }
+  if (!n.recent) {
+    val key = "${r.key} kind=${kind.mark()}"
+    val ticket = ticketFor(r.ticket,key)
+    val saved = ticket.save(fs,r,u.src,wall,".tmp${c.now()}")
+  }
+  0
+}
+suspend fun scriptEmit(fs: &mut Fs,core: &ElabOutput,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,n: &mut NatStats,err: &mut Out,kind: &mut ScriptKind,wrapped: Bool): Result<Bool,String> {
+  createDirAll(fs,parentDir(r.out))?
+  var m = mirrorFlowOf(fs,core,wireEnv(core.arena,core.program),r.opts,c,t)?
+  kind = ScriptKind.Io
+  val first = core.program.findFunc(b"clever_script_main")
+  if (wrapped && first != null) {
+    if (core.program.funcs[first].params.len == 0) { kind = ScriptKind.Pure }
+  }
+  if ((natCapsOf(m) & NC_IN) != 0) { kind = ScriptKind.Input }
+  var rt = natRuntimeOpen(fs,r.opts.target,r.level,r.ticket,r.opts.sec)
+  n.hit = rt.blob.len != 0
+  if (!n.hit) {
+    val source = rt.source.share()
+    val regs = rt.module.regs.share()
+    val blob = memoBuild(source,regs)
+    rt.store(fs,c.now(),r.ticket,blob)
+  }
+  n.cache = t.tick(c)
+  directCommand(fs,core,m,r,c,t,Some(rt),n,err)
+}
+// A status that says the program was stopped is 3, so 125 is never the script's own.
+fun scriptStatus(s: U64): U8 =
+  if (s == 125 || (s >= 132 && s <= 136) || s == 138 || s == 139) 3 else s.truncU8()
+// Run it. Proc gives a child no input, so what this process has is put in a file for a program that
+// reads it. The output arrives when the program has ended.
+partial fun scriptRun(fs: &mut Fs,proc: &mut Proc,inp: &mut In,c: &mut Clock,args: &Args,a: &ScriptArgs,r: &MirrorRequest,kind: ScriptKind,out: &mut Out,err: &mut Out): U8 {
+  val base = envString(args,"CLEVER_ROOT") ?: ""
+  val dir = if (base == "") "" else "$base/"
+  var path = "$dir${r.out}"
+  var given = a.args.share()
+  var text = ""
+  if (kind == ScriptKind.Input) {
+    var all = Buf<U8>()
+    var part = Bytes.zeros(65536)
+    while (true) {
+      val n = inp.readSome(part)
+      if (n == 0) { break }
+      all.append(part.sub(0,n))
+    }
+    text = "${r.out}.in${c.now()}"
+    val put = natPublish(fs,c,text,all,384)
+    if (put is Err) { err.println(put.error.utf8); return 1 }
+    given = Buf<Bytes>()
+    given.push(b"-c")
+    val run = "in=\$1; shift; exec \"\$0\" \"\$@\" < \"\$in\""
+    given.push(lcopy(run.utf8))
+    given.push(lcopy(path.utf8))
+    val from = "$dir$text"
+    given.push(lcopy(from.utf8))
+    given.append(a.args)
+    path = "/bin/sh"
+  }
+  val done = proc.run(path.utf8,given)
+  if (text != "") { fs.remove(text.utf8) }
+  if (done == null) { err.println("cannot run $path".utf8); return 1 }
+  val status = scriptStatus(done.status.toU64())
+  // an executable has the reason of its trap as the last line of standard output
+  val cut = if (status == 3) scriptTrapAt(done.out) else done.out.len
+  if (kind == ScriptKind.Pure && status == 3 && a.native) { out.write(b"trap\n"); return 3 }
+  if (kind == ScriptKind.Pure) { out.write(done.out) }
+  else { out.write(done.out.sub(0,cut)); err.write(done.out.sub(cut,done.out.len-cut)) }
+  err.write(done.err)
+  status
+}
+// where the last line starts when it is `trap: ..`, else the length
+partial fun scriptTrapAt(b: &Bytes): U64 {
+  if (b.len < 7 || b[b.len-1] != 10) { return b.len }
+  var at = b.len-1
+  while (at > 0 && b[at-1] != 10) { at -= 1 }
+  if (lprefix(lpart(b,at,b.len),b"trap: ")) at else b.len
+}
+suspend fun scriptCommand(fs: &mut Fs,proc: &mut Proc,inp: &mut In,c: &mut Clock,args: &Args,out: &mut Out,err: &mut Out): U8 {
+  val a = scriptArgs(args)
+  if (a.lean != "") { err.println("cleverc script: ${a.lean} needs the Lean `clever`".utf8); return SCRIPT_LEAN }
+  if (a.bad) { err.println(b"usage: cleverc script [--native] F.clvs [--toolchain DIR] [--cache DIR] [--jobs N] [--time] [-- ARGS]"); return 2 }
+  val begin = c.now()
+  var opts = cliOptions(args,a.root.share(),a.cache.share(),a.jobs)
+  // -O1 of lib/nat can lose a check whose operands are constants, so only --native optimizes
+  val level = if (a.native) 2u64 else 0u64
+  opts.optimize = level != 0
+  opts.dev = level != 0
+  opts.direct = true
+  opts.nat = true
+  opts.sec = NatSec()
+  val load = cliLoad(args,opts)
+  val dir = if (a.cache != "") a.cache.share() else "${opts.root}lib/cleverc/out"
+  val path = cliPath(args,a.file)
+  val stdDir = load.stdDir.share()
+  val std = stdDir ?: "-"
+  val what = "script ${natBuildId()} ${opts.target} $level root=${opts.root} std=$std store=${load.store} in=$path"
+  var r = MirrorRequest(path.share(),"exe","$dir/run/${programName(path)}-${hexStr(what)}",opts,load,1,a.timing,level,"nat","")
+  r.ticket = dir.share()
+  val key = "$what out=${r.out}"
+  r.key = key
+  if (fs.isDir(dir.utf8) == 0) {
+    val made = createDirAll(fs,parentDir(dir))
+    if (made is Ok && fs.mkdir(dir.utf8) == 0) { val mode = fs.setMode(dir.utf8,448) }
+  }
+  var kind = ScriptKind.Pure
+  if (!scriptFound(fs,r,kind,c)) {
+    kind = ScriptKind.Io
+    if (!scriptFound(fs,r,kind,c)) {
+      kind = ScriptKind.Input
+      if (!scriptFound(fs,r,kind,c)) {
+        val status = scriptBuild(fs,args,a,r,c,err,kind)
+        if (status != 0) { return status }
+      }
+    }
+  }
+  if (a.timing) { printMs(err,"build",c.now()-begin) }
+  scriptRun(fs,proc,inp,c,args,a,r,kind,out,err)
+}
