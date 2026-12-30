@@ -159,6 +159,95 @@ partial fun markRuntime(m: &mut M) {
   if (bmc != NONE) { m.fFlags[bmc.toU64()] = m.fFlags[bmc.toU64()] | FF_NOINLINE }
   val bmm = m.findFn(b"__rt_memmove")
   if (bmm != NONE) { m.fFlags[bmm.toU64()] = m.fFlags[bmm.toU64()] | FF_NOINLINE }
+  keepContracts(m)
+}
+
+// ---- which registers a call leaves alone ----
+// What a function changes is known when it is compiled, but its callers are compiled beside it, on other
+// threads, and in an incremental build perhaps long before it. So a keep set (mir.clvr) comes from one of
+// two places that no order can touch:
+//
+//   keepContracts   by name, before any code: the function saves what it promised to keep (savedRegs)
+//   recordKeeps     of a runtime that is compiled once, on its own: what its code was found to change
+//
+// Neither depends on the body of a function of the program, so a cached caller stays right when one changes.
+
+// x3..x7, x12..x15 and the vector registers. The allocator hands out x8..x11 first, which with x0..x2 is
+// all that a count of references needs; whoever drops the last one saves what the rest takes.
+const KEEP_DROP: U64 = 0x3FFCF0F8u64
+// x4..x7 and the vector registers: the test that a buffer has room takes more
+const KEEP_ROOM: U64 = 0x3FFC00F0u64
+
+// The helpers that drop, share and grow heap values (heap.clvr, heap_enum.clvr of cleverc) are the callees of
+// most calls of a program. A function that only happens to have such a name keeps the registers as well.
+partial fun keepContracts(m: &mut M) {
+  if (m.regs[R_TARGET] == 1u64 || m.regs[R_OPT] < 2u64) { return }
+  val names = [b"buf_drop", b"buf_share", b"cell_rel", b"cells_drain", b"hrel_", b"hshare_", b"hdrop_", b"eshare_", b"edrop_", b"helems_"]
+  for (f in 0u64 until m.fName.len) {
+    if ((m.fFlags[f] & (FF_PRESERVE | FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { continue }
+    var keep = 0u64
+    if (m.isRtFn(f.truncU32())) {
+      // (a precompiled one says itself what it keeps)
+      if (m.fDefined[f] != 0u8 && (m.symHas(f, 0u64, b"__rt_flow_free") || m.symHas(f, 0u64, b"__rt_flow_release"))) { keep = KEEP_DROP }
+    } else {
+      val at = m.helperAt(f)
+      if (at != 0u64) {
+        if (m.symHas(f, at, b"buf_reserve")) { keep = KEEP_ROOM }
+        for (k in 0u64 until names.len) { if (m.symHas(f, at, names[k])) { keep = KEEP_DROP } }
+      }
+    }
+    if (keep == 0u64 || isFltTy(m.fRet[f]) || isVecTy(m.fRet[f]) || m.listLen(m.fMoreResults[f]) != 0u64) { continue }
+    m.fFlags[f] = (m.fFlags[f] & ~(KEEP_BITS << FF_KEEP_AT)) | (keep << FF_KEEP_AT)
+  }
+}
+// where the name of helper f goes on behind f<number>_clv_ (natDeclareAll), or 0
+partial fun M.helperAt(&this, f: U64): U64 {
+  val s = this.fName[f].toU64()
+  val at = this.symOff[s].toU64()
+  val n = this.symLen[s].toU64()
+  if (n == 0u64 || this.symPool[at] != 102u8) { return 0u64 }
+  var k = 1u64
+  while (k < n && this.symPool[at + k] >= 48u8 && this.symPool[at + k] <= 57u8) { k = k + 1u64 }
+  if (k > 1u64 && this.symHas(f, k, b"_clv_")) k + 5u64 else 0u64
+}
+// does the name of f go on with `with` at place k?
+partial fun M.symHas(&this, f: U64, k: U64, with: &Bytes): Bool {
+  val s = this.fName[f].toU64()
+  if (this.symLen[s].toU64() < k + with.len) { return false }
+  val at = this.symOff[s].toU64() + k
+  for (j in 0u64 until with.len) { if (this.symPool[at + j] != with[j]) { return false } }
+  true
+}
+
+// The keep sets of a finished library, for the programs that link it: what the instructions of a function
+// change (Obj.clob), and what the functions it calls or ends in do. Least fixed point over the calls that
+// are in the code, so recursion needs no special case. A function without code may change everything.
+partial fun recordKeeps(m: &mut M, o: &Obj, caller: &Buf<U32>, callee: &Buf<U32>) {
+  val nf = m.fName.len
+  var clob = Buf<U64>()
+  for (f in 0u64 until nf) {
+    val own = if (m.fDefined[f] == 1u8) o.clob[f] else 0xFFFFFFFFFFFFFFFFu64
+    clob.push(own & ~keepRegs(promiseOf(m, f)))
+  }
+  var edges = Buf<U32>()
+  var offsets = Buf<U32>()
+  csrGroup(callee, caller, nf, offsets, edges)
+  var work = Buf<U32>()
+  for (f in 0u64 until nf) { work.push(f.truncU32()) }
+  while (work.len > 0u64) {
+    val g = work[work.len - 1u64].toU64()
+    work.pop()
+    for (j in offsets[g].toU64() until offsets[g + 1u64].toU64()) {
+      val f = edges[j].toU64()
+      val s = clob[f] | (clob[g] & ~keepRegs(promiseOf(m, f)))
+      if (s != clob[f]) { clob[f] = s; work.push(edges[j]) }
+    }
+  }
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 && (m.fFlags[f] & (FF_PRESERVE | FF_SECRET | FF_SCRUB | FF_DIT)) == 0u64) {
+      m.fFlags[f] = (m.fFlags[f] & ~(KEEP_BITS << FF_KEEP_AT)) | (keepOutside(clob[f]) << FF_KEEP_AT)
+    }
+  }
 }
 
 // SSA construction and the first scalar round of one function; false on an error (in m.errs)
@@ -315,7 +404,7 @@ partial fun markNoVec(m: &mut M) {
   spreadVec(m, vec, caller, callee)
 }
 // does f itself use a float or vector register, or call an unknown function? Its direct callees
-// up to that point go to `callees`.
+// up to that point go to `callees`. (A population count is an integer, counted in a vector register.)
 partial fun M.usesVec(&this, f: U32, callees: &mut Buf<U32>): Bool {
   val bs = this.liveBlocks(f)
   for (k in 0u64 until bs.len) {
@@ -323,7 +412,7 @@ partial fun M.usesVec(&this, f: U32, callees: &mut Buf<U32>): Bool {
     while (i != NONE) {
       val ii = i.toU64()
       val op = this.iOp[ii]
-      if (isVecTy(this.iTy[ii]) || isFltTy(this.iTy[ii]) || op == O_CALLI) { return true }
+      if (isVecTy(this.iTy[ii]) || isFltTy(this.iTy[ii]) || op == O_CALLI || op == O_POPCNT) { return true }
       if (op == O_CALL) { callees.push(this.iImm[ii].truncU32()) }
       i = this.iNext[ii]
     }
@@ -484,15 +573,26 @@ partial fun <C: NatTime> buildModuleEx(m: &mut M, target: U64, opt: U64, o: &mut
   for (f in 0u64 until nf) { o.fnOff.push(0xFFFFFFFFFFFFFFFFu64) }
   if (withStart && target == 1u64) { emitStartX64(m, o) }
   if (withStart && target == 2u64) { emitStartLinuxA64(m, o) }
+  val record = !withStart && target != 1u64 && opt >= 2u64
+  if (record) { o.clob = Buf<U64>.zeros(nf) }
+  var caller = Buf<U32>()
+  var callee = Buf<U32>()
   for (f in 0u64 until nf) {
     if (m.fDefined[f] == 1u8) {
       if (target != 1u64) {
+        val fix = o.fixOff.len
         if (!backendA64(m, f.truncU32(), o, errs, clk, pt)) { return false }
+        if (record) {
+          for (k in fix until o.fixOff.len) {
+            if (o.fixKind[k] == FX_BL || o.fixKind[k] == FX_B) { caller.push(f.truncU32()); callee.push(o.fixTgt[k].truncU32()) }
+          }
+        }
       } else {
         if (!backendX64(m, f.truncU32(), o, errs, clk, pt)) { return false }
       }
     }
   }
+  if (record) { recordKeeps(m, o, caller, callee) }
   joinAliases(m, o)
   true
 }
