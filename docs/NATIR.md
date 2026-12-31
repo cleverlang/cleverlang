@@ -71,6 +71,28 @@ provide C FFI linking, sandbox installation, debug info, incremental C builds,
 DIT or the C backend's secret stack erasure. Functional tests of secret
 operations do not establish constant-time behavior.
 
+## x86-64
+
+**CPU level.** `--cpu=x86-64|v3|native` (also `--cpu v3`) belongs to `exe --backend=nat --platform linux-x86_64`.
+Without it an image has none of BMI1's and BMI2's VEX-coded instructions. `--cpu=v3` is x86-64-v3 (Haswell, Zen and
+later): `andn`, `rorx`, `shlx`, `shrx`, `sarx` and `mulx`, in the runtime as well. Such an image does not test the CPU
+it starts on: on an older one it dies of an illegal instruction. `--cpu=native` reads `/proc/cpuinfo` of the Linux
+x86-64 machine it runs on and takes v3 when all of its features are there. The level is part of every cache key.
+The register forms have laws about their fields in `lib/isa/src/x64.clvr` (`xAndnRR`, `xShxRR`, `xRorxRRI`,
+`xMulx64RR`); `andn` and `rorx` of a stack slot are only compared with an independent assembler's bytes, by the encoder
+self-test.
+
+**Registers across calls.** As on arm64, functions are compiled callees first, and a caller keeps values in the
+caller-saved registers that its callee turned out not to write: `rax rcx rdx rsi rdi r8..r11`, and `xmm8..xmm15` in
+pairs. The keep set of each call is in the tables that Weave replays: a caller that relies on a register the callee
+did not promise is rejected, and so is a function that writes one it promised.
+
+**Long blocks** (`sched_x64.clvr`, `fit_x64.clvr`). With 15 registers, the rounds of a hash or cipher live on the
+stack. A block of 32 instructions or more without calls is put into the order, of a few candidates, that a simulation
+of the register file finds cheapest. A block of 40 or more then gets its loads and stores before allocation, giving up
+the value whose next use is furthest away. What would write the flags between two links of a carry chain goes before
+the chain, so that `add; adc; adc` stays in the flags.
+
 ## Differential harness
 
 Pass `--exe --calls FILE` to build an indexed executable. Each nonblank line

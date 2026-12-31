@@ -6,7 +6,7 @@ import self.base.{slabIs,writeFile}
 import self.core.ElabOutput
 import self.flow.*
 import self.wire.{PassFacts,imageVersion,wireEnv,wireStableEnv}
-import nat.{memoBuild,newIncr,DevMap}
+import nat.{memoBuild,newIncr,DevMap,CPU_V3}
 import std.strings.*
 
 @limits(heap = 8192 MiB)
@@ -25,10 +25,40 @@ partial fun parseCgu(s: &String): U64 {
   }
   n
 }
+// Does this machine have all of x86-64-v3 (as the x86-64 psABI lists it), and does Linux say so? null: it does not tell.
+// (Fs opens nothing outside of its directory.)
+partial fun hostHasV3(proc: &mut Proc): Bool? {
+  var args = Buf<Bytes>()
+  args.push(b"-c")
+  args.push(b"cat /proc/cpuinfo")
+  val done = proc.run(b"/bin/sh",args)
+  if (done == null || done.status != 0 || done.out.len == 0) { return null }
+  cpuHasV3(done.out)
+}
+// the first line `flags : a b c ..` of /proc/cpuinfo (abm: lzcnt)
+partial fun cpuHasV3(text: &Bytes): Bool {
+  var at = 0u64
+  while (at + 5 < text.len && !(text[at] == 102 && text[at+1] == 108 && text[at+2] == 97 && text[at+3] == 103 && text[at+4] == 115)) { at += 1 }
+  var end = at
+  while (end < text.len && text[end] != 10) { end += 1 }
+  var seen = 0u64
+  var from = at
+  while (from < end) {
+    var to = from
+    while (to < end && text[to] != 32) { to += 1 }
+    if (to > from) {
+      var word = Bytes()
+      for (i in from until to) { word.push(text[i]) }
+      if (feq(word,b"avx") || feq(word,b"avx2") || feq(word,b"bmi1") || feq(word,b"bmi2") || feq(word,b"f16c") || feq(word,b"fma") || feq(word,b"abm") || feq(word,b"movbe")) { seen += 1 }
+    }
+    from = to+1
+  }
+  seen == 8
+}
 partial fun mirrorArgs(argv: &Buf<Bytes>,args: &Args,proc: &mut Proc): Result<MirrorRequest,String> {
   val run = argv.len > 1 && feq(argv[0].share(),b"run")
   val check = argv.len > 1 && feq(argv[0].share(),b"check")
-  if (argv.len < 3 && !run && !check) { return Err("usage: cleverc check FILE [--toolchain DIR] [--platform TARGET] [--jobs N] [--cache DIR] [--require-noabort] [--time]\n       cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--page-patch] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N] [--sandbox] [--print-sandbox] [--dit] [--no-zeroize-secrets]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
+  if (argv.len < 3 && !run && !check) { return Err("usage: cleverc check FILE [--toolchain DIR] [--platform TARGET] [--jobs N] [--cache DIR] [--require-noabort] [--time]\n       cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--page-patch] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N] [--sandbox] [--print-sandbox] [--dit] [--no-zeroize-secrets] [--cpu=x86-64|v3|native]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
   val cmd = if (run) "exe" else String(argv[0].share())
   val path = String(argv[1].share())
   var opts = MirrorOptions("",hostPlatform(),false,false)
@@ -43,6 +73,7 @@ partial fun mirrorArgs(argv: &Buf<Bytes>,args: &Args,proc: &mut Proc): Result<Mi
   var platform = false
   var rtCache = ""
   var sec = NatSec()
+  var cpu = ""
   var show = false
   var i = 2u64
   // --backend=llvm --dev: the Flow passes of -O1, and LLVM at -O0
@@ -74,6 +105,7 @@ partial fun mirrorArgs(argv: &Buf<Bytes>,args: &Args,proc: &mut Proc): Result<Mi
     else if (flag == "--sandbox") { sec.sandbox = true }
     else if (flag == "--print-sandbox") { show = true }
     else if (flag == "--dit") { sec.dit = true }
+    else if (flag.startsWith("--cpu=")) { cpu = flag.slice(6,flag.len)!! }
     else if (flag == "--no-zeroize-secrets") { sec.scrub = false }
     else {
       if (i == argv.len) { return Err("missing value for $flag") }
@@ -83,6 +115,7 @@ partial fun mirrorArgs(argv: &Buf<Bytes>,args: &Args,proc: &mut Proc): Result<Mi
       else if (flag == "--cache") { opts.cache = arg }
       else if (flag == "--rt-cache") { rtCache = arg }
       else if (flag == "--backend") { backend = arg }
+      else if (flag == "--cpu") { cpu = arg }
       else if (flag == "--jobs") {
         opts.jobs = parseCgu(arg)
         if (opts.jobs == 0) { return Err("expected --jobs N with N >= 1") }
@@ -123,6 +156,17 @@ partial fun mirrorArgs(argv: &Buf<Bytes>,args: &Args,proc: &mut Proc): Result<Mi
   if (sec.sandbox || sec.dit || !sec.scrub || show) {
     if (cmd != "exe" || backend != "nat") { return Err("--sandbox, --print-sandbox, --dit and --no-zeroize-secrets belong to exe --backend=nat") }
     if (sec.dit && opts.target == "linux-x86_64") { return Err("--dit needs an arm64 platform (PSTATE.DIT)") }
+  }
+  if (cpu != "") {
+    if (cpu != "x86-64" && cpu != "v3" && cpu != "x86-64-v3" && cpu != "native") { return Err("unknown CPU $cpu: expected x86-64, v3 or native") }
+    if (cmd != "exe" || backend != "nat" || opts.target != "linux-x86_64") { return Err("--cpu belongs to exe --backend=nat --platform linux-x86_64") }
+    if (cpu == "native" && hostPlatform() != "linux-x86_64") { return Err("--cpu=native needs a linux-x86_64 host; name the CPU instead: --cpu=v3") }
+    if (cpu == "native") {
+      val v3 = hostHasV3(proc)
+      if (v3 == null) { return Err("--cpu=native: cannot read /proc/cpuinfo; name the CPU instead: --cpu=v3 or --cpu=x86-64") }
+      if (v3) { sec.cpu = CPU_V3 }
+    }
+    if (cpu == "v3" || cpu == "x86-64-v3") { sec.cpu = CPU_V3 }
   }
   if (opts.nat) { opts.sec = sec }
   if (check) { opts.optimize = opts.requireNoAbort }

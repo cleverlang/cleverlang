@@ -13,7 +13,7 @@ ap.add_argument("compiler")
 ap.add_argument("--work", default=f"lib/cleverc/out/keep-{os.getpid()}")
 opts = ap.parse_args()
 C, W = os.path.abspath(opts.compiler), pathlib.Path(opts.work)
-RUNS = sys.platform == "darwin" and platform.machine() == "arm64"
+RUNS = (sys.platform, platform.machine()) in (("darwin", "arm64"), ("linux", "x86_64"))
 
 # Loops keep a function out of its callers. SMALL needs few registers, LARGE nearly all.
 SMALL = "  var h = x\n  for (i in 0u64 until x % 7 + 2) { h = (h *% 31) ^ (h >> 7) }\n  h\n"
@@ -124,8 +124,6 @@ def lane(target):
                 exe(d / "z", src, ["-O0", *flags])
                 a, z = (subprocess.run([str(d / x)], capture_output=True, timeout=20) for x in "az")
                 if (a.returncode, a.stdout) != (z.returncode, z.stdout) or a.returncode: raise AssertionError("prints something else than at -O0")
-            # x86-64 has no keep sets: a change of registers concerns the function alone
-            if target == "linux-x86_64" and least != BUF: least = None
             if least is not None and n < abs(least): raise AssertionError(f"{n} compiled, expected at least {least}")
             if most is not None and n > most: raise AssertionError(f"{n} compiled, expected at most {most}")
             lines.append(f"ok  {target or 'host'}: {why}: {n} of {m[1]} compiled")

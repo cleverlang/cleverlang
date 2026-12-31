@@ -9,12 +9,15 @@ import isa.*
 //                `mov d, a; shl d, 3` the shift reads d itself. Here an instruction does not keep
 //                its own destination alive, unless it stays for its flags or its effect on memory.
 //   carriesX64   an addition or subtraction sets the flags that a compare behind or before it asks for,
-//                and adc takes the carry as it is.
+//                and adc takes the carry as it is, from the flags when nothing wrote them since (what
+//                would write them goes first: productsFirstX64).
 //   foldLoadsX64 a load with one use, an operand of an ALU instruction or compare, moves into it.
 //   bytesX64     booleans stay bytes: no movzx behind their setcc
 //   numberX64    the registers that are left get new numbers, for the allocator's tables
 // After it, over physical registers (peepAfterX64):
-//   foldSpillsX64  the same for a reload from a spill slot
+//   slotCopiesX64  slots that a copy joins become one (fit_x64.clvr)
+//   foldSpillsX64  what foldLoadsX64 does, for a reload from a spill slot
+//   rorxX64        with --cpu=v3: a copy and its rotation are one rorx
 //   copiesX64      a copy whose readers can read the register it came from
 //   threadX64      a branch to a block that only jumps goes to where that jumps
 //   rotateX64      the jump at the end of a loop to its test becomes the test
@@ -34,7 +37,7 @@ partial fun Mf.readsFlagsX(&this, i: U64): Bool {
 partial fun flagsX(op: U8): Bool =
   op == X_ALU || op == X_ALUI || op == X_ALUM || op == X_CMP || op == X_CMPI || op == X_CMPM || op == X_CMPMI || op == X_TEST || op == X_IMUL || op == X_IMULI ||
     op == X_IMULM || op == X_SHIFT || op == X_SHIFTI || op == X_UNARY || op == X_MULDIV || op == X_BITCNT || op == X_BT || op == X_UCOMI || op == X_U2F ||
-    op == X_CALL || op == X_CALLR || op == X_SYSCALL || op == X_LOCK_XADD || op == X_LOCK_CAS || op == X_LOCK_RMW || op == X_TRAPCALL
+    op == X_CALL || op == X_CALLR || op == X_SYSCALL || op == X_LOCK_XADD || op == X_LOCK_CAS || op == X_LOCK_RMW || op == X_TRAPCALL || op == X_ANDN
 // may it be left out when nothing reads its result?
 partial fun pureX(op: U8): Bool =
   !(op == X_XCHG || op == X_LOCK_XADD || op == X_LOCK_CAS || op == X_LOCK_RMW || op == X_CALL || op == X_CALLR || op == X_SYSCALL || op == X_JTLEA)
@@ -147,6 +150,19 @@ partial fun Mf.shiftX(&mut this, from: U64, to: U64) {
     this.mAux[i + 1u64] = this.mAux[i]
   }
 }
+// the instructions from + 1 .. to move forward by one place, over that at from
+partial fun Mf.shiftDownX(&mut this, from: U64, to: U64) {
+  for (i in from until to) {
+    this.mOp[i] = this.mOp[i + 1u64]
+    this.mShape[i] = this.mShape[i + 1u64]
+    this.mD[i] = this.mD[i + 1u64]
+    this.mA[i] = this.mA[i + 1u64]
+    this.mB[i] = this.mB[i + 1u64]
+    this.mC[i] = this.mC[i + 1u64]
+    this.mImm[i] = this.mImm[i + 1u64]
+    this.mAux[i] = this.mAux[i + 1u64]
+  }
+}
 // does instruction i write register r?
 partial fun Mf.writesX(&this, i: U64, r: U32): Bool {
   val sh = this.mShape[i]
@@ -158,6 +174,7 @@ partial fun onceX(r: U32, defs: &Buf<U32>, n: U32): Bool = r != NONE && r >= RG_
 partial fun Mf.carriesX64(&mut this, n: &mut Buf<U32>) {
   var defs = this.countDefsX()
   val carry = (1u64 << XC_B) | (1u64 << XC_AE)
+  var gone = false
   for (b in 0u64 until this.bStart.len) {
     val end = this.bEnd[b].toU64()
     for (i in this.bStart[b].toU64() until end) {
@@ -168,7 +185,15 @@ partial fun Mf.carriesX64(&mut this, n: &mut Buf<U32>) {
       val op = this.mOp[i]
       if (op == X_LEA) { this.sumFlagsX(b, i, end, carry, defs, n) }
       if (op == X_CMP || op == X_CMPI) { this.differenceX(b, i, end, defs, n) }
-      if (op == X_SETCC && this.mImm[i] == XC_B) { this.addCarryX(b, i, end, defs, n) }
+      if (op == X_BT && this.mImm[i] == 0u64 && this.mShape[i] == SH_USE && this.carryStillX(b, i, n)) { gone = true }
+    }
+  }
+  // (setb and copies that only such a bt read)
+  if (gone) { this.deadX64(n) }
+  for (b in 0u64 until this.bStart.len) {
+    val end = this.bEnd[b].toU64()
+    for (i in this.bStart[b].toU64() until end) {
+      if (this.mOp[i] == X_SETCC && this.mImm[i] == XC_B && !this.gapX(i)) { this.addCarryX(b, i, end, defs, n) }
     }
     for (i in this.bStart[b].toU64() until end) {
       if (this.mOp[i] == X_TEST && this.mA[i] == this.mB[i]) { this.testAgainX(b, i, end, defs, n) }
@@ -223,7 +248,7 @@ partial fun Mf.askInsteadX(&mut this, i: U64, end: U64, cc: U64) {
   }
 }
 // and d, 1 behind mov d, s, where a setcc made s: s is 0 or 1
-partial fun Mf.boolAndX(&mut this, b: U64, i: U64, defs: &Buf<U32>) {
+partial fun Mf.boolAndX(&mut this, b: U64, i: U64, defs: &mut Buf<U32>) {
   var j = i
   while (j > this.bStart[b].toU64()) {
     j = j - 1u64
@@ -234,7 +259,11 @@ partial fun Mf.boolAndX(&mut this, b: U64, i: U64, defs: &Buf<U32>) {
     while (j > this.bStart[b].toU64()) {
       j = j - 1u64
       if (this.writesX(j, s)) {
-        if (this.mOp[j] == X_SETCC) { this.dropX(i) }
+        if (this.mOp[j] == X_SETCC) {
+          val d = this.mD[i].toU64()
+          defs[d] = defs[d] - 1u32
+          this.dropX(i)
+        }
         return
       }
       if (i - j > CARRY_REACH) { return }
@@ -303,38 +332,63 @@ partial fun Mf.differenceX(&mut this, b: U64, i: U64, end: U64, defs: &Buf<U32>,
     if (this.mOp[j] == X_JCC) { branches = true }
   }
 }
-// setb c; ..; lea d, [h + c]: mov d, h; adc d, 0 in the place of the setb
+// setb c; (copies of c; nothing that writes the flags); bt c, 0: the carry still is what c says
+partial fun Mf.carryStillX(&mut this, b: U64, i: U64, n: &mut Buf<U32>): Bool {
+  var t = this.mA[i]
+  if (t < RG_FIRSTV) { return false }
+  var j = i
+  while (j > this.bStart[b].toU64()) {
+    j = j - 1u64
+    if (this.gapX(j)) { continue }
+    if (this.writesX(j, t)) {
+      if (this.mShape[j] == SH_MOV && this.mA[j] >= RG_FIRSTV) { t = this.mA[j]; continue }
+      if (this.mOp[j] != X_SETCC || this.mImm[j] != XC_B) { return false }
+      this.countX(i, n, false)
+      this.dropX(i)
+      return true
+    }
+    if (flagsX(this.mOp[j]) || i - j > CARRY_REACH) { return false }
+  }
+  false
+}
+// setb c; ..; lea d, [h + c]: mov d, h; adc d, 0 in the place of the setb, or, where h comes later, in that of the lea
 partial fun Mf.addCarryX(&mut this, b: U64, i: U64, end: U64, defs: &mut Buf<U32>, n: &mut Buf<U32>) {
   val c = this.mD[i]
   if (!onceX(c, defs, 1u32) || n[c.toU64()] != 1u32 || this.askedX(b, i) != 0u64) { return }
   var t = c                  // the register that holds the carry
-  var move = NONE
+  var moves = Buf<U64>()
   for (j in i + 1u64 until end) {
     if (this.gapX(j)) { continue }
     if (j - i > CARRY_REACH) { return }
-    if (move == NONE && this.mShape[j] == SH_MOV && this.mA[j] == c) {
+    if (this.mShape[j] == SH_MOV && this.mA[j] == t) {
       t = this.mD[j]
-      if (!onceX(t, defs, 1u32) && !onceX(t, defs, 2u32)) { return }
-      move = j.truncU32()
+      if (!onceX(t, defs, 1u32) || n[t.toU64()] != 1u32) { return }
+      moves.push(j)
       continue
     }
     if (this.mOp[j] == X_LEA && (this.mA[j] == t || this.mB[j] == t)) {
       val h = if (this.mA[j] == t) this.mB[j] else this.mA[j]
       val d = this.mD[j]
-      if (n[t.toU64()] != 1u32 || h == t || h == NONE || h < RG_FIRSTV || !onceX(d, defs, 1u32) || this.mImm[j] != 0u64 || (this.mAux[j] & (3u64 << 8u64)) != 0u64 ||
+      if (h == t || h == NONE || h < RG_FIRSTV || !onceX(d, defs, 1u32) || this.mImm[j] != 0u64 || (this.mAux[j] & (3u64 << 8u64)) != 0u64 ||
           (this.mAux[j] & 1u64) != 1u64) { return }
-      for (q in i + 1u64 until j) { if (this.writesX(q, h)) { return } }
+      var here = true
+      for (q in i + 1u64 until j) {
+        if (this.writesX(q, h)) { here = false }
+        if (!here && flagsX(this.mOp[q])) { return }
+      }
+      if (!here) { for (q in i + 1u64 until j) { if (flagsX(this.mOp[q])) { return } } }
       this.dropX(j)
-      if (move != NONE) { this.dropX(move.toU64()) }
-      this.shiftX(i + 1u64, j)
-      this.setX(i, X_MOV, SH_MOV, d, h, 0u64, 0u64)
-      this.setX(i + 1u64, X_ALUI, SH_DU, d, NONE, 0u64, 1u64 | (2u64 << 4u64))
+      for (q in 0u64 until moves.len) { this.dropX(moves[q]) }
+      if (here) { this.shiftX(i + 1u64, j) } else { this.dropX(i); this.shiftDownX(i, j - 1u64) }
+      val to = if (here) i else j - 1u64
+      this.setX(to, X_MOV, SH_MOV, d, h, 0u64, 0u64)
+      this.setX(to + 1u64, X_ALUI, SH_DU, d, NONE, 0u64, 1u64 | (2u64 << 4u64))
       defs[d.toU64()] = 2u32
       n[c.toU64()] = 0u32
       n[t.toU64()] = 0u32
       return
     }
-    if (this.mShape[j] != SH_NONE && (this.mD[j] == t || this.mA[j] == t || this.mB[j] == t)) { return }
+    if (this.mShape[j] != SH_NONE && (this.mD[j] == t || this.mA[j] == t || this.mB[j] == t || this.mC[j] == t)) { return }
   }
 }
 
@@ -579,12 +633,47 @@ partial fun Mf.numberX64(&mut this) {
 }
 
 // ---- after register allocation ----
-partial fun Mf.peepAfterX64(&mut this) {
-  if (this.regs[MR_NSPILL] > 0u64) { this.foldSpillsX64() }
+partial fun Mf.peepAfterX64(&mut this, cpu: U64) {
+  if (this.regs[MR_NSPILL] > 0u64) { this.slotCopiesX64(); this.foldSpillsX64() }
+  if (cpu == CPU_V3) { this.rorxX64() }
   this.copiesX64()
   this.threadX64()
   this.rotateX64()
   this.flagsX64()
+}
+
+// x86-64-v3: mov d, a (or a reload); rol d, k: rorx d, a, -k
+partial fun Mf.rorxX64(&mut this) {
+  for (b in 0u64 until this.bStart.len) {
+    val b0 = this.bStart[b].toU64()
+    for (i in b0 until this.bEnd[b].toU64()) {
+      val aux = this.mAux[i]
+      val n = (aux >> 4u64) & 7u64
+      if (this.mOp[i] != X_SHIFTI || (aux & 2u64) != 2u64 || n > 1u64) { continue }
+      val d = this.mD[i]
+      val l = this.lastWithX(b0, i, d, 0xFFFFFFFFFFFFFFFFu64)
+      if (l == NONE || this.mD[l.toU64()] != d) { continue }
+      val li = l.toU64()
+      val copy = this.mOp[li] == X_MOV && this.mShape[li] == SH_MOV && this.mA[li] != d
+      val slot = this.mOp[li] == X_LOAD && this.mAux[li] == 0xFFFFu64
+      if (!copy && !slot) { continue }
+      val a = if (copy) this.mA[li] else NONE
+      val s = this.mImm[li]
+      var clear = true
+      for (q in li + 1u64 until i) {
+        if (this.gapX(q)) { continue }
+        if (copy && this.writesX(q, a)) { clear = false }
+        if (slot && storesX(this.mOp[q])) { clear = false }
+        if (this.mShape[q] == SH_DU || isCallShape(this.mShape[q])) { clear = clear && this.mD[q] != a }
+      }
+      if (!clear) { continue }
+      val wide = aux & 1u64
+      val bits = if (wide == 1u64) 64u64 else 32u64
+      val k = if (n == 1u64) this.mImm[i] % bits else (bits - this.mImm[i] % bits) % bits
+      this.dropX(li)
+      this.setX(i, X_RORX, SH_DEF, d, a, if (copy) 0u64 else s, wide | (k << 8u64))
+    }
+  }
 }
 
 // The registers live at the start and end of every block. What a block writes behind a branch out of it
@@ -646,7 +735,7 @@ partial fun Mf.foldSpillsX64(&mut this) {
       this.usesOf(i, rs)
       for (k in 0u64 until rs.len) { live = live | (1u64 << rs[k].toU64()) }
       val op = this.mOp[i]
-      if (!(op == X_ALU || op == X_IMUL || op == X_CMOV || op == X_CMPI || op == X_CMP || op == X_TEST) || (this.mAux[i] & 1u64) != 1u64) { continue }
+      if (!(op == X_ALU || op == X_IMUL || op == X_CMOV || op == X_CMPI || op == X_CMP || op == X_TEST || op == X_ANDN) || (this.mAux[i] & 1u64) != 1u64) { continue }
       // the reload is the instruction before, or behind one other reload
       var l = i
       var steps = 0u64
@@ -661,7 +750,7 @@ partial fun Mf.foldSpillsX64(&mut this) {
         val r = this.mD[l]
         if (r >= 32u32 || ((after >> r.toU64()) & 1u64) == 1u64 && r != this.mD[i]) { continue }
         val second = op == X_CMP && this.mB[i] == r
-        if (!(second || this.mA[i] == r) || this.mD[i] == r || (op == X_CMP && this.mA[i] == this.mB[i]) ||
+        if (!(second || this.mA[i] == r) || (this.mD[i] == r && op != X_ANDN) || (op == X_ANDN && this.mB[i] == r) || (op == X_CMP && this.mA[i] == this.mB[i]) ||
             (op == X_TEST && this.mA[i] != this.mB[i])) { continue }
         // nothing between reads or writes r
         var clear = true
@@ -676,7 +765,7 @@ partial fun Mf.foldSpillsX64(&mut this) {
           this.mB[i] = NONE
           this.mImm[i] = 0u64
         }
-        this.intoX(i, l, second)
+        if (op == X_ANDN) { this.mA[i] = NONE; this.mImm[i] = this.mImm[l] } else { this.intoX(i, l, second) }
         this.dropX(l)
         live = live & ~(1u64 << r.toU64())
         this.usesOf(i, rs)
@@ -685,6 +774,20 @@ partial fun Mf.foldSpillsX64(&mut this) {
       }
     }
   }
+}
+
+// the last instruction ahead of i that has to do with register r or spill slot s
+partial fun Mf.lastWithX(&this, b0: U64, i: U64, r: U32, s: U64): U32 {
+  var j = i
+  var steps = 0u64
+  while (j > b0 && steps < 24u64) {
+    j = j - 1u64
+    if (this.gapX(j)) { continue }
+    steps = steps + 1u64
+    if (this.mShape[j] == SH_BR || this.mShape[j] == SH_SYS || isCallShape(this.mShape[j])) { return NONE }
+    if (this.mD[j] == r || this.mA[j] == r || this.mB[j] == r || this.mC[j] == r || (this.touchesFrameX(j) && this.mImm[j] == s)) { return j.truncU32() }
+  }
+  NONE
 }
 
 // mov d, s where all that reads this d can read s: that does, and the copy goes

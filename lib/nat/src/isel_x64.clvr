@@ -50,6 +50,30 @@ partial fun setupX64(mf: &mut Mf) {
   mf.regs[MR_FMOVOP] = X_FMOV.toU64()
 }
 
+// ---- the registers that a call leaves alone ----
+// The keep sets of mir.clvr with x86-64 register numbers. FF_PRESERVE is a contract of the arm64 code
+// (KEEP_MOST) and means nothing here: what a function promises by name is in its flags (keepContracts).
+partial fun keepOfX(m: &M, g: U64): U64 {
+  if ((m.fFlags[g] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { return 0u64 }
+  ((m.fFlags[g] >> FF_KEEP_AT) & KEEP_BITS) | (if ((m.fFlags[g] & FF_NOVEC) != 0u64) KEEP_VECS else 0u64)
+}
+// the same questions for the target of m
+partial fun keepFor(m: &M, g: U64): U64 = if (m.regs[R_TARGET] == 1u64) keepOfX(m, g) else keepOf(m, g)
+partial fun promiseFor(m: &M, g: U64): U64 {
+  if (m.regs[R_TARGET] != 1u64) { return promiseOf(m, g) }
+  if ((m.fFlags[g] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) 0u64 else (m.fFlags[g] >> FF_KEEP_AT) & KEEP_BITS
+}
+// The keep set that f relies on when it calls g: none in a function with secrets, and none in the runtime.
+partial fun callKeepX(m: &M, f: U64, g: U64): U64 =
+  if ((m.fFlags[f] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64 || m.isRtFn(f.truncU32())) 0u64 else keepOfX(m, g)
+// do enough of the caller-saved registers stay for values to live there across the call?
+const KEEPX_MANY: U64 = 3u64
+fun callShapeX(k: U64): U8 {
+  var n = 0u64
+  for (r in 0u64 until 12u64) { n = n +% (((k & 0xFC7u64) >> r) & 1u64) }
+  if (n >= KEEPX_MANY) SH_KEEP else SH_CALL
+}
+
 // NatIR condition -> x86 condition
 partial fun xcc(cc: U64): U64 {
   if (cc == CC_EQ) { return XC_E }
@@ -79,7 +103,8 @@ partial fun xArgAux(t: U8): U64 = if (isVecTy(t)) 9u64 else if (clsOf(t) == 1u8)
 partial fun Isel.xe(&mut this, mf: &mut Mf, op: U8, sh: U8, d: U32, a: U32, b: U32, c: U32, imm: U64, aux: U64): U32 {
   val neutral = op == X_MOV || op == X_MOVNC || op == X_MOVI || op == X_LEA || op == X_LEARIP || op == X_SLOTADDR ||
     op == X_LOAD || op == X_STORE || op == X_STOREI || op == X_SETCC || op == X_CMOV || op == X_MOVZX || op == X_MOV32 ||
-    op == X_FMOV || op == X_SSE || op == X_SSEDEF || op == X_SSEU || op == X_BSWAP || op == X_VEXDU
+    op == X_FMOV || op == X_SSE || op == X_SSEDEF || op == X_SSEU || op == X_BSWAP || op == X_VEXDU ||
+    op == X_SHX || op == X_RORX || op == X_MULX
   if (!neutral) { this.regs[IS_FLAGS] = NONE.toU64() }
   mf.add(op, sh, d, a, b, c, imm, aux)
 }
@@ -593,7 +618,8 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       return
     }
     val tgt = if (op == O_CALLI) this.xreg(m, mf, m.iA[ii]) else NONE
-    val z = this.xe(mf, if (op == O_CALLI) X_CALLR else X_CALL, SH_CALL, NONE, tgt, NONE, NONE, m.iImm[ii], ng | (nf << 8u64))
+    val kept = if (op == O_CALL) callKeepX(m, this.regs[IS_FN], m.iImm[ii]) else 0u64
+    val z = this.xe(mf, if (op == O_CALLI) X_CALLR else X_CALL, callShapeX(kept), NONE, tgt, NONE, NONE, m.iImm[ii], ng | (nf << 8u64) | (kept << CALL_KEEP))
     mf.regs[MR_HASCALL] = 1u64
     if (t != T_VOID) {
       val r = this.xreg(m, mf, i)
@@ -855,10 +881,12 @@ partial fun Isel.xcarry(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val add = m.iOp[ii] == O_ADC
   val cin = m.iC[ii]
   var cinBool = cin
-  if (m.iOp[cin.toU64()] == O_ZEXT) { cinBool = m.iA[cin.toU64()] }
+  while (m.iOp[cinBool.toU64()] == O_ZEXT) { cinBool = m.iA[cinBool.toU64()] }
   val pt = this.partner(m, i, if (add) O_ADCO else O_SBCO)
   val ra = this.xreg(m, mf, m.iA[ii])
-  val rb = this.xreg(m, mf, m.iB[ii])
+  // (h + 0 + carry, h - 0 - borrow: the 0 needs no register)
+  val byImm = (t == T_I64 || t == T_I32) && this.isConst(m, m.iB[ii]) && this.cval(m, m.iB[ii]) == 0u64
+  val rb = if (byImm) NONE else this.xreg(m, mf, m.iB[ii])
   val d = this.xreg(m, mf, i)
   if (t != T_I64 && t != T_I32) {
     this.xcarryNarrow(m, mf, i, pt)
@@ -868,14 +896,14 @@ partial fun Isel.xcarry(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val zeroIn = this.isConst(m, cinBool) && this.cval(m, cinBool) == 0u64
   this.xmov(mf, d, ra)
   if (zeroIn) {
-    val z = this.xe(mf, X_ALU, SH_DU, d, rb, NONE, NONE, if (add) 0u64 else 5u64, w)
+    this.xaluBy(mf, d, rb, if (add) 0u64 else 5u64, w)
   } else {
     if (this.regs[IS_FLAGS] != cinBool.toU64()) {
       val rc = this.xreg(m, mf, cinBool)
       // CF <- the carry / borrow bit (both adc and sbb consume CF directly)
       val z = this.xe(mf, X_BT, SH_USE, NONE, rc, NONE, NONE, 0u64, 1u64)
     }
-    val z = this.xe(mf, X_ALU, SH_DU, d, rb, NONE, NONE, if (add) 2u64 else 3u64, w)
+    this.xaluBy(mf, d, rb, if (add) 2u64 else 3u64, w)
   }
   if (pt != NONE) {
     this.regs[IS_FLAGS] = pt.toU64()
@@ -895,6 +923,11 @@ partial fun Isel.xcarry(&mut this, m: &M, mf: &mut Mf, i: U32) {
     this.fused[m.li(pt.toU64())] = 1u8
   }
   mf.regs[14u64] = mf.regs[14u64] + 1u64
+}
+
+// d op= b, where b = NONE stands for 0
+partial fun Isel.xaluBy(&mut this, mf: &mut Mf, d: U32, b: U32, kind: U64, w: U64) {
+  val z = if (b == NONE) this.xe(mf, X_ALUI, SH_DU, d, NONE, NONE, NONE, 0u64, w | (kind << 4u64)) else this.xe(mf, X_ALU, SH_DU, d, b, NONE, NONE, kind, w)
 }
 
 partial fun Isel.xcarryNarrow(&mut this, m: &M, mf: &mut Mf, i: U32, pt: U32) {

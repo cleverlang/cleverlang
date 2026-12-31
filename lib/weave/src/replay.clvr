@@ -146,7 +146,7 @@ fun wrMaskHas(m: U64, loc: U32): Bool = loc < 64u32 && ((m >> loc.toU64()) & 1u6
 // A WE_CALL effect may state its callee's results and saved registers in its argument word (0: the
 // unit's default convention): bits 0..4 integer results, bits 5..9 vector results, bit 31 the word is
 // present. A WE_KEEP effect at the same site, right behind it, adds the callee's keep set: caller-saved
-// arm64 registers that hold after the call what they held before it, one bit per location. The callee is
+// registers that hold after the call what they held before it, one bit per location. The callee is
 // checked against the same statements (wrAbiResults / wrAbiKeep), so neither side is taken on trust.
 const WCC_PRESENT: U32 = 0x80000000u32
 @noabort(strict)
@@ -154,6 +154,10 @@ fun wccPack(nInt: U32, nVec: U32): U32 = WCC_PRESENT | (nInt & 31u32) | ((nVec &
 
 // what a keep set may name: x0..x17 and v0..v31. Not x18 (the platform's) nor x30 (the call writes it).
 const WR_KEEPABLE: U64 = 0xFFFFFFFF0003FFFFu64
+// On x86-64: rax rcx rdx rsi rdi r8..r11 and xmm0..xmm15 (the others are callee-saved in any case, or rsp).
+const WR_KEEPABLE_X64: U64 = 0x0000FFFF00000FC7u64
+@noabort(strict)
+fun wrKeepable(arch: U32): U64 = if (arch == ARCH_A64) { WR_KEEPABLE } else if (arch == ARCH_X64) { WR_KEEPABLE_X64 } else { 0u64 }
 const WR_LR: U64 = 0x40000000u64
 
 // the registers holding nInt integer and nVec vector results: x0.. / v0.., rax rdx rcx rsi rdi r8.. / xmm0..
@@ -165,7 +169,7 @@ fun wrResultMask(arch: U32, nInt: U32, nVec: U32): U64 {
 }
 
 fun wrAbiResults(a: &mut WrAbi, nInt: U32, nVec: U32) { a.retMask = wrResultMask(a.arch, nInt, nVec) }
-fun wrAbiKeep(a: &mut WrAbi, keep: U64) { if (a.arch == ARCH_A64) { a.calleeMask = a.calleeMask | (keep & WR_KEEPABLE) } }
+fun wrAbiKeep(a: &mut WrAbi, keep: U64) { a.calleeMask = a.calleeMask | (keep & wrKeepable(a.arch)) }
 fun wrAbiStackArgs(a: &mut WrAbi, bytes: U32) { a.stackArgs = bytes }
 fun wrAbiObjects(a: &mut WrAbi, lo: U32, hi: U32) {
   a.objLo = lo
@@ -362,8 +366,8 @@ fun wrCallEffect(r: &mut ReplayState, t: &WeaveTables, pc: U64): U64 {
 // the keep set stated for the call effect e
 fun wrCallKeep(r: &ReplayState, t: &WeaveTables, e: U64): U64 {
   val k = e + 1u64
-  if (r.arch != ARCH_A64 || k >= wtNumEffects(t) || weKind(weTail(t, k)) != WE_KEEP || weSite(t, k) != weSite(t, e)) { return 0u64 }
-  (weResource(t, k).toU64() | (weOffset(t, k).toU64() << 32u64)) & WR_KEEPABLE
+  if (k >= wtNumEffects(t) || weKind(weTail(t, k)) != WE_KEEP || weSite(t, k) != weSite(t, e)) { return 0u64 }
+  (weResource(t, k).toU64() | (weOffset(t, k).toU64() << 32u64)) & wrKeepable(r.arch)
 }
 
 // is there a call-kind effect at `pc` (the lifter and the tail-call test; no cursor movement)
@@ -580,7 +584,7 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
       if (c == 0xFFFFFFFFu64) { return wrFail(r, WX_EFFECT, 0u32, 0u32, 0u32) }
       // the unit answers for its own keep set after the callee ran, too
       if (weKind(weTail(t, c)) != WE_EXIT) {
-        val lost = abi.calleeMask & abi.callKillMask & ~WR_LR & ~wrCallKeep(r, t, c)
+        val lost = abi.calleeMask & abi.callKillMask & ~(if (r.arch == ARCH_A64) { WR_LR } else { 0u64 }) & ~wrCallKeep(r, t, c)
         for (l in 0u32 until 64u32) { if (wrMaskHas(lost, l)) { return wrFail(r, WX_CALLEE, l, WT_UNDEF, wIncoming(l)) } }
       }
       r.ws.term = TERM_RET
