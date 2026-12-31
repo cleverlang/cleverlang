@@ -780,40 +780,55 @@ partial fun M.isPure(&this, i: U32): Bool {
 @noabort(strict)
 fun isCallOp(op: U8): Bool = op == O_CALL || op == O_CALLI || op == O_SYSCALL
 
+// which fields of an instruction are its value operands, by operation
+const SH_A: U8 = 1u8        // a, unless NONE (b and c are blocks, or nothing)
+const SH_ABC: U8 = 2u8      // a, b and c, each unless NONE
+const SH_LIST: U8 = 3u8     // M.listOperandsInto
+const OPERANDS: Array<U8, 92> = [
+  0, 0, 0, 2, 2, 2, 2, 2, 2, 2,   // nop const param add sub mul udiv sdiv urem srem
+  2, 2, 2, 2, 2, 2, 2, 2, 2, 2,   // and or xor shl lshr ashr rotr rotl umulh smulh
+  2, 2, 2, 2, 2, 2, 2, 2, 2, 2,   // icmp fcmp select zext sext trunc fpext fptrunc uitofp sitofp
+  2, 2, 2, 2, 2, 2, 2, 2, 2, 2,   // fptoui fptosi bitcast fadd fsub fmul fdiv fneg fsqrt fma
+  2, 2, 2, 1, 2, 0, 0, 0, 1, 3,   // fmin fmax fabs load store gaddr slotaddr vget vset call
+  3, 0, 1, 3, 0, 1, 3, 2, 2, 2,   // syscall br cbr ret trap trapif phi adc adco sbc
+  2, 2, 2, 2, 2, 2, 2, 2, 2, 2,   // sbco clz ctz popcnt bswap splat redadd extract copy umin
+  2, 2, 2, 1, 2, 0, 3, 2, 2, 2,   // umax redxor insert res2 vcmpeq faddr calli vcmgt vcmhi vbsl
+  2, 2, 0, 2, 2, 2, 2, 2, 2, 2,   // vtbl1 vbitmask fence atadd atsub atand ator atxor atxchg atcas
+  1, 2   // atld atst
+]
+
 // the operand list of i (value operands, in order): a, b, c (when they are values), call args,
 // phi values
 partial fun M.operandsInto(&this, i: U32, r: &mut Buf<U32>) {
   r.clear()
   val ii = i.toU64()
+  val sh = OPERANDS[this.iOp[ii].toU64()]
+  if (sh == 0u8) { return }
+  if (sh == SH_LIST) { this.listOperandsInto(ii, r); return }
+  val a = this.iA[ii]
+  if (a != NONE) { r.push(a) }
+  if (sh == SH_A) { return }
+  val b = this.iB[ii]
+  if (b != NONE) { r.push(b) }
+  val c = this.iC[ii]
+  if (c != NONE) { r.push(c) }
+}
+// those of an operation with a list
+partial fun M.listOperandsInto(&this, ii: U64, r: &mut Buf<U32>) {
   val op = this.iOp[ii]
+  val l = this.iX[ii]
+  val n = this.listLen(l)
   if (op == O_PHI) {
-    val l = this.iX[ii]
-    val n = this.listLen(l) / 2u64
-    for (k in 0u64 until n) { r.push(this.listAt(l, 2u64 * k + 1u64)) }
+    for (k in 0u64 until n / 2u64) { r.push(this.listAt(l, 2u64 * k + 1u64)) }
     return
   }
-  if (op == O_CALL || op == O_SYSCALL || op == O_CALLI) {
-    if (op == O_CALLI) { r.push(this.iA[ii]) }
-    val l = this.iX[ii]
-    for (k in 0u64 until this.listLen(l)) { r.push(this.listAt(l, k)) }
-    return
-  }
-  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR || op == O_FENCE) { return }
-  if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2 || op == O_ATLD) {
-    if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
-    return
-  }
+  if (op == O_CALLI) { r.push(this.iA[ii]) }
   if (op == O_RET) {
     if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
     if (this.iB[ii] != NONE) { r.push(this.iB[ii]) }
     // several results (a tuple): all of them in the list x
-    val l = this.iX[ii]
-    for (k in 0u64 until this.listLen(l)) { r.push(this.listAt(l, k)) }
-    return
   }
-  if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
-  if (this.iB[ii] != NONE) { r.push(this.iB[ii]) }
-  if (this.iC[ii] != NONE) { r.push(this.iC[ii]) }
+  for (k in 0u64 until n) { r.push(this.listAt(l, k)) }
 }
 partial fun M.operands(&this, i: U32): Buf<U32> {
   var r = Buf<U32>()
@@ -940,17 +955,30 @@ partial fun M.useCounts(&this, f: U32): Buf<U32> {
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
-      this.operandsInto(i, ops)
-      for (j in 0u64 until ops.len) {
-        if (ops[j] != NONE) {
-          val o = this.li(ops[j].toU64())
-          uses[o] = uses[o] +% 1u32
+      // (M.operandsInto, without the list)
+      val ii = i.toU64()
+      val sh = OPERANDS[this.iOp[ii].toU64()]
+      if (sh == SH_LIST) {
+        ops.clear()
+        this.listOperandsInto(ii, ops)
+        for (j in 0u64 until ops.len) { this.countUse(uses, ops[j]) }
+      } else if (sh != 0u8) {
+        this.countUse(uses, this.iA[ii])
+        if (sh == SH_ABC) {
+          this.countUse(uses, this.iB[ii])
+          this.countUse(uses, this.iC[ii])
         }
       }
-      i = this.iNext[i.toU64()]
+      i = this.iNext[ii]
     }
   }
   uses
+}
+partial fun M.countUse(&this, uses: &mut Buf<U32>, v: U32) {
+  if (v != NONE) {
+    val o = this.li(v.toU64())
+    uses[o] = uses[o] +% 1u32
+  }
 }
 
 partial fun M.err(&mut this, msg: &Bytes) {

@@ -1,0 +1,86 @@
+package v9doperands
+
+import nat.*
+
+// M.operandsInto reads a table (OPERANDS, lib/nat/src/ir.clvr). Here is the ladder of tests it replaced, and both
+// see every operation with every mix of operands and NONE, equal operands, and lists of 0 to 6 values.
+// Prints what it compared, and leaves with 1 at a difference.
+
+partial fun byLadder(m: &M, i: U32, r: &mut Buf<U32>) {
+  r.clear()
+  val ii = i.toU64()
+  val op = m.iOp[ii]
+  if (op == O_PHI) {
+    val l = m.iX[ii]
+    val n = m.listLen(l) / 2u64
+    for (k in 0u64 until n) { r.push(m.listAt(l, 2u64 * k + 1u64)) }
+    return
+  }
+  if (op == O_CALL || op == O_SYSCALL || op == O_CALLI) {
+    if (op == O_CALLI) { r.push(m.iA[ii]) }
+    val l = m.iX[ii]
+    for (k in 0u64 until m.listLen(l)) { r.push(m.listAt(l, k)) }
+    return
+  }
+  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR || op == O_FENCE) { return }
+  if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2 || op == O_ATLD) {
+    if (m.iA[ii] != NONE) { r.push(m.iA[ii]) }
+    return
+  }
+  if (op == O_RET) {
+    if (m.iA[ii] != NONE) { r.push(m.iA[ii]) }
+    if (m.iB[ii] != NONE) { r.push(m.iB[ii]) }
+    // several results (a tuple): all of them in the list x
+    val l = m.iX[ii]
+    for (k in 0u64 until m.listLen(l)) { r.push(m.listAt(l, k)) }
+    return
+  }
+  if (m.iA[ii] != NONE) { r.push(m.iA[ii]) }
+  if (m.iB[ii] != NONE) { r.push(m.iB[ii]) }
+  if (m.iC[ii] != NONE) { r.push(m.iC[ii]) }
+}
+
+partial fun same(a: &Buf<U32>, b: &Buf<U32>): Bool {
+  if (a.len != b.len) { return false }
+  for (k in 0u64 until a.len) { if (a[k] != b[k]) { return false } }
+  true
+}
+
+partial fun main(io: Io): U8 {
+  var m = newM()
+  var lists = Buf<U32>()
+  lists.push(0u32)       // no list
+  for (n in 1u64 until 7u64) {
+    var xs = Buf<U32>()
+    for (k in 0u64 until n) { xs.push(if (k == 3u64) 5u32 else (k + 5u64).truncU32()) }     // 5 6 7 5 9 10
+    val l = m.newList(xs)
+    lists.push(l)
+  }
+  val vals: Array<U32, 3> = [NONE, 5u32, 6u32]
+  var old = Buf<U32>()
+  var got = Buf<U32>()
+  var bad = 0u64
+  var n = 0u64
+  for (op in 0u64 until O_COUNT.toU64()) {
+    for (mix in 0u64 until 27u64) {
+      for (l in 0u64 until lists.len) {
+        val i = m.mkInst(op.truncU8(), T_I64, vals[mix % 3u64], vals[mix / 3u64 % 3u64], vals[mix / 9u64], 0u64, lists[l])
+        byLadder(m, i, old)
+        m.operandsInto(i, got)          // (into what the last one left there)
+        val fresh = m.operands(i)       // (into an empty buffer)
+        n = n + 1u64
+        if (!same(old, got) || !same(old, fresh)) {
+          if (bad < 9u64) { io.out.println("operation ${op}, operands ${mix}, list ${l}: ${got.len} values, not ${old.len}") }
+          bad = bad + 1u64
+        }
+      }
+    }
+  }
+  // no operands, into an empty buffer (the empty literal)
+  var none = Buf<U32>()
+  val br = m.mkInst(O_BR, T_VOID, NONE, 3u32, NONE, 0u64, 0u32)
+  m.operandsInto(br, none)
+  if (none.len != 0u64) { io.out.println("operands of a branch"); bad = bad + 1u64 }
+  io.out.println("${n} instructions, ${bad} differ")
+  if (bad == 0u64) 0u8 else 1u8
+}

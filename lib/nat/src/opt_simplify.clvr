@@ -450,6 +450,9 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       return if (op == O_ADC) a else this.before(i, O_CONST, T_I1, NONE, NONE, 0u64)
     }
   }
+  if (op == O_ICMP && bc && bv == 0u64 && (this.iImm[ii] == CC_EQ || this.iImm[ii] == CC_NE) && this.iOp[a.toU64()] == O_ADD && this.notZero(a)) {
+    return this.before(i, O_CONST, T_I1, NONE, NONE, if (this.iImm[ii] == CC_NE) 1u64 else 0u64)
+  }
   if (op == O_ICMP && a == b) {
     val cc = this.iImm[ii]
     val r = cc == CC_EQ || cc == CC_ULE || cc == CC_UGE || cc == CC_SLE || cc == CC_SGE
@@ -894,7 +897,8 @@ data Mem(
   val fn: U32,
   val core: U32,       // M.reserveOf
   val blkW: Buf<U8>,   // per block: 1 stores or helpers, 2 any other call
-  val hnd: Buf<U8>     // per local value number: 1 surely a handle, for a length was read of it or it went to clv_buf_reserve
+  val hnd: Buf<U8>,    // per local value number: 1 surely a handle, for a length was read of it or it went to clv_buf_reserve
+  val own: Buf<U32>    // per local value number: the block of M.ownBlocks that it points into + 1 (empty: there is none)
 )
 partial fun M.known(&this, mm: &Mem, v: U32): Bool =
   this.isBuf(mm.core, v) || (this.li(v.toU64()) < mm.hnd.len && mm.hnd[this.li(v.toU64())] != 0u8)
@@ -913,11 +917,144 @@ partial fun M.homeOf(&this, mm: &Mem, q: U32): U32 {
 partial fun M.tame(&this, mm: &Mem, r: U32): Bool =
   this.iOp[r.toU64()] == O_SLOTADDR || this.isNoaliasParam(mm.fn, r) || this.known(mm, r)
 
+// ---- blocks that never leave the function ----
+//
+// A block from the runtime's allocator whose address stays here: it is only the base of loads and stores, it is
+// compared, filled, copied and returned (after which nothing comes), and it goes to the calls that free it.
+// Until then nobody else can write it: no callee, no other thread, no store through another address. So its
+// header reads as this function wrote it: a count of 1 that was stored is known by that store, never by the
+// name of the function the block came from.
+//
+// Only the end of an arena frees a block without its address. It spares what was there before that arena began.
+
+// the function numbers of the runtime's allocators
+partial fun M.flowAllocs(&this): Array<U32, 5> =
+  [this.findFn(b"__rt_flow_alloc"), this.findFn(b"__rt_flow_take"), this.findFn(b"__rt_flow_new_mt"), this.findFn(b"__rt_flow_new"), this.findFn(b"__rt_flow_fresh")]
+partial fun M.callsFn(&this, i: U32, g: U32): Bool = g != NONE && this.iOp[i.toU64()] == O_CALL && this.iImm[i.toU64()] == g.toU64()
+partial fun M.isFlowAlloc(&this, al: &Array<U32, 5>, i: U32): Bool {
+  if (this.iOp[i.toU64()] != O_CALL) { return false }
+  for (k in 0u64 until 5u64) { if (this.callsFn(i, al[k])) { return true } }
+  false
+}
+// Mem.own of f, whose blocks are bs
+partial fun M.ownBlocks(&this, f: U32, c: &Cfg): Buf<U32> {
+  var own = Buf<U32>()
+  if (this.regs[R_OPT] < 2u64 || this.isRtFn(f)) { return own }
+  var some = false
+  if ((this.fn_flags[f.toU64()] & HAS_CALLS) == 0u64) { return own }
+  val al = this.flowAllocs()
+  if (al[0] == NONE) { return own }
+  for (k in 0u64 until c.rpo.len) {
+    var i = this.bFirst[c.rpo[k].toU64()]
+    while (i != NONE && !some) {
+      if (this.isFlowAlloc(al, i)) { some = true }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  if (!some) { return own }
+  val uses = this.useCounts(f)
+  own = Buf<U32>.zeros(this.nLoc(f))
+  var out = Buf<U8>.zeros(this.nLoc(f))      // of a block: its address leaves
+  val release = this.findFn(b"__rt_flow_release")
+  // definitions before uses, but for phis: a block is one allocation, or the join of allocations nobody else uses
+  for (k in 0u64 until c.rpo.len) {
+    var i = this.bFirst[c.rpo[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      if (this.isFlowAlloc(al, i)) { own[this.li(ii)] = i + 1u32 }
+      else if (op == O_PHI && this.iTy[ii] == T_I64) {
+        val l = this.iX[ii]
+        var all = true
+        for (q in 0u64 until this.listLen(l) / 2u64) {
+          val v = this.listAt(l, 2u64 * q + 1u64)
+          if (!this.isFlowAlloc(al, v) || uses[this.li(v.toU64())] != 1u32) { all = false }
+        }
+        if (all) { own[this.li(ii)] = i + 1u32 }
+      }
+      else if ((op == O_ADD || op == O_SUB) && this.iTy[ii] == T_I64) {
+        val x = own[this.li(this.iA[ii].toU64())]
+        val y = own[this.li(this.iB[ii].toU64())]
+        if (x != 0u32 && y == 0u32) { own[this.li(ii)] = x }
+        else if (y != 0u32 && x == 0u32 && op == O_ADD) { own[this.li(ii)] = y }
+      }
+      i = this.iNext[ii]
+    }
+  }
+  var ops = Buf<U32>()
+  for (k in 0u64 until c.rpo.len) {
+    var i = this.bFirst[c.rpo[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      val stays = op == O_LOAD || op == O_ICMP || op == O_RET || this.memCall(i) != 0u64 || ((op == O_ADD || op == O_SUB) && own[this.li(ii)] != 0u32) ||
+        (op == O_PHI && own[this.li(ii)] == i + 1u32) || this.callsFn(i, release) || this.dropsBuf(i)
+      this.operandsInto(i, ops)
+      for (q in 0u64 until ops.len) {
+        if (ops[q] != NONE) {
+          val o = own[this.li(ops[q].toU64())]
+          // (of a store the address may be one, the value not)
+          if (o != 0u32 && !stays && !(op == O_STORE && q == 1u64)) { out[this.li((o - 1u32).toU64())] = 1u8 }
+        }
+      }
+      i = this.iNext[ii]
+    }
+  }
+  for (l in 0u64 until own.len) { if (own[l] != 0u32 && out[this.li((own[l] - 1u32).toU64())] != 0u8) { own[l] = 0u32 } }
+  own
+}
+// is i a call of clv_buf_drop? Known by its place behind clv_buf_reserve, as in M.reserveOf.
+partial fun M.dropsBuf(&this, i: U32): Bool {
+  if (this.iOp[i.toU64()] != O_CALL) { return false }
+  val g = this.iImm[i.toU64()]
+  g >= 2u64 && g < this.fName.len && this.fRet[g] == T_VOID && this.fNPar[g] == 1u32 && this.named(g, b"clv_buf_drop", true) &&
+    this.named(g - 1u64, b"clv_buf_reserve", true) && this.named(g - 2u64, b"clv_buf_allocu", true) && this.fRet[g - 1u64] == T_I64 && this.fRet[g - 2u64] == T_I64
+}
+// the block of M.ownBlocks that v points into, or NONE
+partial fun M.ownOf(&this, mm: &Mem, v: U32): U32 {
+  if (mm.own.len == 0u64) { return NONE }
+  val l = this.li(v.toU64())
+  if (l < mm.own.len && mm.own[l] != 0u32) mm.own[l] - 1u32 else NONE
+}
+// may s, a store or call, change what load i reads of block o? (i reads at its address plus a constant.)
+partial fun M.disturbsOwn(&this, mm: &Mem, c: &Cfg, s: U32, i: U32, o: U32): Bool {
+  val si = s.toU64()
+  val op = this.iOp[si]
+  if (op == O_STORE) {
+    val q = this.iB[si]
+    if (this.ownOf(mm, q) != o) { return false }
+    if (this.iA[i.toU64()] == o && this.iImm[i.toU64()] < LH_SIZE && this.iOp[q.toU64()] == O_ADD && this.iA[q.toU64()] == o && !this.isC(this.iB[q.toU64()]) && this.iImm[si] >= LH_SIZE) {
+      return false       // an element, and i reads the header
+    }
+    return q != this.iA[i.toU64()] || this.clobbers(mm.fn, s, i)
+  }
+  if (op != O_CALL) { return true }
+  val l = this.iX[si]
+  if (this.memCall(s) != 0u64) {
+    // writes from its first argument on
+    val to = this.listAt(l, 0u64)
+    if (this.ownOf(mm, to) != o) { return false }
+    return !(this.iA[i.toU64()] == o && this.iImm[i.toU64()] < LH_SIZE && this.iOp[to.toU64()] == O_ADD && this.iA[to.toU64()] == o &&
+             this.isC(this.iB[to.toU64()]) && this.cv(this.iB[to.toU64()]) >= LH_SIZE && this.cv(this.iB[to.toU64()]) < (1u64 << 40u64))
+  }
+  for (k in 0u64 until this.listLen(l)) { if (this.ownOf(mm, this.listAt(l, k)) == o) { return true } }
+  if (!this.callsFn(s, this.findFn(b"__rt_flow_exit"))) { return false }
+  // the end of the arena that `mark` began
+  val mark = this.listAt(l, 0u64)
+  if (!this.callsFn(mark, this.findFn(b"__rt_flow_enter")) || this.iBlk[mark.toU64()] == NONE) { return true }
+  if (this.iBlk[mark.toU64()] != this.iBlk[o.toU64()]) { return !this.dominates(c, this.iBlk[o.toU64()], this.iBlk[mark.toU64()]) }
+  var x = this.iPrev[mark.toU64()]
+  while (x != NONE && x != o) { x = this.iPrev[x.toU64()] }
+  x != o
+}
+
 // may instruction s (any) change what load i reads?
-partial fun M.disturbs(&this, mm: &Mem, s: U32, i: U32, what: U8): Bool {
+partial fun M.disturbs(&this, mm: &Mem, c: &Cfg, s: U32, i: U32, what: U8): Bool {
   val op = this.iOp[s.toU64()]
   val ii = i.toU64()
   val a = this.iA[ii]
+  val mine = this.ownOf(mm, a)
+  if (mine != NONE) { return this.disturbsOwn(mm, c, s, i, mine) }
   val word0 = this.iImm[ii] == 0u64 && this.iTy[ii] == T_I64 && what != SE_CELL
   if (op == O_STORE) {
     if (word0 && this.isBuf(mm.core, a)) { return this.writesCount(mm.core, s) }
@@ -945,11 +1082,12 @@ partial fun M.disturbs(&this, mm: &Mem, s: U32, i: U32, what: U8): Bool {
 partial fun M.quiet(&this, mm: &Mem, c: &Cfg, from: U32, top: U32, i: U32, what: U8): Bool {
   var fuel = 256u64
   val end = this.iBlk[i.toU64()]
-  if (top == end && !this.quietIn(mm, from, i, i, what, fuel)) { return false }
+  if (top == end && !this.quietIn(mm, c, from, i, i, what, fuel)) { return false }
   if (top == end) { return true }
-  if (!this.quietIn(mm, this.bFirst[end.toU64()], i, i, what, fuel) || !this.quietIn(mm, from, NONE, i, what, fuel)) { return false }
+  if (!this.quietIn(mm, c, this.bFirst[end.toU64()], i, i, what, fuel) || !this.quietIn(mm, c, from, NONE, i, what, fuel)) { return false }
   var vis = Buf<U32>()
   var work = Buf<U32>()
+  val mine = this.ownOf(mm, this.iA[i.toU64()]) != NONE
   work.push(end)
   while (work.len > 0u64) {
     val x = this.lb(work[work.len - 1u64].toU64())
@@ -958,8 +1096,8 @@ partial fun M.quiet(&this, mm: &Mem, c: &Cfg, from: U32, top: U32, i: U32, what:
       val p = c.preds[c.pStart[x].toU64() + q]
       if (p != top && c.rpoIdx[this.lb(p.toU64())] != NONE && !hasU32(vis, p)) {
         val w = mm.blkW[this.lb(p.toU64())]
-        if (w == 2u8 || vis.len >= 24u64) { return false }
-        if (w == 1u8 && !this.quietIn(mm, this.bFirst[p.toU64()], NONE, i, what, fuel)) { return false }
+        if ((w == 2u8 && !mine) || vis.len >= 24u64) { return false }
+        if (w != 0u8 && !this.quietIn(mm, c, this.bFirst[p.toU64()], NONE, i, what, fuel)) { return false }
         vis.push(p)
         work.push(p)
       }
@@ -967,13 +1105,13 @@ partial fun M.quiet(&this, mm: &Mem, c: &Cfg, from: U32, top: U32, i: U32, what:
   }
   true
 }
-partial fun M.quietIn(&this, mm: &Mem, from: U32, end: U32, i: U32, what: U8, fuel: &mut U64): Bool {
+partial fun M.quietIn(&this, mm: &Mem, c: &Cfg, from: U32, end: U32, i: U32, what: U8, fuel: &mut U64): Bool {
   var s = from
   while (s != NONE && s != end) {
     if (fuel == 0u64) { return false }
     fuel = fuel - 1u64
     val op = this.iOp[s.toU64()]
-    if ((op == O_STORE || wmemBarrier(op)) && this.disturbs(mm, s, i, what)) { return false }
+    if ((op == O_STORE || wmemBarrier(op)) && this.disturbs(mm, c, s, i, what)) { return false }
     s = this.iNext[s.toU64()]
   }
   s == end
@@ -1009,19 +1147,19 @@ partial fun M.isOwnedJoin(&this, mm: &Mem, c: &Cfg, p: U32, probe: U32, real: Bo
       // (a copy shares the elements: that changes their counts, not its own)
       while (from != NONE && this.isPure(from)) { from = this.iNext[from.toU64()] }
       if (from != NONE && this.sharesItems(mm.core, from) && this.listAt(this.iX[from.toU64()], 0u64) == v) { from = this.iNext[from.toU64()] }
-      if (!this.quietIn(mm, from, NONE, probe, SE_OWN, fuel)) { return false }
+      if (!this.quietIn(mm, c, from, NONE, probe, SE_OWN, fuel)) { return false }
     } else {
       // from the test at once, or through a block without effects
       var to = b
       if (this.iOp[this.bLast[x.toU64()].toU64()] == O_BR) {
-        if (c.pCnt[this.lb(x.toU64())] != 1u32 || !this.quietIn(mm, this.bFirst[x.toU64()], NONE, probe, SE_OWN, fuel)) { return false }
+        if (c.pCnt[this.lb(x.toU64())] != 1u32 || !this.quietIn(mm, c, this.bFirst[x.toU64()], NONE, probe, SE_OWN, fuel)) { return false }
         to = x
         x = c.preds[c.pStart[this.lb(x.toU64())].toU64()]
       }
       val t = this.bLast[x.toU64()].toU64()
       if (this.iOp[t] != O_CBR || this.iB[t] != to || this.iC[t] == to) { return false }
       val rc = this.countIsOne(this.iA[t], v)
-      if (rc == NONE || this.iBlk[rc.toU64()] != x || !this.quietIn(mm, this.iNext[rc.toU64()], NONE, probe, SE_OWN, fuel)) { return false }
+      if (rc == NONE || this.iBlk[rc.toU64()] != x || !this.quietIn(mm, c, this.iNext[rc.toU64()], NONE, probe, SE_OWN, fuel)) { return false }
     }
   }
   true
@@ -1067,7 +1205,7 @@ partial fun M.joinCell(&this, mm: &Mem, c: &Cfg, p: U32): U32 {
     st = this.iNext[st.toU64()]
   }
   var fuel = 96u64
-  if (st == NONE || !this.quietIn(mm, this.iNext[st.toU64()], NONE, h, SE_CELL, fuel) || !this.quietIn(mm, this.iNext[hi], NONE, h, SE_CELL, fuel)) { return NONE }
+  if (st == NONE || !this.quietIn(mm, c, this.iNext[st.toU64()], NONE, h, SE_CELL, fuel) || !this.quietIn(mm, c, this.iNext[hi], NONE, h, SE_CELL, fuel)) { return NONE }
   h
 }
 
@@ -1132,7 +1270,6 @@ partial fun M.gvn(&mut this, f: U32): U64 {
 
 // (c becomes the blocks of f; none changes)
 partial fun M.gvnIn(&mut this, f: U32, c: &mut Cfg): U64 {
-  var ops = Buf<U32>()
   this.computeCfg(f, c)
   val cowFn = this.findFn(b"__rt_buf_cow")
   val cloneFn = this.findFn(b"__rt_buf_clone")
@@ -1156,7 +1293,7 @@ partial fun M.gvnIn(&mut this, f: U32, c: &mut Cfg): U64 {
     }
   }
   val deep = !this.isRtFn(f)
-  var mm = Mem(f, core, blkW, hnd)
+  var mm = Mem(f, core, blkW, hnd, this.ownBlocks(f, c))
   var sn = Seen(filled32(256u64, NONE), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>())
   var stSeen = Buf<U64>()
   var ones = 0u64
@@ -1222,14 +1359,7 @@ partial fun M.gvnIn(&mut this, f: U32, c: &mut Cfg): U64 {
         val nx = this.iNext[i.toU64()]
         val ii = i.toU64()
         // operands through replacements
-        this.operandsInto(i, ops)
-        for (k in 0u64 until ops.len) {
-          val o = ops[k]
-          if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != 0u32) {
-            val r = repl[this.li(o.toU64())] - 1u32
-            this.replaceIn(i, o, r)
-          }
-        }
+        if (removed > 0u64) { this.fwdOperands(repl, i) }
         val op = this.iOp[ii]
         if (op == O_STORE) {
           nextMemGen = nextMemGen + 1u64
@@ -1328,6 +1458,8 @@ partial fun M.gvnIn(&mut this, f: U32, c: &mut Cfg): U64 {
           }
           if (isLoad && deep && found == NONE) {
             found = this.seenValue(mm, c, sn, i)
+            // (the tests of a count, and the code behind them, go at once)
+            if (found != NONE && this.isC(found) && this.iImm[ii] == 0u64 && this.ownOf(mm, a) == a) { ones = ones + 1u64 }
             if (found == NONE && this.loadsOne(mm, c, i)) {
               found = this.before(i, O_CONST, T_I64, NONE, NONE, 1u64)
               ones = ones + 1u64
@@ -1359,29 +1491,85 @@ partial fun M.gvnIn(&mut this, f: U32, c: &mut Cfg): U64 {
     }
   }
   // phi operands (in other blocks) through replacements
-  val bs = this.liveBlocks(f)
-  for (k in 0u64 until bs.len) {
-    var i = this.bFirst[bs[k].toU64()]
-    while (i != NONE) {
-      this.operandsInto(i, ops)
-      for (q in 0u64 until ops.len) {
-        var o = ops[q]
-        if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != 0u32) {
-          var r = repl[this.li(o.toU64())] - 1u32
-          while (this.li(r.toU64()) < repl.len && repl[this.li(r.toU64())] != 0u32) { r = repl[this.li(r.toU64())] - 1u32 }
-          this.replaceIn(i, o, r)
-        }
-      }
-      i = this.iNext[i.toU64()]
-    }
-  }
+  if (removed > 0u64) { this.fwdFinish(f, repl) }
   this.regs[R_GVN] = this.regs[R_GVN] + removed
   if (ones > 0u64 && this.sccp(f)) {
     // the tests of these counts are gone, and with them blocks
     val ph = this.simplifyPhis(f)
     this.computeCfg(f, c)
   }
+  if (core != NONE && this.regs[R_TARGET] == 1u64 && this.splitReserves(f, core, c) > 0u64) { this.computeCfg(f, c) }
   removed
+}
+
+// ---- the test in front of clv_buf_reserve, on x86-64 ----
+//
+//     if ((h.count == 1) & (need <= h.capacity)) { h } else { clv_buf_reserve(h, need, ..) }
+//
+// As one condition it takes two setcc and an and. As two branches to the one slow side it is two compares with
+// memory. (ARM64 joins the compares with ccmp, and keeps the one.) The room is tested first: where it is
+// enough for something, h is no empty literal, which may be all that the test of the count was good for
+// (M.realAt). Count and capacity of a buffer are public, and the call says that they are these. The branches of
+// a function with secrets stay as they are all the same.
+partial fun M.splitReserves(&mut this, f: U32, core: U32, c: &Cfg): U64 {
+  if ((this.fFlags[f.toU64()] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { return 0u64 }
+  var n = 0u64
+  var uses = Buf<U32>()
+  for (k in 0u64 until c.rpo.len) {
+    val b = c.rpo[k]
+    val t = this.bLast[b.toU64()]
+    if (t == NONE || this.iOp[t.toU64()] != O_CBR || this.iOp[this.iA[t.toU64()].toU64()] != O_AND) { continue }
+    val both = this.iA[t.toU64()]
+    val fast = this.iB[t.toU64()]
+    val slow = this.iC[t.toU64()]
+    if (this.iBlk[both.toU64()] != b || fast == slow || c.pCnt[this.lb(slow.toU64())] != 1u32) { continue }
+    var call = this.bFirst[slow.toU64()]
+    if (call != NONE && this.iOp[call.toU64()] == O_PHI) { continue }      // (it would need a value for the new edge)
+    while (call != NONE && this.isPure(call)) { call = this.iNext[call.toU64()] }
+    if (call == NONE || !this.grows(core, call)) { continue }
+    val h = this.listAt(this.iX[call.toU64()], 0u64)
+    val need = this.listAt(this.iX[call.toU64()], 1u64)
+    var uniq = this.iA[both.toU64()]
+    var room = this.iB[both.toU64()]
+    if (this.iOp[uniq.toU64()] != O_ICMP || this.iOp[room.toU64()] != O_ICMP) { continue }
+    if (this.countIsOne(uniq, h) == NONE) {
+      val x = uniq
+      uniq = room
+      room = x
+    }
+    val rc = this.countIsOne(uniq, h)
+    if (rc == NONE || this.iImm[room.toU64()] != CC_ULE || this.iA[room.toU64()] != need || !this.isWord(this.iB[room.toU64()], h, 16u64)) { continue }
+    if (uses.len == 0u64) { uses = this.useCounts(f) }
+    val cap = this.iB[room.toU64()]
+    if (uses[this.li(both.toU64())] != 1u32 || uses[this.li(uniq.toU64())] != 1u32 || uses[this.li(room.toU64())] != 1u32 ||
+        this.iBlk[uniq.toU64()] != b || this.iBlk[room.toU64()] != b) { continue }
+    // Each compare goes next to its branch, and its load with it when nothing in between writes.
+    val rcToo = uses[this.li(rc.toU64())] == 1u32 && this.iBlk[rc.toU64()] == b && this.readsOn(rc, t)
+    val capToo = uses[this.li(cap.toU64())] == 1u32 && this.iBlk[cap.toU64()] == b && this.readsOn(cap, t)
+    val next = this.newBlock(f)
+    if (rcToo) { this.unlink(rc); this.append(next, rc) }
+    this.unlink(uniq)
+    this.append(next, uniq)
+    this.cbr(next, uniq, fast, slow)
+    if (capToo) { this.unlink(cap); this.insertBefore(t, cap) }
+    this.unlink(room)
+    this.insertBefore(t, room)
+    this.iA[t.toU64()] = room
+    this.iB[t.toU64()] = next
+    this.remove(both)
+    this.renamePhiPred(fast, b, next)
+    n = n + 1u64
+  }
+  n
+}
+// Does nothing write memory from i to t, further on in its block?
+partial fun M.readsOn(&this, i: U32, t: U32): Bool {
+  var x = this.iNext[i.toU64()]
+  while (x != NONE && x != t) {
+    if (this.iOp[x.toU64()] == O_STORE || wmemBarrier(this.iOp[x.toU64()])) { return false }
+    x = this.iNext[x.toU64()]
+  }
+  x == t
 }
 
 // the memory generation a load was numbered in (kept in its iX field, unused by loads)

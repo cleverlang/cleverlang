@@ -1,0 +1,243 @@
+// Programs for three changes that rest on who owns a block. v9_d_ownership.py compares their results at every
+// level, and looks at the code.
+//   the test in front of clv_buf_reserve, two branches on x86-64 (opt_simplify.clvr, splitReserves)
+//   drops that cannot reach the worklist (heap_enum.clvr, mfDropKinds)
+//   blocks that never leave a function (opt_simplify.clvr, ownBlocks)
+
+partial fun sum(b: &Buf<U64>): U64 {
+  var s = b.len
+  for (i in 0u64 until b.len) { s = s *% 31u64 +% b[i] }
+  s
+}
+
+// ---- reserve ----
+// from the empty literal, over every capacity up to n
+partial fun grow(n: U64): U64 {
+  var b = Buf<U64>()
+  var s = 0u64
+  for (i in 0u64 until n) { b.push(i *% 7u64); s = s *% 3u64 +% b.len +% b[i / 2u64] }
+  s +% sum(b)
+}
+// room for exactly n, then `more` over it
+partial fun exactFit(n: U64, more: U64): U64 {
+  var b = Buf<U64>.withCapacity(n)
+  for (i in 0u64 until n + more) { b.push(i + 1u64) }
+  sum(b)
+}
+// a second handle: whoever writes gets a copy, with room or without
+partial fun sharedPush(n: U64, room: U64): U64 {
+  var a = Buf<U64>.withCapacity(n + room)
+  for (i in 0u64 until n) { a.push(i) }
+  val b = a.share()
+  a.push(100u64)
+  a.push(101u64)
+  sum(a) *% 1000003u64 +% sum(b)
+}
+partial fun pushSelf(n: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  val b = a.share()
+  a.append(b)
+  a.append(b)
+  sum(a) +% b.len
+}
+partial fun pushBoth(a: &mut Buf<U64>, b: &mut Buf<U64>, x: U64) { a.push(x); b.push(x + 1u64); a.push(x + 2u64) }
+partial fun sharedCells(n: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  var b = a.share()
+  for (i in 0u64 until 3u64) { pushBoth(a, b, i) }
+  sum(a) *% 1000003u64 +% sum(b)
+}
+partial fun cutAndGrow(n: U64, k: U64): U64 {
+  var a = Buf<U64>()
+  for (i in 0u64 until n) { a.push(i) }
+  val keep = a.share()
+  a.truncate(k)
+  a.push(9u64)
+  a.resize(n + 2u64, 4u64)
+  sum(a) *% 31u64 +% sum(keep)
+}
+@cold
+partial fun pushOnto(b: &mut Buf<U64>, x: U64) { b.push(x) }
+partial fun pushCalls(n: U64): U64 {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { pushOnto(b, i) }
+  sum(b)
+}
+
+// ---- drops ----
+enum Val {
+  Nil,
+  Int(val x: U64),
+  Text(val b: Buf<U8>),
+  Blob(val b: Buf<U8>),
+  Pair(val n: U64, val b: Buf<U8>),
+  Two(val a: Buf<U8>, val b: Buf<U8>)
+}
+data Row(val id: U64, val v: Val)
+enum Tree {
+  Leaf(val x: U64),
+  Node(val l: Tree, val r: Tree),
+  Many(val kids: Buf<Val>, val rest: Tree)
+}
+partial fun bytes(n: U64, x: U64): Buf<U8> {
+  var b = Buf<U8>()
+  for (i in 0u64 until n) { b.push((x + i).truncU8()) }
+  b
+}
+partial fun value(k: U64, x: U64): Val {
+  val t = k % 6u64
+  if (t == 0u64) { return Val.Nil }
+  if (t == 1u64) { return Val.Int(x) }
+  if (t == 2u64) { return Val.Text(bytes(x % 40u64, x)) }
+  if (t == 3u64) { return Val.Blob(bytes(x % 70u64, x)) }
+  if (t == 4u64) { return Val.Pair(x, bytes(x % 9u64, x)) }
+  Val.Two(bytes(x % 20u64, x), bytes(x % 30u64, x + 1u64))
+}
+@cold
+partial fun weigh(v: &Val): U64 = when (v) {
+  is Val.Nil -> 1u64
+  is Val.Int -> v.x
+  is Val.Text -> v.b.len
+  is Val.Blob -> v.b.len * 3u64
+  is Val.Pair -> v.n + v.b.len
+  is Val.Two -> v.a.len + 5u64 * v.b.len
+}
+// one slot that drops a value of each kind when it takes the next
+partial fun dropEach(n: U64): U64 {
+  var v = Val.Nil
+  var s = 0u64
+  for (i in 0u64 until n) { v = value(i, i); s = s *% 31u64 +% weigh(v) }
+  s
+}
+// the last owner is another one than the first
+partial fun dropShared(n: U64): U64 {
+  var keep = Buf<Val>()
+  var s = 0u64
+  for (i in 0u64 until n) {
+    val v = value(i, i + 11u64)
+    if (i % 3u64 == 0u64) { keep.push(v.share()) }
+    s = s *% 31u64 +% weigh(v)
+  }
+  for (i in 0u64 until keep.len) { s = s *% 31u64 +% weigh(keep[i]) }
+  keep.truncate(keep.len / 2u64)
+  for (i in 0u64 until keep.len) { s = s *% 31u64 +% weigh(keep[i]) }
+  s
+}
+partial fun dropRows(n: U64): U64 {
+  var rows = Buf<Row>()
+  for (i in 0u64 until n) { rows.push(Row(i, value(i, i))) }
+  val old = rows.share()
+  for (i in 0u64 until n) { if (i % 2u64 == 0u64) { rows[i] = Row(i, Val.Int(i)) } }
+  var s = 0u64
+  for (i in 0u64 until n) { s = s *% 31u64 +% weigh(rows[i].v) +% weigh(old[i].v) }
+  s
+}
+// a buffer of buffers: its blocks go on the worklist
+partial fun dropNested(n: U64): U64 {
+  var b = Buf<Buf<Val>>()
+  var s = 0u64
+  for (i in 0u64 until n) {
+    var x = Buf<Val>()
+    for (j in 0u64 until i % 5u64) { x.push(value(j, i)) }
+    b.push(x)
+    s = s +% b[i].len
+    if (i % 7u64 == 6u64) { b.truncate(b.len - 3u64); while (b.len <= i) { b.push(Buf<Val>()) } }
+  }
+  s +% b.len
+}
+// n deep: a drop that called itself would run out of stack
+partial fun dropDeep(n: U64): U64 {
+  var t = Tree.Leaf(1u64)
+  for (i in 0u64 until n) {
+    if (i % 2u64 == 0u64) { t = Tree.Node(t, Tree.Leaf(i)) }
+    else {
+      var kids = Buf<Val>()
+      if (i % 64u64 == 1u64) { kids.push(value(i, i)) }
+      t = Tree.Many(kids, t)
+    }
+  }
+  val other = t.share()
+  t = Tree.Leaf(3u64)
+  val a = if (other is Tree.Leaf) 1u64 else 2u64
+  val u = t.share()
+  a + (if (u is Tree.Leaf) u.x else 0u64)
+}
+// all the memory comes back: many times what the program may have at once
+partial fun noLeak(n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) {
+    val v = Val.Two(bytes(3u64, i), Buf<U8>.zeros(60000u64))
+    val w = v.share()
+    s = s +% weigh(w)
+  }
+  s
+}
+
+// ---- blocks that stay ----
+partial fun ownPlain(n: U64): U64 {
+  var b = Buf<U8>.zeros(1024u64 + (n & 63u64))
+  b[33] = n.truncU8()
+  b[1000] = 7u8
+  b[33].toU64() + b[1000].toU64() + b.len
+}
+partial fun ownArena(n: U64): U64 {
+  var b = Buf<U8>.zeros(100u64 + (n & 7u64))
+  b[3] = n.truncU8()
+  val x = arena {
+    var c = Buf<U8>.zeros(192u64)
+    c[17] = 5u8
+    val y = arena {
+      var d = Buf<U8>.zeros(320u64)
+      d[32] = (n >> 8).truncU8()
+      d[32].toU64() + d.len
+    }
+    c[17] = c[17] + 1u8
+    c[17].toU64() + y
+  }
+  b[4] = 1u8
+  b[3].toU64() + b[4].toU64() + x
+}
+// a second handle in the function, and one that goes elsewhere
+partial fun ownShared(n: U64): U64 {
+  var b = Buf<U8>.zeros(64u64 + (n & 7u64))
+  val c = b.share()
+  b[1] = 9u8
+  b[1].toU64() * 100u64 + c[1].toU64()
+}
+partial fun ownStored(n: U64): U64 {
+  var all = Buf<Buf<U8>>()
+  var b = Buf<U8>.zeros(64u64 + (n & 7u64))
+  all.push(b.share())
+  b[1] = 9u8
+  val c = all[0u64].share()
+  b[2] = 8u8
+  b[1].toU64() * 100u64 + c[1].toU64() + c[2].toU64() + all[0u64][2].toU64()
+}
+partial fun ownResized(n: U64): U64 {
+  var b = Buf<U8>.zeros(16u64 + (n & 7u64))
+  b.resize(n + 500u64, 3u8)
+  b[1] = 9u8
+  val c = b.share()
+  b.resize(5u64, 0u8)
+  b[2] = 1u8
+  b.len + c.len + c[2].toU64() + b[2].toU64()
+}
+partial fun ownLoop(n: U64): U64 {
+  var last = Buf<U8>()
+  var s = 0u64
+  for (i in 0u64 until n) {
+    var b = Buf<U8>.zeros(40u64 + (i & 3u64))
+    b[i & 31u64] = 1u8
+    if (last.len != 0u64) { s = s +% last[(i - 1u64) & 31u64].toU64() }
+    last = b
+    last[0] = 2u8
+  }
+  s +% last.len
+}
+partial fun ownIndex(n: U64, k: U64): U64 {
+  var b = Buf<U8>.zeros(64u64)
+  b[k] = n.truncU8()
+  b[k].toU64() + b.len
+}
