@@ -608,8 +608,7 @@ partial fun Mf.slotCopiesX64(&mut this) {
   val nb = this.bStart.len
   val ns = this.regs[MR_NSPILL]
   val w = (ns + 63u64) / 64u64
-  if (nb * w > SLOTC_WORDS) { return }
-  var any = false
+  if (nb * w > SLOTC_WORDS) { this.idleLoadsX(); return }
   var round = 0u64
   while (round < SLOTC_ROUNDS) {
     round = round + 1u64
@@ -643,7 +642,6 @@ partial fun Mf.slotCopiesX64(&mut this) {
       merged = true
     }
     if (!merged) { break }
-    any = true
     for (i in 0u64 until this.mOp.len) {
       val s = this.slotOf(i)
       if (s != NONE) { this.mImm[i] = into[s.toU64()].toU64() }
@@ -654,7 +652,10 @@ partial fun Mf.slotCopiesX64(&mut this) {
       }
     }
   }
-  if (any) { this.idleLoadsX() }
+  // hoistReloads can put a load on entry even when every use is
+  // dominated by an in-loop store. Drop these before folding reloads,
+  // including when no slots merged. A zero-trip path has no such store.
+  this.idleLoadsX()
 }
 // the slot that the register which instruction i stores was loaded from in this block, when the slot still has that value
 partial fun Mf.slotCopyX(&this, b0: U64, i: U64): U32 {
@@ -729,25 +730,48 @@ partial fun Mf.slotClashesX(&mut this, w: U64, pa: &Buf<U32>, pb: &Buf<U32>): Bu
   }
   clash
 }
-// reloads that nothing reads
+// A definition after a conditional branch kills the previous value only
+// on the fallthrough path. liveX conservatively ignores such kills. For
+// hoisted reloads that would retain a speculative read (MfMap.ops).
 partial fun Mf.idleLoadsX(&mut this) {
   val nb = this.bStart.len
+  var ps = Buf<U32>()
+  var pl = Buf<U32>()
+  this.predsCsr(ps, pl)
   var liveIn = Buf<U64>.zeros(nb)
-  var liveOut = Buf<U64>.zeros(nb)
-  this.liveX(liveIn, liveOut)
-  var rs = Buf<U32>()
-  for (b in 0u64 until nb) {
-    var live = liveOut[b]
-    var i = this.bEnd[b].toU64()
-    while (i > this.bStart[b].toU64()) {
-      i = i - 1u64
-      if (this.gapX(i)) { continue }
-      if (this.mShape[i] == SH_BR) { live = live | liveIn[this.mImm[i]] }
-      if (this.mShape[i] == SH_DEF && this.slotOf(i) != NONE && ((live >> this.mD[i].toU64()) & 1u64) == 0u64) { this.dropX(i); continue }
-      this.defsOf(i, rs)
-      live = live & ~regMask(rs)
-      this.usesOf(i, rs)
-      live = live | regMask(rs)
+  var todo = Buf<U32>()
+  var queued = Buf<U8>.zeros(nb)
+  for (b in 0u64 until nb) { todo.push(b.truncU32()); queued[b] = 1u8 }
+  while (todo.len > 0u64) {
+    val b = todo[todo.len-1].toU64()
+    todo.pop()
+    queued[b] = 0u8
+    val live = this.entryLiveX(b, liveIn, false)
+    if (live == liveIn[b]) { continue }
+    liveIn[b] = live
+    for (k in ps[b].toU64() until ps[b+1].toU64()) {
+      val pred = pl[k]
+      if (queued[pred.toU64()] == 0u8) { queued[pred.toU64()] = 1u8; todo.push(pred) }
     }
   }
+  for (b in 0u64 until nb) { this.entryLiveX(b, liveIn, true) }
+}
+
+partial fun Mf.entryLiveX(&mut this, b: U64, liveIn: &Buf<U64>, drop: Bool): U64 {
+  var live = if (b+1 < liveIn.len) liveIn[b+1] else 0u64
+  var rs = Buf<U32>()
+  var i = this.bEnd[b].toU64()
+  while (i > this.bStart[b].toU64()) {
+    i = i-1
+    if (this.gapX(i)) { continue }
+    val sh = this.mShape[i]
+    if (sh == SH_RET || (sh == SH_BR && this.mAux[i] == 0) || (sh == SH_NONE && this.mAux[i] == 1)) { live = 0 }
+    if (sh == SH_BR) { live = live | liveIn[this.mImm[i]] }
+    if (drop && sh == SH_DEF && this.slotOf(i) != NONE && ((live >> this.mD[i].toU64()) & 1) == 0) { this.dropX(i); continue }
+    this.defsOf(i, rs)
+    live = live & ~regMask(rs)
+    this.usesOf(i, rs)
+    live = live | regMask(rs)
+  }
+  live
 }
