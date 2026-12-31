@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def build(bootstrap, output):
+    base = Path(os.path.commonpath([ROOT, output.parent, Path(tempfile.gettempdir()).resolve()]))
     with tempfile.TemporaryDirectory() as d:
         cc = Path(d).resolve() / "cleverc"
         shutil.copytree(ROOT / "lib/cleverc/src", cc / "src")
@@ -38,9 +39,9 @@ def build(bootstrap, output):
                 raise RuntimeError(f"missing or ambiguous hook {marker}")
             source = source.replace(marker, replacement)
         hook.write_text(source)
-        subprocess.run([bootstrap, "exe", (cc / "src/main.clvr").relative_to("/"),
-                        "--toolchain", ROOT.relative_to("/"), "--backend=nat", "-O2",
-                        "--jobs", "8", "-o", output.relative_to("/")], cwd="/", check=True)
+        subprocess.run([bootstrap, "exe", (cc / "src/main.clvr").relative_to(base),
+                        "--toolchain", ROOT.relative_to(base), "--backend=nat", "-O2",
+                        "--jobs", "8", "-o", output.relative_to(base)], cwd=base, check=True)
 
 
 if __name__ == "__main__":
