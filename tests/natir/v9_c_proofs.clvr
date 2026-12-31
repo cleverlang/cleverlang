@@ -1,0 +1,276 @@
+// Scans for one byte, bounds of scaled indices, runs of checks, decided edges and zeros nobody reads
+// (tests/natir/v9_c_proofs.py has the same functions in Python).
+
+inline fun at(b: &Bytes, i: U64): U8 = if (i < b.len) { b[i] } else { 0u8 }
+
+// ---- scans ----
+// runs of backticks in b[s0..s1), with a counter that also ends the loop
+partial fun runs(b: &Bytes, s0: U64, s1: U64): U64 {
+  var h = 0u64
+  var k = s0
+  for (it in 0u64 until s1 -% s0 +% 1u64) {
+    if (k >= s1) { break }
+    if (at(b, k) == 96u8) {
+      val st = k
+      for (j in 0u64 until s1 -% k +% 1u64) {
+        if (k >= s1 || at(b, k) != 96u8) { break }
+        k = k +% 1u64
+      }
+      h = h *% 31u64 +% st *% 7u64 +% (k -% st)
+    } else { k = k +% 1u64 }
+  }
+  h *% 31u64 +% k
+}
+// the counter runs out first
+partial fun fuel(b: &Bytes, k0: U64, most: U64): U64 {
+  var k = k0
+  var it = 0u64
+  while (it < most && k < b.len) {
+    if (b[k] == 0u8) { return k *% 1000u64 +% it }
+    k = k + 1u64
+    it = it + 1u64
+  }
+  k *% 1000u64 +% it +% 500000u64
+}
+partial fun top(b: &Bytes, k0: U64): U64 {
+  var k = k0
+  while (k < b.len && b[k] != 255u8) { k = k + 1u64 }
+  k
+}
+partial fun high(b: &Buf<U8>, k0: U64): U64 {
+  var k = k0
+  while (k < b.len && b[k] != 128u8) { k = k + 1u64 }
+  k
+}
+// the hit path writes what is scanned
+partial fun wipe(b: &mut Bytes, c: U64): U64 {
+  var k = 0u64
+  var n = 0u64
+  while (k < b.len) {
+    if (b[k] == 96u8) {
+      b[k] = 97u8
+      n = n + 1u64
+      if (k + c < b.len) { b[k + c] = 96u8 }
+    }
+    k = k + 1u64
+  }
+  n
+}
+
+// ---- scaled indices ----
+inline fun word(ws: &Bytes, i: U64): U64 = if (i <= ws.len && ws.len - i >= 8u64) { ws.loadLe64(i) } else { 77u64 }
+fun table(ws: &Bytes, a: U64, b: U64): U64 {
+  if (ws.len < 4096u64) { return 1u64 }
+  word(ws, (a & 255u64) * 8u64) ^ word(ws, 2048u64 + (b & 255u64) * 8u64)          // ends at 4096
+}
+fun past(ws: &Bytes, a: U64): U64 {
+  if (ws.len < 4095u64) { return 1u64 }
+  word(ws, 2048u64 + (a & 255u64) * 8u64)                                          // one byte short for a = 255
+}
+fun narrow(ws: &Bytes, a: U32): U64 {
+  if (ws.len < 4096u64) { return 1u64 }
+  word(ws, (((a & 0x3FFFFFFFu32) << 3u32) +% 16u32).toU64())                       // the shift leaves U32
+}
+fun wrapped(ws: &Bytes, a: U64): U64 {
+  if (ws.len < 4096u64) { return 1u64 }
+  word(ws, ((a & 511u64) << 3u64) -% 2048u64)
+}
+
+// ---- runs of checks ----
+fun be(d: &Buf<U8>, off: U64): U64 {
+  var w = [0u32; 16]
+  for (t in 0u64 until 16u64) {
+    val o = off +% 4u64 * t
+    w[t] = (d[o].toU32() << 24u32) | (d[o +% 1u64].toU32() << 16u32) | (d[o +% 2u64].toU32() << 8u32) | d[o +% 3u64].toU32()
+  }
+  var h = 0u64
+  for (t in 0u64 until 16u64) { h = h *% 1099511628211u64 +% w[t].toU64() }
+  h
+}
+// b + 1 .. b + 8 wraps to good indices for b = 2^64 - 1
+fun after(d: &Buf<U8>, b: U64): U64 {
+  var h = 0u64
+  for (t in 0u64 until 8u64) { h = h *% 257u64 +% d[b +% 1u64 +% t].toU64() }
+  h
+}
+// the first of these sums that wraps is behind a bad index
+fun summed(d: &Buf<U8>, b: U64): U64 {
+  var h = 0u64
+  for (t in 0u64 until 8u64) { h = h *% 257u64 +% d[b + t].toU64() }
+  h
+}
+// a sum of something else wraps between good and bad indices
+fun between(d: &Buf<U8>, b: U64, x: U64): U64 {
+  val p = d[b].toU64() +% d[b +% 1u64].toU64() *% 3u64
+  val y = x + 5u64
+  p +% y +% d[b +% 2u64].toU64() +% d[b +% 3u64].toU64() +% d[b +% 4u64].toU64() +% d[b +% 5u64].toU64()
+}
+// a trap in the middle: what was printed before it has to be there
+partial fun loud(out: &mut Out, d: &Buf<U8>, off: U64) {
+  for (t in 0u64 until 8u64) { out.println("${d[off + t]}") }
+}
+
+// ---- decided edges ----
+fun cand(a: &Bytes, c1: U64, c2: U64, ip: U64): U64 {
+  var len = 0u64
+  var from = 0u64
+  if (c1 > 4u64 && c1 < ip && at(a, c1) == at(a, ip)) {
+    len = 4u64 + (c1 & 3u64)
+    from = c1
+  } else if (c2 > 4u64 && c2 < ip && at(a, c2) == at(a, ip)) {
+    len = c2 & 7u64
+    from = c2 + 1u64
+  }
+  if (len < 4u64) { return ip +% from *% 3u64 }
+  len *% 1000u64 +% from
+}
+partial fun edges(a: &Bytes, seed: U64): U64 {
+  var h = seed
+  var ip = 9u64
+  while (ip < a.len) {
+    val r = cand(a, h % (ip + 3u64), (h >> 9u64) % (ip + 5u64), ip)
+    var step = 0u64
+    if ((r & 1u64) == 0u64) { step = 1u64 } else if ((r & 2u64) == 0u64) { step = 3u64 }
+    if (step == 0u64) { ip = ip + 2u64 } else { ip = ip + step }
+    h = (h ^ r) *% 0x100000001b3u64 +% ip
+  }
+  h
+}
+
+// ---- zeros ----
+data Rec(val a: U64, val b: U32, val c: U8, val d: U64, val e: U64)
+fun fillRec(r: &mut Rec, x: U64) { r.a = r.a + x; r.d = r.d + 1u64 }
+partial fun zeros(way: U64, x: U64): U64 {
+  var t: Array<U64, 24> = [0; 24]
+  var u: Array<U8, 40> = [0; 40]
+  var r = Rec(0u64, 0u32, 0u8, 0u64, 0u64)
+  if (way == 0u64) { return t[x % 24u64] + u[x % 40u64].toU64() }             // all zero
+  if (way == 1u64) {
+    for (i in 0u64 until 24u64) { t[i] = i *% x }
+    fillRec(r, x)
+    return t[x % 24u64] +% r.a +% r.d +% r.e +% r.c.toU64()
+  }
+  if (way == 2u64) {
+    u[x % 40u64] = 9u8                                                        // the rest stays zero
+    var s = 0u64
+    for (i in 0u64 until 40u64) { s = s *% 3u64 +% u[i].toU64() }
+    return s
+  }
+  for (k in 0u64 until 3u64) {
+    var v: Array<U64, 20> = [0; 20]                                           // again in every round
+    s2(v, k, x)
+    t[k] = v[0] +% v[19] *% 5u64 +% v[x % 20u64]
+  }
+  t[0] +% t[1] *% 7u64 +% t[2] *% 49u64 +% t[3]
+}
+fun s2(v: &mut Array<U64, 20>, k: U64, x: U64) { v[(k + x) % 20u64] = v[(k + x) % 20u64] + x + 1u64 }
+
+// the first eight are written before anybody reads them, the others are not (one is, on one way)
+fun lead(x: U64, way: Bool): U64 {
+  var v: Array<U64, 16> = [0; 16]
+  if (x % 11u64 == 3u64) { return x }
+  v[0] = x
+  v[1] = x +% 1u64
+  v[2] = x ^ 5u64
+  v[3] = x *% 3u64
+  v[4] = x >> 1u64
+  v[5] = x << 1u64
+  v[6] = x +% 6u64
+  v[7] = x ^ 7u64
+  if (way) { v[9] = x }
+  v[x % 16u64] +% v[(x >> 4u64) % 16u64] *% 7u64
+}
+
+fun mix(x: U64): U64 {
+  val a = (x ^ (x >> 30u64)) *% 0xbf58476d1ce4e5b9u64
+  val b = (a ^ (a >> 27u64)) *% 0x94d049bb133111ebu64
+  b ^ (b >> 31u64)
+}
+partial fun filled(n: U64, seed: U64, one: U8, every: U64): Bytes {
+  var b = Bytes.zeros(n)
+  for (i in 0u64 until n) {
+    val r = mix(seed +% i)
+    // neighbours of the byte (one more than it is what a borrow turns into a false hit)
+    val other = if ((r & 48u64) == 0u64) { one +% 1u8 } else if ((r & 48u64) == 16u64) { one ^ 128u8 } else { (r >> 8u64).truncU8() | 1u8 }
+    b[i] = if (every != 0u64 && (r >> 20u64) % every == 0u64) { one } else if (other == one) { one +% 1u8 } else { other }
+  }
+  b
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() > 0u64) {
+    // one call that traps, or just does not
+    val a = args.bytes(0u64)
+    val way = (a[0] - 48u8).toU64()
+    val d = filled(200u64, 5u64, 96u8, 9u64)
+    val off = if (way == 0u64) { 136u64 } else if (way == 1u64) { 137u64 } else if (way == 2u64) { 200u64 }
+      else if (way == 3u64) { 0xFFFFFFFFFFFFFFFFu64 } else if (way == 4u64) { 0xFFFFFFFFFFFFFFC0u64 } else { 196u64 }
+    if (way == 5u64) { loud(out, d, off) }
+    else if (way == 6u64) { out.println("${after(d, 0u64 -% args.len())}") }
+    else if (way == 7u64) { out.println("${summed(d, 0u64 -% 3u64 *% args.len())}") }
+    else if (way == 8u64) { out.println("${between(d, 196u64, 0u64 -% args.len())}") }
+    else if (way == 9u64) { out.println("${after(d, 191u64) +% summed(d, 192u64) +% between(d, 194u64, 1u64)}") }
+    else { out.println("${be(d, off)}") }
+    return 0u8
+  }
+  val everys1 = [0u64, 1u64, 2u64, 7u64, 40u64, 300u64]
+  for (q in 0u64 until 6u64) {
+    val every = everys1[q]
+    var h = 0u64
+    for (n in 0u64 until 60u64) {
+      val b = filled(n, n *% 977u64 +% every, 96u8, every)
+      for (s0 in 0u64 until n + 2u64) {
+        h = h *% 31u64 +% runs(b, s0, n)
+        h = h *% 31u64 +% runs(b, s0, s0 +% 11u64)
+        if (s0 % 5u64 == 0u64) { h = h *% 31u64 +% runs(b, s0, s0 / 2u64) }
+      }
+      val z = filled(n, n, 0u8, every)
+      for (m in 0u64 until 30u64) { h = h *% 31u64 +% fuel(z, m % (n + 1u64), m) }
+      val f = filled(n, n + 1u64, 255u8, every)
+      val g = filled(n, n + 2u64, 128u8, every)
+      for (k in 0u64 until n + 1u64) { h = h *% 31u64 +% top(f, k) *% 3u64 +% high(g, k) }
+      for (c in 1u64 until 12u64) {
+        var w = b.toBuf()
+        val cnt = wipe(w, c)
+        h = h *% 31u64 +% cnt
+        for (x in w) { h = h *% 31u64 +% x.toU64() }
+      }
+    }
+    // hits around the ends of pages
+    val big = filled(70000u64, every, 96u8, every *% 100u64)
+    h = h *% 31u64 +% runs(big, 0u64, big.len)
+    h = h *% 31u64 +% runs(big, 4090u64, 65541u64)
+    out.println("scan $every $h")
+  }
+  val ns2 = [4094u64, 4095u64, 4096u64, 4097u64, 9000u64]
+  for (q in 0u64 until 5u64) {
+    val n = ns2[q]
+    val ws = filled(n, n, 1u8, 3u64)
+    var h = 0u64
+    for (i in 0u64 until 600u64) {
+      h = h *% 31u64 +% table(ws, i, i *% 7u64)
+      h = h *% 31u64 +% past(ws, i)
+      h = h *% 31u64 +% narrow(ws, (i *% 0x2000_0001u64).truncU32())
+      h = h *% 31u64 +% wrapped(ws, i)
+    }
+    out.println("scaled $n $h")
+  }
+  var e = 1u64
+  val ns3 = [0u64, 9u64, 10u64, 64u64, 3000u64]
+  for (q in 0u64 until 5u64) {
+    val n = ns3[q]
+    val a = filled(n, n, 1u8, 2u64)
+    e = edges(a, e +% n)
+    out.println("edges $n $e")
+  }
+  for (way in 0u64 until 4u64) {
+    var h = 0u64
+    for (x in 0u64 until 50u64) { h = h *% 31u64 +% zeros(way, x) }
+    out.println("zeros $way $h")
+  }
+  var l = 0u64
+  for (x in 0u64 until 512u64) { l = l *% 31u64 +% lead(x, (x & 256u64) != 0u64) }
+  out.println("lead $l")
+  0u8
+}

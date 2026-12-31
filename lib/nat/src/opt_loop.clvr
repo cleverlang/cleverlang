@@ -220,6 +220,7 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
     this.fwdFinish(f, fw)
     if (again) { this.removeUnreachable(f) }
   }
+  if (!this.isRtFn(f)) { n = n + this.threadConsts(f) }
   n
 }
 
@@ -291,6 +292,224 @@ partial fun M.threadBoolEdge(&mut this, f: U32, b: U32, t: U32, sj: U32, side: U
     this.iX[q.toU64()] = rl
   }
   dirty[this.lb(b.toU64())] = 1u8; dirty[this.lb(sj.toU64())] = 1u8; dirty[this.lb(tgt.toU64())] = 1u8; dirty[this.lb(op.toU64())] = 1u8
+  true
+}
+
+// ---- edges on which a branch is decided ----
+//
+//   p: .. goto j1    j1: x1 = phi [p: 0], ..; goto j2    j2: x2 = phi [j1: x1], ..; if (x2 < 4) t else o
+//
+// Coming from p the test is known, so p goes to t at once: past j1, which only joins, and j2, which has a few
+// pure instructions besides (none of them is copied). Whatever is defined in the blocks passed may then only be
+// used where the way through o dominates, by the phis of t for the edge from j2, or in those blocks themselves.
+// None of them nor t may be a loop header, or a loop would get another way in.
+const THREAD_JOINS: U64 = 3u64
+const THREAD_OPS: U64 = 4u64
+
+// the value of v, an operand in the last block of `way` = [j1, .., jn], on the edge from p to j1
+partial fun M.onWay(&this, way: &Buf<U32>, n: U64, p: U32, v0: U32): U32 {
+  var v = v0
+  var k = n
+  while (k > 0u64) {
+    k = k - 1u64
+    if (this.iOp[v.toU64()] == O_PHI && this.iBlk[v.toU64()] == way[k]) {
+      v = this.phiIn(v, if (k == 0u64) p else way[k - 1u64])
+      if (v == NONE) { return NONE }
+    }
+  }
+  v
+}
+
+// the constant that v is there, 1 more to tell it from 0: none known (for conditions and small numbers only)
+partial fun M.constOnWay(&this, way: &Buf<U32>, p: U32, v0: U32, depth: U64): U64 {
+  val v = this.onWay(way, way.len, p, v0)
+  if (v == NONE) { return 0u64 }
+  val vi = v.toU64()
+  val op = this.iOp[vi]
+  if (!isIntTy(this.iTy[vi])) { return 0u64 }
+  if (op == O_CONST) {
+    val k = this.cv(v) & tyMask(this.iTy[vi])
+    return if (k >= 0x100000000u64) 0u64 else k + 1u64
+  }
+  // (only what the last block computes changes with the way into it)
+  if (depth == 0u64 || this.iBlk[vi] != way[way.len - 1u64]) { return 0u64 }
+  if (op != O_ICMP && op != O_AND && op != O_OR && op != O_XOR && op != O_ZEXT) { return 0u64 }
+  val x = this.constOnWay(way, p, this.iA[vi], depth - 1u64)
+  if (op == O_ZEXT) { return x }
+  val y = this.constOnWay(way, p, this.iB[vi], depth - 1u64)
+  if (op == O_AND && (x == 1u64 || y == 1u64)) { return 1u64 }
+  if (op == O_OR && this.iTy[vi] == T_I1 && (x == 2u64 || y == 2u64)) { return 2u64 }
+  if (x == 0u64 || y == 0u64) { return 0u64 }
+  val a = x - 1u64
+  val b = y - 1u64
+  if (op == O_AND) { return (a & b) + 1u64 }
+  if (op == O_OR) { return (a | b) + 1u64 }
+  if (op == O_XOR) { return (a ^ b) + 1u64 }
+  val cc = this.iImm[vi]
+  if (cc == CC_EQ) { return if (a == b) 2u64 else 1u64 }
+  if (cc == CC_NE) { return if (a != b) 2u64 else 1u64 }
+  if (cc == CC_ULT) { return if (a < b) 2u64 else 1u64 }
+  if (cc == CC_ULE) { return if (a <= b) 2u64 else 1u64 }
+  if (cc == CC_UGT) { return if (a > b) 2u64 else 1u64 }
+  if (cc == CC_UGE) { return if (a >= b) 2u64 else 1u64 }
+  0u64
+}
+
+// does block b start with a phi, followed by at most `most` pure instructions and the terminator `end`?
+partial fun M.onlyJoins(&this, b: U32, most: U64, end: U8): Bool {
+  val t = this.bLast[b.toU64()]
+  var i = this.bFirst[b.toU64()]
+  if (i == NONE || t == NONE || this.iOp[i.toU64()] != O_PHI || this.iOp[t.toU64()] != end) { return false }
+  var n = 0u64
+  while (i != t) {
+    if (this.iOp[i.toU64()] != O_PHI) {
+      n = n + 1u64
+      if (n > most || !this.isPure(i)) { return false }
+    }
+    i = this.iNext[i.toU64()]
+  }
+  true
+}
+
+// may the edges into way[0] that lead to `tgt` leave out the blocks of `way`? (see above)
+partial fun M.freeToPass(&this, c: &Cfg, way: &Buf<U32>, tgt: U32, oth: U32, uStart: &Buf<U32>, uList: &Buf<U32>): Bool {
+  val last = way[way.len - 1u64]
+  if (c.pCnt[this.lb(oth.toU64())] != 1u32) { return false }
+  for (k in 0u64 until way.len) {
+    var i = this.bFirst[way[k].toU64()]
+    while (i != NONE) {
+      val l = this.li(i.toU64())
+      if (l + 1u64 >= uStart.len) { return false }
+      for (q in uStart[l].toU64() until uStart[l + 1u64].toU64()) {
+        val u = uList[q]
+        if (u != NONE && this.iBlk[u.toU64()] != NONE) {
+          val ub = this.iBlk[u.toU64()]
+          if (this.iOp[u.toU64()] == O_PHI) {
+            val pl = this.iX[u.toU64()]
+            for (r in 0u64 until this.listLen(pl) / 2u64) {
+              if (this.listAt(pl, 2u64 * r + 1u64) == i) {
+                val from = this.listAt(pl, 2u64 * r)
+                if (!hasU32(way, from) && !this.dominates(c, oth, from)) { return false }
+              }
+            }
+          } else if (!hasU32(way, ub) && !this.dominates(c, oth, ub)) { return false }
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  last != tgt
+}
+
+partial fun M.threadConsts(&mut this, f: U32): U64 {
+  var n = 0u64
+  val bs = this.liveBlocks(f)
+  var c = newCfg()
+  var uStart = Buf<U32>()
+  var uList = Buf<U32>()
+  // by block: 1 left out by an edge, 2 a value defined there has got a new use, 4 an end of a new edge
+  var mark = Buf<U8>.zeros(this.nLocB(f))
+  for (s in 0u64 until bs.len) {
+    val sj = bs[s]
+    if (!this.onlyJoins(sj, THREAD_OPS, O_CBR)) { continue }
+    val t = this.bLast[sj.toU64()].toU64()
+    if (this.isC(this.iA[t]) || this.iBlk[this.iA[t].toU64()] != sj || this.iB[t] == this.iC[t]) { continue }
+    // the ways into sj, through blocks that only join; a way is its blocks, sj last
+    var ways = Buf<Buf<U32>>()
+    var w0 = Buf<U32>()
+    w0.push(sj)
+    ways.push(w0)
+    var at = 0u64
+    while (at < ways.len && at < 8u64) {
+      val way = ways[at].toBuf()
+      at = at + 1u64
+      val first = way[0]
+      var ps = Buf<U32>()
+      val l = this.iX[this.bFirst[first.toU64()].toU64()]
+      for (r in 0u64 until this.listLen(l) / 2u64) { ps.push(this.listAt(l, 2u64 * r)) }
+      for (r in 0u64 until ps.len) {
+        val p = ps[r]
+        if (p == first || hasU32(way, p)) { continue }
+        val k = this.constOnWay(way, p, this.iA[t], 3u64)
+        if (k == 0u64) {
+          if (way.len < THREAD_JOINS && this.onlyJoins(p, 0u64, O_BR)) {
+            var longer = Buf<U32>()
+            longer.push(p)
+            for (q in 0u64 until way.len) { longer.push(way[q]) }
+            ways.push(longer)
+          }
+          continue
+        }
+        if (c.rpo.len == 0u64) {
+          this.computeCfg(f, c)
+          this.users(f, uStart, uList)
+        }
+        val tgt = if (k == 1u64) this.iC[t] else this.iB[t]
+        val oth = if (k == 1u64) this.iB[t] else this.iC[t]
+        if (this.passTo(c, way, p, tgt, oth, uStart, uList, mark)) { n = n + 1u64 }
+      }
+    }
+  }
+  if (n > 0u64) { this.removeUnreachable(f) }
+  n
+}
+
+// the edge from p to way[0] goes to tgt instead; false if it cannot
+partial fun M.passTo(&mut this, c: &Cfg, way: &Buf<U32>, p: U32, tgt: U32, oth: U32, uStart: &Buf<U32>, uList: &Buf<U32>, mark: &mut Buf<U8>): Bool {
+  val first = way[0]
+  val last = way[way.len - 1u64]
+  val pt = this.bLast[p.toU64()].toU64()
+  // (one edge from p; and one way into the first block has to stay)
+  if (this.iOp[pt] == O_CBR && this.iB[pt] == this.iC[pt]) { return false }
+  if (p == tgt || hasU32(way, tgt) || hasU32(way, oth) || this.listLen(this.iX[this.bFirst[first.toU64()].toU64()]) <= 2u64) { return false }
+  if (this.isHeader(c, tgt) || (mark[this.lb(oth.toU64())] & 1u8) != 0u8) { return false }
+  for (k in 0u64 until way.len) {
+    if (this.isHeader(c, way[k]) || (mark[this.lb(way[k].toU64())] & 6u8) != 0u8) { return false }
+  }
+  // the phis of tgt: their values on the new edge
+  var j = this.bFirst[tgt.toU64()]
+  var vals = Buf<U32>()
+  if (j != NONE && this.iOp[j.toU64()] == O_PHI && this.phiIn(j, p) != NONE) { return false }
+  if (this.succAt(p, 0u64) == tgt || this.succAt(p, 1u64) == tgt) { return false }
+  while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+    val at = this.phiIn(j, last)
+    val v = if (at == NONE) NONE else this.onWay(way, way.len, p, at)
+    if (v == NONE || (this.iBlk[v.toU64()] != NONE && hasU32(way, this.iBlk[v.toU64()]))) { return false }
+    vals.push(v)
+    j = this.iNext[j.toU64()]
+  }
+  if (!this.freeToPass(c, way, tgt, oth, uStart, uList)) { return false }
+  this.retarget(p, first, tgt)
+  j = this.bFirst[tgt.toU64()]
+  for (k in 0u64 until vals.len) {
+    val old = this.iX[j.toU64()]
+    var items = Buf<U32>()
+    for (r in 0u64 until this.listLen(old)) { items.push(this.listAt(old, r)) }
+    items.push(p)
+    items.push(vals[k])
+    val nl = this.newList(items)
+    this.iX[j.toU64()] = nl
+    val d = this.iBlk[vals[k].toU64()]
+    if (d != NONE) { mark[this.lb(d.toU64())] = mark[this.lb(d.toU64())] | 2u8 }
+    j = this.iNext[j.toU64()]
+  }
+  j = this.bFirst[first.toU64()]
+  while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+    val old = this.iX[j.toU64()]
+    var items = Buf<U32>()
+    for (r in 0u64 until this.listLen(old) / 2u64) {
+      if (this.listAt(old, 2u64 * r) != p) {
+        items.push(this.listAt(old, 2u64 * r))
+        items.push(this.listAt(old, 2u64 * r + 1u64))
+      }
+    }
+    val nl = this.newList(items)
+    this.iX[j.toU64()] = nl
+    j = this.iNext[j.toU64()]
+  }
+  for (k in 0u64 until way.len) { mark[this.lb(way[k].toU64())] = mark[this.lb(way[k].toU64())] | 1u8 }
+  mark[this.lb(p.toU64())] = mark[this.lb(p.toU64())] | 4u8
+  mark[this.lb(tgt.toU64())] = mark[this.lb(tgt.toU64())] | 4u8
   true
 }
 

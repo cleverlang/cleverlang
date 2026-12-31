@@ -1,0 +1,43 @@
+package weavetest
+
+import nat.*
+
+// Exercise signed disp32 endpoints, the first out-of-range displacement,
+// and the proof required before pulling a bias through zero extension.
+partial fun addressCase(narrow: Bool, bound: U32, sub: Bool, bias: U64, off: U64, want: U64, folded: Bool): Bool {
+  var m = natNewModule(1,3)
+  val f = m.newFn(b"address",T_VOID,Buf<U32>())
+  val b = m.newBlock(f)
+  val ty = if (narrow) T_I32 else T_I64
+  val base = m.emit(b,O_PARAM,T_I64,NONE,NONE,0)
+  val idx = m.emit(b,O_PARAM,ty,NONE,NONE,1)
+  val k = m.konst(b,ty,bias)
+  val add = m.emit(b,if (sub) O_SUB else O_ADD,ty,idx,k,0)
+  val wide = if (narrow) m.emit(b,O_ZEXT,T_I64,add,NONE,0) else add
+  val shift = m.konst(b,T_I64,2)
+  val scaled = m.emit(b,O_SHL,T_I64,wide,shift,0)
+  val addr = m.emit(b,O_ADD,T_I64,base,scaled,0)
+  val load = m.emit(b,O_LOAD,T_I64,addr,NONE,off)
+  val store = m.emit(b,O_STORE,T_VOID,idx,addr,off)
+  var sel = newIsel()
+  sel.prepareX(m,f)
+  sel.rows = Buf<U32>.zeros(sel.vr.len)
+  sel.rows[m.li(idx.toU64())] = bound
+  var mf = newMf()
+  setupX64(mf)
+  mf.beginBlock(0)
+  val ri = sel.xreg(m,mf,if (folded) idx else wide)
+  sel.xload(m,mf,load)
+  sel.xstore(m,mf,store)
+  mf.mB[0] == ri && mf.mC[1] == ri && mf.mImm[0] == want && mf.mImm[1] == want &&
+    ((mf.mAux[0] >> 8u64) & 3) == 2 && ((mf.mAux[1] >> 8u64) & 3) == 2
+}
+
+partial fun addressTests(): Bool =
+  addressCase(false,0,false,0x1FFFFFFF,3,0x7FFFFFFF,true) &&
+  addressCase(false,0,true,0x20000000,0,0xFFFFFFFF80000000u64,true) &&
+  addressCase(false,0,false,0x20000000,0,0,false) &&
+  addressCase(true,4,false,24,8,104,true) &&
+  addressCase(true,0,false,24,8,8,false) &&
+  addressCase(true,0xFFFFFFF0u32,false,24,8,8,false) &&
+  addressCase(true,4,true,1,0,0,false)
