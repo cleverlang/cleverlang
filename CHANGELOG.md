@@ -25,6 +25,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Tests: `lib/cleverc/tests/mirror/exe_x64_cpu.py` (random loops against a model, instructions, command line, cache),
 `exe_keep_cache.py` now also for x86-64, keep sets and BMI in the Weave self-test.
 
+### NatIR ARM64: tests of one value, and loops that end in their test
+
+- **Bit masks for character classes** (`lib/nat/src/opt_switch.clvr`): a group of blocks, or an `||` / `&&` tree, that only compares one integer with constants is evaluated once for each interval between those constants; when few sets of values lead to few outcomes, a test of a 64-bit mask or of a range replaces each set. Functions marked secret are left alone. A loop over character classes takes 39% fewer cycles.
+- **Bottom-tested loops** (`Mf.testBelowA64` in `emit_a64.clvr`): a block that jumps back to a short test at the top of its loop makes a copy of the test itself, which saves a branch per turn.
+- Together, in paired runs: the self-hosted back end (`natc`) takes 2.6% fewer cycles at `-O2` and 3.0% at `-O3`, `markdown` 1.0% and 1.3%. Test: `tests/natir/class_tests.py`.
+
 ---
 
 ## [0.5.1] - 2026-12-31
