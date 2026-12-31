@@ -1,0 +1,98 @@
+// Programs for lib/nat's compares at their users (M.sinkCompares in src/opt_sched.clvr): the result of a
+// compare with a constant that several blocks branch, trap or select on, in and out of loops, for each width,
+// and results that are also needed as values.
+
+fun mix(a: U64, n: U64): U64 decreases (n) {
+  if (n == 0u64) { return a *% 0x9E3779B97F4A7C15u64 }
+  mix((a ^ (a >> 7u64)) +% n, n - 1u64) ^ n
+}
+fun fill(n: U64): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(mix(i, 3u64) & 0xFFFFu64) }
+  b
+}
+
+// each `tag == k` twice, with calls between: more results than registers
+export partial fun dispatch(tag: U64, x: U64): U64 {
+  var s = x
+  if (tag == 1u64) { s = mix(s, 1u64) } else if (tag == 2u64) { s = mix(s, 2u64) } else if (tag == 3u64) { s = s +% 3u64 }
+  else if (tag == 4u64) { s = mix(s, 4u64) } else if (tag == 5u64) { s = s ^ 5u64 } else if (tag == 6u64) { s = mix(s, 3u64) }
+  s = mix(s, 2u64)
+  if (tag == 1u64) { s = s +% 11u64 }
+  if (tag == 2u64) { s = mix(s, 1u64) }
+  if (tag == 3u64) { s = s ^ 33u64 }
+  if (tag == 4u64) { s = mix(s, 2u64) }
+  if (tag == 5u64) { s = s *% 55u64 }
+  if (tag == 6u64) { s = mix(s, 1u64) +% 66u64 }
+  s
+}
+// made ahead of a loop, used in it: a flag, a test for zero, a limit
+export partial fun inLoop(n: U64, k: U64): U64 {
+  val b = fill(n)
+  val big = k > 100u64
+  val none = k == 0u64
+  var s = if (big) 1u64 else 2u64
+  for (i in 0u64 until b.len) {
+    if (big) { s = s *% 3u64 +% b[i] } else { s = s ^ b[i] }
+    if (none) { s = mix(s, 1u64) }
+  }
+  if (big) { s = s +% 1u64 }
+  if (none) { s = s +% 2u64 }
+  s
+}
+// made in the loop, used there after a call
+export partial fun perRound(n: U64, k: U64): U64 {
+  val b = fill(n)
+  var s = k
+  for (i in 0u64 until b.len) {
+    val x = b[i]
+    val odd = (x & 1u64) == 1u64
+    val low = x < 4095u64
+    if (odd) { s = mix(s, 1u64) }
+    if (low) { s = mix(s ^ x, 1u64) }
+    s = if (odd) s +% 7u64 else s ^ 9u64
+    if (low && !odd) { s = s +% 1u64 }
+  }
+  s
+}
+// the result is a value, too
+export partial fun kept(x: U64, y: U64): U64 {
+  val same = x == 7u64
+  var s = mix(y, 2u64)
+  if (same) { s = mix(s, 1u64) }
+  var b = Buf<Bool>()
+  b.push(same)
+  b.push(!same)
+  if (same) { s = s +% 5u64 }
+  s ^ (if (b[y & 1u64]) 1u64 else 2u64)
+}
+export partial fun signed(x: I64, y: U64): U64 {
+  val neg = x < 0i64
+  val small = x <= 40i64
+  var s = mix(y, 2u64)
+  if (neg) { s = mix(s, 1u64) }
+  if (small) { s = mix(s, 2u64) }
+  if (neg) { s = s +% 3u64 }
+  if (small) { s ^ 12u64 } else { s }
+}
+export partial fun bytes(x: U8, z: I8, y: U64): U64 {
+  val a = x == 200u8
+  val b = z < 100i8
+  val c = x > 127u8
+  var s = mix(y, 2u64)
+  if (a) { s = mix(s, 1u64) }
+  if (b) { s = mix(s, 2u64) }
+  if (c) { s = mix(s, 3u64) }
+  if (a) { s = s +% 3u64 }
+  if (b) { s = s ^ 12u64 }
+  if (c) { s = s *% 5u64 }
+  s
+}
+export partial fun checked(i: U64, y: U64): U64 {
+  val b = fill(8u64)
+  val ok = i < 8u64
+  var s = mix(y, 2u64)
+  if (ok) { s = mix(s, 1u64) }
+  s = mix(s, 3u64)
+  s ^ b[i]
+}

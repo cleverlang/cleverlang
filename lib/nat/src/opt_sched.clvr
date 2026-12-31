@@ -19,6 +19,7 @@ partial fun M.lowerPressure(&mut this, f: U32): U64 {
   val bs = this.liveBlocks(f)
   var uses = Buf<U32>()
   if (this.regs[R_TARGET] == 0u64 && (this.fn_flags[f.toU64()] & HAS_ROTATE) != 0u64) { n = this.lanesToVectors(f, bs) }
+  if ((this.fn_flags[f.toU64()] & HAS_BRANCH) != 0u64) { n = n + this.sinkCompares(f, bs) }
   for (k in 0u64 until bs.len) {
     var len = 0u64
     var vecs = 0u64
@@ -36,6 +37,77 @@ partial fun M.lowerPressure(&mut this, f: U32): U64 {
     }
   }
   n
+}
+
+// ---- compares at their users ----
+// A compare with a constant whose result other blocks branch on takes a `cset`, a register all the way
+// there (or a stack slot: GVN makes one value of all the `tag == k` of a function) and a `cbz`. Made again
+// in front of each user it is only flags, and the range of what it compares takes the place of that of the
+// result. So this is for compares that nothing but conditions use, and never into a deeper loop, where only
+// the `cbz` ran before - unless it is a compare with zero, which is a `cbz` itself.
+partial fun M.asCondition(&this, i: U32): U32 {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  if (op != O_CBR && op != O_TRAPIF && op != O_SELECT) { return NONE }
+  val c = this.iA[ii]
+  if (c == NONE || this.iOp[c.toU64()] != O_ICMP || (op == O_SELECT && (this.iB[ii] == c || this.iC[ii] == c))) { return NONE }
+  c
+}
+partial fun M.sinkCompares(&mut this, f: U32, bs: &Buf<U32>): U64 {
+  // conditions from other blocks
+  var users = Buf<U32>()
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val c = this.asCondition(i)
+      if (c != NONE && this.iBlk[c.toU64()] != bs[k] && this.sinkable(c)) { users.push(i) }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  if (users.len == 0u64) { return 0u64 }
+  var left = this.useCounts(f)             // uses of a compare that are not conditions
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val c = this.asCondition(i)
+      if (c != NONE) { left[this.li(c.toU64())] = left[this.li(c.toU64())] -% 1u32 }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  if ((this.fn_flags[f.toU64()] & HAS_LOOPS) != 0u64) {
+    var c = newCfg()
+    this.computeCfg(f, c)
+    var lp = newLoops()
+    this.findLoops(f, c, lp)
+    for (k in 0u64 until users.len) {
+      val x = this.iA[users[k].toU64()].toU64()
+      if (lp.depth[this.lb(this.iBlk[users[k].toU64()].toU64())] > lp.depth[this.lb(this.iBlk[x].toU64())] && !this.isZeroTest(x)) { left[this.li(x)] = 1u32 }
+    }
+  }
+  var n = 0u64
+  for (k in 0u64 until users.len) {
+    val u = users[k].toU64()
+    val c = this.iA[u].toU64()
+    if (left[this.li(c)] == 0u32) {
+      val again = this.mkInst(O_ICMP, this.iTy[c], this.iA[c], this.iB[c], NONE, this.iImm[c], 0u32)
+      this.insertBefore(users[k], again)
+      this.iA[u] = again
+      n = n + 1u64
+    }
+  }
+  // (what is left of a compare without users is not selected: lowerLate's DCE, or here)
+  if (n > 0u64) { val d = this.dce(f) }
+  n
+}
+partial fun M.isZeroTest(&this, c: U64): Bool = (this.iImm[c] == CC_EQ || this.iImm[c] == CC_NE) && this.cv(this.iB[c]) == 0u64
+// an integer compared with a constant that fits the instruction
+partial fun M.sinkable(&this, c: U32): Bool {
+  val ci = c.toU64()
+  val a = this.iA[ci]
+  val b = this.iB[ci]
+  if (this.isC(a) || !this.isC(b)) { return false }
+  val t = this.iTy[a.toU64()]
+  (t == T_I8 || t == T_I16 || t == T_I32 || t == T_I64) && (this.cv(b) & tyMask(t)) < 4096u64
 }
 
 // does value v take an integer register (a vector register)?
