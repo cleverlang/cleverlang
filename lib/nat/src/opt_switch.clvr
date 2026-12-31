@@ -51,13 +51,21 @@ partial fun M.maskTest(&mut this, at: U32, x: U32, lo: U64, mask: U64, no: Bool)
   val inside = this.before(at, O_ICMP, T_I1, d, n64, if (no) CC_UGE else CC_ULT)
   val n63 = this.before(at, O_CONST, T_I64, NONE, NONE, 63u64)
   val amt = this.before(at, O_AND, T_I64, d, n63, 0u64)
-  val m = this.before(at, O_CONST, T_I64, NONE, NONE, mask)
+  var m = this.before(at, O_CONST, T_I64, NONE, NONE, mask)
+  // x86-64 has no `ccmp`: no mask outside of the window, so that one test of the flags says it all
+  val x64 = this.regs[R_TARGET] == 1u64
+  if (x64) {
+    val none = this.before(at, O_CONST, T_I64, NONE, NONE, 0u64)
+    val sel = this.mkInst(O_SELECT, T_I64, inside, if (no) none else m, if (no) m else none, 0u64, 0u32)
+    this.insertBefore(at, sel)
+    m = sel
+  }
   val s = this.before(at, O_LSHR, T_I64, m, amt, 0u64)
   val one = this.before(at, O_CONST, T_I64, NONE, NONE, 1u64)
   val bit = this.before(at, O_AND, T_I64, s, one, 0u64)
   val zero = this.before(at, O_CONST, T_I64, NONE, NONE, 0u64)
   val set = this.before(at, O_ICMP, T_I1, bit, zero, if (no) CC_EQ else CC_NE)
-  this.before(at, if (no) O_OR else O_AND, T_I1, inside, set, 0u64)
+  if (x64) set else this.before(at, if (no) O_OR else O_AND, T_I1, inside, set, 0u64)
 }
 
 partial fun M.classTests(&mut this, f: U32): U64 {
@@ -142,8 +150,16 @@ partial fun M.orMask(&mut this, i: U32, uses: &Buf<U32>): Bool {
           else { rest = this.before(i, op, T_I1, rest, leaves[j], 0u64) }
         }
         val t = this.maskTest(i, x, lo, mask, ne)
-        this.iA[i.toU64()] = t
-        this.iB[i.toU64()] = if (rest == NONE) t else rest
+        if (rest == NONE) {
+          // i is the test itself: a branch on it takes it from the flags
+          this.iOp[i.toU64()] = this.iOp[t.toU64()]
+          this.iA[i.toU64()] = this.iA[t.toU64()]
+          this.iB[i.toU64()] = this.iB[t.toU64()]
+          this.iImm[i.toU64()] = this.iImm[t.toU64()]
+        } else {
+          this.iA[i.toU64()] = t
+          this.iB[i.toU64()] = rest
+        }
         return true
       }
     }
@@ -344,7 +360,7 @@ partial fun piecesOf(lo: &Buf<U64>, hi: &Buf<U64>, of: &Buf<U64>, o: U64, out: &
   var z = Buf<U64>()
   for (k in 0u64 until lo.len) {
     if (of[k] == o) {
-      if (z.len > 0u64 && z[z.len - 1u64] + 1u64 == lo[k]) { z[z.len - 1u64] = hi[k] } else { a.push(lo[k]); z.push(hi[k]) }
+      if (z.len > 0u64 && z[z.len - 1u64] +% 1u64 == lo[k]) { z[z.len - 1u64] = hi[k] } else { a.push(lo[k]); z.push(hi[k]) }
     }
   }
   var k = 0u64
@@ -358,8 +374,9 @@ partial fun piecesOf(lo: &Buf<U64>, hi: &Buf<U64>, of: &Buf<U64>, o: U64, out: &
       k = k + 1u64
     } else {
       var mask = 0u64
-      for (j in k until end) { for (v in a[j] until z[j] + 1u64) { mask = mask | (1u64 << (v - from)) } }
-      out.push(from); out.push(from + 63u64); out.push(mask)
+      // (by the place in the window: the last value there may be the last of 64 bits)
+      for (j in k until end) { for (v in a[j] - from until z[j] - from + 1u64) { mask = mask | (1u64 << v) } }
+      out.push(from); out.push(from +% 63u64); out.push(mask)
       k = end
     }
   }

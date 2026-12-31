@@ -22,6 +22,7 @@ partial fun M.lowerLate(&mut this, f: U32): U64 {
       if (op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_ROTL || op == O_ROTR) { n = n + this.shiftAmount(i) }
       else if (op == O_LOAD || op == O_STORE) { mem = mem + 1u64 }
       else if (op == O_ICMP) { n = n + this.compareOnce(i) }
+      else if (op == O_XOR && this.regs[R_TARGET] != 1u64) { n = n + this.notBic(i) }
       else if (op == O_ADCO) { n = n + this.carryNext(i) }
       else if (op == O_TRAPIF) { traps = traps + 1u64 }
       else if (op == O_SPLAT || op == O_INSERT) { vecs = true }
@@ -276,6 +277,14 @@ partial fun M.compareOnce(&mut this, i: U32): U64 {
   if (this.isC(b) && !this.isC(a)) {
     val cc = this.iImm[ii]
     val c = this.cv(b) & tyMask(t)
+    val w = this.iA[a.toU64()]
+    if (c == 0u64 && (cc == CC_EQ || cc == CC_NE) && this.iOp[a.toU64()] == O_ZEXT && this.iTy[w.toU64()] != T_I1 && isIntTy(this.iTy[w.toU64()]) && this.iOp[w.toU64()] == O_AND) {
+      // the bits themselves, not extended: a branch on one of them is a test of it
+      val zero = this.before(i, O_CONST, this.iTy[w.toU64()], NONE, NONE, 0u64)
+      this.iA[ii] = w
+      this.iB[ii] = zero
+      return 1u64
+    }
     if (c == 0u64 && (cc == CC_ULE || cc == CC_UGT)) {
       this.iImm[ii] = if (cc == CC_ULE) CC_EQ else CC_NE
       return 1u64
@@ -343,6 +352,30 @@ partial fun M.onlyFrom(&this, s: U32): Bool {
   }
   n == 1u64
 }
+
+// ~(a & ~b) is b | ~a, one `orn` instead of `bic` and `mvn`. (Where something else reads a & ~b too, the
+// `mvn` becomes an `orn`, and nothing is lost.)
+partial fun M.notBic(&mut this, i: U32): U64 {
+  val ii = i.toU64()
+  val t = this.iTy[ii]
+  if ((t != T_I64 && t != T_I32) || !this.isOnes(this.iB[ii], t)) { return 0u64 }
+  val x = this.iA[ii].toU64()
+  if (this.iOp[x] != O_AND || this.isC(this.iA[x]) || this.isC(this.iB[x])) { return 0u64 }
+  for (side in 0u64 until 2u64) {
+    val a = if (side == 0u64) this.iA[x] else this.iB[x]
+    val c = (if (side == 0u64) this.iB[x] else this.iA[x]).toU64()
+    if (this.iOp[c] == O_XOR && this.isOnes(this.iB[c], t) && !this.isC(this.iA[c])) {
+      val b = this.iA[c]
+      val no = this.before(i, O_XOR, t, a, this.iB[ii], 0u64)
+      this.iOp[ii] = O_OR
+      this.iA[ii] = b
+      this.iB[ii] = no
+      return 1u64
+    }
+  }
+  0u64
+}
+partial fun M.isOnes(&this, v: U32, t: U8): Bool = this.isC(v) && (this.cv(v) & tyMask(t)) == tyMask(t)
 
 // ---- traps ----
 // Two checks with the same trap and only register work between them are one: trap if either holds,
