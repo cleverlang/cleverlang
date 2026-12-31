@@ -317,7 +317,7 @@ partial fun <C: NatTime> postFn(m: &mut M, fu: U32, clk: &mut C, pt: &mut Buf<U6
     t = tick(clk, pt, PT_ROTATE, t)
   }
   // Rotate-heavy straight-line code benefits even after full unrolling.
-  if (m.regs[R_TARGET] != 1u64 && (m.fn_flags[f] & HAS_ROTATE) != 0u64 && (m.regs[R_PASSMASK] & 2u64) != 0u64) {
+  if ((m.fn_flags[f] & HAS_ROTATE) != 0u64 && (m.regs[R_PASSMASK] & 2u64) != 0u64) {
     m.balanceSums(fu)
     if (!m.verifyFn(fu, b"balanceSums")) { return false }
   }
@@ -327,6 +327,12 @@ partial fun <C: NatTime> postFn(m: &mut M, fu: U32, clk: &mut C, pt: &mut Buf<U6
   if ((m.regs[R_PASSMASK] & 32768u64) != 0u64 && m.lowerLate(fu) > 0u64) {
     val d2 = m.dce(fu)
     if (!m.verifyFn(fu, b"lowerLate")) { return false }
+  }
+  if ((m.regs[R_PASSMASK] & 65536u64) != 0u64 && m.regs[R_TARGET] == 1u64 && m.orderForX64(fu) > 0u64) {
+    if (!m.verifyFn(fu, b"orderForX64")) { return false }
+  }
+  if ((m.regs[R_PASSMASK] & 65536u64) != 0u64 && m.regs[R_TARGET] == 1u64 && m.productsFirstX64(fu) > 0u64) {
+    if (!m.verifyFn(fu, b"productsFirstX64")) { return false }
   }
   true
 }
@@ -561,7 +567,7 @@ partial fun <C: NatTime> buildModuleEx(m: &mut M, target: U64, opt: U64, o: &mut
   for (f in 0u64 until nf) { o.fnOff.push(0xFFFFFFFFFFFFFFFFu64) }
   if (withStart && target == 1u64) { emitStartX64(m, o) }
   if (withStart && target == 2u64) { emitStartLinuxA64(m, o) }
-  if (target != 1u64 && opt >= 2u64) {
+  if (opt >= 2u64) {
     if (!emitUpwards(m, o, errs, clk, pt)) { return false }
   } else {
     for (f in 0u64 until nf) {
@@ -593,9 +599,10 @@ partial fun <C: NatTime> emitUpwards(m: &mut M, o: &mut Obj, errs: &mut Buf<U8>,
     for (j in k.start[c].toU64() until k.start[c + 1u64].toU64()) {
       val f = k.member[j]
       val fix = o.fixOff.len
-      if (!backendA64(m, f, o, errs, clk, pt)) { return false }
+      val ok = if (m.regs[R_TARGET] != 1u64) backendA64(m, f, o, errs, clk, pt) else backendX64(m, f, o, errs, clk, pt)
+      if (!ok) { return false }
       var targets = Buf<U32>()
-      for (q in fix until o.fixOff.len) { if (o.fixKind[q] == FX_BL || o.fixKind[q] == FX_B) { targets.push(o.fixTgt[q].truncU32()) } }
+      for (q in fix until o.fixOff.len) { if (isCallFix(m, o.fixKind[q], o.fixTgt[q])) { targets.push(o.fixTgt[q].truncU32()) } }
       k.take(m, f.toU64(), keepOutside(o.clob[f.toU64()]).truncU32(), factsIn(m, f.toU64()), targets, calls[f.toU64()])
     }
     k.settle(m, c)

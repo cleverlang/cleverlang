@@ -14,6 +14,7 @@ import isa.*
 // that is free there, and the heads copy that back.
 // Where the entry block goes on into a loop, the prologue gets a block of its own between them. When the
 // loop starts with a test that can end the function, the entry block makes that test itself, the first time.
+// A register that the function promised to keep (keepContracts) is only written where the frame has saved it.
 // Functions that handle secrets keep the frame they have. (AArch64: shrinkFrameA64.)
 // =============================================================================================
 
@@ -26,7 +27,7 @@ partial fun Mf.touchesFrameX(&this, i: U64): Bool {
   val op = this.mOp[i]
   op == X_CALL || op == X_CALLR || op == X_SYSCALL || op == X_LDARG || op == X_STARG || op == X_SLOTADDR ||
     ((op == X_LOAD || op == X_STORE) && this.mAux[i] == 0xFFFFu64) ||
-    ((op == X_ALUM || op == X_IMULM || op == X_CMOVM) && this.mA[i] == NONE) || ((op == X_CMPM || op == X_CMPMI) && this.mB[i] == NONE)
+    ((op == X_ALUM || op == X_IMULM || op == X_CMOVM || op == X_ANDN || op == X_RORX) && this.mA[i] == NONE) || ((op == X_CMPM || op == X_CMPMI) && this.mB[i] == NONE)
 }
 partial fun Mf.maskX(&this, i: U64, tmp: &mut Buf<U32>): U64 {
   this.defsOf(i, tmp)
@@ -88,6 +89,7 @@ partial fun Mf.wrapX64(&mut this, m: &M, f: U32, inF: &mut Buf<U8>): Bool {
   csrGroup(from, to, nb, sAt, sTo)
   var pAt = Buf<U32>(); var pTo = Buf<U32>()
   csrGroup(to, from, nb, pAt, pTo)
+  val vow = promiseFor(m, f.toU64()) & WRAPX_FREE
   var tmp = Buf<U32>()
   for (round in 0u64 until 6u64) {
     // the region, its heads, and what both sides reach
@@ -122,12 +124,14 @@ partial fun Mf.wrapX64(&mut this, m: &M, f: U32, inF: &mut Buf<U8>): Bool {
     // is there a return without the frame? And which registers does that part use?
     var early = false
     var used = 0u64
+    var wrote = 0u64
     for (b in 0u64 until nb) {
       if (live[b] == 0u8 || inR[b] == 1u8) { continue }
       for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
         if (this.nothingX(i)) { continue }
         if (this.mShape[i] == SH_RET) { early = true }
         used = used | this.maskX(i, ss)
+        if (vow != 0u64) { this.defsOf(i, ss); wrote = wrote | regMask(ss) }
       }
     }
     for (k in 0u64 until both.len) {
@@ -135,6 +139,7 @@ partial fun Mf.wrapX64(&mut this, m: &M, f: U32, inF: &mut Buf<U8>): Bool {
       for (q in 0u64 until tmp.len) {
         if (this.mShape[tmp[q].toU64()] == SH_RET) { early = true }
         used = used | this.maskX(tmp[q].toU64(), ss)
+        if (vow != 0u64) { this.defsOf(tmp[q].toU64(), ss); wrote = wrote | regMask(ss) }
       }
     }
     if (!early) { return false }
@@ -151,11 +156,13 @@ partial fun Mf.wrapX64(&mut this, m: &M, f: U32, inF: &mut Buf<U8>): Bool {
       expected = expected | l
     }
     // a caller-saved register for each callee-saved one, r11 first
-    var spare = WRAPX_FREE & ~used & ~expected
+    var spare = WRAPX_FREE & ~used & ~expected & ~vow
     var stand = Buf<U32>()
     for (r in 0u64 until 64u64) { stand.push(r.truncU32()) }
     var lacks = NONE
-    for (r in 0u64 until 16u64) {
+    val broken = wrote & vow
+    for (r in 0u64 until 12u64) { if (((broken >> r) & 1u64) == 1u64) { lacks = r.truncU32(); break } }
+    for (r in 0u64 until (if (lacks == NONE) 16u64 else 0u64)) {
       if (((used & WRAPX_SAVED) >> r & 1u64) == 0u64) { continue }
       var t = 12u64
       while (t > 0u64 && ((spare >> (t - 1u64)) & 1u64) == 0u64) { t = t - 1u64 }

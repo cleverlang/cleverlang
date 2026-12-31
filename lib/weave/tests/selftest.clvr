@@ -266,6 +266,83 @@ fun wrtKeepTests(out: &mut Out, r: &mut ReplayState): U64 {
   wrtB(y, 0x17B10F48F0u64, 5u64)
   wrtB(y, 0xC3u64, 1u64)
   fails = fails + wrtLine(out, b"x86_64 cmpxchg with an undefined rax", wrtLifted(ARCH_X64, y, 3u32, 0u64, none, 0u64, r), WX_OPERAND)
+  // keep sets on x86-64: r9 and xmm8 held across a call (bit 32 + n: xmm n)
+  var p = Buf<U8>()
+  wrtB(p, 0x8EC8348u64, 4u64)               // sub rsp, 8
+  wrtB(p, 0x5B941u64, 6u64)                 // mov r9d, 5
+  wrtB(p, 0xE8u64, 5u64)                    // call
+  wrtB(p, 0xC8014Cu64, 3u64)                // add rax, r9
+  wrtB(p, 0x8C48348u64, 4u64)               // add rsp, 8
+  wrtB(p, 0xC3u64, 1u64)                    // ret
+  val r9 = 1u64 << 9u64
+  fails = fails + wrtLine(out, b"x86_64 r9 held across a call that keeps it", wrtLifted(ARCH_X64, p, 0u32, 0u64, 10u32, r9, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 r9 held across a call that keeps r10", wrtLifted(ARCH_X64, p, 0u32, 0u64, 10u32, r9 << 1u64, r), WX_OPERAND | (9u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 r9 held across a call that keeps nothing", wrtLifted(ARCH_X64, p, 0u32, 0u64, 10u32, 0u64, r), WX_OPERAND | (9u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 a promised r9 overwritten", wrtLifted(ARCH_X64, p, 0u32, r9, 10u32, r9, r), WX_CALLEE | (9u64 << 8u64))
+  var q = Buf<U8>()
+  wrtB(q, 0x8EC8348u64, 4u64)               // sub rsp, 8
+  wrtB(q, 0xC76E0F4C66u64, 5u64)            // movq xmm8, rdi
+  wrtB(q, 0xE8u64, 5u64)                    // call
+  wrtB(q, 0xC07E0F4C66u64, 5u64)            // movq rax, xmm8
+  wrtB(q, 0x8C48348u64, 4u64)               // add rsp, 8
+  wrtB(q, 0xC3u64, 1u64)                    // ret
+  fails = fails + wrtLine(out, b"x86_64 xmm8 held across a call that keeps it", wrtLifted(ARCH_X64, q, 1u32, 0u64, 9u32, 1u64 << 40u64, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 xmm8 held across a call that keeps xmm9", wrtLifted(ARCH_X64, q, 1u32, 0u64, 9u32, 1u64 << 41u64, r), WX_OPERAND | (40u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 a promised xmm8 overwritten", wrtLifted(ARCH_X64, q, 1u32, 1u64 << 40u64, 9u32, 1u64 << 40u64, r), WX_CALLEE | (40u64 << 8u64))
+  var o = Buf<U8>()
+  wrtB(o, 0xF88948u64, 3u64)                // mov rax, rdi
+  wrtB(o, 0xC3u64, 1u64)                    // ret
+  fails = fails + wrtLine(out, b"x86_64 a promised argument rdi, read only", wrtLifted(ARCH_X64, o, 1u32, 128u64, none, 0u64, r), 0u64)
+  var j = Buf<U8>()
+  wrtB(j, 0xE9u64, 5u64)                    // jmp
+  fails = fails + wrtLine(out, b"x86_64 a tail call that keeps the promised r9", wrtLifted(ARCH_X64, j, 0u32, r9, 0u32, r9, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 a tail call that may lose the promised r9", wrtLifted(ARCH_X64, j, 0u32, r9, 0u32, 0u64, r), WX_CALLEE | (9u64 << 8u64))
+  // BMI1 / BMI2: what each reads and writes (rdi = 7, rsi = 6)
+  var rorx = Buf<U8>()
+  wrtB(rorx, 0x7C7F0FBE3C4u64, 6u64)        // rorx rax, rdi, 7
+  wrtB(rorx, 0xC3u64, 1u64)                 // ret
+  fails = fails + wrtLine(out, b"x86_64 rorx", wrtLifted(ARCH_X64, rorx, 1u32, 0u64, none, 0u64, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 rorx of an undefined rdi", wrtLifted(ARCH_X64, rorx, 0u32, 0u64, none, 0u64, r), WX_OPERAND | (7u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 rorx writes a promised rax", wrtLifted(ARCH_X64, rorx, 1u32, 1u64, none, 0u64, r), WX_CALLEE)
+  var andn = Buf<U8>()
+  wrtB(andn, 0xC6F2C0E2C4u64, 5u64)         // andn rax, rdi, rsi
+  wrtB(andn, 0xC3u64, 1u64)                 // ret
+  fails = fails + wrtLine(out, b"x86_64 andn", wrtLifted(ARCH_X64, andn, 2u32, 0u64, none, 0u64, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 andn of an undefined rsi", wrtLifted(ARCH_X64, andn, 1u32, 0u64, none, 0u64, r), WX_OPERAND | (6u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 andn writes a promised rax", wrtLifted(ARCH_X64, andn, 2u32, 1u64, none, 0u64, r), WX_CALLEE)
+  var shlx = Buf<U8>()
+  wrtB(shlx, 0xC7F7C9E2C4u64, 5u64)         // shlx rax, rdi, rsi
+  wrtB(shlx, 0xC3u64, 1u64)                 // ret
+  fails = fails + wrtLine(out, b"x86_64 shlx", wrtLifted(ARCH_X64, shlx, 2u32, 0u64, none, 0u64, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 shlx of an undefined rdi", wrtLifted(ARCH_X64, shlx, 0u32, 0u64, none, 0u64, r), WX_OPERAND | (7u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 shlx of an undefined rsi", wrtLifted(ARCH_X64, shlx, 1u32, 0u64, none, 0u64, r), WX_OPERAND | (6u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 shlx writes a promised rax", wrtLifted(ARCH_X64, shlx, 2u32, 1u64, none, 0u64, r), WX_CALLEE)
+  var shrx = Buf<U8>()
+  wrtB(shrx, 0xC7F7CBE2C4u64, 5u64)         // shrx rax, rdi, rsi
+  wrtB(shrx, 0xC3u64, 1u64)                 // ret
+  fails = fails + wrtLine(out, b"x86_64 shrx", wrtLifted(ARCH_X64, shrx, 2u32, 0u64, none, 0u64, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 shrx of an undefined rdi", wrtLifted(ARCH_X64, shrx, 0u32, 0u64, none, 0u64, r), WX_OPERAND | (7u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 shrx of an undefined rsi", wrtLifted(ARCH_X64, shrx, 1u32, 0u64, none, 0u64, r), WX_OPERAND | (6u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 shrx writes a promised rax", wrtLifted(ARCH_X64, shrx, 2u32, 1u64, none, 0u64, r), WX_CALLEE)
+  var sarx = Buf<U8>()
+  wrtB(sarx, 0xC7F7CAE2C4u64, 5u64)         // sarx rax, rdi, rsi
+  wrtB(sarx, 0xC3u64, 1u64)                 // ret
+  fails = fails + wrtLine(out, b"x86_64 sarx", wrtLifted(ARCH_X64, sarx, 2u32, 0u64, none, 0u64, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 sarx of an undefined rdi", wrtLifted(ARCH_X64, sarx, 0u32, 0u64, none, 0u64, r), WX_OPERAND | (7u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 sarx of an undefined rsi", wrtLifted(ARCH_X64, sarx, 1u32, 0u64, none, 0u64, r), WX_OPERAND | (6u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 sarx writes a promised rax", wrtLifted(ARCH_X64, sarx, 2u32, 1u64, none, 0u64, r), WX_CALLEE)
+  var mulx = Buf<U8>()
+  wrtB(mulx, 0xFA8948u64, 3u64)             // mov rdx, rdi
+  wrtB(mulx, 0xC6F6F3E2C4u64, 5u64)         // mulx rax, rcx, rsi
+  wrtB(mulx, 0xC80148u64, 3u64)             // add rax, rcx
+  wrtB(mulx, 0xC3u64, 1u64)                 // ret
+  fails = fails + wrtLine(out, b"x86_64 mulx", wrtLifted(ARCH_X64, mulx, 2u32, 0u64, none, 0u64, r), 0u64)
+  fails = fails + wrtLine(out, b"x86_64 mulx of an undefined rsi", wrtLifted(ARCH_X64, mulx, 1u32, 0u64, none, 0u64, r), WX_OPERAND | (6u64 << 8u64))
+  fails = fails + wrtLine(out, b"x86_64 mulx writes a promised rcx", wrtLifted(ARCH_X64, mulx, 2u32, 2u64, none, 0u64, r), WX_CALLEE | (1u64 << 8u64))
+  var nodx = Buf<U8>()
+  wrtB(nodx, 0xC6F6F3E2C4u64, 5u64)         // mulx rax, rcx, rsi
+  wrtB(nodx, 0xC3u64, 1u64)                 // ret
+  fails = fails + wrtLine(out, b"x86_64 mulx of an undefined rdx", wrtLifted(ARCH_X64, nodx, 2u32, 0u64, none, 0u64, r), WX_OPERAND | (2u64 << 8u64))
   fails
 }
 

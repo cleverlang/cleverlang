@@ -15,6 +15,30 @@ partial fun Isel.xscaled(&mut this, m: &M, mf: &mut Mf, i: U32, x: U32, y: U32):
   val z = this.xe(mf, X_LEA, SH_DEF, d, rx, ry, NONE, 0u64, xw(m.iTy[i.toU64()]) | (k << 8u64))
   true
 }
+// The index register ri as pshufb wants it. A block that looks up many vectors by the same indices does this
+// once for each index, and has the constant once: Isel.pats (which only arm64 has another use for) holds the block,
+// the register of the constant, and then pairs of registers, the indices and what became of them.
+partial fun Isel.xtableIx(&mut this, mf: &mut Mf, ri: U32): U32 {
+  val b = mf.bStart.len.truncU32()
+  if (this.pats.len < 2u64 || this.pats[0] != b) {
+    val c = mf.newVreg(1u8)
+    this.xsplatK(mf, c, 0x70u64, T_I8)
+    this.pats.clear()
+    this.pats.push(b)
+    this.pats.push(c)
+  }
+  var q = 2u64
+  while (q < this.pats.len) {
+    if (this.pats[q] == ri) { return this.pats[q + 1u64] }
+    q = q + 2u64
+  }
+  val k = this.pats[1]
+  val ix = mf.newVreg(1u8)
+  this.s2(mf, ix, ri, k, 0xDCu64, sseAux(0x66u64, 0u64))          // paddusb
+  this.pats.push(ri)
+  this.pats.push(ix)
+  ix
+}
 // i is one half of a 64 x 64 product and the other half follows in this block: `mul` makes both
 partial fun Isel.xproduct(&mut this, m: &M, mf: &mut Mf, i: U32): Bool {
   val ii = i.toU64()
@@ -28,6 +52,14 @@ partial fun Isel.xproduct(&mut this, m: &M, mf: &mut Mf, i: U32): Bool {
     if (m.iOp[ji] == other && m.iTy[ji] == T_I64 && this.fused[m.li(ji)] == 0u8 && (m.iA[ji] == a && m.iB[ji] == b || m.iA[ji] == b && m.iB[ji] == a)) {
       val ra = this.xreg(m, mf, a)
       val rb = this.xreg(m, mf, b)
+      if (m.regs[R_CPU] == CPU_V3 && !this.xasked(m, if (other == O_UMULH) j else i)) {
+        val low = this.xreg(m, mf, if (other == O_UMULH) i else j)
+        val high = this.xreg(m, mf, if (other == O_UMULH) j else i)
+        this.xmov(mf, XR_RDX, ra)
+        val z = this.xe(mf, X_MULX, SH_DEF2, high, XR_RDX, rb, low, 0u64, 1u64)
+        this.fused[m.li(ji)] = 1u8
+        return true
+      }
       this.xmov(mf, XR_RAX, ra)
       val z = this.xe(mf, X_MULDIV, SH_DEF2, XR_RAX, XR_RAX, rb, XR_RDX, 4u64, 1u64)
       val lo = this.xreg(m, mf, if (other == O_UMULH) i else j)
@@ -41,6 +73,29 @@ partial fun Isel.xproduct(&mut this, m: &M, mf: &mut Mf, i: U32): Bool {
     steps = steps + 1u64
   }
   false
+}
+
+// is all that is asked of the high half v of a product whether it is 0? (mul says so in the flags, mulx does not)
+partial fun Isel.xasked(&this, m: &M, v: U32): Bool {
+  if (this.uses[m.li(v.toU64())] != 1u32) { return false }
+  var j = m.iNext[v.toU64()]
+  var steps = 0u64
+  while (j != NONE && steps < 16u64) {
+    val ji = j.toU64()
+    if (m.iOp[ji] == O_ICMP && (m.iA[ji] == v || m.iB[ji] == v)) { return true }
+    j = m.iNext[ji]
+    steps = steps + 1u64
+  }
+  false
+}
+// what v is the complement of, or NONE
+partial fun Isel.xnotOf(&this, m: &M, v: U32): U32 {
+  val vi = v.toU64()
+  if (m.iOp[vi] != O_XOR) { return NONE }
+  val ones = tyMask(m.iTy[vi])
+  if (this.isConst(m, m.iB[vi]) && (this.cval(m, m.iB[vi]) & ones) == ones) { return m.iA[vi] }
+  if (this.isConst(m, m.iA[vi]) && (this.cval(m, m.iA[vi]) & ones) == ones) { return m.iB[vi] }
+  NONE
 }
 
 // is v a word that a load in the block of i makes for i alone?
@@ -107,6 +162,18 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       x = y
       y = z
     }
+    if (op == O_AND && m.regs[R_CPU] == CPU_V3 && (t == T_I64 || t == T_I32) && !this.isConst(m, y)) {
+      // a & ~b: andn (the complement goes when nothing else reads it)
+      val nx = this.xnotOf(m, x)
+      val ny = this.xnotOf(m, y)
+      if (nx != NONE || ny != NONE) {
+        val d = this.xreg(m, mf, i)
+        val ra = this.xreg(m, mf, if (ny != NONE) x else y)
+        val rn = this.xreg(m, mf, if (ny != NONE) ny else nx)
+        val z = this.xe(mf, X_ANDN, SH_DEF, d, ra, rn, NONE, 0u64, w)
+        return
+      }
+    }
     val kind = if (op == O_AND) 4u64 else if (op == O_OR) 1u64 else 6u64
     val d = this.xreg(m, mf, i)
     val rx = this.xreg(m, mf, x)
@@ -157,6 +224,12 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
     if (op == O_UMULH && this.xproduct(m, mf, i)) { return }
     val ra = this.xreg(m, mf, a)
     val rb = this.xreg(m, mf, b)
+    if (op == O_UMULH && m.regs[R_CPU] == CPU_V3 && !this.xasked(m, i)) {
+      val d = this.xreg(m, mf, i)
+      this.xmov(mf, XR_RDX, ra)
+      val z = this.xe(mf, X_MULX, SH_DEF2, d, XR_RDX, rb, NONE, 0u64, 1u64)
+      return
+    }
     this.xmov(mf, XR_RAX, ra)
     val z = this.xe(mf, X_MULDIV, SH_DEF2, XR_RAX, XR_RAX, rb, XR_RDX, if (op == O_UMULH) 4u64 else 5u64, 1u64)
     val d = this.xreg(m, mf, i)
@@ -217,6 +290,13 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
     if (op == O_ASHR && narrowT) { ra = this.xsext(mf, ra, t, false) }
     val d = this.xreg(m, mf, i)
     val d0 = if (narrowT && (op == O_ASHR || (op == O_SHL && clean))) mf.newVreg(0u8) else d
+    if (m.regs[R_CPU] == CPU_V3 && !isRot && !this.isConst(m, b)) {
+      // (a count in any register, and the value stays)
+      val rk = this.xreg(m, mf, b)
+      val z = this.xe(mf, X_SHX, SH_DEF, d0, ra, rk, NONE, if (op == O_SHL) 1u64 else if (op == O_ASHR) 2u64 else 3u64, if (t == T_I64) 1u64 else 0u64)
+      if (narrowT && (op == O_ASHR || (op == O_SHL && clean))) { this.xnarrow(mf, d, d0, t) }
+      return
+    }
     this.xmov(mf, d0, ra)
     if (t == T_I1) { opsz = 2u64 }
     if (this.isConst(m, b)) {
@@ -521,10 +601,7 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
     // saturating add of 0x70 (0..15 keep their low 4 bits)
     val rt = this.xreg(m, mf, a)
     val ri = this.xreg(m, mf, b)
-    val k = mf.newVreg(1u8)
-    this.xsplatK(mf, k, 0x70u64, T_I8)
-    val ix = mf.newVreg(1u8)
-    this.s2(mf, ix, ri, k, 0xDCu64, p66)                // paddusb
+    val ix = this.xtableIx(mf, ri)
     this.s2(mf, d, rt, ix, 0x00u64, sseAux(0x66u64, 2u64))   // pshufb
     return
   }

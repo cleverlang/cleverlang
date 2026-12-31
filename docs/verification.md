@@ -61,7 +61,7 @@ parts of it, and they do not add up to one theorem:
 | Part | What it shows | Not shown |
 |---|---|---|
 | Instruction encoders (`lib/isa`) | bit-vector laws about the ARM64 and x86-64 encodings | the laws are about the fields each one states, not about what the instruction does |
-| Structure checkers (`lib/weave`: Weave Stage 2, CPC2) | control flow, stack discipline, register definedness and calls of the final bytes are well formed | what the code computes; most single-bit changes that stay well formed are accepted |
+| Structure checkers (`lib/weave`: Weave Stage 2, CPC2) | control flow, stack discipline, register definedness and calls of the final bytes are well formed; on ARM64 and x86-64, a caller relies only on registers that the callee keeps | what the code computes; most single-bit changes that stay well formed are accepted |
 | Validators for NatIR and machine code (`lib/nat-tv`, Lean) | the theorems below, about captured functions | they do not run in the compiler, and cover no program but their fixtures |
 | Differential tests | the same results and traps as the interpreter on the repository's cases | everything not tested |
 

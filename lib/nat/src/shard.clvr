@@ -802,7 +802,7 @@ partial fun callComponents(m: &M, calls: &Buf<Buf<U32>>, comp: &mut Buf<U32>): U
   }
   n.toU64()
 }
-partial fun inComponent(m: &M, f: U64): Bool = m.fDefined[f] == 1u8 && (m.fFlags[f] & FF_PRESERVE) == 0u64
+partial fun inComponent(m: &M, f: U64): Bool = m.fDefined[f] == 1u8 && ((m.fFlags[f] & FF_PRESERVE) == 0u64 || m.regs[R_TARGET] == 1u64)
 
 partial fun keepsStart(m: &M, calls: &Buf<Buf<U32>>): Keeps {
   val nf = m.fName.len
@@ -820,7 +820,7 @@ partial fun keepsStart(m: &M, calls: &Buf<Buf<U32>>): Keeps {
   var from = Buf<U32>()
   var to = Buf<U32>()
   for (f in 0u64 until nf) {
-    k.now.push(keepOf(m, f).truncU32())
+    k.now.push(keepFor(m, f).truncU32())
     k.inner.push(Buf<U32>())
     val c = k.comp[f]
     if (c == NONE) { continue }
@@ -859,7 +859,7 @@ partial fun keepsStart(m: &M, calls: &Buf<Buf<U32>>): Keeps {
 partial fun codeWeight(m: &M, f: U64): U64 = m.fNI[f].toU64() + 4u64 * m.fNB[f].toU64() + 20u64
 
 // the keep set of g that the code of f may use
-partial fun Keeps.seen(&this, m: &M, f: U64, g: U64): U32 = if (this.comp[g] != NONE && this.comp[g] == this.comp[f]) keepOf(m, g).truncU32() else this.now[g]
+partial fun Keeps.seen(&this, m: &M, f: U64, g: U64): U32 = if (this.comp[g] != NONE && this.comp[g] == this.comp[f]) keepFor(m, g).truncU32() else this.now[g]
 partial fun Keeps.seenFacts(&this, f: U64, g: U64): U32 = if (this.comp[g] == this.comp[f]) 0u32 else this.facts[g]
 // f has code. own: what its instructions keep; targets: the functions it calls or ends in, calls: those
 // that were known before
@@ -871,7 +871,7 @@ partial fun Keeps.take(&mut this, m: &M, f: U64, own: U32, facts: U32, targets: 
   for (q in 0u64 until targets.len) {
     val g = targets[q].toU64()
     if (this.mark[g] == 2u32) { continue }
-    if (this.mark[g] == 0u32) { keep = keep & keepOf(m, g).truncU32(); continue }
+    if (this.mark[g] == 0u32) { keep = keep & keepFor(m, g).truncU32(); continue }
     this.mark[g] = 2u32
     if (this.comp[g] == this.comp[f]) { this.inner[f].push(targets[q]) } else { keep = keep & this.now[g] }
   }
@@ -884,7 +884,7 @@ partial fun Keeps.settle(&mut this, m: &M, c: U64) {
   val hi = this.start[c + 1u64].toU64()
   for (j in lo until hi) {
     val f = this.member[j].toU64()
-    this.now[f] = if ((m.fFlags[f] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) 0u32 else this.base[f] | promiseOf(m, f).truncU32()
+    this.now[f] = if ((m.fFlags[f] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) 0u32 else this.base[f] | promiseFor(m, f).truncU32()
   }
   var again = true
   while (again) {
@@ -894,7 +894,7 @@ partial fun Keeps.settle(&mut this, m: &M, c: U64) {
       if (this.now[f] == 0u32) { continue }
       var x = this.now[f]
       for (q in 0u64 until this.inner[f].len) { x = x & this.now[this.inner[f][q].toU64()] }
-      x = x | promiseOf(m, f).truncU32()
+      x = x | promiseFor(m, f).truncU32()
       if (x != this.now[f]) { this.now[f] = x; again = true }
     }
   }
@@ -907,15 +907,20 @@ partial fun Keeps.publish(&this, m: &mut M, f: U64) {
   }
 }
 
+// is a fixup of kind `kind` to function g a call, or a jump to it? (x86-64: not the call of a trap, which
+// does not come back)
+partial fun isCallFix(m: &M, kind: U8, g: U64): Bool =
+  kind == FX_BL || kind == FX_B || (kind == FX_REL32 && g != m.findFn(b"__rt_trap").toU64())
+
 // the functions that the code of record `start` calls or ends in
-partial fun codeTargets(src: &Buf<U32>, start: U64): Buf<U32> {
+partial fun codeTargets(m: &M, src: &Buf<U32>, start: U64): Buf<U32> {
   var out = Buf<U32>()
   var at = skipGlobals(src, start + SR_BODY + 7u64 + src[start + SR_BODY + 1u64].toU64())
   val n = src[at].toU64()
   at = at + 1u64
   for (k in 0u64 until n) {
     val kind = (src[at + 1u64] & 255u32).truncU8()
-    if (kind == FX_BL || kind == FX_B) { out.push(src[at + 2u64]) }
+    if (isCallFix(m, kind, src[at + 2u64].toU64())) { out.push(src[at + 2u64]) }
     at = at + 3u64
   }
   out
@@ -946,7 +951,7 @@ suspend fun codeWork(m: &M, bodies: &Bodies, todo: &Channel<Buf<U32>>, done: &Ch
   var task = todo.receive()
   if (task.len == 0u64) { done.send(Buf<U32>()); return }
   var w = shardModule(m)
-  var tools = shardTools(m, w, m.regs[R_TARGET] != 1u64)
+  var tools = shardTools(m, w, true)
   while (task.len != 0u64) {
     val r = codeTask(m, bodies, task, w, tools)
     done.send(r)
@@ -1036,7 +1041,7 @@ partial fun codeNext(m: &M, k: &Keeps, calls: &Buf<Buf<U32>>, queue: &mut CodeQu
     task.push(0u32)
     for (q in 0u64 until calls[f].len / 2u64) {
       val g = calls[f][2u64 * q].toU64()
-      if (k.comp[g] != NONE && k.comp[g] != k.comp[f] && (k.now[g] != keepOf(m, g).truncU32() || k.facts[g] != 0u32)) {
+      if (k.comp[g] != NONE && k.comp[g] != k.comp[f] && (k.now[g] != keepFor(m, g).truncU32() || k.facts[g] != 0u32)) {
         task.push(g.truncU32())
         task.push(k.now[g])
         task.push(k.facts[g])
@@ -1053,7 +1058,7 @@ partial fun codeTake(m: &M, k: &mut Keeps, calls: &Buf<Buf<U32>>, r: &Buf<U32>, 
   while (at < r.len) {
     val f = r[at].toU64()
     if (r[at + SR_OK] == 0u32) { k.take(m, f, 0u32, 0u32, Buf<U32>(), calls[f]) }
-    else { k.take(m, f, r[at + SR_BODY] & ~PC_VEC, r[at + r[at + SR_WORDS].toU64() - 1u64], codeTargets(r, at), calls[f]) }
+    else { k.take(m, f, r[at + SR_BODY] & ~PC_VEC, r[at + r[at + SR_WORDS].toU64() - 1u64], codeTargets(m, r, at), calls[f]) }
     if (x.on) { x.noteKeeps(m, k, f, calls[f]) }
     codeDone(m, k, f, ready)
     at = at + r[at + SR_WORDS].toU64()
@@ -1071,7 +1076,7 @@ suspend fun codeRun(m: &M, bodies: &Bodies, calls: &Buf<Buf<U32>>, k: &mut Keeps
   if (jobs <= 1u64) {
     if (queue.fns.len == 0u64) { return parts }
     var w = shardModule(m)
-    var tools = shardTools(m, w, m.regs[R_TARGET] != 1u64)
+    var tools = shardTools(m, w, true)
     while (queue.fns.len > 0u64) {
       val r = codeTask(m, bodies, codeNext(m, k, calls, queue), w, tools)
       codeTake(m, k, calls, r, x, ready)

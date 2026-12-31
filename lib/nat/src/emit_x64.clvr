@@ -36,6 +36,11 @@ const X_BITCNT: U8 = 21u8    // SH_DEF: F3 0F imm (BD lzcnt, BC tzcnt, B8 popcnt
 const X_LOAD: U8 = 22u8      // SH_DEF: d <- [a + b << s + imm]; aux: size log2 (0..4) | fp bit 3 | signed bit 4 | scale bits 8..9; 0xFFFF spill slot
 const X_STORE: U8 = 23u8     // SH_USE: [b + c << s + imm] <- a
 const X_STOREI: U8 = 24u8    // SH_USE: [b + c << s + imm] <- imm32 sign-extended (mC index); the value is in aux bits 16..47
+// x86-64-v3 (--cpu=v3) only: BMI1 and BMI2
+const X_ANDN: U8 = 62u8      // SH_DEF: d <- a & ~b; aux: bit 0 64-bit. No a: spill slot imm
+const X_SHX: U8 = 63u8       // SH_DEF: d <- a shifted by b, no flags; imm 1 shl, 2 sar, 3 shr; aux: bit 0 64-bit
+const X_RORX: U8 = 64u8      // SH_DEF: d <- a rotated right, no flags; aux: bit 0 64-bit, the count in bits 8..13. No a: spill slot imm
+const X_MULX: U8 = 65u8      // SH_DEF2: d:c <- a * b, no flags; a is rdx. No c: only the high half
 const X_LEA: U8 = 25u8       // SH_DEF: d <- a + b << s + imm (b may be NONE); aux: scale bits 8..9, bit 0 64-bit
 const X_LEARIP: U8 = 26u8    // SH_DEF: d <- address of global imm
 const X_SLOTADDR: U8 = 27u8  // SH_DEF: d <- rsp + offset of IR slot imm
@@ -71,6 +76,8 @@ const X_CMPM: U8 = 56u8      // SH_USE: cmp [b + c << s + imm], a (aux bit 1: cm
 const X_CMPMI: U8 = 57u8     // SH_USE: cmp [b + c << s + imm], imm32; the immediate is in aux bits 16..47
 const X_IMULM: U8 = 58u8     // SH_DU: d *= [a + b << s + imm]; aux as X_ALUM
 const X_CMOVM: U8 = 59u8     // SH_DU: if cond then d <- [a + b << s + imm]; aux as X_ALUM, the condition in bits 4..7
+const X_ALURM: U8 = 60u8     // SH_USE: [b + c << s + imm] op= a; aux: bit 0 64-bit, bits 4..6 kind, scale bits 8..9. No base: spill slot imm
+const X_ALURI: U8 = 61u8     // SH_USE: [b + c << s + imm] op= imm32; aux as X_ALURM, the immediate in bits 16..47
 const XB_BYTE: U64 = 2u64       // aux of X_ALU, X_ALUI, X_TEST, X_CMPMI: on bytes; of X_SETCC: the low byte is all that counts
 const XL_ORDERED: U64 = 32u64   // aux of an X_LOAD: a seq_cst load, which no later access may pass
 
@@ -123,6 +130,15 @@ partial fun xMemOp(o: &mut Obj, pfx: U64, w: U32, mp: U64, op: U64, reg: U32, ba
   if (mp == 3u64) { o.wb(0x3Au64, 1u64) }
   o.wb(op, 1u64)
   xMemModrm(o, xhw(reg), base, idx, scale, disp)
+}
+
+// VEX [r/m = memory]: C4, two bytes, op ModRM
+partial fun xVexMem(o: &mut Obj, mm: U32, w: U32, pp: U32, op: U64, reg: U32, vvvv: U32, base: U32, disp: U64) {
+  o.wb(0xC4u64, 1u64)
+  o.wb(xVex3b1(xhw(reg) >> 3u32, 0u32, xhw(base) >> 3u32, mm).toU64(), 1u64)
+  o.wb(xVex3b2(w, vvvv, 0u32, pp).toU64(), 1u64)
+  o.wb(op, 1u64)
+  xMemModrm(o, xhw(reg), base, NONE, 0u64, disp)
 }
 
 // an atomic access [base] of width aux (xAtomicW: 0 32, 1 64, 2 8, 3 16 bits) with register reg:
@@ -179,7 +195,34 @@ partial fun xSpMem(o: &mut Obj, load: Bool, r: U32, off: U64, fp: Bool) {
   }
 }
 
-partial fun savedRegsX(mf: &Mf, g: &mut Buf<U32>) {
+// The registers that the instructions of mf write, a bit each (xmm8..xmm15 also at foldXmm's place). With
+// calls: and what the functions it calls may change. A trap does not come back.
+partial fun clobbersX64(m: &M, mf: &Mf, calls: Bool): U64 {
+  var s = 0u64
+  var all = 0u64
+  for (k in 0u64 until mf.tCaller.len) { all = all | (1u64 << mf.tCaller[k].toU64()) }
+  for (i in 0u64 until mf.mOp.len) {
+    val op = mf.mOp[i]
+    val sh = mf.mShape[i]
+    if (op == 0u8) { continue }
+    if (sh == SH_SYS) { for (k in 0u64 until mf.tSysDef.len) { s = s | (1u64 << mf.tSysDef[k].toU64()) } }
+    else if (op == X_CALL) { if (calls) { s = s | (all & ~keepRegsX(keepOfX(m, mf.mImm[i]))) } }
+    else if (isCallShape(sh)) { s = s | all }
+    else if (sh != SH_USE && sh != SH_BR && sh != SH_RET && sh != SH_NONE) {
+      if (mf.mD[i] < 64u32) { s = s | (1u64 << mf.mD[i].toU64()) }
+      val two = sh == SH_DEF2 || sh == SH_DEF2U || op == X_U2F || op == X_LOCK_RMW
+      if (two && mf.mC[i] < 64u32) { s = s | (1u64 << mf.mC[i].toU64()) }
+      if (op == X_U2F && mf.mB[i] < 64u32) { s = s | (1u64 << mf.mB[i].toU64()) }
+    }
+  }
+  foldXmm(s)
+}
+
+partial fun savedRegsX(m: &M, f: U32, mf: &Mf, g: &mut Buf<U32>) {
+  // of the registers that the function promised to keep (keepContracts), those that it or what it calls changes
+  val keep = promiseFor(m, f.toU64()) & WRAPX_FREE
+  val lost = if (keep == 0u64) 0u64 else keep & clobbersX64(m, mf, true)
+  for (r in 0u64 until 12u64) { if (((lost >> r) & 1u64) == 1u64) { g.push(r.truncU32()) } }
   // callee-saved: rbx, rbp, r12..r15
   if (mf.usedPhys[3] == 1u8) { g.push(3u32) }
   if (mf.usedPhys[5] == 1u8) { g.push(5u32) }
@@ -188,7 +231,7 @@ partial fun savedRegsX(mf: &Mf, g: &mut Buf<U32>) {
 
 partial fun layoutFrameX(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
   var g = Buf<U32>()
-  savedRegsX(mf, g)
+  savedRegsX(m, f, mf, g)
   var slotBytes = 0u64
   mf.slotOff.clear()
   // (indexed by the slot's number within f, M.sLoc)
@@ -237,9 +280,10 @@ partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   // 16-byte aligned function starts
   while (o.text.len % 16u64 != 0u64) { o.text.push(0xCCu8) }
   o.fnOff[f.toU64()] = o.text.len
+  if (f.toU64() < o.clob.len) { o.clob[f.toU64()] = clobbersX64(m, mf, false) }
   val fix0 = o.fixOff.len
   var g = Buf<U32>()
-  savedRegsX(mf, g)
+  savedRegsX(m, f, mf, g)
   if (!wrapped) { emitPrologueX(o, fr, g) }
   var bOff = Buf<U64>()
   var brAt = Buf<U64>()
@@ -293,7 +337,7 @@ partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
 partial fun dropRexX(mf: &Mf, o: &mut Obj, i: U64, at: U64) {
   val op = mf.mOp[i]
   val aux = mf.mAux[i]
-  val one = op == X_ALU || op == X_ALUI || op == X_ALUM || op == X_CMP || op == X_CMPI || op == X_CMPM || op == X_CMPMI || op == X_TEST || op == X_MOVI ||
+  val one = op == X_ALU || op == X_ALUI || op == X_ALUM || op == X_ALURM || op == X_ALURI || op == X_CMP || op == X_CMPI || op == X_CMPM || op == X_CMPMI || op == X_TEST || op == X_MOVI ||
     op == X_LOAD || op == X_STORE || op == X_STOREI || op == X_MOVZX || op == X_MOV32 || op == X_LEA || op == X_IMUL || op == X_IMULI || op == X_IMULM ||
     op == X_SHIFTI || op == X_SHIFT || op == X_CMOV || op == X_CMOVM || op == X_MULDIV || op == X_UNARY || op == X_SSE || op == X_SSEDEF || op == X_SSEU || op == X_UCOMI || op == X_FMOV
   if (!one) { return }
@@ -483,8 +527,8 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     else { o.wb(xRI32(w, 0x81u32, 7u32, ra, imm.truncU32()), 7u64) }
     return
   }
-  if (op == X_ALUM || op == X_IMULM || op == X_CMOVM || op == X_CMPM || op == X_CMPMI) {
-    val use = op == X_CMPM || op == X_CMPMI
+  if (op == X_ALUM || op == X_IMULM || op == X_CMOVM || op == X_CMPM || op == X_CMPMI || op == X_ALURM || op == X_ALURI) {
+    val use = op == X_CMPM || op == X_CMPMI || op == X_ALURM || op == X_ALURI
     var base = if (use) b else a
     var idx = if (use) c else b
     var disp = imm
@@ -499,6 +543,12 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     else if (op == X_IMULM) { xMemOp(o, 0u64, w, 1u64, 0xAFu64, d, base, idx, s, disp) }
     else if (op == X_CMOVM) { xMemOp(o, 0u64, w, 1u64, 0x40u64 + k, d, base, idx, s, disp) }
     else if (op == X_CMPM) { xMemOp(o, 0u64, w, 0u64, if ((aux & 2u64) != 0u64) 0x3Bu64 else 0x39u64, a, base, idx, s, disp) }
+    else if (op == X_ALURM) { xMemOp(o, 0u64, w, 0u64, (k & 7u64) * 8u64 + 1u64, a, base, idx, s, disp) }
+    else if (op == X_ALURI) {
+      val v = (aux >> 16u64) & 0xFFFFFFFFu64
+      xMemOp(o, 0u64, w, 0u64, if (xFits8(v)) 0x83u64 else 0x81u64, (k & 7u64).truncU32(), base, idx, s, disp)
+      o.wb(v, if (xFits8(v)) 1u64 else 4u64)
+    }
     else {
       val v = (aux >> 16u64) & 0xFFFFFFFFu64
       if ((aux & XB_BYTE) != 0u64) {
@@ -805,6 +855,28 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     val pp = ((aux >> 8u64) & 3u64).truncU32()
     val vw = ((aux >> 10u64) & 1u64).truncU32()
     o.wb(xVexRRR(mm, vw, pp, 0u32, imm.truncU32(), rd, ra, rb), 5u64)
+    return
+  }
+  if (op == X_ANDN) {
+    if (a == NONE) { xVexMem(o, 2u32, w, 0u32, 0xF2u64, d, rb, 4u32, fr.v[FR_SPILLOFF + imm]) }
+    else { o.wb(xAndnRR(w, rd, rb, ra), 5u64) }
+    return
+  }
+  if (op == X_SHX) {
+    o.wb(xShxRR(imm.truncU32(), w, rd, ra, rb), 5u64)
+    return
+  }
+  if (op == X_RORX) {
+    val k = (aux >> 8u64) & 63u64
+    if (a == NONE) {
+      xVexMem(o, 3u32, w, 3u32, 0xF0u64, d, 0u32, 4u32, fr.v[FR_SPILLOFF + imm])
+      o.wb(k, 1u64)
+    } else { o.wb(xRorxRRI(w, rd, ra, k.truncU32()), 6u64) }
+    return
+  }
+  if (op == X_MULX) {
+    // (both halves to one register: the high one stays)
+    o.wb(xMulx64RR(rd, if (c == NONE) rd else xhw(c), rb), 5u64)
     return
   }
   if (op == X_U2F) {

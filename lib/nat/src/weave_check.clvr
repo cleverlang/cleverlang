@@ -57,16 +57,16 @@ partial fun natWeaveResults(m: &M, f: U64): (U32, U32) {
   if (rt == T_VOID) { return (0u32, 0u32) }
   if (rt >= T_F32) { (0u32, 1u32) } else { (1u32, 0u32) }
 }
-// the keep set of f on arm64, as a mask of locations: exactly what the instruction selector lets a caller
-// rely on (keepOf). A register-preserving helper (FF_PRESERVE) and a function whose whole call graph uses no
+// the keep set of f as a mask of locations: exactly what the instruction selector lets a caller rely on
+// (keepOf, on x86-64 keepOfX). A register-preserving helper (FF_PRESERVE) and a function whose whole call graph uses no
 // vector register (FF_NOVEC) are two of its cases.
-partial fun natWeaveKeep(m: &M, f: U64): U64 = keepRegs(keepOf(m, f))
+partial fun natWeaveKeep(m: &M, f: U64): U64 = if (m.regs[R_TARGET] == 1u64) keepRegsX(keepOfX(m, f)) else keepRegs(keepOf(m, f))
 
 // declare the call at `pc` of function `callee`: its results and its keep set
 partial fun natWeaveCall(m: &M, tab: &mut WeaveTables, arch: U32, pc: U32, callee: U64, trap: Bool) {
   val (ri, rv) = natWeaveResults(m, callee)
   wtEffect(tab, pc, callee.truncU32(), wccPack(ri, rv), 0u16, if (trap) { WE_EXIT } else { WE_CALL }, WM_PLAIN)
-  val keep = if (arch == ARCH_A64 && !trap) { natWeaveKeep(m, callee) } else { 0u64 }
+  val keep = if (!trap) { natWeaveKeep(m, callee) } else { 0u64 }
   if (keep != 0u64) { wtEffect(tab, pc, keep.truncU32(), (keep >> 32u64).truncU32(), 0u16, WE_KEEP, WM_PLAIN) }
 }
 
@@ -94,7 +94,7 @@ partial fun natWeaveAbi(m: &M, o: &Obj, f: U64, t: U64): WrAbi {
   val (ri, rv) = natWeaveResults(m, f)
   var a = if (t == 1u64) { wrAbiX64(X64_NAT_ARGS, nInt, nVec, 0u32, 0u32) } else { wrAbiA64(nInt, nVec, 0u32, 0u32, t == 0u64) }
   wrAbiResults(a, ri, rv)
-  if (t != 1u64) { wrAbiKeep(a, natWeaveKeep(m, f)) }
+  wrAbiKeep(a, natWeaveKeep(m, f))
   wrAbiStackArgs(a, sa.truncU32())
   if (2u64 * f + 1u64 < o.fnObj.len) { wrAbiObjects(a, o.fnObj[2u64 * f].truncU32(), o.fnObj[2u64 * f + 1u64].truncU32()) }
   a

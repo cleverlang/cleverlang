@@ -1577,6 +1577,7 @@ fun rdVex(code: &Buf<U8>, p0: U64, end: U64, u: &mut Uop) {
   val op = xb(code, p0 + 2u64, end)
   val m = xb(code, p0 + 3u64, end)
   if (b1 > 255u32 || b2 > 255u32 || op > 255u32 || m > 255u32) { return }
+  if (rdBmi(code, p0, end, b1, b2, op, m, u)) { return }
   // map 0F38, prefix 66, 128-bit
   if ((b1 & 31u32) != 2u32 || (b2 & 3u32) != 1u32 || (b2 & 4u32) != 0u32 || xmMod(m) != 3u32) { return }
   if (op < 0x96u32 || op > 0xBFu32 || (op & 15u32) < 6u32) { return }
@@ -1588,6 +1589,58 @@ fun rdVex(code: &Buf<U8>, p0: U64, end: U64, u: &mut Uop) {
   u.u1 = 32u32 + ((~b2 >> 3u32) & 15u32)
   u.u2 = 32u32 + x
   u.len = 4u32
+}
+
+// BMI1 / BMI2 on general registers: andn, shlx / sarx / shrx, mulx, rorx. True: it is one of their opcodes, and
+// u.cls stays UC_BAD when an operand is none that the replay models.
+fun rdBmi(code: &Buf<U8>, p0: U64, end: U64, b1: U32, b2: U32, op: U32, m: U32, u: &mut Uop): Bool {
+  val map = b1 & 31u32
+  val pp = b2 & 3u32
+  val rot = map == 3u32 && op == 0xF0u32 && pp == 3u32
+  val andn = map == 2u32 && op == 0xF2u32 && pp == 0u32
+  val shift = map == 2u32 && op == 0xF7u32 && pp != 0u32
+  val mul = map == 2u32 && op == 0xF6u32 && pp == 3u32
+  if (!rot && !andn && !shift && !mul) { return false }
+  val v = x64Loc((~b2 >> 3u32) & 15u32)
+  if ((b2 & 4u32) != 0u32 || (rot && (b2 & 0x78u32) != 0x78u32)) { return true }
+  // the REX bits, as the legacy forms have them
+  val rex = (((~b1 >> 7u32) & 1u32) << 2u32) | (((~b1 >> 6u32) & 1u32) << 1u32) | ((~b1 >> 5u32) & 1u32)
+  val n = xModrmOp(code, p0 + 3u64, end, rex, 0u64, u)
+  if (n == 0u32) { return true }
+  val d = x64Loc(xmReg(rex, m))
+  val isReg = xmMod(m) == 3u32
+  val x = if (isReg) { x64Loc(xmRm(rex, m)) } else { NOREG }
+  if (d == LOC_SP || x == LOC_SP || (v == LOC_SP && !rot)) { return true }
+  var len = 3u32 + n
+  if (rot) {
+    val k = xb(code, p0 + len.toU64(), end)
+    if (k > 255u32) { return true }
+    u.imm = k.toU64()
+    len = len + 1u32
+  }
+  if (andn) { u.fw = FL_N | FL_Z
+              u.fz = FL_C | FL_V }
+  u.d0 = d
+  if (isReg) {
+    u.cls = UC_OP
+    if (mul) {
+      // the high half, the low half (written first), from rdx and the operand
+      if (v != d) { u.d1 = v }
+      u.u0 = x64Loc(2u32)
+      u.u1 = x
+    } else {
+      u.u0 = x
+      if (!rot) { u.u1 = v }
+    }
+  } else {
+    if (mul) { return true }
+    u.cls = UC_MEM
+    u.mk = MK_LOADOP
+    u.mw = if ((b2 & 0x80u32) != 0u32) { 8u32 } else { 4u32 }
+    if (!rot) { u.u0 = v }
+  }
+  u.len = len
+  true
 }
 
 // decode the instruction of `arch` at code[off]
