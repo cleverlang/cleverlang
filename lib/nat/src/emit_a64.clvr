@@ -1415,7 +1415,8 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
 // coalesce. In each block (and on into the next when only this one leads there):
 //   - a reload of a slot whose value a register still has is a copy of that register;
 //   - an operand that is a copy is read from the original instead;
-//   - `d <- ..; .. ; e <- d` with d dead after it writes e.
+//   - `d <- ..; .. ; e <- d` with d dead after it writes e;
+//   - a `movi` of the constant that the register still has goes.
 // Then copies, constants and reloads nobody reads, and spills to slots nobody loads, go away.
 // None of it depends on values, only on which registers and slots the code names.
 
@@ -1451,6 +1452,9 @@ partial fun Mf.tidyA64(&mut this) {
   val slots = this.spillClass.len
   var h = Held(Buf<U64>.zeros(64u64), Buf<U32>(), Buf<U64>.zeros(64u64), Buf<U32>.zeros(slots), Buf<U64>.zeros(slots), Buf<U64>.zeros(1u64))
   for (r in 0u64 until 64u64) { h.src.push(NONE) }
+  // the vector constant that a register got last, and the number of that write (0: none)
+  var vecK = Buf<U64>.zeros(64u64)
+  var vecVer = Buf<U64>.zeros(64u64)
   var target = Buf<U8>.zeros(nb)
   for (i in 0u64 until this.mOp.len) { if (this.mShape[i] == SH_BR && this.mImm[i] < nb) { target[this.mImm[i]] = 1u8 } }
   var ds = Buf<U32>()
@@ -1504,6 +1508,18 @@ partial fun Mf.tidyA64(&mut this) {
           h.src[d.toU64()] = a
           h.srcVer[d.toU64()] = h.ver[a.toU64()]
         }
+        continue
+      }
+      if (op == A_VMOVI && this.mD[i] < 64u32) {
+        // (every write of the register, a call's and one of a lane or a scalar part too, gives it a new number)
+        val d = this.mD[i].toU64()
+        if (vecVer[d] != 0u64 && vecVer[d] == h.ver[d] && vecK[d] == this.mImm[i]) {
+          this.dropInst(i)
+          continue
+        }
+        h.wrote(d)
+        vecK[d] = this.mImm[i]
+        vecVer[d] = h.ver[d]
         continue
       }
       this.defsOf(i, ds)

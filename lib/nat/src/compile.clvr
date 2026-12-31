@@ -183,7 +183,8 @@ const KEEP_ROOM: U64 = 0x3FFC1CF8u64
 // The helpers that drop, share and grow heap values (heap.clvr, heap_enum.clvr of cleverc) are the callees of
 // most calls of a program. A function that only happens to have such a name keeps the registers as well.
 partial fun keepContracts(m: &mut M) {
-  if (m.regs[R_TARGET] == 1u64 || m.regs[R_OPT] < 2u64) { return }
+  if (m.regs[R_OPT] < 2u64) { return }
+  if (m.regs[R_TARGET] == 1u64) { reserveKeeps(m); return }
   val names = [b"buf_drop", b"buf_share", b"cell_rel", b"cells_drain", b"hrel_", b"hshare_", b"hdrop_", b"eshare_", b"edrop_", b"helems_"]
   for (f in 0u64 until m.fName.len) {
     if ((m.fFlags[f] & (FF_PRESERVE | FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { continue }
@@ -201,6 +202,23 @@ partial fun keepContracts(m: &mut M) {
     if (keep == 0u64 || isFltTy(m.fRet[f]) || isVecTy(m.fRet[f]) || m.listLen(m.fMoreResults[f]) != 0u64) { continue }
     m.fFlags[f] = (m.fFlags[f] & ~(KEEP_BITS << FF_KEEP_AT)) | (keep << FF_KEEP_AT)
   }
+}
+// x86-64: r8 .. r11 and nothing else, of the helpers that make room in a buffer. They take four integers and are
+// called where a buffer is full, so what they save costs little next to what their callers keep.
+const KEEP_ROOM_X: U64 = 0xF00u64
+partial fun reserveKeeps(m: &mut M) {
+  for (f in 0u64 until m.fName.len) {
+    if ((m.fFlags[f] & (FF_SECRET | FF_SCRUB | FF_DIT | FF_EXPORT)) != 0u64 || m.fDefined[f] == 0u8 || m.fExport[f] != 0u8 || m.isRtFn(f.truncU32())) { continue }
+    val at = m.helperAt(f)
+    if (at == 0u64 || !m.symHas(f, at, b"buf_reserve") || !isIntTy(m.fRet[f]) || m.listLen(m.fMoreResults[f]) != 0u64 || !m.fourInts(f)) { continue }
+    m.fFlags[f] = (m.fFlags[f] & ~(KEEP_BITS << FF_KEEP_AT)) | (KEEP_ROOM_X << FF_KEEP_AT)
+  }
+}
+// has f four parameters, all integers?
+partial fun M.fourInts(&this, f: U64): Bool {
+  if (this.fNPar[f] != 4u32) { return false }
+  for (k in 0u64 until 4u64) { if (!isIntTy(this.listAt(this.fPar[f], k).truncU8())) { return false } }
+  true
 }
 // where the name of helper f goes on behind f<number>_clv_ (natDeclareAll), or 0
 partial fun M.helperAt(&this, f: U64): U64 {
@@ -317,7 +335,7 @@ partial fun <C: NatTime> postFn(m: &mut M, fu: U32, clk: &mut C, pt: &mut Buf<U6
     t = tick(clk, pt, PT_ROTATE, t)
   }
   // `c == 'a' || c == 'b' || ..` as tests of a mask, once nothing is left that learns from single compares
-  if (m.regs[R_TARGET] != 1u64 && (m.fn_flags[f] & HAS_BRANCH) != 0u64 && !m.isRtFn(fu) && m.classTests(fu) > 0u64) {
+  if ((m.fn_flags[f] & HAS_BRANCH) != 0u64 && !m.isRtFn(fu) && m.classTests(fu) > 0u64) {
     val cs = m.simplifyCfg(fu)
     val cd = m.dce(fu)
     if (!m.verifyFn(fu, b"classTests")) { return false }
@@ -329,6 +347,11 @@ partial fun <C: NatTime> postFn(m: &mut M, fu: U32, clk: &mut C, pt: &mut Buf<U6
   }
   if ((m.regs[R_PASSMASK] & 65536u64) != 0u64 && m.regs[R_TARGET] != 1u64 && m.lowerPressure(fu) > 0u64) {
     if (!m.verifyFn(fu, b"lowerPressure")) { return false }
+  }
+  // (x86-64 orders its blocks below, and takes the compares alone; a secret function stays as it is)
+  if ((m.fFlags[f] & FF_SECRET) == 0u64 && (m.regs[R_PASSMASK] & 65536u64) != 0u64 && m.regs[R_TARGET] == 1u64 && (m.fn_flags[f] & HAS_BRANCH) != 0u64) {
+    val bs = m.liveBlocks(fu)
+    if (m.sinkCompares(fu, bs) > 0u64 && !m.verifyFn(fu, b"sinkCompares")) { return false }
   }
   if ((m.regs[R_PASSMASK] & 32768u64) != 0u64 && m.lowerLate(fu) > 0u64) {
     val d2 = m.dce(fu)
@@ -616,7 +639,10 @@ partial fun <C: NatTime> emitUpwards(m: &mut M, o: &mut Obj, errs: &mut Buf<U8>,
   }
   // those that promise what they keep
   for (f in 0u64 until nf) {
-    if (m.fDefined[f] == 1u8 && k.comp[f] == NONE && !backendA64(m, f.truncU32(), o, errs, clk, pt)) { return false }
+    if (m.fDefined[f] == 1u8 && k.comp[f] == NONE) {
+      val ok = if (m.regs[R_TARGET] != 1u64) backendA64(m, f.truncU32(), o, errs, clk, pt) else backendX64(m, f.truncU32(), o, errs, clk, pt)
+      if (!ok) { return false }
+    }
   }
   true
 }

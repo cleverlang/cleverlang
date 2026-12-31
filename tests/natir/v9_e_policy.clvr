@@ -1,0 +1,461 @@
+// Programs for what lib/nat decides per target: masks for tests of one value and compares at their users on
+// x86-64 too (opt_switch.clvr, opt_sched.clvr), r8..r11 across a call that makes room in a buffer
+// (compile.clvr), more vectors than registers; on arm64 a vector constant that is there
+// already (emit_a64.clvr), `~(a & ~b)` and tests of single bits of narrow values (opt_late.clvr).
+// main prints one hash for each function; v9_e_policy.py compares the levels, and the first ones with Python.
+import std.io.*
+
+fun mix(h: U64, x: U64): U64 = (h ^ x) *% 0x100000001b3u64 ^ (h >> 29u64)
+fun mixs(h: Secret<U64>, x: U64): Secret<U64> = (h ^ x) *% 0x100000001b3u64 ^ (h >> 29u64)
+
+// ---- one value, many constants ----
+partial fun blank(c: U8): Bool = c == 32u8 || c == 10u8 || c == 9u8 || c == 13u8
+partial fun notBlank(c: U8): Bool = c != 32u8 && c != 10u8 && c != 9u8 && c != 13u8
+// a window that does not start at 0, with its first and last bit
+partial fun far8(c: U8): Bool = c == 190u8 || c == 191u8 || c == 200u8 || c == 253u8
+partial fun top64(c: U64): Bool =
+  c == 0xFFFFFFFFFFFFFFC0u64 || c == 0xFFFFFFFFFFFFFFC5u64 || c == 0xFFFFFFFFFFFFFFFEu64 || c == 0xFFFFFFFFFFFFFFFFu64
+// one more test than the mask holds, and one of another value
+partial fun mixed(c: U32, d: U32): Bool = c == 1u32 || c == 5u32 || c == 63u32 || c == 0u32 || c == 1000u32 || d == 7u32
+// (branches, with calls between: the results of the compares are wanted again later)
+partial fun steps(tag: U64, x: U64): U64 {
+  var s = x
+  if (tag == 1u64) { s = mix(s, 1u64) } else if (tag == 2u64) { s = mix(s, 2u64) } else if (tag == 3000u64) { s = s +% 3u64 }
+  s = mix(s, tag)
+  if (tag == 1u64) { s = s +% 11u64 }
+  if (tag == 2u64) { s = mix(s, 9u64) }
+  if (tag == 3000u64) { s = s ^ 33u64 }
+  s
+}
+// the same with a secret in it: such a function is left as it is
+partial fun hidden(tag: U64, x: Secret<U64>): Secret<U64> {
+  var s = x
+  if (tag == 1u64) { s = mixs(s, 1u64) } else if (tag == 2u64) { s = mixs(s, 2u64) } else if (tag == 3000u64) { s = s +% 3u64 }
+  s = mixs(s, tag)
+  if (tag == 1u64) { s = s +% 11u64 }
+  if (tag == 2u64) { s = mixs(s, 9u64) }
+  if (tag == 3000u64) { s = s ^ 33u64 }
+  s
+}
+
+// ---- single bits of narrow values ----
+partial fun bits8(c: U8): U64 {
+  var s = 0u64
+  if ((c & 1u8) != 0u8) { s = s + 1u64 }
+  if ((c & 8u8) == 0u8) { s = s + 20u64 }
+  if ((c & 128u8) != 0u8) { s = s + 300u64 }
+  if ((c & 0x60u8) == 0u8) { s = s + 4000u64 }
+  s
+}
+partial fun bits16(c: U16): U64 {
+  var s = 0u64
+  if ((c & 0x8000u16).toU64() != 0u64) { s = s + 1u64 }
+  if ((c & 0x0100u16).toU64() == 0u64) { s = s + 20u64 }
+  if ((c & 0x0001u16).toU64() != 0u64) { s = mix(s, 300u64) }
+  s
+}
+partial fun orn(a: U64, b: U64): U64 {
+  val y = ~(a & ~b)
+  if (y == 0xFFFFFFFFFFFFFFFFu64) { return 1u64 }
+  mix(y, (~(b.truncU32() & ~a.truncU32())).toU64())
+}
+
+// ---- vectors ----
+// the same constant for four vectors, and again behind a change of it
+partial fun classify(b: &Bytes, off: U64): U64 {
+  val k = Vec<U8, 16>.splat(32u8)
+  var h = 7u64
+  var out: Array<U8, 16> = [0; 16]
+  for (q in 0u64 until 4u64) {
+    val v = Vec<U8, 16>.load(b, off + 16u64 * q)
+    val lo = v & Vec<U8, 16>.splat(15u8)
+    val m = v.lt(k) ^ (lo +% Vec<U8, 16>.splat(32u8))
+    m.store(out, 0u64)
+    for (i in 0u64 until 16u64) { h = mix(h, out[i].toU64()) }
+  }
+  h
+}
+// 32 vectors that every round reads: twice the registers of x86-64
+partial fun wide(a: &mut Array<U32, 128>) {
+  val a0 = Vec<U32, 4>.load(a, 0u64)
+  val a1 = Vec<U32, 4>.load(a, 4u64)
+  val a2 = Vec<U32, 4>.load(a, 8u64)
+  val a3 = Vec<U32, 4>.load(a, 12u64)
+  val a4 = Vec<U32, 4>.load(a, 16u64)
+  val a5 = Vec<U32, 4>.load(a, 20u64)
+  val a6 = Vec<U32, 4>.load(a, 24u64)
+  val a7 = Vec<U32, 4>.load(a, 28u64)
+  val a8 = Vec<U32, 4>.load(a, 32u64)
+  val a9 = Vec<U32, 4>.load(a, 36u64)
+  val a10 = Vec<U32, 4>.load(a, 40u64)
+  val a11 = Vec<U32, 4>.load(a, 44u64)
+  val a12 = Vec<U32, 4>.load(a, 48u64)
+  val a13 = Vec<U32, 4>.load(a, 52u64)
+  val a14 = Vec<U32, 4>.load(a, 56u64)
+  val a15 = Vec<U32, 4>.load(a, 60u64)
+  val a16 = Vec<U32, 4>.load(a, 64u64)
+  val a17 = Vec<U32, 4>.load(a, 68u64)
+  val a18 = Vec<U32, 4>.load(a, 72u64)
+  val a19 = Vec<U32, 4>.load(a, 76u64)
+  val a20 = Vec<U32, 4>.load(a, 80u64)
+  val a21 = Vec<U32, 4>.load(a, 84u64)
+  val a22 = Vec<U32, 4>.load(a, 88u64)
+  val a23 = Vec<U32, 4>.load(a, 92u64)
+  val a24 = Vec<U32, 4>.load(a, 96u64)
+  val a25 = Vec<U32, 4>.load(a, 100u64)
+  val a26 = Vec<U32, 4>.load(a, 104u64)
+  val a27 = Vec<U32, 4>.load(a, 108u64)
+  val a28 = Vec<U32, 4>.load(a, 112u64)
+  val a29 = Vec<U32, 4>.load(a, 116u64)
+  val a30 = Vec<U32, 4>.load(a, 120u64)
+  val a31 = Vec<U32, 4>.load(a, 124u64)
+  val t1 = a16 *% Vec<U32, 4>.splat(5u32)
+  val p1 = a0 +% t1
+  val q1 = a0 ^ (t1 -% a16)
+  val t2 = a17 *% Vec<U32, 4>.splat(7u32)
+  val p2 = a1 +% t2
+  val q2 = a1 ^ (t2 -% a17)
+  val t3 = a18 *% Vec<U32, 4>.splat(9u32)
+  val p3 = a2 +% t3
+  val q3 = a2 ^ (t3 -% a18)
+  val t4 = a19 *% Vec<U32, 4>.splat(11u32)
+  val p4 = a3 +% t4
+  val q4 = a3 ^ (t4 -% a19)
+  val t5 = a20 *% Vec<U32, 4>.splat(13u32)
+  val p5 = a4 +% t5
+  val q5 = a4 ^ (t5 -% a20)
+  val t6 = a21 *% Vec<U32, 4>.splat(15u32)
+  val p6 = a5 +% t6
+  val q6 = a5 ^ (t6 -% a21)
+  val t7 = a22 *% Vec<U32, 4>.splat(17u32)
+  val p7 = a6 +% t7
+  val q7 = a6 ^ (t7 -% a22)
+  val t8 = a23 *% Vec<U32, 4>.splat(19u32)
+  val p8 = a7 +% t8
+  val q8 = a7 ^ (t8 -% a23)
+  val t9 = a24 *% Vec<U32, 4>.splat(21u32)
+  val p9 = a8 +% t9
+  val q9 = a8 ^ (t9 -% a24)
+  val t10 = a25 *% Vec<U32, 4>.splat(23u32)
+  val p10 = a9 +% t10
+  val q10 = a9 ^ (t10 -% a25)
+  val t11 = a26 *% Vec<U32, 4>.splat(25u32)
+  val p11 = a10 +% t11
+  val q11 = a10 ^ (t11 -% a26)
+  val t12 = a27 *% Vec<U32, 4>.splat(27u32)
+  val p12 = a11 +% t12
+  val q12 = a11 ^ (t12 -% a27)
+  val t13 = a28 *% Vec<U32, 4>.splat(29u32)
+  val p13 = a12 +% t13
+  val q13 = a12 ^ (t13 -% a28)
+  val t14 = a29 *% Vec<U32, 4>.splat(31u32)
+  val p14 = a13 +% t14
+  val q14 = a13 ^ (t14 -% a29)
+  val t15 = a30 *% Vec<U32, 4>.splat(33u32)
+  val p15 = a14 +% t15
+  val q15 = a14 ^ (t15 -% a30)
+  val t16 = a31 *% Vec<U32, 4>.splat(35u32)
+  val p16 = a15 +% t16
+  val q16 = a15 ^ (t16 -% a31)
+  val t17 = p9 *% Vec<U32, 4>.splat(37u32)
+  val p17 = p1 +% t17
+  val q17 = p1 ^ (t17 -% p9)
+  val t18 = p10 *% Vec<U32, 4>.splat(39u32)
+  val p18 = p2 +% t18
+  val q18 = p2 ^ (t18 -% p10)
+  val t19 = p11 *% Vec<U32, 4>.splat(41u32)
+  val p19 = p3 +% t19
+  val q19 = p3 ^ (t19 -% p11)
+  val t20 = p12 *% Vec<U32, 4>.splat(43u32)
+  val p20 = p4 +% t20
+  val q20 = p4 ^ (t20 -% p12)
+  val t21 = p13 *% Vec<U32, 4>.splat(45u32)
+  val p21 = p5 +% t21
+  val q21 = p5 ^ (t21 -% p13)
+  val t22 = p14 *% Vec<U32, 4>.splat(47u32)
+  val p22 = p6 +% t22
+  val q22 = p6 ^ (t22 -% p14)
+  val t23 = p15 *% Vec<U32, 4>.splat(49u32)
+  val p23 = p7 +% t23
+  val q23 = p7 ^ (t23 -% p15)
+  val t24 = p16 *% Vec<U32, 4>.splat(51u32)
+  val p24 = p8 +% t24
+  val q24 = p8 ^ (t24 -% p16)
+  val t25 = q9 *% Vec<U32, 4>.splat(53u32)
+  val p25 = q1 +% t25
+  val q25 = q1 ^ (t25 -% q9)
+  val t26 = q10 *% Vec<U32, 4>.splat(55u32)
+  val p26 = q2 +% t26
+  val q26 = q2 ^ (t26 -% q10)
+  val t27 = q11 *% Vec<U32, 4>.splat(57u32)
+  val p27 = q3 +% t27
+  val q27 = q3 ^ (t27 -% q11)
+  val t28 = q12 *% Vec<U32, 4>.splat(59u32)
+  val p28 = q4 +% t28
+  val q28 = q4 ^ (t28 -% q12)
+  val t29 = q13 *% Vec<U32, 4>.splat(61u32)
+  val p29 = q5 +% t29
+  val q29 = q5 ^ (t29 -% q13)
+  val t30 = q14 *% Vec<U32, 4>.splat(63u32)
+  val p30 = q6 +% t30
+  val q30 = q6 ^ (t30 -% q14)
+  val t31 = q15 *% Vec<U32, 4>.splat(65u32)
+  val p31 = q7 +% t31
+  val q31 = q7 ^ (t31 -% q15)
+  val t32 = q16 *% Vec<U32, 4>.splat(67u32)
+  val p32 = q8 +% t32
+  val q32 = q8 ^ (t32 -% q16)
+  val t33 = p21 *% Vec<U32, 4>.splat(69u32)
+  val p33 = p17 +% t33
+  val q33 = p17 ^ (t33 -% p21)
+  val t34 = p22 *% Vec<U32, 4>.splat(71u32)
+  val p34 = p18 +% t34
+  val q34 = p18 ^ (t34 -% p22)
+  val t35 = p23 *% Vec<U32, 4>.splat(73u32)
+  val p35 = p19 +% t35
+  val q35 = p19 ^ (t35 -% p23)
+  val t36 = p24 *% Vec<U32, 4>.splat(75u32)
+  val p36 = p20 +% t36
+  val q36 = p20 ^ (t36 -% p24)
+  val t37 = q21 *% Vec<U32, 4>.splat(77u32)
+  val p37 = q17 +% t37
+  val q37 = q17 ^ (t37 -% q21)
+  val t38 = q22 *% Vec<U32, 4>.splat(79u32)
+  val p38 = q18 +% t38
+  val q38 = q18 ^ (t38 -% q22)
+  val t39 = q23 *% Vec<U32, 4>.splat(81u32)
+  val p39 = q19 +% t39
+  val q39 = q19 ^ (t39 -% q23)
+  val t40 = q24 *% Vec<U32, 4>.splat(83u32)
+  val p40 = q20 +% t40
+  val q40 = q20 ^ (t40 -% q24)
+  val t41 = p29 *% Vec<U32, 4>.splat(85u32)
+  val p41 = p25 +% t41
+  val q41 = p25 ^ (t41 -% p29)
+  val t42 = p30 *% Vec<U32, 4>.splat(87u32)
+  val p42 = p26 +% t42
+  val q42 = p26 ^ (t42 -% p30)
+  val t43 = p31 *% Vec<U32, 4>.splat(89u32)
+  val p43 = p27 +% t43
+  val q43 = p27 ^ (t43 -% p31)
+  val t44 = p32 *% Vec<U32, 4>.splat(91u32)
+  val p44 = p28 +% t44
+  val q44 = p28 ^ (t44 -% p32)
+  val t45 = q29 *% Vec<U32, 4>.splat(93u32)
+  val p45 = q25 +% t45
+  val q45 = q25 ^ (t45 -% q29)
+  val t46 = q30 *% Vec<U32, 4>.splat(95u32)
+  val p46 = q26 +% t46
+  val q46 = q26 ^ (t46 -% q30)
+  val t47 = q31 *% Vec<U32, 4>.splat(97u32)
+  val p47 = q27 +% t47
+  val q47 = q27 ^ (t47 -% q31)
+  val t48 = q32 *% Vec<U32, 4>.splat(99u32)
+  val p48 = q28 +% t48
+  val q48 = q28 ^ (t48 -% q32)
+  val t49 = p35 *% Vec<U32, 4>.splat(101u32)
+  val p49 = p33 +% t49
+  val q49 = p33 ^ (t49 -% p35)
+  val t50 = p36 *% Vec<U32, 4>.splat(103u32)
+  val p50 = p34 +% t50
+  val q50 = p34 ^ (t50 -% p36)
+  val t51 = q35 *% Vec<U32, 4>.splat(105u32)
+  val p51 = q33 +% t51
+  val q51 = q33 ^ (t51 -% q35)
+  val t52 = q36 *% Vec<U32, 4>.splat(107u32)
+  val p52 = q34 +% t52
+  val q52 = q34 ^ (t52 -% q36)
+  val t53 = p39 *% Vec<U32, 4>.splat(109u32)
+  val p53 = p37 +% t53
+  val q53 = p37 ^ (t53 -% p39)
+  val t54 = p40 *% Vec<U32, 4>.splat(111u32)
+  val p54 = p38 +% t54
+  val q54 = p38 ^ (t54 -% p40)
+  val t55 = q39 *% Vec<U32, 4>.splat(113u32)
+  val p55 = q37 +% t55
+  val q55 = q37 ^ (t55 -% q39)
+  val t56 = q40 *% Vec<U32, 4>.splat(115u32)
+  val p56 = q38 +% t56
+  val q56 = q38 ^ (t56 -% q40)
+  val t57 = p43 *% Vec<U32, 4>.splat(117u32)
+  val p57 = p41 +% t57
+  val q57 = p41 ^ (t57 -% p43)
+  val t58 = p44 *% Vec<U32, 4>.splat(119u32)
+  val p58 = p42 +% t58
+  val q58 = p42 ^ (t58 -% p44)
+  val t59 = q43 *% Vec<U32, 4>.splat(121u32)
+  val p59 = q41 +% t59
+  val q59 = q41 ^ (t59 -% q43)
+  val t60 = q44 *% Vec<U32, 4>.splat(123u32)
+  val p60 = q42 +% t60
+  val q60 = q42 ^ (t60 -% q44)
+  val t61 = p47 *% Vec<U32, 4>.splat(125u32)
+  val p61 = p45 +% t61
+  val q61 = p45 ^ (t61 -% p47)
+  val t62 = p48 *% Vec<U32, 4>.splat(127u32)
+  val p62 = p46 +% t62
+  val q62 = p46 ^ (t62 -% p48)
+  val t63 = q47 *% Vec<U32, 4>.splat(129u32)
+  val p63 = q45 +% t63
+  val q63 = q45 ^ (t63 -% q47)
+  val t64 = q48 *% Vec<U32, 4>.splat(131u32)
+  val p64 = q46 +% t64
+  val q64 = q46 ^ (t64 -% q48)
+  val t65 = p50 *% Vec<U32, 4>.splat(133u32)
+  val p65 = p49 +% t65
+  val q65 = p49 ^ (t65 -% p50)
+  val t66 = q50 *% Vec<U32, 4>.splat(135u32)
+  val p66 = q49 +% t66
+  val q66 = q49 ^ (t66 -% q50)
+  val t67 = p52 *% Vec<U32, 4>.splat(137u32)
+  val p67 = p51 +% t67
+  val q67 = p51 ^ (t67 -% p52)
+  val t68 = q52 *% Vec<U32, 4>.splat(139u32)
+  val p68 = q51 +% t68
+  val q68 = q51 ^ (t68 -% q52)
+  val t69 = p54 *% Vec<U32, 4>.splat(141u32)
+  val p69 = p53 +% t69
+  val q69 = p53 ^ (t69 -% p54)
+  val t70 = q54 *% Vec<U32, 4>.splat(143u32)
+  val p70 = q53 +% t70
+  val q70 = q53 ^ (t70 -% q54)
+  val t71 = p56 *% Vec<U32, 4>.splat(145u32)
+  val p71 = p55 +% t71
+  val q71 = p55 ^ (t71 -% p56)
+  val t72 = q56 *% Vec<U32, 4>.splat(147u32)
+  val p72 = q55 +% t72
+  val q72 = q55 ^ (t72 -% q56)
+  val t73 = p58 *% Vec<U32, 4>.splat(149u32)
+  val p73 = p57 +% t73
+  val q73 = p57 ^ (t73 -% p58)
+  val t74 = q58 *% Vec<U32, 4>.splat(151u32)
+  val p74 = q57 +% t74
+  val q74 = q57 ^ (t74 -% q58)
+  val t75 = p60 *% Vec<U32, 4>.splat(153u32)
+  val p75 = p59 +% t75
+  val q75 = p59 ^ (t75 -% p60)
+  val t76 = q60 *% Vec<U32, 4>.splat(155u32)
+  val p76 = q59 +% t76
+  val q76 = q59 ^ (t76 -% q60)
+  val t77 = p62 *% Vec<U32, 4>.splat(157u32)
+  val p77 = p61 +% t77
+  val q77 = p61 ^ (t77 -% p62)
+  val t78 = q62 *% Vec<U32, 4>.splat(159u32)
+  val p78 = q61 +% t78
+  val q78 = q61 ^ (t78 -% q62)
+  val t79 = p64 *% Vec<U32, 4>.splat(161u32)
+  val p79 = p63 +% t79
+  val q79 = p63 ^ (t79 -% p64)
+  val t80 = q64 *% Vec<U32, 4>.splat(163u32)
+  val p80 = q63 +% t80
+  val q80 = q63 ^ (t80 -% q64)
+  p65.store(a, 0u64)
+  q65.store(a, 4u64)
+  p66.store(a, 8u64)
+  q66.store(a, 12u64)
+  p67.store(a, 16u64)
+  q67.store(a, 20u64)
+  p68.store(a, 24u64)
+  q68.store(a, 28u64)
+  p69.store(a, 32u64)
+  q69.store(a, 36u64)
+  p70.store(a, 40u64)
+  q70.store(a, 44u64)
+  p71.store(a, 48u64)
+  q71.store(a, 52u64)
+  p72.store(a, 56u64)
+  q72.store(a, 60u64)
+  p73.store(a, 64u64)
+  q73.store(a, 68u64)
+  p74.store(a, 72u64)
+  q74.store(a, 76u64)
+  p75.store(a, 80u64)
+  q75.store(a, 84u64)
+  p76.store(a, 88u64)
+  q76.store(a, 92u64)
+  p77.store(a, 96u64)
+  q77.store(a, 100u64)
+  p78.store(a, 104u64)
+  q78.store(a, 108u64)
+  p79.store(a, 112u64)
+  q79.store(a, 116u64)
+  p80.store(a, 120u64)
+  q80.store(a, 124u64)
+}
+
+// ---- a buffer that grows with much alive around it ----
+partial fun grow(n: U64, a0: U64): U64 {
+  var b = Buf<U64>()
+  var a = a0
+  var c = a0 ^ 1u64
+  var d = a0 +% 2u64
+  var e = a0 *% 3u64
+  var f = a0 ^ 0xFFu64
+  var g = a0 +% 5u64
+  for (i in 0u64 until n) {
+    b.push(a ^ d)
+    a = a +% c
+    c = c ^ (d >> 3u64)
+    d = d *% 5u64 +% e
+    e = e ^ f
+    f = f +% g
+    g = g ^ a
+    if ((i & 7u64) == 3u64) { b.push(g) }
+  }
+  var h = a ^ c ^ d ^ e ^ f ^ g
+  for (x in b) { h = mix(h, x) }
+  h
+}
+
+partial fun main(io: Io): U8 {
+  var h1 = 0u64
+  var h2 = 0u64
+  var h3 = 0u64
+  var h4 = 0u64
+  for (i in 0u64 until 256u64) {
+    val c = i.truncU8()
+    h1 = h1 *% 3u64 +% (if (blank(c)) 1u64 else 0u64)
+    h2 = h2 *% 3u64 +% (if (notBlank(c)) 1u64 else 0u64)
+    h3 = h3 *% 3u64 +% (if (far8(c)) 1u64 else 0u64)
+    h4 = h4 *% 3u64 +% bits8(c)
+  }
+  io.out.println("blank $h1")
+  io.out.println("notBlank $h2")
+  io.out.println("far8 $h3")
+  io.out.println("bits8 $h4")
+  var h = 0u64
+  for (i in 0u64 until 400u64) { h = h *% 3u64 +% (if (top64(0u64 -% i)) 1u64 else 0u64) +% (if (top64(i)) 1u64 else 0u64) }
+  io.out.println("top64 $h")
+  h = 0u64
+  for (i in 0u64 until 1100u64) { h = h *% 3u64 +% (if (mixed(i.truncU32(), (i % 90u64).truncU32())) 1u64 else 0u64) }
+  io.out.println("mixed $h")
+  h = 0u64
+  for (i in 0u64 until 65536u64) { h = h *% 3u64 +% bits16(i.truncU16()) }
+  io.out.println("bits16 $h")
+  h = 0u64
+  for (i in 2990u64 until 3010u64) { h = steps(i, h) }
+  for (i in 0u64 until 10u64) { h = steps(i, h) }
+  io.out.println("steps $h")
+  h = 0u64
+  for (i in 2990u64 until 3010u64) { h = declassify(hidden(i, h)) }
+  for (i in 0u64 until 10u64) { h = declassify(hidden(i, h)) }
+  io.out.println("hidden $h")
+  h = 0u64
+  for (i in 0u64 until 64u64) { h = mix(h, orn(0u64 -% (i & 3u64), 0u64 -% (i >> 2u64))) }
+  io.out.println("orn $h")
+  var by = Bytes.zeros(256)
+  for (i in 0u64 until 256u64) { by[i] = (i *% 37u64).truncU8() }
+  h = 0u64
+  for (i in 0u64 until 190u64) { h = mix(h, classify(by, i)) }
+  io.out.println("classify $h")
+  var a: Array<U32, 128> = [0; 128]
+  for (i in 0u64 until 128u64) { a[i] = (i *% 0x9E3779B1u64).truncU32() }
+  wide(a)
+  h = 0u64
+  for (i in 0u64 until 128u64) { h = mix(h, a[i].toU64()) }
+  io.out.println("wide $h")
+  h = 0u64
+  for (n in 0u64 until 70u64) { h = mix(h, grow(n, h)) }
+  io.out.println("grow $h")
+  0u8
+}
