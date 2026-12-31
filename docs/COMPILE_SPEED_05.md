@@ -212,5 +212,5 @@ On the merged tree (`1e612d8b`), all with exit code 0:
 The known gap is `sandbox_read`: `cleverc` refuses a program with an `@sandbox` policy. It also still accepts 38 of the 825 test programs
 that `clever` rejects (`b0aaad8f`), which is one reason it is experimental: check a program with `clever check`.
 
-After a change in `lib/cleverc` or `lib/nat`, run `python3 lib/cleverc/scripts/embed_nat_rt.py`. It writes the build id
-that ties tickets to the compiler; with an old one, a changed `cleverc` can answer from the tickets of the last.
+After a change in `lib/cleverc`, `lib/nat`, `lib/isa`, `lib/weave` or the modules of `lib/std` that they import, run `python3 lib/cleverc/scripts/embed_nat_rt.py`. It writes the build id
+that ties tickets and all else in a cache to the compiler; with an old one, a changed `cleverc` can answer from the tickets of the last.

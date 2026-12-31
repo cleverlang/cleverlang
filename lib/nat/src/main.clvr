@@ -9,9 +9,10 @@ package nat
 //                                         compile a library NatIR + the runtime once (src/obj_cache.clvr)
 //   clever-nat link-cached APP.natir --cached RT.natobj -o OUT [--target ..] [-O0|-O2] [--time] --rt RT.clvr
 //                                         compile only the app and link it with the cached runtime
+// build and compile-ir with --jobs N compile as cleverc does, on N threads (shard.clvr)
 
 @limits(heap = 4096 MiB)
-partial fun main(io: Io): U8 {
+suspend fun main(io: Io): U8 {
   val argc = io.args.len()
   if (argc < 2u64) {
     io.err.println(b"usage: clever-nat (build|ir|emit-ir) FILE.clvr | compile-ir FILE.natir  [-o OUT] [--harness] [--target darwin-arm64|linux-arm64|linux-x86_64] [-O0..-O3] [--regalloc=auto|linear|graph] [--no-icf] [--rt-cache DIR|--no-rt-cache] [--stats] --rt RT")
@@ -38,6 +39,7 @@ partial fun main(io: Io): U8 {
   var cacheDir = Bytes()
   var verifyIr = false
   var lsv = 0u64
+  var jobs = 0u64
   var vecstop = 0u64
   var i = 1u64
   while (i < argc) {
@@ -82,6 +84,10 @@ partial fun main(io: Io): U8 {
       var pv = 0u64
       for (q in 0u64 until sv.len) { pv = pv * 10u64 + (sv[q] - 48u8).toU64() }
       lsv = pv
+      i = i + 2u64
+    } else if (bytesEq(a, b"--jobs") && i + 1u64 < argc) {
+      val sv = io.args.bytes(i + 1u64)
+      for (q in 0u64 until sv.len) { jobs = jobs * 10u64 + (sv[q] - 48u8).toU64() }
       i = i + 2u64
     } else if (bytesEq(a, b"--rt-cache") && i + 1u64 < argc) {
       cacheDir = io.args.bytes(i + 1u64)
@@ -236,7 +242,8 @@ partial fun main(io: Io): U8 {
     return 0u8
   }
   var o = newObj()
-  if (!buildModule(m, target, opt, o, errs, io.clock, pt)) {
+  var wall = Buf<U64>.zeros(SW_COUNT)
+  if (!(if (jobs != 0u64) buildModuleJobs(m, target, opt, o, errs, jobs, io.clock, wall) else buildModule(m, target, opt, o, errs, io.clock, pt))) {
     io.err.write(errs)
     return 1u8
   }

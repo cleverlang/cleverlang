@@ -782,6 +782,45 @@ def lrat():
     if refused < 40:
         fail(f'lrat: only {refused} damaged refutations refused')
 
+    # numbers of steps that jump: a small gap, as lratTrim leaves, is fine; for a large one no memory is taken
+    first = 2 * (len(clauses) + 1)
+
+    def renumbered(gap):
+        out, i, lits, kind = bytearray(), 0, False, 0
+        while i < len(proof):
+            if not kind:
+                kind, lits, first_number = proof[i], proof[i] == 97, True
+                out.append(kind)
+                i += 1
+            x = s = 0
+            while True:
+                x, s, i = x | (proof[i] & 127) << s, s + 7, i + 1
+                if proof[i - 1] < 128:
+                    break
+            if (first_number or not lits) and x >= first:
+                x += 2 * gap
+            if x == 0:
+                kind, lits = kind if lits else 0, False
+            first_number = False
+            while x > 127:
+                out.append(x & 127 | 128)
+                x >>= 7
+            out.append(x)
+        return bytes(out)
+    for gap, good in (0, True), (1000000, True), (99000000, False), (2**40, False), (2**61, False):
+        p = write(f'gap/{gap}', '')
+        p.write_bytes(renumbered(gap))
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CLEVER_')}
+        env.update(CLEVER_ENGINE='nat', CLEVER_PROVE_CACHE=str(TMP / f'none_g{gap}'), CLEVER_LEAN_BIN=LEAN,
+                   CLEVER_CADICAL=str(solver(f'gap{gap}', f'cp "{p.resolve()}" "$2"\nexit 20\n')))
+        q = subprocess.Popen([BIN, 'prove', str(true), '-o', str(TMP / f'g{gap}.json'), '--jobs', '1'], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _, status, use = os.wait4(q.pid, 0)
+        q.returncode = os.waitstatus_to_exitcode(status)
+        mb = use.ru_maxrss * (1 if sys.platform == 'darwin' else 1024) >> 20
+        if q.returncode != (0 if good else 2) or mb > 600:
+            fail(f'lrat: a gap of {gap} in the numbers: exit {q.returncode}, {mb} MB')
+
     # a solver that says "unsatisfiable" of a claim that is false, with all kinds of proofs
     lies = [('empty', ': > "$2"\nexit 20\n'), ('none', 'exit 20\n'), ('other', f'cp "{keep}/lrat" "$2"\nexit 20\n'),
             ('just', 'printf "a\\377\\177\\0\\0" > "$2"\nexit 20\n'),

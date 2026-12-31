@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Generates src/flow/nat_rt.clvr: rt/flow_*.clvr as byte strings, so that
 cleverc needs no file of its own at run time (as lib/nat/scripts/embed_rt.py does for natrt), and
-natBuildId, a hash of the sources of cleverc and lib/nat: tickets of whole builds (src/ticket.clvr)
-carry it, so run this after every change of either.
+natBuildId, a hash of all sources that cleverc is made of: its own and its runtime's, lib/nat, lib/isa,
+lib/weave, and the modules of lib/std that they import. What a build keeps in a cache carries it, so run
+this after every change of any of them.
 With --check, only report whether it is current (exit 1 if not)."""
-import hashlib, pathlib, sys
+import hashlib, pathlib, re, sys
 
 here = pathlib.Path(__file__).resolve().parents[1]
 dst = here / 'src/flow/nat_rt.clvr'
@@ -21,10 +22,18 @@ for name in ['fs', 'sandbox', 'wasm']:
 version = (here.parents[1] / 'Clever/Toolchain.lean').read_text().split('def version : String := "')[1].split('"')[0]
 text.append(f'fun nativeVersion(): String = "{version}"')
 build = hashlib.sha256(version.encode())
-for base in [here / 'src', here.parent / 'nat/src']:
-    for f in sorted(base.rglob('*.clvr')):
-        if f != dst:
-            build.update(f.relative_to(here.parent).as_posix().encode() + b'\0' + f.read_bytes() + b'\0')
+lib = here.parent
+files = [f for base in ['cleverc/src', 'cleverc/rt', 'nat/src', 'isa/src', 'weave/src']
+         for f in sorted((lib / base).rglob('*.clvr')) if f != dst]
+std, seen = lib / 'std/src', set()
+for f in files:      # grows: std modules import others
+    own = 'self' if f.is_relative_to(std) else 'std'
+    for name in sorted(set(re.findall(rf'^import {own}\.(\w+)', f.read_text(encoding='utf-8'), re.M)) - seen):
+        seen.add(name)
+        more = sorted((std / name).rglob('*.clvr')) or [std / f'{name}.clvr']
+        files += [m for m in more if m.exists()]
+for f in files:
+    build.update(f.relative_to(lib).as_posix().encode() + b'\0' + f.read_bytes() + b'\0')
 text.append(f'fun natBuildId(): String = "{build.hexdigest()[:32]}"')
 text = '\n'.join(text) + '\n'
 if '--check' in sys.argv[1:]:

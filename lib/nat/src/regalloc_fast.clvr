@@ -804,6 +804,25 @@ partial fun Gr.join(&mut this, a: U64, b: U64) {
   this.size[a] = this.size[a] + this.size[b]
 }
 
+// drop the lists that joins left behind
+partial fun Gr.compact(&mut this) {
+  var sb = Buf<U32>()
+  var ss = Buf<U32>()
+  var se = Buf<U32>()
+  for (v in 0u64 until this.len.len) {
+    val from = this.off[v].toU64()
+    this.off[v] = sb.len.truncU32()
+    for (k in from until from + this.len[v].toU64()) {
+      sb.push(this.sgB[k])
+      ss.push(this.sgS[k])
+      se.push(this.sgE[k])
+    }
+  }
+  this.sgB = sb
+  this.sgS = ss
+  this.sgE = se
+}
+
 // mAux of a copy whose sides stay two ranges. The phis of a loop that fill most of the vector
 // registers, each merged with the value it gets for the next round, are ranges with holes that no
 // order of the registers fits; apart they do, and the copies are renames.
@@ -828,6 +847,9 @@ partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr) {
   var alias = Buf<U32>()
   for (v in 0u64 until nv) { alias.push(v.truncU32()) }
   var merged = 0u64
+  // a join adds as many segments as it leaves unused: a range that takes part in thousands of joins would fill
+  // the memory. The number in use never changes, so this is linear in what the joins write.
+  val live = g.sgB.len
   for (k in 0u64 until at.len) {
     var a = this.mD[at[k]]
     while (alias[a.toU64()] != a) { a = alias[a.toU64()] }
@@ -835,6 +857,7 @@ partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr) {
     while (alias[b.toU64()] != b) { b = alias[b.toU64()] }
     if (a != b && this.vClass[a.toU64()] == this.vClass[b.toU64()] && !g.overlap(a.toU64(), b.toU64())) {
       g.join(a.toU64(), b.toU64())
+      if (g.sgB.len > 3u64 * live + 65536u64) { g.compact() }
       alias[b.toU64()] = a
       this.vRemat[a.toU64()] = 0u8
       this.vRemat[b.toU64()] = 0u8

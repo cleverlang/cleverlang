@@ -675,7 +675,7 @@ private suspend fun main(io: Io,proc: Proc): U8 {
     is CliBuildPlan.RunNative -> action.rewrittenArgs.share()
   }
   if (argv.len != 0 && (feq(argv[0],b"cache-stats") || feq(argv[0],b"cache-gc"))) {
-    val result = cacheCommand(fs,argv,out,feq(argv[0],b"cache-gc"))
+    val result = cacheCommand(fs,clock,argv,out,feq(argv[0],b"cache-gc"))
     if (result is Err) { err.println(result.error.utf8); return 1 }
     return 0
   }
@@ -690,8 +690,16 @@ private suspend fun main(io: Io,proc: Proc): U8 {
   runProgram(r,args,program,out,err)
 }
 
+// If b is the name of an unfinished file, where that of the file ends; 0 otherwise.
+partial fun cacheUnfinished(b: &Bytes): U64 {
+  var at = b.len
+  while (at > 0 && ((b[at-1] >= 48 && b[at-1] <= 57) || b[at-1] == 45)) { at -= 1 }
+  if (at < 5 || at == b.len || b[b.len-1] == 45) { return 0 }
+  if (b[at-4] == 46 && b[at-3] == 116 && b[at-2] == 109 && b[at-1] == 112) at-4 else 0u64
+}
+const CACHE_STALE: U64 = 3600000000000      // ns: no build takes that long to write a file (without it, it keeps nothing)
 // Only compiler-owned names qualify. In particular, never collect a run
-// executable, an in-progress temporary file or an arbitrary file by suffix.
+// executable, a temporary file that may be in progress or an arbitrary file by suffix.
 partial fun cacheHex(b: &Bytes,at: U64,n: U64): Bool {
   if (at+n > b.len) { return false }
   for (j in at until at+n) {
@@ -700,8 +708,11 @@ partial fun cacheHex(b: &Bytes,at: U64,n: U64): Bool {
   }
   true
 }
+// 9: a file of ours that was not finished (.tmp and a number behind its name, for some with - before or in it); 8: not ours
 partial fun cacheCategory(name: &String): U64 {
   val b = name.utf8
+  val of = cacheUnfinished(b)
+  if (of != 0) { return if (cacheCategory(String(b.sub(0,of).toBuf())) < 8) 9u64 else 8u64 }
   if (name.startsWith("incr-") && cacheHex(b,5,32)) {
     if (b.len == 42 && name.endsWith(".snap")) { return 0 }
     if (b.len == 42 && name.endsWith(".pack")) { return 1 }
@@ -750,10 +761,12 @@ partial fun cacheOwn(name: &String,own: &Buf<String>): Bool {
 }
 // Remove what was used least recently until at most `limit` bytes are left; the number of bytes removed. A build writes the
 // files of its program anew, so the time of a file is when it was used last. It only reads those that all programs share:
-// own has how the names of those begin that this build may have read, and they go last.
-partial fun cacheEvict(fs: &mut Fs,dir: &String,limit: U64,own: &Buf<String>,sizes: &mut Buf<U64>,total: &mut U64): Result<U64,String> {
+// own has how the names of those begin that this build may have read, and they go last. What a build that was killed left
+// unfinished goes at any size; now: the time, to tell that from a file that another build is writing.
+partial fun cacheEvict(fs: &mut Fs,dir: &String,limit: U64,now: U64,own: &Buf<String>,sizes: &mut Buf<U64>,total: &mut U64): Result<U64,String> {
   val names = directoryNames(fs,dir)?
   var entries = Buf<CacheEntry>()
+  var gone = 0u64
   for (i in 0u64 until names.len) {
     val kind = cacheCategory(names[i])
     if (kind == 8) { continue }
@@ -761,6 +774,15 @@ partial fun cacheEvict(fs: &mut Fs,dir: &String,limit: U64,own: &Buf<String>,siz
     val st = fs.stat(path.utf8)
     if (st == null) { continue }
     if (st.kind != fsKindFile) { continue }
+    if (kind == 9) {
+      if (st.mtime > now || now-st.mtime < CACHE_STALE) { continue }
+      if (limit != fsFail) {
+        // (another build may be removing it too)
+        if (fs.remove(path.utf8) != 0) { if (fs.stat(path.utf8) != null) { return Err("cannot evict $path") } }
+        else { gone += st.size }
+        continue
+      }
+    }
     sizes[kind] += st.size
     total += st.size
     if (limit != fsFail) {
@@ -769,7 +791,7 @@ partial fun cacheEvict(fs: &mut Fs,dir: &String,limit: U64,own: &Buf<String>,siz
     }
   }
   val initial = total
-  if (total <= limit) { return Ok(0u64) }
+  if (total <= limit) { return Ok(gone) }
   var root = entries.len/2
   while (root > 0) { root -= 1; cacheSift(entries,root) }
   // Cache hits are immutable. Unlink is atomic and readers retain their
@@ -778,31 +800,31 @@ partial fun cacheEvict(fs: &mut Fs,dir: &String,limit: U64,own: &Buf<String>,siz
     val e = entries[0].share()
     val last = entries.pop()!!
     if (entries.len != 0) { entries[0] = last; cacheSift(entries,0) }
-    val now = fs.stat(e.path.utf8)
-    if (now == null) { continue }
-    if (now.kind != fsKindFile || now.mtime != e.stamp || now.size != e.size) { continue }
+    val st = fs.stat(e.path.utf8)
+    if (st == null) { continue }
+    if (st.kind != fsKindFile || st.mtime != e.stamp || st.size != e.size) { continue }
     if (fs.remove(e.path.utf8) != 0) { return Err("cannot evict ${e.path}") }
     total -= e.size
     sizes[e.kind] -= e.size
   }
-  Ok(initial-total)
+  Ok(gone+(initial-total))
 }
 // After a build that wrote to --cache DIR. A file that cannot be removed is no reason to fail.
 // runtime: the name of the lib/nat runtime it used
 partial fun cacheTrim(fs: &mut Fs,r: &MirrorRequest,runtime: String,t: &mut PhaseTimes,c: &mut Clock,err: &mut Out) {
   if (r.opts.cache == "") { return }
-  var sizes = Buf<U64>.zeros(8)
+  var sizes = Buf<U64>.zeros(10)
   var total = 0u64
   var own = Buf<String>()
   own.push(imageVersion())
   if (runtime != "") { own.push(runtime) }
-  val gone = cacheEvict(fs,r.opts.cache,r.cacheMax,own,sizes,total)
+  val gone = cacheEvict(fs,r.opts.cache,r.cacheMax,c.wallNow(),own,sizes,total)
   val dt = t.tick(c)
   if (r.timing && gone is Ok) {
     if (gone.value != 0) { printMs(err,"cache_trim",dt); err.println("[cache] evicted=${gone.value} total=$total".utf8) }
   }
 }
-partial fun cacheCommand(fs: &mut Fs,argv: &Buf<Bytes>,out: &mut Out,gc: Bool): Result<Bool,String> {
+partial fun cacheCommand(fs: &mut Fs,c: &mut Clock,argv: &Buf<Bytes>,out: &mut Out,gc: Bool): Result<Bool,String> {
   var limit = fsFail
   if (gc) {
     if (argv.len != 4 || !feq(argv[2].share(),b"--max-mb")) { return Err("usage: cleverc cache-gc DIR --max-mb N") }
@@ -812,11 +834,11 @@ partial fun cacheCommand(fs: &mut Fs,argv: &Buf<Bytes>,out: &mut Out,gc: Bool): 
     limit = n*1048576
   } else if (argv.len != 2) { return Err("usage: cleverc cache-stats DIR") }
   val dir = String(argv[1].share())
-  var sizes = Buf<U64>.zeros(8)
+  var sizes = Buf<U64>.zeros(10)
   var total = 0u64
-  val evicted = cacheEvict(fs,dir,limit,Buf<String>(),sizes,total)?
+  val evicted = cacheEvict(fs,dir,limit,c.wallNow(),Buf<String>(),sizes,total)?
   if (gc) { out.println("evicted=$evicted".utf8) }
-  out.println(".snap=${sizes[0]} .pack=${sizes[1]} .pages=${sizes[2]} runtime=${sizes[3]} tickets=${sizes[4]} preludes=${sizes[5]} llvm=${sizes[6]} flow=${sizes[7]} total=$total".utf8)
+  out.println(".snap=${sizes[0]} .pack=${sizes[1]} .pages=${sizes[2]} runtime=${sizes[3]} tickets=${sizes[4]} preludes=${sizes[5]} llvm=${sizes[6]} flow=${sizes[7]} unfinished=${sizes[9]} total=$total".utf8)
   if (total > limit) { return Err("cache limit not reached, entries changed") }
   Ok(true)
 }

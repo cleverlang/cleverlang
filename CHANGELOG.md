@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixes from the audit before 0.5.1
+
+Tests: `tests/natir/regress_051.py`, `lib/cleverc/tests/mirror/exe_cache_damage.py`, `tests/prove_native/check.py` (`lrat`).
+
+- **Wrong code (NatIR `-O2`, `-O3`):** a function that swaps the buffers of two variables was taken to leave both private, so a caller could drop the test of a shared buffer's count. Seen in hand-written NatIR; no Clever program is known to reach it.
+- **`-O2`/`-O3` builds that failed:** a call to a function that never returns, once inlined (`dangling reference after inlining`); thousands of `push` calls to one buffer (out of memory at 6 GB, now 0.7 GB at `-O2`); a constant vector in a table of the program (`trap: overflow`). In the last case the compiler could also read the bytes of another literal.
+- **Invalid SSA:** a parameter moved to a vector register was used ahead of the zero it is put into.
+- **Caches:** the build id now covers `lib/isa`, `lib/weave`, the runtime in `lib/cleverc/rt` and the `lib/std` modules in the compiler, so a fix there no longer leaves old code in a cache; the optimized pieces of `--cache` carry it too. A cache file of 104 to 111 bytes is rebuilt, not a trap. `cache-gc` and builds remove files that a killed build left unfinished, after an hour (`cache-stats`: `unfinished=`).
+- **`clever prove`:** a damaged refutation can no longer ask for gigabytes with one large clause number.
+- `clever-nat build` and `compile-ir` take `--jobs N`.
+
 ### NatIR on x86-64
 
 - **Wrong code fixed:** a borrow read in a block laid out before the block that computes it was never computed (`clever-solc` built with `-O3` for `linux-x86_64` wrote wrong bytecode). Test: `tests/natir/borrow_order.py`.
