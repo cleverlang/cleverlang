@@ -186,6 +186,18 @@ partial fun M.isLiteral(&this, g: U64): Bool {
   this.gData.loadLe64(at) == LH_COUNT && this.gData.loadLe64(at + 8u64) == n - LH_SIZE &&
     this.gData.loadLe64(at + 16u64) == n - LH_SIZE && this.gData.loadLe64(at + 24u64) == 0u64
 }
+// How many bytes of global g, from its start, code generation may read. All of a table that the passes of
+// this function made. Of the globals the function came with (before R_GPART) only the header of a literal: a
+// private module has no other bytes of them, and code that depends on the contents of a table of the program would
+// outlive an edit of it (see above). A module that has all the bytes keeps to that too, so that both select the same.
+partial fun M.resident(&this, g: U64): U64 {
+  if (g >= this.gOff.len || g >= this.gLen.len || g >= this.gMut.len || this.gMut[g] != 0u8) { return 0u64 }
+  if (g < this.regs[R_GPART]) { return if (this.isLiteral(g)) LH_SIZE else 0u64 }
+  val at = this.gOff[g]
+  if (at > this.gData.len) { return 0u64 }
+  val n = this.gData.len - at
+  if (this.gLen[g] < n) this.gLen[g] else n
+}
 // The value of type t at address v + off when that is in the header of a literal, or the same in
 // those of all literals that v may be. steps: how many more phis, selects and additions to look through.
 partial fun M.literalWord(&this, v: U32, off: U64, t: U8, steps: U64, ok: &mut Bool): U64 {
@@ -560,6 +572,15 @@ partial fun M.privateBufs(&mut this, f: U32, fold: Bool, folded: &mut Bool, lent
     }
     if (!ok) { val r = w.root(j.truncU32()); w.bad[r.toU64()] = 1u8 }
   }
+  // Handles may move between the variables of a web. Those of f go when it ends, but of two that callers
+  // own, one may get the handle of the other, and a caller knows only its own part of that: neither is private.
+  for (k in 0u64 until cells.len) {
+    if (this.iOp[cells[k].toU64()] != O_PARAM) { continue }
+    val z = w.root(w.num[this.li(cells[k].toU64())] - 1u32)
+    for (q in 0u64 until k) {
+      if (this.iOp[cells[q].toU64()] == O_PARAM && w.root(w.num[this.li(cells[q].toU64())] - 1u32) == z) { w.bad[z.toU64()] = 1u8 }
+    }
+  }
   // (a handle that is returned must not stay in a variable of the caller)
   for (k in 0u64 until cells.len) {
     val a = cells[k].toU64()
@@ -701,6 +722,9 @@ partial fun M.factsOf(&this, i: U32): U32 {
   factsIn(this, this.iImm[i.toU64()])
 }
 // Does call u get v for one parameter only, and that has the fact at bit `what` (CF_BORROW, CF_CELL)?
+// The callee takes a variable to be its own: with CF_CELL no other argument may point to it either. The
+// address of a variable of a web is in no phi and in no memory, so rootOf finds each one that does. (Two
+// parameters of the caller are apart by the same rule, one call further up.)
 partial fun M.lends(&this, u: U32, v: U32, what: U64): Bool {
   val facts = this.factsOf(u)
   val l = this.iX[u.toU64()]
@@ -709,7 +733,7 @@ partial fun M.lends(&this, u: U32, v: U32, what: U64): Bool {
     if (this.listAt(l, q) == v) {
       if (at != NONE.toU64()) { return false }
       at = q
-    }
+    } else if (what == CF_CELL && this.listAt(l, q) != NONE && this.sameCell(this.rootOf(this.listAt(l, q)), v)) { return false }
   }
   at < CF_PARAMS && ((facts >> (what + at).truncU32()) & 1u32) != 0u32
 }

@@ -53,8 +53,8 @@ every source file, manifest, searched directory, prelude and the output still
 have the size and modification time they had, nothing else is read. A touched
 input is compared by content first. A build with symbolic links or store
 dependencies has no ticket. The ticket holds `natBuildId`, a hash of the sources
-of `cleverc` and `lib/nat` that `scripts/embed_nat_rt.py` writes: **run the script
-after changing either**, or use a fresh cache directory, because a compiler cannot
+of `cleverc` with its `rt/`, `lib/nat`, `lib/isa`, `lib/weave` and the modules of `lib/std` that
+they import, which `scripts/embed_nat_rt.py` writes: **run the script after changing any of them**, or use a fresh cache directory, because a compiler cannot
 see that its own code is newer than the constant says. The compiled runtime (`rt-*.nco`) is
 also found by `natBuildId`: another compiler may generate other code for it.
 
@@ -146,7 +146,7 @@ saves in arithmetic; functions that pass vectors to each other are decided
 together.
 
 `src/flow/nat_rt.clvr` embeds `rt/flow_fs.clvr` and `rt/flow_wasm.clvr`. After
-editing them, or any source of `cleverc` or `lib/nat`, run
+editing them, or any source of `cleverc`, `lib/nat`, `lib/isa` or `lib/weave`, run
 `python3 scripts/embed_nat_rt.py` (`--check` in tests). They are
 written in the runtime dialect of `lib/nat/rt/natrt.clvr`.
 
