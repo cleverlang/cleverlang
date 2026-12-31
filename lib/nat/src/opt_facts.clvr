@@ -392,6 +392,7 @@ partial fun M.pr(&this, c: &Cfg, fa: &mut Facts, x: U32, y: U32, w: I64, depth: 
     k = if (x == FZ) fa.nQ[ki] else fa.nP[ki]
     n = n + 1u64
   }
+  if (x != FZ && y != FZ && this.apart(fa, x, y, w)) { return true }
   if (depth == 0u64) { return false }
   if (y != FZ && this.prUnder(c, fa, x, y, w, depth - 1u64)) { return true }
   if (x != FZ && this.prOver(c, fa, x, y, w, depth - 1u64)) { return true }
@@ -410,6 +411,23 @@ partial fun M.pr(&this, c: &Cfg, fa: &mut Facts, x: U32, y: U32, w: I64, depth: 
     n = n + 1u64
   }
   false
+}
+
+// Is x + w <= y because a constant lies between: x is at most c (M.valueBound), and c + w <= y is a fact?
+// (an index into a table inside a workspace, `(i & m) << k + base`, against the least size of that)
+partial fun M.apart(&this, fa: &Facts, x: U32, y: U32, w: I64): Bool {
+  var least = 0i64
+  var k = this.factHeadQ(fa, y)
+  var n = 0u64
+  while (k != NONE && n < 64u64) {
+    val ki = k.toU64()
+    if (fa.fp[ki] == FZ && fa.fw[ki] > least) { least = fa.fw[ki] }
+    k = fa.nQ[ki]
+    n = n + 1u64
+  }
+  if (least <= 0i64 || w > least) { return false }
+  val hi = this.valueBound(x)
+  hi != 0u64 && hi - 1u64 < F_BIG.truncU64() && (hi - 1u64).truncI64() + w <= least
 }
 
 // a small constant operand
@@ -707,8 +725,8 @@ partial fun M.icmpKnown(&this, c: &Cfg, fa: &mut Facts, i: U32): U8 {
   val ge = if (up) y else x
   val isLt = cc == CC_ULT || cc == CC_UGT
   fa.fuel = F_FUEL
-  if (this.prv(c, fa, lt, ge, 1i64, 0u64)) { return if (isLt) 2u8 else 1u8 }
-  if (this.prv(c, fa, ge, lt, 0i64, 0u64)) { return if (isLt) 1u8 else 2u8 }
+  if (this.prv(c, fa, lt, ge, 1i64, 1u64)) { return if (isLt) 2u8 else 1u8 }
+  if (this.prv(c, fa, ge, lt, 0i64, 1u64)) { return if (isLt) 1u8 else 2u8 }
   0u8
 }
 
@@ -849,6 +867,32 @@ partial fun M.joinFacts(&this, c: &Cfg, fa: &mut Facts, bVal: &mut Buf<U8>, bUnd
   }
 }
 
+// trap i: is it a check that base + k (k <= most) does not wrap, also as a sum of two such steps?
+partial fun M.sumCheck(&this, i: U32, base: U32, most: U64): Bool {
+  val sc = this.iA[i.toU64()].toU64()
+  if (this.iImm[i.toU64()] != TR_OVERFLOW || this.iOp[sc] != O_ICMP || this.iImm[sc] != CC_ULT) { return false }
+  val sx = this.iA[sc].toU64()
+  val y = this.iB[sc]
+  if (this.iOp[sx] != O_ADD || this.iTy[sx] != T_I64 || !this.isC(this.iB[sx])) { return false }
+  val a1 = this.iA[sx]
+  val k1 = this.cv(this.iB[sx])
+  if (k1 > most) { return false }
+  if (a1 == base && y == base) { return true }
+  val yi = y.toU64()
+  if (this.iOp[yi] != O_ADD || this.iA[yi] != base || !this.isC(this.iB[yi])) { return false }
+  val k2 = this.cv(this.iB[yi])
+  (a1 == base && k2 <= k1) || (a1 == y && k2 <= most && k2 + k1 <= most)
+}
+// Are all overflow checks from `from` until `end` such ones (none at all if not `some`)?
+partial fun M.sumsOnly(&this, from: U32, end: U32, base: U32, most: U64, some: Bool): Bool {
+  var i = from
+  while (i != NONE && i != end) {
+    if (this.iOp[i.toU64()] == O_TRAPIF && this.iImm[i.toU64()] == TR_OVERFLOW && !(some && this.sumCheck(i, base, most))) { return false }
+    i = this.iNext[i.toU64()]
+  }
+  true
+}
+
 // (c: the blocks of f)
 partial fun M.factsElim(&mut this, f: U32, c: &Cfg): U64 {
   var ops = Buf<U32>()
@@ -911,6 +955,8 @@ partial fun M.factsElim(&mut this, f: U32, c: &Cfg): U64 {
           var cMaxK = Buf<U64>()
           var cCnt = Buf<U64>()
           var cFirst = Buf<U32>()
+          var minK = 0u64            // the least K of the run and the K of its first check
+          var firstK = 0u64
           var scan = runStart
           while (scan != NONE) {
             val sop = this.iOp[scan.toU64()]
@@ -933,12 +979,14 @@ partial fun M.factsElim(&mut this, f: U32, c: &Cfg): U64 {
                   }
                   if (this.iBlk[base.toU64()] != b || this.iOp[base.toU64()] != O_ADD) {
                     var slot = 0xFFFFFFFFFFFFFFFFu64
-                    for (q in 0u64 until cBase.len) { if (cBase[q] == base && cLen[q] == len) { slot = q } }
+                    for (q in 0u64 until cBase.len) { if (cBase[q] == base && this.sameValue(c, fa, cLen[q], len, 0u64)) { slot = q } }
                     if (slot == 0xFFFFFFFFFFFFFFFFu64) {
                       cBase.push(base); cLen.push(len); cMaxK.push(kk0); cCnt.push(1u64); cFirst.push(scan)
+                      minK = kk0; firstK = kk0
                     } else {
                       cCnt[slot] = cCnt[slot] + 1u64
                       if (kk0 > cMaxK[slot]) { cMaxK[slot] = kk0 }
+                      if (kk0 < minK) { minK = kk0 }
                     }
                   }
                 }
@@ -951,36 +999,43 @@ partial fun M.factsElim(&mut this, f: U32, c: &Cfg): U64 {
           // and insert right before cFirst[q], which is guaranteed dominated by cBase[q] & cLen[q].
           if (cBase.len == 1u64) {
             for (q in 0u64 until cBase.len) {
-              if (cCnt[q] >= 4u64 && cMaxK[q] > 0u64 && cMaxK[q] <= 256u64) {
+              // Checks that a sum does not wrap trap in their own way: with any in the run the first check has
+              // to be the one of base itself, after which none of them fires.
+              if (cCnt[q] >= 4u64 && cMaxK[q] > 0u64 && cMaxK[q] <= 256u64 &&
+                  this.sumsOnly(cFirst[q], runEnd, cBase[q], cMaxK[q], firstK == 0u64)) {
                 val insAt = cFirst[q]
-                val kc = this.before(insAt, O_CONST, T_I64, NONE, NONE, cMaxK[q])
-                val hiIdx = this.before(insAt, O_ADD, T_I64, cBase[q], kc, 0u64)
-                val ovf = this.before(insAt, O_ICMP, T_I1, hiIdx, cBase[q], CC_ULT)
-                val t1 = this.mkInst(O_TRAPIF, T_VOID, ovf, NONE, NONE, TR_OVERFLOW, 0u32)
+                // lowest < len and len - lowest > span: then no index of the run wraps and all are below len
+                // (base + K may wrap to a good index: the lowest index is what counts, not base)
+                var low = cBase[q]
+                if (minK != 0u64) {
+                  val lk = this.before(insAt, O_CONST, T_I64, NONE, NONE, minK)
+                  low = this.before(insAt, O_ADD, T_I64, cBase[q], lk, 0u64)
+                }
+                val out = this.before(insAt, O_ICMP, T_I1, low, cLen[q], CC_UGE)
+                val t1 = this.mkInst(O_TRAPIF, T_VOID, out, NONE, NONE, TR_BOUNDS, 0u32)
                 this.insertBefore(insAt, t1)
-                val bnd = this.before(insAt, O_ICMP, T_I1, hiIdx, cLen[q], CC_UGE)
-                val t2 = this.mkInst(O_TRAPIF, T_VOID, bnd, NONE, NONE, TR_BOUNDS, 0u32)
-                this.insertBefore(insAt, t2)
+                if (cMaxK[q] != minK) {
+                  val room = this.before(insAt, O_SUB, T_I64, cLen[q], low, 0u64)
+                  val kc = this.before(insAt, O_CONST, T_I64, NONE, NONE, cMaxK[q] - minK)
+                  val short = this.before(insAt, O_ICMP, T_I1, room, kc, CC_ULE)
+                  val t2 = this.mkInst(O_TRAPIF, T_VOID, short, NONE, NONE, TR_BOUNDS, 0u32)
+                  this.insertBefore(insAt, t2)
+                }
                 var s3 = insAt
                 while (s3 != NONE && s3 != runEnd) {
                   val s3nx = this.iNext[s3.toU64()]
                   if (this.iOp[s3.toU64()] == O_TRAPIF) {
                     val sc = this.iA[s3.toU64()].toU64()
                     if (this.iOp[sc] == O_ICMP) {
-                      val cc = this.iImm[sc]
                       val sx = this.iA[sc]
-                      val sy = this.iB[sc]
                       var sub = false
-                      if (cc == CC_UGE && sy == cLen[q]) {
-                        if (sx == cBase[q]) { sub = true }
-                        else if (this.iOp[sx.toU64()] == O_ADD && this.iA[sx.toU64()] == cBase[q] && this.isC(this.iB[sx.toU64()]) && this.cv(this.iB[sx.toU64()]) <= cMaxK[q]) { sub = true }
-                      } else if (cc == CC_ULT && this.iOp[sx.toU64()] == O_ADD && this.isC(this.iB[sx.toU64()])) {
-                        val a1 = this.iA[sx.toU64()]
-                        val k1 = this.cv(this.iB[sx.toU64()])
-                        if (a1 == cBase[q] && sy == cBase[q] && k1 <= cMaxK[q]) { sub = true }
-                        else if (a1 == cBase[q] && k1 <= cMaxK[q] && this.iOp[sy.toU64()] == O_ADD && this.iA[sy.toU64()] == cBase[q] && this.isC(this.iB[sy.toU64()]) && this.cv(this.iB[sy.toU64()]) <= k1) { sub = true }
-                        else if (this.iOp[a1.toU64()] == O_ADD && this.iA[a1.toU64()] == cBase[q] && this.isC(this.iB[a1.toU64()]) && sy == a1 && this.cv(this.iB[a1.toU64()]) + k1 <= cMaxK[q]) { sub = true }
-                      }
+                      if (this.iImm[sc] == CC_UGE && this.iImm[s3.toU64()] == TR_BOUNDS && this.sameValue(c, fa, cLen[q], this.iB[sc], 0u64)) {
+                        if (sx == cBase[q]) { sub = minK == 0u64 }
+                        else if (this.iOp[sx.toU64()] == O_ADD && this.iA[sx.toU64()] == cBase[q] && this.isC(this.iB[sx.toU64()])) {
+                          val sk = this.cv(this.iB[sx.toU64()])
+                          sub = sk >= minK && sk <= cMaxK[q]
+                        }
+                      } else { sub = this.sumCheck(s3, cBase[q], cMaxK[q]) }
                       if (sub) {
                         this.remove(s3)
                         removed = removed + 1u64

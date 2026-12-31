@@ -172,7 +172,7 @@ partial fun natWeaveIndex(m: &M, o: &Obj): NatWeaveIndex {
     end[f] = nxt
   }
   var xs = Buf<U32>()
-  for (j in 0u64 until o.fixOff.len) { if (natWeaveCallFix(o.fixKind[j])) { xs.push(j.truncU32()) } }
+  for (j in 0u64 until o.fixOff.len) { if (natWeaveCallFix(o.fixKind[j]) || o.fixKind[j] == FX_SCRUB) { xs.push(j.truncU32()) } }
   NatWeaveIndex(order, end, natRadixSort(o.fixOff, xs), m.findFn(b"__rt_trap").toU64())
 }
 
@@ -281,9 +281,68 @@ partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, ja: U64, reg: U64, bound: U64):
 // pc (WE_EXIT when the callee is __rt_trap, which never returns).
 partial fun natWeaveDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, trap: U64, arch: U32,
                             code: &mut Buf<U8>, tab: &mut WeaveTables) {
+  var a = if (arch == ARCH_A64) wrAbiA64(0,0,0,0,true) else wrAbiX64(X64_NAT_ARGS,0,0,0,0)
+  val ok = nwDeclare(m,o,s,e,fix,fc,trap,arch,code,tab,a,NW_NONE,o.text,0u64,o.text)
+}
+
+// Only the runtime front end's scalar __callp / __import ABI is supported.
+// Require an optimized IR target and one scalar result for each register
+// call. The actual register comes from the unrelocated object, never the
+// bytes under test. Clone has its own two-return ABI and no O_CALLI.
+partial fun nwIndirect(m: &M, f: U64, calls: U64, clones: U64): Bool {
+  var n = 0u64
+  var c = 0u64
+  val bs = m.blocksOf(f.truncU32())
+  for (k in 0u64 until bs.len) {
+    var j = m.bFirst[bs[k].toU64()]
+    while (j != NONE) {
+      val i = j.toU64()
+      if (m.iOp[i] == O_CALLI) {
+        val target = m.iA[i]
+        if (target == NONE || m.iTy[target.toU64()] != T_I64 || m.iTy[i] != T_I64) { return false }
+        for (q in 0u64 until m.listLen(m.iX[i])) {
+          if (m.iTy[m.listAt(m.iX[i],q).toU64()] >= T_F32) { return false }
+        }
+        n = n+1
+      } else if (m.iOp[i] == O_SYSCALL && m.iImm[i] >= SYS_CLONE_FLAG) {
+        if (m.iImm[i] != SYS_CLONE_FLAG + (if (m.regs[R_TARGET] == 1) 56u64 else 220u64) || m.listLen(m.iX[i]) != 5) { return false }
+        c = c+1
+      }
+      j = m.iNext[i]
+    }
+  }
+  n == calls && c == clones
+}
+
+partial fun nwDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, trap: U64, arch: U32,
+                      code: &mut Buf<U8>, tab: &mut WeaveTables, abi: &mut WrAbi, f: U64,
+                      image: &Bytes, off: U64, linked: &Buf<U8>): Bool {
+  var calls = 0u64
+  var clones = 0u64
+  val finalBytes = f != NW_NONE
+  val x = arch == ARCH_X64
+  if (finalBytes) {
+    var j = fc
+    while (j < fix.len && o.fixOff[fix[j].toU64()] < e) {
+      val h = fix[j].toU64()
+      j = j+1
+      if (o.fixKind[h] != FX_SCRUB) { continue }
+      val at = o.fixOff[h]
+      if (o.fnOff[o.fixTgt[h]] != s || at+4 > e || (x && at < s+8)) { return false }
+      val word = nwGet32(linked,at)
+      val depth = if (x) 0x100000000u64-word else ((word >> 5u64) & 65535)*16
+      if (depth < SCRUB_SLACK || depth > SCRUB_MOST || (depth & 15) != 0) { return false }
+      val lent = x && (abi.retMask & 0xFC7) == 0xFC7
+      if (lent && at < s+9) { return false }
+      val pc = at-s-(if (!x) 0u64 else if (lent) 9u64 else 8u64)
+      abi.sites.push((depth << 32u64) | pc)
+    }
+  }
+  val wipes = abi.sites.len
+  var seen = 0u64
   code.clear()
   wtClear(tab)
-  for (i in s until e) { code.push(o.text[i]) }
+  for (i in s until e) { code.push(image[off+i]) }
   var u = uNew()
   var p = fc
   var pc = 0u64
@@ -295,7 +354,24 @@ partial fun natWeaveDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: 
   var cmpReg = 0u64
   val own = code.len      // (behind it is what nwTableX64 adds: no calls)
   while (pc < own) decreases (own - pc) {
-    rdUop(arch, code, pc, code.len, u)
+    rdReplay(abi, code, pc, code.len, u)
+    if (finalBytes && u.cls == UC_RET) {
+      if (u.len > 4u32) { seen = seen+1 }
+      else if (wipes != 0 || (m.fFlags[f] & FF_SCRUB) != 0) { return false }
+    }
+    if (finalBytes && u.cls == UC_SYS && wrClone(o.text,s+pc,e,arch) != 0) {
+      clones = clones+1
+      abi.sites.push(pc)
+      rdReplay(abi,code,pc,code.len,u)
+      if (u.cls != UC_SYS) { return false }
+    }
+    if (finalBytes && u.cls == UC_CALLR) {
+      var expected = uNew()
+      rdUop(arch,o.text,s+pc,e,expected)
+      if (expected.cls != UC_CALLR || expected.len != u.len || expected.u0 != u.u0 || u.u0 >= 31u32) { return false }
+      wtEffect(tab,pc.truncU32(),WCC_INDIRECT | expected.u0,wccPack(1u32,0u32),0u16,WE_CALL,WM_PLAIN)
+      calls = calls+1
+    }
     val l = if (u.len == 0u32) { 1u64 } else { u.len.toU64() }
     if (u.cls == UC_JMPR) {
       val done = if (arch == ARCH_A64) { nwTableA64(code, pc) } else { nwTableX64(code, pc, ja, cmpReg, bound) }
@@ -314,6 +390,7 @@ partial fun natWeaveDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: 
     if (u.cls == UC_CALL || u.cls == UC_B) {
       var q = p
       while (q < fix.len && o.fixOff[fix[q].toU64()] < s + pc + l) decreases (fix.len - q) {
+        if (o.fixKind[fix[q].toU64()] == FX_SCRUB) { q = q+1; continue }
         val callee = o.fixTgt[fix[q].toU64()]
         natWeaveCall(m, tab, arch, pc.truncU32(), callee, callee == trap)
         q = q + 1u64
@@ -321,6 +398,7 @@ partial fun natWeaveDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: 
     }
     pc = pc + l
   }
+  seen == wipes && (!finalBytes || (!m.isRtFn(f.truncU32()) && calls == 0 && clones == 0) || nwIndirect(m,f,calls,clones))
 }
 
 // copy function f's bytes to `code` and declare its call relocations in t (one unit: O(F + X);
@@ -387,4 +465,57 @@ partial fun natWeaveVerifyAll(m: &M, o: &Obj, t: U64, k: &mut WeaveContract, tab
     }
   }
   n
+}
+
+// Test-only image gate. Keep the application and the cached runtime as
+// separate modules: their function ids, fixups and frame objects are local.
+partial fun nwFinal(m: &M, o: &Obj, image: &Bytes, off: U64, linked: &Buf<U8>, errs: &mut Buf<U8>): Bool {
+  val t = m.regs[R_TARGET]
+  if (!ncSpanOk(off,o.text.len,image.len)) { return false }
+  val ix = natWeaveIndex(m,o)
+  var k = wkNew()
+  var tab = wtNew()
+  var r = wrNew()
+  var code = Bytes()
+  var fc = 0u64
+  var fails = 0u64
+  for (i in 0u64 until ix.order.len) {
+    val f = ix.order[i].toU64()
+    val s = o.fnOff[f]
+    while (fc < ix.fix.len && o.fixOff[ix.fix[fc].toU64()] < s) { fc = fc+1 }
+    var abi = natWeaveAbi(m,o,f,t)
+    val declared = nwDeclare(m,o,s,ix.end[f],ix.fix,fc,ix.trap,abi.arch,code,tab,abi,f,image,off,linked)
+    val res = if (declared) natWeaveVerify(code,abi,tab,k,r) else wrErr(WX_EFFECT,0,0)
+    if (res != 0) {
+      m.appendSym(errs,m.fName[f])
+      errs.append(" class=${wrErrClass(res)} pc=${wrErrPc(res)} loc=${r.errLoc}\n".utf8)
+      fails = fails+1
+    }
+  }
+  fails == 0 && ix.order.len != 0
+}
+
+partial fun natWeaveImage(m: &M, app: &Obj, linked: &Obj, image: &Bytes, rt: &mut M,
+                          src: &Bytes, blob: &Bytes, errs: &mut Buf<U8>): Bool {
+  val t = m.regs[R_TARGET]
+  var lay = Buf<U64>()
+  ncImageLayout(m,linked,t,lay)
+  val ok = nwFinal(m,app,image,lay[0],linked.text,errs)
+  if (blob.len == 0) { return ok }
+  // Reconstruct the optimized IR and stack object boundaries absent from
+  // the cache. Refuse to use them unless serialization matches exactly.
+  if (!linkRuntime(rt,src,t,errs)) { return false }
+  for (f in 0u64 until rt.fName.len) {
+    if (rt.fDefined[f] == 1u8 && rt.isRtFn(f.truncU32())) { rt.fExport[f] = 1u8 }
+  }
+  var o = newObj()
+  var clk = NoClock(0u8)
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  if (!buildLibrary(rt,t,rt.regs[R_OPT],o,errs,clk,pt)) { return false }
+  if (!bytesEq(blob,ncSerialize(rt,o,t,rt.regs[R_OPT],ncAbiHash(src,t)))) {
+    errs.append(b"runtime object mismatch\n")
+    return false
+  }
+  val base = ncRtBase(app.text.len)
+  nwFinal(rt,o,image,lay[0]+base,o.text,errs) && ok
 }

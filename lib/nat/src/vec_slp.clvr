@@ -370,8 +370,123 @@ partial fun M.slpChild(&this, sl: &Slp, k: U64, vf: U64, opn: U64): U32 {
   NONE
 }
 
+// ---- fills and copies of the runtime ----
+// The runtime is not vectorized: its accesses may alias, and most of it must not touch vector registers
+// (FF_NOVEC). Two functions are worth the exception on x86-64, where they move 8 bytes at a time what one
+// movups moves in 16: __rt_zeroed and __rt_memcpy, by name. (On arm64 `stp xzr, xzr` and `ldp x, x` are as
+// wide, and the FF_PRESERVE helpers would have to save v0..v31 around a vector register.)
+//
+// A quad is four stores of T_I64 at offsets o, o + 8, o + 16, o + 24 of one base, in that order, with nothing
+// but pure instructions between them. They store zeros, or what four loads at such offsets of one base read,
+// also in that order with nothing between. Stores merge in pairs where the second store was, loads where
+// the first load was: no access passes another, so nothing has to be known about aliasing. Shorter runs
+// (the paths up to 32 bytes) stay as they are.
+partial fun M.packsRt(&this, f: U32): Bool {
+  if (this.regs[R_TARGET] != 1u64) { return false }
+  val s = this.symBytes(this.fName[f.toU64()])
+  bytesEq(s, b"__rt_zeroed") || bytesEq(s, b"__rt_memcpy")
+}
+
+// is i a load or store of T_I64? its base and offset
+partial fun M.wordAt(&this, i: U32, off: &mut U64): U32 {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  if (op == O_LOAD && this.iTy[ii] == T_I64) { return this.baseOff(this.iA[ii], this.iImm[ii], off) }
+  if (op == O_STORE && this.iTy[this.iA[ii].toU64()] == T_I64) { return this.baseOff(this.iB[ii], this.iImm[ii], off) }
+  NONE
+}
+
+// the access that goes on from load or store a: the next instruction that is not pure, of the same kind,
+// 8 bytes further; or NONE
+partial fun M.nextWord(&this, a: U32): U32 {
+  var j = this.iNext[a.toU64()]
+  while (j != NONE && this.isPure(j)) { j = this.iNext[j.toU64()] }
+  if (j == NONE || this.iOp[j.toU64()] != this.iOp[a.toU64()]) { return NONE }
+  var oa = 0u64
+  var oj = 0u64
+  val ba = this.wordAt(a, oa)
+  val bj = this.wordAt(j, oj)
+  if (bj != NONE && ba == bj && oj == oa +% 8u64) j else NONE
+}
+
+// do the four stores of q store zeros (1), four words that are loaded for them alone (2), or else (0)?
+partial fun M.quadKind(&this, q: &Array<U32, 4>, uses: &Buf<U32>): U64 {
+  val v0 = this.iA[q[0u64].toU64()]
+  if (this.isC(v0)) {
+    for (w in 0u64 until 4u64) { val v = this.iA[q[w].toU64()]; if (!this.isC(v) || this.cv(v) != 0u64) { return 0u64 } }
+    return 1u64
+  }
+  if (this.iOp[v0.toU64()] != O_LOAD) { return 0u64 }
+  for (w in 0u64 until 4u64) {
+    val v = this.iA[q[w].toU64()]
+    if (uses[this.li(v.toU64())] != 1u32) { return 0u64 }
+    if (w < 3u64 && this.nextWord(v) != this.iA[q[w + 1u64].toU64()]) { return 0u64 }
+  }
+  2u64
+}
+
+partial fun M.packRt(&mut this, f: U32): U64 {
+  val bs = this.liveBlocks(f)
+  val uses = this.useCounts(f)
+  var quads = Buf<U32>()       // four stores each
+  var zeros = Buf<U32>()       // the blocks of those that store zeros
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      var next = this.iNext[i.toU64()]
+      var o = 0u64
+      if (this.iOp[i.toU64()] == O_STORE && this.wordAt(i, o) != NONE) {
+        var q = [i, NONE, NONE, NONE]
+        var n = 1u64
+        while (n < 4u64 && q[n - 1u64] != NONE) { q[n] = this.nextWord(q[n - 1u64]); n = n + 1u64 }
+        val kind = if (q[3u64] == NONE) 0u64 else this.quadKind(q, uses)
+        if (kind != 0u64) {
+          for (w in 0u64 until 4u64) { quads.push(q[w]) }
+          if (kind == 1u64) { zeros.push(bs[k]) }
+          next = this.iNext[q[3u64].toU64()]
+        }
+      }
+      i = next
+    }
+  }
+  if (quads.len == 0u64) { return 0u64 }
+  val zero = if (zeros.len == 0u64) NONE else this.zeroFor(f, zeros)
+  for (k in 0u64 until quads.len / 2u64) {
+    val lo = quads[2u64 * k]
+    val hi = quads[2u64 * k + 1u64]
+    val a = this.iA[lo.toU64()]
+    val b = this.iA[hi.toU64()]
+    val load = this.iOp[a.toU64()] == O_LOAD
+    val v = if (load) this.before(a, O_LOAD, T_V64X2, this.iA[a.toU64()], NONE, this.iImm[a.toU64()]) else zero
+    val st = this.mkInst(O_STORE, T_VOID, v, this.iB[lo.toU64()], NONE, this.iImm[lo.toU64()], 0u32)
+    this.insertBefore(hi, st)
+    this.remove(lo)
+    this.remove(hi)
+    if (load) { this.remove(a); this.remove(b) }
+  }
+  this.regs[R_SLP] = this.regs[R_SLP] + quads.len / 4u64
+  quads.len / 4u64
+}
+
+// a vector of zeros at the start of the closest block that dominates all of bs
+partial fun M.zeroFor(&mut this, f: U32, bs: &Buf<U32>): U32 {
+  var c = newCfg()
+  this.computeCfg(f, c)
+  var d = bs[0u64]
+  for (k in 1u64 until bs.len) {
+    var e = bs[k]
+    while (d != e) {
+      if (c.depth[this.lb(d.toU64())] >= c.depth[this.lb(e.toU64())]) { d = c.idom[this.lb(d.toU64())] }
+      else { e = c.idom[this.lb(e.toU64())] }
+    }
+  }
+  var at = this.bFirst[d.toU64()]
+  while (this.iOp[at.toU64()] == O_PHI) { at = this.iNext[at.toU64()] }
+  this.fillConst(at, T_V64X2, 0u64)
+}
+
 partial fun M.slpVectorize(&mut this, f: U32): U64 {
-  if (this.isRtFn(f)) { return 0u64 }
+  if (this.isRtFn(f)) { return if (this.packsRt(f)) this.packRt(f) else 0u64 }
   var n = 0u64
   val bs = this.liveBlocks(f)
   var pos = Buf<U64>.zeros(this.nLoc(f))

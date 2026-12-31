@@ -104,6 +104,11 @@ partial fun M.vectorizeLoops(&mut this, f: U32): U64 {
     var l = lp.header.len
     while (l > 0u64 && !again) {
       l = l - 1u64
+      if (this.skipMisses(f, c, lp, l.truncU32())) {
+        count = count + 1u64
+        again = true
+        break
+      }
       var iv = newIv()
       if (lp.bodyCnt[l] == 2u32 && this.findIV(c, lp, l.truncU32(), iv) && iv.v[IV_LATCH] == iv.v[IV_BODY] && this.bLoopHint[lp.header[l].toU64()] != 9u32) {
         if (this.vectorizeLoop(f, c, lp, l.truncU32(), iv) || this.vectorizeCountByte(f, c, lp, l.truncU32(), iv)) {
@@ -118,6 +123,329 @@ partial fun M.vectorizeLoops(&mut this, f: U32): U64 {
   }
   this.regs[R_VECTORIZED] = this.regs[R_VECTORIZED] + count
   count
+}
+
+// ---- a search for one byte, eight bytes at a time ----
+//
+//   while (k < n) { if (b[k] == C) { .. } else { k = k + 1 } }      (with any counters beside k)
+//
+// The way through the loop that a byte other than C takes (the miss path) does nothing but add 1 to some
+// loop phis. In front of the header's code goes a loop that takes that way for eight bytes at once:
+//
+//   h:     phis                                    F:  t = load64 b[k'] ^ C C C C C C C C
+//          k < n - 7 (and so on) ? F : S               z = (t - 01..01) & ~t & 80..80
+//   S:     the old code of h, for k, k' or k''         z != 0 ? X : G
+//   X:     k'' = k' + ctz(z) / 8; S                G:  k' + 8 < n - 7 (and so on) ? F : S
+//
+// A borrow in z only goes up from a byte that is C, so the lowest flag of z is that of the first C, and z is 0
+// when there is none. The bytes before it are the misses that the old loop would have passed one by one. All
+// eight are inside the memory whose length a condition of the miss path compares k with (M.spanOf).
+
+// value v on the way that has the phis `from` as `to`
+partial fun missValue(from: &Buf<U32>, to: &Buf<U32>, v: U32): U32 {
+  for (k in 0u64 until from.len) { if (from[k] == v) { return to[k] } }
+  v
+}
+
+// Does the miss path go on when `cond` is `yes` for as long as some phis of header h are below limits from
+// outside the loop? They go to ivs and lims, and phis whose increment must not wrap to `grow`.
+partial fun M.missRange(&this, lp: &Loops, l: U32, from: &Buf<U32>, to: &Buf<U32>, cond0: U32, yes: Bool,
+    ivs: &mut Buf<U32>, lims: &mut Buf<U32>, grow: &mut Buf<U32>, depth: U64): Bool {
+  val cond = missValue(from, to, cond0)
+  val ci = cond.toU64()
+  val op = this.iOp[ci]
+  if (op == O_CONST) { return ((this.cv(cond) & 1u64) == 1u64) == yes }
+  if (this.iTy[ci] == T_I1 && depth > 0u64 && op == (if (yes) O_AND else O_OR)) {
+    return this.missRange(lp, l, from, to, this.iA[ci], yes, ivs, lims, grow, depth - 1u64) &&
+      this.missRange(lp, l, from, to, this.iB[ci], yes, ivs, lims, grow, depth - 1u64)
+  }
+  if (op != O_ICMP) { return false }
+  val cc = if (yes) this.iImm[ci] else ccNot(this.iImm[ci])
+  var x = missValue(from, to, this.iA[ci])
+  var y = missValue(from, to, this.iB[ci])
+  val h = lp.header[l.toU64()]
+  if (cc == CC_UGE && this.iOp[y.toU64()] == O_PHI && this.iBlk[y.toU64()] == h && this.plusOne(from, to, x, y)) {
+    grow.push(y)
+    return true
+  }
+  if (cc == CC_UGT) {
+    val t = x
+    x = y
+    y = t
+  } else if (cc != CC_ULT) { return false }
+  if (this.iOp[x.toU64()] != O_PHI || this.iBlk[x.toU64()] != h || !(this.isC(y) || this.invariantIn(y, lp, l))) { return false }
+  // (not worth it for a few bytes)
+  if (this.isC(y) && this.cv(y) < 32u64) { return false }
+  ivs.push(x)
+  lims.push(y)
+  true
+}
+
+// is v = p + 1?
+partial fun M.plusOne(&this, from: &Buf<U32>, to: &Buf<U32>, v: U32, p: U32): Bool {
+  val vi = v.toU64()
+  if (this.iOp[vi] != O_ADD || !isIntTy(this.iTy[vi])) { return false }
+  this.isC(this.iB[vi]) && this.cv(this.iB[vi]) == 1u64 && missValue(from, to, this.iA[vi]) == p
+}
+
+// are the bytes base + off + k readable for every k < lim?
+partial fun M.spanOf(&this, f: U32, base: U32, off: U64, lim: U32, depth: U64): Bool {
+  val bi = base.toU64()
+  val li = lim.toU64()
+  if (this.iOp[li] == O_UMIN && depth > 0u64) {
+    return this.spanOf(f, base, off, this.iA[li], depth - 1u64) || this.spanOf(f, base, off, this.iB[li], depth - 1u64)
+  }
+  // the elements of a buffer, and its length (an element has a byte or more)
+  if (off == 32u64 && this.isLenLoad(lim) && this.iA[li] == base) { return true }
+  // a slice parameter and its count
+  if (off != 0u64 || this.iOp[bi] != O_PARAM) { return false }
+  val q = this.extentOf(f, this.iImm[bi])
+  if (q == NONE.toU64()) { return false }
+  val l = this.fExt[f.toU64()]
+  if (this.listAt(l, q + 3u64) == 0u32) { return false }
+  if (this.listAt(l, q + 1u64) == EXT_CONST) { return this.isC(lim) && this.cv(lim) <= this.derefBytes(f, this.iImm[bi]) }
+  this.iOp[li] == O_PARAM && this.iImm[li] == this.listAt(l, q + 2u64).toU64()
+}
+
+// at the end of block b: go to `yes` if vals[k] < lims[k] for all k, else to `no`. out: the blocks that go to
+// `no`; the last of them is the one that goes to `yes`. (arm64 has conditional compares)
+partial fun M.allBelow(&mut this, f: U32, b0: U32, vals: &Buf<U32>, lims: &Buf<U32>, yes: U32, no: U32): Buf<U32> {
+  var out = Buf<U32>()
+  var b = b0
+  var all = NONE
+  for (k in 0u64 until vals.len) {
+    val c = this.emit(b, O_ICMP, T_I1, vals[k], lims[k], CC_ULT)
+    all = if (all == NONE) c else this.emit(b, O_AND, T_I1, all, c, 0u64)
+    val last = k + 1u64 == vals.len
+    if (last || this.regs[R_TARGET] == 1u64) {
+      val nx = if (last) yes else this.newBlock(f)
+      this.cbr(b, all, nx, no)
+      out.push(b)
+      b = nx
+      all = NONE
+    }
+  }
+  out
+}
+
+partial fun M.skipMisses(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32): Bool {
+  val h = lp.header[l.toU64()]
+  if (this.bLoopHint[h.toU64()] == 9u32 || (this.fFlags[f.toU64()] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { return false }
+  if (this.bFirst[h.toU64()] == NONE || this.iOp[this.bFirst[h.toU64()].toU64()] != O_PHI) { return false }
+  var pre = NONE
+  for (q in 0u64 until c.pCnt[this.lb(h.toU64())].toU64()) {
+    val p = c.preds[c.pStart[this.lb(h.toU64())].toU64() + q]
+    if (!this.inLoop(lp, l, p)) {
+      if (pre != NONE) { return false }
+      pre = p
+    }
+  }
+  if (pre == NONE) { return false }
+  // 1. the miss path, from h back to h
+  var from = Buf<U32>()
+  var to = Buf<U32>()
+  var ivs = Buf<U32>()
+  var lims = Buf<U32>()
+  var grow = Buf<U32>()
+  var ld = NONE
+  var needle = 0u64
+  var b = h
+  var prev = NONE
+  var steps = 0u64
+  while (b != h || prev == NONE) {
+    steps = steps + 1u64
+    if (steps > 24u64 || !this.inLoop(lp, l, b)) { return false }
+    var nx = NONE
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      if (op == O_PHI) {
+        if (b != h) {
+          val v = this.phiIn(i, prev)
+          if (v == NONE) { return false }
+          val r = missValue(from, to, v)
+          from.push(i)
+          to.push(r)
+        }
+      } else if (op == O_BR) {
+        nx = this.iB[ii]
+      } else if (op == O_TRAPIF) {
+        if (!this.missRange(lp, l, from, to, this.iA[ii], false, ivs, lims, grow, 4u64)) { return false }
+      } else if (op == O_CBR) {
+        val cnd = missValue(from, to, this.iA[ii])
+        val ci = cnd.toU64()
+        var x = NONE
+        if (this.iOp[ci] == O_ICMP && (this.iImm[ci] == CC_EQ || this.iImm[ci] == CC_NE) && this.isC(this.iB[ci])) {
+          x = missValue(from, to, this.iA[ci])
+          if (this.iOp[x.toU64()] == O_ZEXT) { x = missValue(from, to, this.iA[x.toU64()]) }
+        }
+        if (x != NONE && this.iOp[x.toU64()] == O_LOAD && this.iTy[x.toU64()] == T_I8) {
+          needle = this.cv(this.iB[ci]) & tyMask(this.iTy[this.iB[ci].toU64()])
+          if (ld != NONE || needle > 255u64) { return false }
+          ld = x
+          nx = if (this.iImm[ci] == CC_EQ) this.iC[ii] else this.iB[ii]
+        } else if (this.inLoop(lp, l, this.iB[ii]) && this.missRange(lp, l, from, to, cnd, true, ivs, lims, grow, 4u64)) {
+          nx = this.iB[ii]
+        } else if (this.missRange(lp, l, from, to, cnd, false, ivs, lims, grow, 4u64)) {
+          nx = this.iC[ii]
+        } else { return false }
+      } else if (op != O_LOAD && !this.isPure(i)) { return false }
+      i = this.iNext[ii]
+    }
+    if (nx == NONE) { return false }
+    prev = b
+    b = nx
+  }
+  if (ld == NONE || ivs.len == 0u64) { return false }
+  // 2. the phis that it changes: all by adding 1
+  var adv = Buf<U32>()
+  var j = this.bFirst[h.toU64()]
+  while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+    val v = missValue(from, to, this.phiIn(j, prev))
+    if (v != j) {
+      if (!this.plusOne(from, to, v, j)) { return false }
+      adv.push(j)
+    }
+    j = this.iNext[j.toU64()]
+  }
+  for (k in 0u64 until grow.len) { if (!hasU32(ivs, grow[k])) { return false } }
+  // 3. the byte is b[k], and k is below the length of b
+  val ai = this.iA[ld.toU64()].toU64()
+  if (this.iOp[ai] != O_ADD || this.iTy[ai] != T_I64) { return false }
+  var base = missValue(from, to, this.iA[ai])
+  var at = missValue(from, to, this.iB[ai])
+  if (!hasU32(adv, at)) {
+    val t = base
+    base = at
+    at = t
+  }
+  if (!hasU32(adv, at) || this.isC(base) || !this.invariantIn(base, lp, l)) { return false }
+  val off = this.iImm[ld.toU64()]
+  var inside = false
+  for (k in 0u64 until ivs.len) { if (ivs[k] == at && this.spanOf(f, base, off, lims[k], 4u64)) { inside = true } }
+  if (!inside) { return false }
+  // 4. in front of the loop: for each phi with limits the least one, less 7
+  val term = this.bLast[pre.toU64()]
+  var gIv = Buf<U32>()
+  var gLim = Buf<U32>()
+  for (k in 0u64 until ivs.len) {
+    val ty = this.iTy[ivs[k].toU64()]
+    val lim = if (this.isC(lims[k])) this.before(term, O_CONST, ty, NONE, NONE, this.cv(lims[k])) else lims[k]
+    var slot = gIv.len
+    for (q in 0u64 until gIv.len) { if (gIv[q] == ivs[k]) { slot = q } }
+    if (slot == gIv.len) {
+      // (one that the miss path does not change needs no test after the first)
+      gIv.push(ivs[k])
+      gLim.push(lim)
+    } else if (gLim[slot] != lim) {
+      val less = this.before(term, O_ICMP, T_I1, lim, gLim[slot], CC_ULT)
+      val sel = this.mkInst(O_SELECT, ty, less, lim, gLim[slot], 0u64, 0u32)
+      this.insertBefore(term, sel)
+      gLim[slot] = sel
+    }
+  }
+  for (k in 0u64 until gIv.len) {
+    val ty = this.iTy[gIv[k].toU64()]
+    val c8 = this.before(term, O_CONST, ty, NONE, NONE, 8u64)
+    val c7 = this.before(term, O_CONST, ty, NONE, NONE, 7u64)
+    val c0 = this.before(term, O_CONST, ty, NONE, NONE, 0u64)
+    val room = this.before(term, O_ICMP, T_I1, gLim[k], c8, CC_UGE)
+    val less = this.before(term, O_SUB, ty, gLim[k], c7, 0u64)
+    val sel = this.mkInst(O_SELECT, ty, room, less, c0, 0u64, 0u32)
+    this.insertBefore(term, sel)
+    gLim[k] = sel
+  }
+  val ones = this.before(term, O_CONST, T_I64, NONE, NONE, 0x0101010101010101u64)
+  val tops = this.before(term, O_CONST, T_I64, NONE, NONE, 0x8080808080808080u64)
+  val same = this.before(term, O_CONST, T_I64, NONE, NONE, needle * 0x0101010101010101u64)
+  val other = this.before(term, O_CONST, T_I64, NONE, NONE, ~(needle * 0x0101010101010101u64))
+  val zero = this.before(term, O_CONST, T_I64, NONE, NONE, 0u64)
+  // 5. the blocks; S takes over the code of h, and the phis of S the uses of those of h
+  val bF = this.newBlock(f)
+  val bG = this.newBlock(f)
+  val bX = this.newBlock(f)
+  val bS = this.newBlock(f)
+  var inS = Buf<U32>()
+  for (k in 0u64 until adv.len) {
+    val p = this.mkInst(O_PHI, this.iTy[adv[k].toU64()], NONE, NONE, NONE, 0u64, 0u32)
+    this.replaceAllUses(f, adv[k], p)
+    inS.push(p)
+  }
+  for (k in 0u64 until inS.len) { this.append(bS, inS[k]) }
+  while (j != NONE) {
+    val n = this.iNext[j.toU64()]
+    this.unlink(j)
+    this.append(bS, j)
+    j = n
+  }
+  for (side in 0u64 until 2u64) {
+    val s = this.succAt(bS, side)
+    var p = if (s == NONE) NONE else this.bFirst[s.toU64()]
+    while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+      val pl = this.iX[p.toU64()]
+      for (q in 0u64 until this.listLen(pl) / 2u64) { if (this.listAt(pl, 2u64 * q) == h) { this.lst[pl.toU64() + 1u64 + 2u64 * q] = bS } }
+      p = this.iNext[p.toU64()]
+    }
+  }
+  val inH = this.allBelow(f, h, gIv, gLim, bF, bS)
+  var inF = Buf<U32>()
+  for (k in 0u64 until adv.len) { inF.push(this.emit(bF, O_PHI, this.iTy[adv[k].toU64()], NONE, NONE, 0u64)) }
+  var here = NONE
+  for (k in 0u64 until adv.len) { if (adv[k] == at) { here = inF[k] } }
+  val addr = this.emit(bF, O_ADD, T_I64, base, here, 0u64)
+  val word = this.emit(bF, O_LOAD, T_I64, addr, NONE, off)
+  val t = this.emit(bF, O_XOR, T_I64, word, same, 0u64)
+  val low = this.emit(bF, O_SUB, T_I64, t, ones, 0u64)
+  val not = this.emit(bF, O_XOR, T_I64, word, other, 0u64)      // ~t
+  val hit = this.emit(bF, O_AND, T_I64, low, not, 0u64)
+  val z = this.emit(bF, O_AND, T_I64, hit, tops, 0u64)
+  val any = this.emit(bF, O_ICMP, T_I1, z, zero, CC_NE)
+  this.cbr(bF, any, bX, bG)
+  val bit = this.emit(bX, O_CTZ, T_I64, z, NONE, 0u64)
+  val c3 = this.konst(bX, T_I64, 3u64)
+  val passed = this.emit(bX, O_LSHR, T_I64, bit, c3, 0u64)
+  var inX = Buf<U32>()
+  var inG = Buf<U32>()
+  for (k in 0u64 until adv.len) {
+    val ty = this.iTy[adv[k].toU64()]
+    val by = if (ty == T_I64) passed else this.emit(bX, O_TRUNC, ty, passed, NONE, 0u64)
+    inX.push(this.emit(bX, O_ADD, ty, inF[k], by, 0u64))
+    val c8 = this.konst(bG, ty, 8u64)
+    inG.push(this.emit(bG, O_ADD, ty, inF[k], c8, 0u64))
+  }
+  this.br(bX, bS)
+  // (a phi with a limit that the miss path does not change is as it was when F began)
+  var vals = Buf<U32>()
+  var least = Buf<U32>()
+  for (q in 0u64 until gIv.len) {
+    for (k in 0u64 until adv.len) {
+      if (adv[k] == gIv[q]) {
+        vals.push(inG[k])
+        least.push(gLim[q])
+      }
+    }
+  }
+  val fromG = this.allBelow(f, bG, vals, least, bF, bS)
+  for (k in 0u64 until adv.len) {
+    var a = Buf<U32>()
+    a.push(inH[inH.len - 1u64])
+    a.push(adv[k])
+    a.push(fromG[fromG.len - 1u64])
+    a.push(inG[k])
+    val la = this.newList(a)
+    this.iX[inF[k].toU64()] = la
+    var d = Buf<U32>()
+    for (q in 0u64 until inH.len) { d.push(inH[q]); d.push(adv[k]) }
+    for (q in 0u64 until fromG.len) { d.push(fromG[q]); d.push(inG[k]) }
+    d.push(bX)
+    d.push(inX[k])
+    val ls = this.newList(d)
+    this.iX[inS[k].toU64()] = ls
+  }
+  this.bLoopHint[h.toU64()] = 9u32
+  this.bLoopHint[bF.toU64()] = 9u32
+  true
 }
 
 partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: &Iv): Bool {
