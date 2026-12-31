@@ -6,12 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [0.5.1] - 2026-12-31
 
-### Fixes from the audit before 0.5.1
+CleverLang 0.5.1 adds the **native CleverLang SuperProver** (`proof by bv` with checked binary LRAT certificates, zero Lean startup), **NatIR v7** on both **ARM64 and AMD64 Zen 5**, **bottom-up IPRA, inter-procedural buffer uniqueness (`rc == 1`), and parallel call-graph inlining**, a **3.5× smaller compressed Slab CAS incremental cache**, and **8 confirmed P0 + 3 P1 audit fixes** across the compiler, prover, and cache.
+
+### Native SuperProver (`clever prove` & `clever laws --cex`) (#187)
+
+- **`proof by bv` and small `decide` now run natively in `bin/clever`** with zero Lean startup, falling back to `libexec/clever-lean` automatically for files using Lean-only tactics (`induction`, `omega`, `linarith`, `simp`, `tauto`, `proof by lean:`).
+- **Speed:** `arm64.clvr` (616 laws) drops from `4.04 s → 0.175 s` cold (**23× faster**; `0.157 s` on quiet head); 7-benchmark geometric mean is **5.98× faster cold** (`7.66×` less CPU) and **6.73× faster warm**.
+- **Soundness:** every UNSAT result produces a checked binary LRAT certificate (110/110 damaged/forged certificates refused, 45/45 false mutants refuted with Lean-confirmed counterexamples, 8,400 random claims with 0 disagreements, 821/821 laws parity with Lean).
+
+### NatIR v7 (ARM64 & AMD64), Bottom-Up IPRA & Inter-Procedural RC (#188, #190, #191)
+
+- **ARM64 runtime vs LLVM (23-program quiet-machine geometric mean):** **`0.81×` at `-O2`** (`1.23×` faster) and **`0.78×` at `-O3`** (`1.28×` faster), winning or tying on 17 of 23 programs (`k.bytes` `8.1×`, `k.matmul` `7.7×`, `k.vec` `3.0×`, `unzstd` `1.22×`, `evm` `1.19×`, `crypto` `1.10×`, `solc` `1.09×`), with SHA-3/SIMD/ADDP/MOVI/BFM/UMADDL selection, atomic carry-chain scheduling, and merged trap checks. All 629 ARM64 encoder laws proven; 0 Weave failures across 13,581 functions on both ARM64 and x86-64.
+- **Bottom-up IPRA, inter-proc `rc == 1` buffer analysis & wave-free call-graph inliner (#190):** 8.3% fewer callee-saved reloads and 5.3% fewer reference-count checks in the self-hosted compiler; `--jobs 1` == `--jobs 6` byte-identical determinism.
+- **Compressed Slab CAS & packed pieces (#189):** Incremental build cache shrinks **3.5×** (`68.2 MB → 19.5 MB` `--dev`, `20.7 MB` `-O2`), packs loose entries into at most 8 `pieces-*.bin` files, enforces `CLEVER_CACHE_MAX_MB` (default `1024`), and cuts cold compiler instructions by 10% (`--dev`) / 6% (`-O2`).
+
+### Fixes from the audit before 0.5.1 (#192)
 
 Tests: `tests/natir/regress_051.py`, `lib/cleverc/tests/mirror/exe_cache_damage.py`, `tests/prove_native/check.py` (`lrat`).
 
+- **Wrong code (NatIR x86-64 `-O2`, `-O3`):** `Mf.differenceX` in `peep_x64.clvr` could merge `cmp a, 0x80000000` with `lea d, [a - 0x80000000]` and miscompile `a + (-2^31)` as `a + 2^31`; fixed by excluding `0x80000000u64`.
 - **Wrong code (NatIR `-O2`, `-O3`):** a function that swaps the buffers of two variables was taken to leave both private, so a caller could drop the test of a shared buffer's count. Seen in hand-written NatIR; no Clever program is known to reach it.
 - **`-O2`/`-O3` builds that failed:** a call to a function that never returns, once inlined (`dangling reference after inlining`); thousands of `push` calls to one buffer (out of memory at 6 GB, now 0.7 GB at `-O2`); a constant vector in a table of the program (`trap: overflow`). In the last case the compiler could also read the bytes of another literal.
 - **Invalid SSA:** a parameter moved to a vector register was used ahead of the zero it is put into.
