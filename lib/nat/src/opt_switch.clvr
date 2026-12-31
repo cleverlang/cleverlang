@@ -1,0 +1,643 @@
+package nat
+
+// =============================================================================================
+// Tests of one value.
+//
+//   classTests   `x == c1 || x == c2 || ..`, as an OR of compares or as branches: a test of one bit of
+//                a mask for each window of 64 values.
+//
+// It only takes branches away: no branch depends on more than it did. It runs after the passes
+// that learn from single compares (BCE, factsElim, the range tests of the loops).
+// =============================================================================================
+
+const CT_MIN: U64 = 4u64       // constants of a mask
+const CT_CHAIN: U64 = 64u64    // operands of an OR that are looked at
+
+// v is `x == constant` (ne: `x != constant`) of an integer: (x, the constant), else x = NONE
+partial fun M.keyTest(&this, v: U32, ne: Bool): (U32, U64) {
+  val vi = v.toU64()
+  if (this.iOp[vi] != O_ICMP || this.iImm[vi] != (if (ne) CC_NE else CC_EQ)) { return (NONE, 0u64) }
+  val x = this.iA[vi]
+  val t = this.iTy[x.toU64()]
+  if (!isIntTy(t) || t == T_I1 || !this.isC(this.iB[vi]) || this.isC(x)) { return (NONE, 0u64) }
+  (x, this.cv(this.iB[vi]) & tyMask(t))
+}
+
+// the start of the window of 64 with the most keys (those of them that are `on`), and how many
+partial fun bestWindow(keys: &Buf<U64>, on: &Buf<U8>, n: &mut U64): U64 {
+  var best = 0u64
+  n = 0u64
+  for (k in 0u64 until keys.len) {
+    if (on[k] != 0u8) {
+      // (a window that starts at 0 needs no subtraction)
+      val lo = if (keys[k] < 64u64) 0u64 else keys[k]
+      var c = 0u64
+      for (j in 0u64 until keys.len) { if (on[j] != 0u8 && keys[j] >= lo && keys[j] - lo < 64u64) { c = c + 1u64 } }
+      if (c > n) { n = c; best = lo }
+    }
+  }
+  best
+}
+
+// in front of `at`: is x - lo below 64 and that bit of mask set? (no: is it not?)
+partial fun M.maskTest(&mut this, at: U32, x: U32, lo: U64, mask: U64, no: Bool): U32 {
+  val w = if (this.iTy[x.toU64()] == T_I64) x else this.before(at, O_ZEXT, T_I64, x, NONE, 0u64)
+  var d = w
+  if (lo != 0u64) {
+    val l = this.before(at, O_CONST, T_I64, NONE, NONE, lo)
+    d = this.before(at, O_SUB, T_I64, w, l, 0u64)
+  }
+  val n64 = this.before(at, O_CONST, T_I64, NONE, NONE, 64u64)
+  val inside = this.before(at, O_ICMP, T_I1, d, n64, if (no) CC_UGE else CC_ULT)
+  val n63 = this.before(at, O_CONST, T_I64, NONE, NONE, 63u64)
+  val amt = this.before(at, O_AND, T_I64, d, n63, 0u64)
+  val m = this.before(at, O_CONST, T_I64, NONE, NONE, mask)
+  val s = this.before(at, O_LSHR, T_I64, m, amt, 0u64)
+  val one = this.before(at, O_CONST, T_I64, NONE, NONE, 1u64)
+  val bit = this.before(at, O_AND, T_I64, s, one, 0u64)
+  val zero = this.before(at, O_CONST, T_I64, NONE, NONE, 0u64)
+  val set = this.before(at, O_ICMP, T_I1, bit, zero, if (no) CC_EQ else CC_NE)
+  this.before(at, if (no) O_OR else O_AND, T_I1, inside, set, 0u64)
+}
+
+partial fun M.classTests(&mut this, f: U32): U64 {
+  if ((this.fFlags[f.toU64()] & FF_SECRET) != 0u64) { return 0u64 }
+  val bs = this.liveBlocks(f)
+  // most functions have too few such compares for a mask
+  var keys = 0u64
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (this.iOp[i.toU64()] == O_ICMP && this.iImm[i.toU64()] <= CC_NE && this.isC(this.iB[i.toU64()])) { keys = keys + 1u64 }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  if (keys < CT_MIN) { return 0u64 }
+  val uses = this.useCounts(f)
+  var n = 0u64
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val op = this.iOp[i.toU64()]
+      if ((op == O_OR || op == O_AND) && this.iTy[i.toU64()] == T_I1 && this.orMask(i, uses)) { n = n + 1u64 }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  // (the blocks and predecessors stay as they are until the next round)
+  var again = true
+  while (again) {
+    again = false
+    var c = newCfg()
+    this.predLists(f, c)
+    val now = this.liveBlocks(f)
+    var r = Region(Buf<U32>(), Buf<U32>.zeros(this.nLocB(f)), Buf<U8>.zeros(this.nLoc(f)), Buf<U64>(), 0u64)
+    var uStart = Buf<U32>()
+    var uList = Buf<U32>()
+    for (k in 0u64 until now.len) {
+      if (!again && this.bDead[now[k].toU64()] == 0u8 && this.findRegion(f, now[k], c, r, uStart, uList)) {
+        n = n + 1u64
+        again = true
+      }
+    }
+    if (again) { this.removeUnreachable(f) }
+  }
+  n
+}
+
+// i: an OR of equalities, or an AND of inequalities, of one value and others
+partial fun M.orMask(&mut this, i: U32, uses: &Buf<U32>): Bool {
+  val op = this.iOp[i.toU64()]
+  val ne = op == O_AND
+  var leaves = Buf<U32>()
+  var work = Buf<U32>()
+  work.push(i)
+  while (work.len > 0u64) {
+    val v = work[work.len - 1u64]
+    work.pop()
+    val vi = v.toU64()
+    if (this.iOp[vi] == op && this.iTy[vi] == T_I1 && (v == i || (this.li(vi) < uses.len && uses[this.li(vi)] == 1u32)) && leaves.len + work.len < CT_CHAIN) {
+      work.push(this.iB[vi])
+      work.push(this.iA[vi])
+    } else { leaves.push(v) }
+  }
+  if (leaves.len < CT_MIN) { return false }
+  for (first in 0u64 until leaves.len) {
+    val (x, k0) = this.keyTest(leaves[first], ne)
+    if (x != NONE) {
+      var keys = Buf<U64>()
+      var on = Buf<U8>()
+      for (j in 0u64 until leaves.len) {
+        val (y, key) = this.keyTest(leaves[j], ne)
+        keys.push(key)
+        on.push(if (y == x) 1u8 else 0u8)
+      }
+      var cnt = 0u64
+      val lo = bestWindow(keys, on, cnt)
+      if (cnt >= CT_MIN) {
+        var mask = 0u64
+        var rest = NONE
+        for (j in 0u64 until leaves.len) {
+          if (on[j] != 0u8 && keys[j] >= lo && keys[j] - lo < 64u64) { mask = mask | (1u64 << (keys[j] - lo)) }
+          else if (rest == NONE) { rest = leaves[j] }
+          else { rest = this.before(i, op, T_I1, rest, leaves[j], 0u64) }
+        }
+        val t = this.maskTest(i, x, lo, mask, ne)
+        this.iA[i.toU64()] = t
+        this.iB[i.toU64()] = if (rest == NONE) t else rest
+        return true
+      }
+    }
+  }
+  false
+}
+
+partial fun M.prunePhis(&mut this, t: U32) {
+  var i = this.bFirst[t.toU64()]
+  while (i != NONE && this.iOp[i.toU64()] == O_PHI) {
+    this.prunePhi(i)
+    i = this.iNext[i.toU64()]
+  }
+}
+
+// ---- regions that only test one value ----
+// From block b on, the blocks that hold nothing but compares of x with constants and `&&`, `||`, `!` of
+// them, and that are entered from b and each other only, are a function of x alone: x decides which edge
+// leaves them and what the phis behind that edge get (an outcome). Between two neighbouring constants all
+// x have one outcome, so one run of the region for each such interval says everything. When few sets of
+// values lead to few outcomes, a test of each set replaces the region.
+const CR_BLOCKS: U64 = 64u64
+const CR_PIECES: U64 = 3u64     // masks and ranges that may replace a region
+const CR_GAIN: U64 = 3u64       // compares it has to have more than that
+
+data Region(
+  val blk: Buf<U32>,      // the blocks, b first
+  val num: Buf<U32>,      // by local number of a block: its place in blk + 1, or 0
+  val know: Buf<U8>,      // by local number of a phi of the region: 1 false, 2 true in the current run
+  val cut: Buf<U64>,      // where intervals of x begin
+  val tests: U64          // the compares in it
+)
+
+// v as a function of x: x, or an extension of it, or either plus a constant. (base x, the constant, its type)
+partial fun M.shiftOf(&this, v0: U32): (U32, U64, U8) {
+  var v = v0
+  if (this.iOp[v.toU64()] == O_ZEXT) { v = this.iA[v.toU64()] }
+  val t = this.iTy[v.toU64()]
+  if (isIntTy(t) && t != T_I1 && (this.iOp[v.toU64()] == O_ADD || this.iOp[v.toU64()] == O_SUB) && this.isC(this.iB[v.toU64()])) {
+    val k = this.cv(this.iB[v.toU64()])
+    val by = (if (this.iOp[v.toU64()] == O_ADD) k else 0u64 -% k) & tyMask(t)
+    val y = this.iA[v.toU64()]
+    if (!this.isC(y)) { return (y, by, t) }
+  }
+  (v, 0u64, t)
+}
+// i is a compare of such a value with a constant (unsigned, or for equality): the value x, else NONE
+partial fun M.testOf(&this, i: U32): U32 {
+  val ii = i.toU64()
+  if (this.iOp[ii] != O_ICMP || this.iImm[ii] > CC_UGE || !this.isC(this.iB[ii]) || this.isC(this.iA[ii])) { return NONE }
+  val (x, by, t) = this.shiftOf(this.iA[ii])
+  if (isIntTy(t) && t != T_I1 && this.iTy[x.toU64()] == t) x else NONE
+}
+// is the test i of x true for x = k?
+partial fun M.testAt(&this, i: U32, k: U64): Bool {
+  val ii = i.toU64()
+  val (x, by, t) = this.shiftOf(this.iA[ii])
+  val a = (k +% by) & tyMask(t)
+  val b = this.cv(this.iB[ii]) & tyMask(this.iTy[this.iA[ii].toU64()])
+  val cc = this.iImm[ii]
+  if (cc == CC_EQ) a == b else if (cc == CC_NE) a != b else if (cc == CC_ULT) a < b else if (cc == CC_ULE) a <= b else if (cc == CC_UGT) a > b else a >= b
+}
+// the intervals that test i makes
+partial fun M.cutsOf(&this, i: U32, cut: &mut Buf<U64>) {
+  val ii = i.toU64()
+  val (x, by, t) = this.shiftOf(this.iA[ii])
+  val m = tyMask(t)
+  val b = this.cv(this.iB[ii]) & tyMask(this.iTy[this.iA[ii].toU64()])
+  if (b <= m) { cut.push((b -% by) & m); cut.push((b +% 1u64 -% by) & m) }
+  // (where x + by wraps)
+  cut.push((0u64 -% by) & m)
+}
+
+// the Bool v for x = k: 1 false, 2 true, 0 something else decides
+partial fun M.boolAt(&this, r: &Region, v: U32, x: U32, k: U64, depth: U64): U8 {
+  val vi = v.toU64()
+  if (this.iTy[vi] != T_I1 || depth > 24u64) { return 0u8 }
+  val op = this.iOp[vi]
+  if (op == O_CONST) { return if ((this.cv(v) & 1u64) != 0u64) 2u8 else 1u8 }
+  if (op == O_ICMP) { return if (this.testOf(v) != x) 0u8 else if (this.testAt(v, k)) 2u8 else 1u8 }
+  if (op == O_PHI) { return if (this.li(vi) < r.know.len) r.know[this.li(vi)] else 0u8 }
+  if (op == O_SELECT) {
+    val c = this.boolAt(r, this.iA[vi], x, k, depth + 1u64)
+    return if (c == 0u8) 0u8 else this.boolAt(r, if (c == 2u8) this.iB[vi] else this.iC[vi], x, k, depth + 1u64)
+  }
+  if (op != O_AND && op != O_OR && op != O_XOR) { return 0u8 }
+  val a = this.boolAt(r, this.iA[vi], x, k, depth + 1u64)
+  val b = this.boolAt(r, this.iB[vi], x, k, depth + 1u64)
+  if (a == 0u8 || b == 0u8) { return 0u8 }
+  if (op == O_AND) { if (a < b) a else b } else if (op == O_OR) { if (a > b) a else b } else if (a == b) 1u8 else 2u8
+}
+
+// the compares of x under the condition v: their intervals go to r; what they compare (NONE: no such compare)
+partial fun M.condTests(&this, r: &mut Region, v: U32, x0: U32, depth: U64): U32 {
+  val vi = v.toU64()
+  val op = this.iOp[vi]
+  if (depth > 24u64 || this.iTy[vi] != T_I1) { return x0 }
+  if (op == O_ICMP) {
+    val y = this.testOf(v)
+    if (y == NONE || (x0 != NONE && y != x0)) { return x0 }
+    this.cutsOf(v, r.cut)
+    r.tests = r.tests + 1u64
+    return y
+  }
+  if (op != O_AND && op != O_OR && op != O_XOR && op != O_SELECT) { return x0 }
+  var x = this.condTests(r, this.iA[vi], x0, depth + 1u64)
+  x = this.condTests(r, this.iB[vi], x, depth + 1u64)
+  if (op == O_SELECT) { x = this.condTests(r, this.iC[vi], x, depth + 1u64) }
+  x
+}
+
+// does block y hold only tests of x? (Its compares are counted in r.)
+partial fun M.testsOnly(&this, r: &mut Region, y: U32, x: U32): Bool {
+  val mark = r.cut.len
+  val t0 = r.tests
+  var ok = true
+  var i = this.bFirst[y.toU64()]
+  while (i != NONE && ok) {
+    val ii = i.toU64()
+    val op = this.iOp[ii]
+    if (op == O_CONST || op == O_NOP || op == O_BR) { }
+    else if (op == O_CBR) { if (this.iB[ii] == this.iC[ii]) { ok = false } }
+    else if (op == O_ICMP) {
+      if (this.testOf(i) == x) {
+        this.cutsOf(i, r.cut)
+        r.tests = r.tests + 1u64
+      } else { ok = false }
+    }
+    else if (op == O_ADD || op == O_SUB || op == O_ZEXT) {
+      val (z, by, t) = this.shiftOf(i)
+      if (z != x || z == i) { ok = false }
+    }
+    else if (this.iTy[ii] != T_I1 || !(op == O_AND || op == O_OR || op == O_XOR || op == O_SELECT || op == O_PHI)) { ok = false }
+    i = this.iNext[ii]
+  }
+  if (!ok) {
+    while (r.cut.len > mark) { r.cut.pop() }
+    r.tests = t0
+  }
+  ok
+}
+
+// The outcome of x = k: the block behind the region, then two words for each of its phis: 0 and a value, or
+// 1 + the type and a constant. False when x does not decide it. from: the block that leads there.
+partial fun M.outcome(&this, r: &mut Region, x: U32, k: U64, out: &mut Buf<U64>): Bool {
+  var b = r.blk[0]
+  var vals = Buf<U8>()
+  while (true) {
+    val e = this.bLast[b.toU64()].toU64()
+    var to = this.iB[e]
+    if (this.iOp[e] == O_CBR) {
+      val c = this.boolAt(r, this.iA[e], x, k, 0u64)
+      if (c == 0u8) { return false }
+      if (c == 1u8) { to = this.iC[e] }
+    }
+    val inside = r.num[this.lb(to.toU64())] > 1u32
+    vals.clear()
+    if (!inside) { out.push(to.toU64()) }
+    var p = this.bFirst[to.toU64()]
+    while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+      val v = this.phiIn(p, b)
+      if (v == NONE) { return false }
+      val c = this.boolAt(r, v, x, k, 0u64)
+      if (inside) {
+        if (c == 0u8) { return false }
+        vals.push(c)
+      } else if (c != 0u8) {
+        out.push(1u64 + T_I1.toU64())
+        out.push(c.toU64() - 1u64)
+      } else if (this.isC(v)) {
+        out.push(1u64 + this.iTy[v.toU64()].toU64())
+        out.push(this.cv(v))
+      } else {
+        // (b itself may compute it, the rest of the region may not)
+        if (r.num[this.lb(this.iBlk[v.toU64()].toU64())] > 1u32) { return false }
+        out.push(0u64)
+        out.push(v.toU64())
+      }
+      p = this.iNext[p.toU64()]
+    }
+    if (!inside) { return true }
+    var j = 0u64
+    p = this.bFirst[to.toU64()]
+    while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+      r.know[this.li(p.toU64())] = vals[j]
+      j = j + 1u64
+      p = this.iNext[p.toU64()]
+    }
+    b = to
+  }
+  false
+}
+
+// The values of the intervals `of` == o as masks and ranges: first value, last value, mask (0: a range).
+// lo, hi: the intervals.
+partial fun piecesOf(lo: &Buf<U64>, hi: &Buf<U64>, of: &Buf<U64>, o: U64, out: &mut Buf<U64>) {
+  var a = Buf<U64>()
+  var z = Buf<U64>()
+  for (k in 0u64 until lo.len) {
+    if (of[k] == o) {
+      if (z.len > 0u64 && z[z.len - 1u64] + 1u64 == lo[k]) { z[z.len - 1u64] = hi[k] } else { a.push(lo[k]); z.push(hi[k]) }
+    }
+  }
+  var k = 0u64
+  while (k < a.len) {
+    // (a window that starts at 0 needs no subtraction)
+    val from = if (z[k] < 64u64) 0u64 else a[k]
+    var end = k
+    while (end < a.len && z[end] - from < 64u64) { end = end + 1u64 }
+    if (end <= k + 1u64) {
+      out.push(a[k]); out.push(z[k]); out.push(0u64)
+      k = k + 1u64
+    } else {
+      var mask = 0u64
+      for (j in k until end) { for (v in a[j] until z[j] + 1u64) { mask = mask | (1u64 << (v - from)) } }
+      out.push(from); out.push(from + 63u64); out.push(mask)
+      k = end
+    }
+  }
+}
+
+// in front of `at`: is x one of them?
+partial fun M.inPieces(&mut this, at: U32, x: U32, ps: &Buf<U64>): U32 {
+  val t = this.iTy[x.toU64()]
+  var all = NONE
+  for (k in 0u64 until ps.len / 3u64) {
+    val a = ps[3u64 * k]
+    val z = ps[3u64 * k + 1u64]
+    var one = NONE
+    if (ps[3u64 * k + 2u64] != 0u64) { one = this.maskTest(at, x, a, ps[3u64 * k + 2u64], false) }
+    else if (a == z) {
+      val c = this.before(at, O_CONST, t, NONE, NONE, a)
+      one = this.before(at, O_ICMP, T_I1, x, c, CC_EQ)
+    } else {
+      var d = x
+      if (a != 0u64) {
+        val c = this.before(at, O_CONST, t, NONE, NONE, a)
+        d = this.before(at, O_SUB, t, x, c, 0u64)
+      }
+      val n = this.before(at, O_CONST, t, NONE, NONE, z - a)
+      one = this.before(at, O_ICMP, T_I1, d, n, CC_ULE)
+    }
+    all = if (all == NONE) one else this.before(at, O_OR, T_I1, all, one, 0u64)
+  }
+  all
+}
+
+partial fun M.findRegion(&mut this, f: U32, b: U32, c: &Cfg, r: &mut Region, uStart: &mut Buf<U32>, uList: &mut Buf<U32>): Bool {
+  val e = this.bLast[b.toU64()]
+  if (e == NONE || this.iOp[e.toU64()] != O_CBR || this.iB[e.toU64()] == this.iC[e.toU64()] || this.lb(b.toU64()) >= r.num.len) { return false }
+  r.cut.clear()
+  r.tests = 0u64
+  val x = this.condTests(r, this.iA[e.toU64()], NONE, 0u64)
+  if (x == NONE || this.boolAt(r, this.iA[e.toU64()], x, 0u64, 0u64) == 0u8) { return false }
+  r.blk.clear()
+  r.blk.push(b)
+  r.num[this.lb(b.toU64())] = 1u32
+  var k = 0u64
+  var grown = true
+  while (grown) {
+    grown = false
+    k = 0u64
+    while (k < r.blk.len && r.blk.len < CR_BLOCKS) {
+      for (q in 0u64 until 2u64) {
+        val y = this.succAt(r.blk[k], q)
+        if (y != NONE && this.lb(y.toU64()) < c.pCnt.len && r.num[this.lb(y.toU64())] == 0u32) {
+          var mine = true
+          for (j in 0u64 until c.pCnt[this.lb(y.toU64())].toU64()) {
+            if (r.num[this.lb(c.preds[c.pStart[this.lb(y.toU64())].toU64() + j].toU64())] == 0u32) { mine = false }
+          }
+          if (mine && this.testsOnly(r, y, x)) {
+            r.blk.push(y)
+            r.num[this.lb(y.toU64())] = r.blk.len.truncU32()
+            grown = true
+          }
+        }
+      }
+      k = k + 1u64
+    }
+  }
+  val done = r.tests >= CR_GAIN + 1u64 && r.blk.len > 1u64 && this.regionTo(f, e, x, r, uStart, uList)
+  for (j in 0u64 until r.blk.len) {
+    r.num[this.lb(r.blk[j].toU64())] = 0u32
+    var p = this.bFirst[r.blk[j].toU64()]
+    while (j > 0u64 && p != NONE && this.iOp[p.toU64()] == O_PHI) {
+      r.know[this.li(p.toU64())] = 0u8
+      p = this.iNext[p.toU64()]
+    }
+  }
+  done
+}
+
+partial fun M.regionTo(&mut this, f: U32, e: U32, x: U32, r: &mut Region, uStart: &mut Buf<U32>, uList: &mut Buf<U32>): Bool {
+  val b = r.blk[0]
+  // the outcome of each interval
+  val top = tyMask(this.iTy[x.toU64()])
+  // (what decides there may be a compare of x from in front of the region: its intervals count as well)
+  val own = r.tests
+  for (k in 0u64 until r.blk.len) {
+    val y = r.blk[k]
+    val g = this.bLast[y.toU64()]
+    if (this.iOp[g.toU64()] == O_CBR) { val z = this.condTests(r, this.iA[g.toU64()], x, 0u64) }
+    for (q in 0u64 until 2u64) {
+      val to = this.succAt(y, q)
+      var p = if (to == NONE) NONE else this.bFirst[to.toU64()]
+      while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+        val v = this.phiIn(p, y)
+        if (v != NONE) { val z = this.condTests(r, v, x, 0u64) }
+        p = this.iNext[p.toU64()]
+      }
+    }
+  }
+  r.tests = own
+  r.cut.push(0u64)
+  var ord = r.cut.share()
+  sortKV(r.cut, ord)
+  var lo = Buf<U64>()
+  var hi = Buf<U64>()
+  var of = Buf<U64>()
+  var outs = Buf<Buf<U64>>()
+  var size = Buf<U64>()        // values with this outcome
+  for (k in 0u64 until r.cut.len) {
+    val a = r.cut[k]
+    if (k == 0u64 || a != r.cut[k - 1u64]) {
+      var j = k + 1u64
+      while (j < r.cut.len && r.cut[j] == a) { j = j + 1u64 }
+      val z = if (j < r.cut.len) r.cut[j] - 1u64 else top
+      var o = Buf<U64>()
+      if (!this.outcome(r, x, a, o)) { return false }
+      var at = 0u64
+      while (at < outs.len && !sameWords(outs[at], o)) { at = at + 1u64 }
+      if (at == outs.len) {
+        if (outs.len > CR_PIECES) { return false }
+        outs.push(o)
+        size.push(0u64)
+      }
+      lo.push(a); hi.push(z); of.push(at)
+      size[at] = size[at] +% (z - a) +% 1u64
+    }
+  }
+  if (outs.len < 2u64) { return false }
+  // all but the largest get a test
+  var rest = 0u64
+  for (k in 1u64 until outs.len) { if (size[k] > size[rest]) { rest = k } }
+  var ps = Buf<Buf<U64>>()
+  var total = 0u64
+  for (k in 0u64 until outs.len) {
+    var p = Buf<U64>()
+    if (k != rest) { piecesOf(lo, hi, of, k, p) }
+    total = total + p.len / 3u64
+    ps.push(p)
+  }
+  if (total > CR_PIECES || r.tests < total + CR_GAIN) { return false }
+  // nothing else reads what the region computes, but for constants, which move out of it
+  if (uStart.len == 0u64) { this.users(f, uStart, uList) }
+  for (k in 1u64 until r.blk.len) {
+    var i = this.bFirst[r.blk[k].toU64()]
+    while (i != NONE) {
+      val l = this.li(i.toU64())
+      if (l + 1u64 >= uStart.len) { return false }
+      if (this.iOp[i.toU64()] != O_CONST) {
+        for (q in uStart[l].toU64() until uStart[l + 1u64].toU64()) {
+          val u = uList[q]
+          val ub = this.iBlk[u.toU64()]
+          if (ub != NONE && this.bDead[ub.toU64()] == 0u8 && r.num[this.lb(ub.toU64())] < 2u32) {
+            // (a phi behind the region has its value in the outcome)
+            if (this.iOp[u.toU64()] != O_PHI || !this.onlyFromRegion(r, u, i)) { return false }
+          }
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  for (k in 1u64 until r.blk.len) {
+    var i = this.bFirst[r.blk[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      if (this.iOp[i.toU64()] == O_CONST) {
+        this.unlink(i)
+        this.insertBefore(e, i)
+      }
+      i = nx
+    }
+  }
+  // one block behind the region: its phis choose
+  if (outs.len == 2u64 && outs[0][0] == outs[1][0]) {
+    val k = 1u64 - rest
+    val to = outs[k][0].truncU32()
+    val yes = this.inPieces(e, x, ps[k])
+    var p = this.bFirst[to.toU64()]
+    var w = 1u64
+    while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+      val v = this.choose(e, yes, outs[k], outs[rest], w)
+      this.phiAdd(p, b, v)
+      w = w + 2u64
+      p = this.iNext[p.toU64()]
+    }
+    val was = this.succs(b)
+    this.remove(e)
+    this.br(b, to)
+    this.closeRegion(r)
+    for (q in 0u64 until was.len) { this.prunePhis(was[q]) }
+    return true
+  }
+  // else a block for each outcome (simplifyCfg takes most of them away), and one for each test but the first
+  var arm = Buf<U32>()
+  for (k in 0u64 until outs.len) {
+    val g = this.newBlock(f)
+    arm.push(g)
+    val to = outs[k][0].truncU32()
+    var p = this.bFirst[to.toU64()]
+    var w = 1u64
+    while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+      val v = this.choose(e, NONE, outs[k], outs[k], w)
+      this.phiAdd(p, g, v)
+      w = w + 2u64
+      p = this.iNext[p.toU64()]
+    }
+    this.br(g, to)
+  }
+  val was = this.succs(b)
+  var blk = b
+  var at = e
+  var left = outs.len - 1u64
+  for (k in 0u64 until outs.len) {
+    if (k != rest) {
+      left = left - 1u64
+      val yes = this.inPieces(at, x, ps[k])
+      val no = if (left == 0u64) arm[rest] else this.newBlock(f)
+      this.remove(at)
+      this.cbr(blk, yes, arm[k], no)
+      if (left > 0u64) {
+        blk = no
+        at = this.emit(no, O_NOP, T_VOID, NONE, NONE, 0u64)
+      }
+    }
+  }
+  this.closeRegion(r)
+  for (q in 0u64 until was.len) { this.prunePhis(was[q]) }
+  true
+}
+// The blocks of the region but the first are gone. Their edges led to more than the outcomes: to places that
+// no value of x reaches.
+partial fun M.closeRegion(&mut this, r: &Region) {
+  for (k in 1u64 until r.blk.len) { this.bDead[r.blk[k].toU64()] = 1u8 }
+  for (k in 0u64 until r.blk.len) {
+    for (q in 0u64 until 2u64) {
+      val to = this.succAt(r.blk[k], q)
+      if (to != NONE && this.bDead[to.toU64()] == 0u8) { this.prunePhis(to) }
+    }
+  }
+}
+partial fun sameWords(a: &Buf<U64>, b: &Buf<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (k in 0u64 until a.len) { if (a[k] != b[k]) { return false } }
+  true
+}
+// one more input of phi p
+partial fun M.phiAdd(&mut this, p: U32, from: U32, v: U32) {
+  val l = this.iX[p.toU64()]
+  var items = Buf<U32>()
+  for (q in 0u64 until this.listLen(l) / 2u64) {
+    if (this.listAt(l, 2u64 * q) != from) {
+      items.push(this.listAt(l, 2u64 * q))
+      items.push(this.listAt(l, 2u64 * q + 1u64))
+    }
+  }
+  items.push(from)
+  items.push(v)
+  val nl = this.newList(items)
+  this.iX[p.toU64()] = nl
+}
+// in front of `at`: the value at word w of outcome a when c, else that of z
+partial fun M.choose(&mut this, at: U32, c: U32, a: &Buf<U64>, z: &Buf<U64>, w: U64): U32 {
+  if (a[w] == z[w] && a[w + 1u64] == z[w + 1u64]) {
+    return if (a[w] == 0u64) a[w + 1u64].truncU32() else this.before(at, O_CONST, (a[w] - 1u64).truncU8(), NONE, NONE, a[w + 1u64])
+  }
+  val b1 = 1u64 + T_I1.toU64()
+  if (a[w] == b1 && z[w] == b1) {
+    if (a[w + 1u64] == 1u64) { return c }
+    val one = this.before(at, O_CONST, T_I1, NONE, NONE, 1u64)
+    return this.before(at, O_XOR, T_I1, c, one, 0u64)
+  }
+  val p = this.choose(at, c, a, a, w)
+  val q = this.choose(at, c, z, z, w)
+  val s = this.mkInst(O_SELECT, this.iTy[p.toU64()], c, p, q, 0u64, 0u32)
+  this.insertBefore(at, s)
+  s
+}
+// do all inputs v of phi u come from blocks of the region?
+partial fun M.onlyFromRegion(&this, r: &Region, u: U32, v: U32): Bool {
+  val l = this.iX[u.toU64()]
+  for (q in 0u64 until this.listLen(l) / 2u64) {
+    if (this.listAt(l, 2u64 * q + 1u64) == v && r.num[this.lb(this.listAt(l, 2u64 * q).toU64())] == 0u32) { return false }
+  }
+  true
+}
