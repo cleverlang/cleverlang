@@ -43,6 +43,12 @@ partial fun Isel.xproduct(&mut this, m: &M, mf: &mut Mf, i: U32): Bool {
   false
 }
 
+// is v a word that a load in the block of i makes for i alone?
+partial fun Isel.xloaded(&this, m: &M, i: U32, v: U32): Bool {
+  val vi = v.toU64()
+  m.iOp[vi] == O_LOAD && this.uses[m.li(vi)] == 1u32 && m.iBlk[vi] == m.iBlk[i.toU64()] && (m.iTy[vi] == T_I64 || m.iTy[vi] == T_I32)
+}
+
 partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val ii = i.toU64()
   val op = m.iOp[ii]
@@ -63,7 +69,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val d = this.xreg(m, mf, i)
     val d0 = if (clean) mf.newVreg(0u8) else d
     val rx = this.xreg(m, mf, x)
-    if (this.isConst(m, y) && this.vr[m.li(y.toU64())] == NONE && (t != T_I64 || xFits32(if (op == O_ADD) this.cval(m, y) else (0u64 -% this.cval(m, y))))) {
+    if (this.isConst(m, y) && (t != T_I64 || xFits32(if (op == O_ADD) this.cval(m, y) else (0u64 -% this.cval(m, y))))) {
       val cv = this.cval(m, y) & tyMask(t)
       var imm = if (op == O_ADD) cv else ((0u64 -% cv) & tyMask(t))
       if (t != T_I64) {
@@ -72,6 +78,12 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
         if (imm >= 0x80000000u64) { imm = imm | 0xFFFFFFFF00000000u64 }
       }
       val z = this.xe(mf, X_LEA, SH_DEF, d0, rx, NONE, NONE, imm, if (t == T_I64) 1u64 else 0u64)
+    } else if (op == O_ADD && !narrowT && (this.xloaded(m, i, x) || this.xloaded(m, i, y))) {
+      val left = !this.xloaded(m, i, y)
+      val rl = this.xreg(m, mf, if (left) x else y)
+      val ro = this.xreg(m, mf, if (left) y else x)
+      this.xmov(mf, d0, ro)
+      val z = this.xe(mf, X_ALU, SH_DU, d0, rl, NONE, NONE, 0u64, w)
     } else if (op == O_ADD) {
       val ry = this.xreg(m, mf, y)
       val z = this.xe(mf, X_LEA, SH_DEF, d0, rx, ry, NONE, 0u64, if (t == T_I64) 1u64 else 0u64)
@@ -90,11 +102,16 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       x = b
       y = a
     }
+    if (this.xloaded(m, i, x) && !this.isConst(m, y)) {
+      val z = x
+      x = y
+      y = z
+    }
     val kind = if (op == O_AND) 4u64 else if (op == O_OR) 1u64 else 6u64
     val d = this.xreg(m, mf, i)
     val rx = this.xreg(m, mf, x)
     this.xmov(mf, d, rx)
-    if (this.isConst(m, y) && this.vr[m.li(y.toU64())] == NONE && (t != T_I64 || xFits32(this.cval(m, y)))) {
+    if (this.isConst(m, y) && (t != T_I64 || xFits32(this.cval(m, y)))) {
       val __h3 = this.cval(m, y) & tyMask(t)
       val z = this.xdu(mf, X_ALUI, d, NONE, __h3, w | (kind << 4u64))
       return
@@ -125,7 +142,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val d = this.xreg(m, mf, i)
     val d0 = if (clean) mf.newVreg(0u8) else d
     val rx = this.xreg(m, mf, x)
-    if (this.isConst(m, y) && this.vr[m.li(y.toU64())] == NONE && (t != T_I64 || xFits32(this.cval(m, y)))) {
+    if (this.isConst(m, y) && (t != T_I64 || xFits32(this.cval(m, y)))) {
       val __h4 = this.cval(m, y) & 0xFFFFFFFFu64
       val z = this.xdef(mf, X_IMULI, d0, rx, __h4, if (t == T_I64) 1u64 else 0u64)
     } else {
@@ -202,7 +219,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val d0 = if (narrowT && (op == O_ASHR || (op == O_SHL && clean))) mf.newVreg(0u8) else d
     this.xmov(mf, d0, ra)
     if (t == T_I1) { opsz = 2u64 }
-    if (this.isConst(m, b) && this.vr[m.li(b.toU64())] == NONE) {
+    if (this.isConst(m, b)) {
       val k = this.cval(m, b) % tyBits(t)
       if (k != 0u64 || !isRot) {
         val z = this.xdu(mf, X_SHIFTI, d0, NONE, k, opsz | (n << 4u64))
@@ -441,6 +458,7 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val p66 = sseAux(0x66u64, 0u64)
   if (op == O_SPLAT) {
     val st = m.iTy[a.toU64()]
+    if (!isFltTy(st) && this.isConst(m, a)) { this.xsplatK(mf, d, this.cval(m, a), st); return }
     val ra = this.xreg(m, mf, a)
     if (isFltTy(st)) { this.xsplatX(mf, d, ra, st) } else { this.xsplatG(mf, d, ra, st) }
     return
@@ -473,10 +491,8 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
     var rb = this.xreg(m, mf, b)
     if (op == O_VCMHI) {
       // unsigned: flip the sign bit of every lane, then compare signed
-      val g = mf.newVreg(0u8)
-      this.xmovi(mf, g, 1u64 << (bits - 1u64))
       val sm = mf.newVreg(1u8)
-      this.xsplatG(mf, sm, g, lt)
+      this.xsplatK(mf, sm, 1u64 << (bits - 1u64), lt)
       val fa = mf.newVreg(1u8)
       this.s2(mf, fa, ra, sm, 0xEFu64, p66)
       val fb = mf.newVreg(1u8)
@@ -505,10 +521,8 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
     // saturating add of 0x70 (0..15 keep their low 4 bits)
     val rt = this.xreg(m, mf, a)
     val ri = this.xreg(m, mf, b)
-    val g = mf.newVreg(0u8)
-    this.xmovi(mf, g, 0x70u64)
     val k = mf.newVreg(1u8)
-    this.xsplatG(mf, k, g, T_I8)
+    this.xsplatK(mf, k, 0x70u64, T_I8)
     val ix = mf.newVreg(1u8)
     this.s2(mf, ix, ri, k, 0xDCu64, p66)                // paddusb
     this.s2(mf, d, rt, ix, 0x00u64, sseAux(0x66u64, 2u64))   // pshufb
@@ -713,10 +727,8 @@ partial fun Isel.xshiftV(&mut this, mf: &mut Mf, d: U32, a: U32, k: U64, bits: U
   val z = this.xe(mf, X_SSEDEF, SH_DU, d, NONE, NONE, NONE, opc, sseAuxI(0x66u64, 0u64, k) | (1u64 << 27u64) | (n << 28u64))
   // SSE2 has no packed byte shift. Shift words and clear cross-byte bits.
   if (bits == 8u64) {
-    val g = mf.newVreg(0u8)
     val mask = mf.newVreg(1u8)
-    this.xmovi(mf, g, if (left) (255u64 << k) & 255u64 else 255u64 >> k)
-    this.xsplatG(mf, mask, g, T_I8)
+    this.xsplatK(mf, mask, if (left) (255u64 << k) & 255u64 else 255u64 >> k, T_I8)
     this.s2(mf, d, d, mask, 0xDBu64, sseAux(0x66u64, 0u64))
   }
 }

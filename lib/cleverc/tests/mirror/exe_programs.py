@@ -4,6 +4,7 @@ wasm kernels, and what the command promises: one process, signed output, caches,
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +13,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[4]
 HERE = Path(__file__).resolve().parent
+HOST = "darwin-arm64" if sys.platform == "darwin" else "linux-arm64" if platform.machine() in ("arm64", "aarch64") else "linux-x86_64"
 LINUX = {"linux-arm64": "linux/arm64", "linux-x86_64": "linux/amd64"}
 # tests/io programs the front end rejects, with a part of its message
 KNOWN = {}
@@ -67,7 +69,7 @@ class Suite:
     def command(self, exe, target, cwd=None):
         if target == "wasm32":
             return ["node", HERE / "wasm_host.mjs", exe]
-        if target in LINUX:
+        if target in LINUX and target != HOST:
             at = f"/work/{(cwd or self.work).relative_to(self.work)}"
             return ["docker", "run", "--rm", "-i", "--platform", LINUX[target], "-v", f"{self.work}:/work", "-w", at,
                     "alpine", f"/work/{exe.name}"]
@@ -91,7 +93,7 @@ class Suite:
     def kat(self, target, level):
         """examples/verified-silicon/kat.py on the native program"""
         exe = self.build(f"{KAT}/sha256.clvr", f"sha256-{target}{level}", level, "--platform", target)
-        if target != "darwin-arm64":
+        if target != HOST:
             tool = self.work / f"kat-{target}{level}.sh"
             tool.write_text("#!/bin/sh\nexec " + " ".join(f"'{c}'" for c in self.command(exe, target)) + ' "$@"\n')
             tool.chmod(0o755)
@@ -121,6 +123,9 @@ class Suite:
         (root / "up.txt").symlink_to("../secret")
         p = run(self.command(exe, target, root), cwd=root)
         want = (HERE / "fs_smoke.out").read_text().splitlines()
+        if target in LINUX:
+            # a symbolic link has no permissions of its own there: lstat says 0777, macOS 0755
+            want = [re.sub(r"^kind 3 mode 493 ", "kind 3 mode 511 ", x) for x in want]
         got = p.stdout.decode().splitlines()
         for i, (a, b) in enumerate(zip(want, got)):
             need(a == b, f"line {i + 1}: expected {a!r}, got {b!r}")
@@ -134,8 +139,8 @@ class Suite:
         src = self.work / f"streams-{target}{level}.clvr"
         src.write_text(STREAMS)
         exe = self.build(src.relative_to(ROOT), src.stem, level, "--platform", target)
-        p = run(self.command(exe, target)) if target in LINUX else run([exe], env={"CLEVER_SEED": "77", "CLEVER_CLOCK": "1000"})
-        if target in LINUX:
+        p = run(self.command(exe, target)) if target != HOST else run([exe], env={"CLEVER_SEED": "77", "CLEVER_CLOCK": "1000"})
+        if target != HOST:
             need(p.returncode == 0 and len(p.stdout.split()) == 24, "free run", p.stdout, p.stderr)
             shell = ["docker", "run", "--rm", "--platform", LINUX[target], "-v", f"{self.work}:/work", "-e", "CLEVER_SEED=77",
                      "-e", "CLEVER_CLOCK=1000", "alpine", "sh", "-c"]
@@ -144,6 +149,10 @@ class Suite:
             need(full.returncode == 1 and full.stderr == b"error 28\nerror: cannot write standard output: no space left on device\n",
                  "full", full.returncode, full.stderr)
         else:
+            if target in LINUX:
+                full = run(["/bin/sh", "-c", f"'{exe}' > /dev/full"])
+                need(full.returncode == 1 and full.stderr == b"error 28\nerror: cannot write standard output: no space left on device\n",
+                     "full", full.returncode, full.stderr)
             closed = run(["/bin/sh", "-c", f"'{exe}' >&-"])
             need(closed.returncode == 1 and closed.stderr == b"error 9\nerror: cannot write standard output: bad file descriptor\n",
                  "closed", closed.returncode, closed.stderr)
@@ -179,6 +188,8 @@ class Suite:
 
     def alone(self):
         """no child process and no tool: fork and exec denied by the system, PATH empty"""
+        if sys.platform != "darwin":
+            return self.alone_linux()
         deny = "(version 1)(allow default)(deny process-fork)(deny process-exec)(allow process-exec (literal \"%s\"))" % self.cc
         prefix = ["/usr/bin/sandbox-exec", "-p", deny]
         # the rule works: a shell cannot start anything under it
@@ -193,7 +204,23 @@ class Suite:
         need(new <= {f"alone-{t}{e}" for t in targets for e in ("", ".rt")}, "other files", new)
         return "4 targets, only the output and the runtime cache are written"
 
+    def alone_linux(self):
+        """the same under strace: no execve but the compiler's own, no fork; without strace, with an empty PATH only"""
+        strace = shutil.which("strace")
+        targets = ("darwin-arm64", "linux-arm64", "linux-x86_64", "wasm32")
+        for t in targets:
+            log = self.work / f"alone-{t}.strace"
+            prefix = [strace, "-f", "-qq", "-e", "trace=execve,execveat,fork,vfork", "-o", log] if strace else []
+            self.build(f"{KAT}/sha256.clvr", f"alone-{t}", "--platform", t, "--rt-cache",
+                       (self.work / f"alone-{t}.rt").relative_to(ROOT), prefix=prefix, env={"PATH": "/nonexistent"})
+            if strace:
+                calls = [l for l in log.read_text().splitlines() if "exec" in l or "fork" in l]
+                need(len(calls) == 1, "child processes", calls)
+        return "4 targets, " + ("no process started" if strace else "with an empty PATH (no strace to watch processes)")
+
     def signed(self):
+        if sys.platform != "darwin":
+            return "skipped: signatures are macOS only"
         exe = self.build("tests/io/hello.clvr", "signed")
         p = run(["codesign", "-v", "--strict", exe])
         need(p.returncode == 0, p.stderr.decode())
@@ -238,7 +265,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 3))
     o = ap.parse_args()
     s = Suite(o)
-    targets = ["darwin-arm64"] + (list(LINUX) if o.docker else [])
+    targets = [HOST] + ([t for t in LINUX if t != HOST] if o.docker else [])
     jobs = [(f.__name__, (f, t, l)) for f in (s.io, s.kat, s.files, s.streams, s.depth) for t in targets for l in ("-O0", "-O1", "-O2", "-O3")]
     jobs += [("io", (s.io, "wasm32", l)) for l in ("-O0", "-O1", "-O2", "-O3")]
     jobs += [("kernels", (s.kernels, "wasm32", l)) for l in ("-O0", "-O1", "-O2", "-O3")]

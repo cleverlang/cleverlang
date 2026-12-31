@@ -15,7 +15,11 @@ the wall clock says little; cycles repeat to about 2%. The medians of cycles mak
     python3 tests/natir/bench_nat_vs_llvm.py --compiler A --baseline B   # nat of B next to nat of A
 
 Programs of neighbour repositories (clever-json, clever-solc, ...) are found in $CLEVER_PROJECTS or the
-nearest directory above that has them, and are skipped, by name, when missing. macOS only."""
+nearest directory above that has them, and are skipped, by name, when missing.
+
+On Linux there is no `time -l`: the CPU time comes from wait4, and where the machine shows no cycle counter
+(most virtual machines) the ratios are of CPU time, the least of the rounds, because other work on the machine
+only ever adds to it."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -27,9 +31,11 @@ import shutil
 import statistics
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 LEVELS = ["-O2", "-O3"]
+LINUX = sys.platform.startswith("linux")
 os.environ["PATH"] = f"{os.environ.get('LLVM_BIN', '/opt/homebrew/opt/llvm/bin')}:{os.environ['PATH']}"
 
 # ---- drivers: the libraries on inputs large enough to time, results printed ----
@@ -341,6 +347,19 @@ class Bench:
 
     def timed(self, cmd, cwd, stdin=None):
         import tempfile
+        if LINUX:
+            with tempfile.TemporaryFile(dir=self.work) as i, tempfile.TemporaryFile(dir=self.work) as o, tempfile.TemporaryFile(dir=self.work) as e:
+                i.write(stdin or b"")
+                i.seek(0)
+                t = time.perf_counter()
+                p = subprocess.Popen([*map(str, cmd)], cwd=cwd, stdin=i, stdout=o, stderr=e)
+                _, status, u = os.wait4(p.pid, 0)
+                wall = time.perf_counter() - t
+                p.returncode = os.waitstatus_to_exitcode(status)
+                o.seek(0)
+                e.seek(0)
+                cpu = u.ru_utime + u.ru_stime
+                return {"code": p.returncode, "out": o.read(), "err": e.read(), "wall": wall, "cpu": cpu, "cycles": cpu * 1e9, "insts": 0.0}
         with tempfile.NamedTemporaryFile(dir=self.work) as t:
             r = subprocess.run(["/usr/bin/time", "-l", "-o", t.name, *map(str, cmd)], cwd=cwd, input=stdin, capture_output=True,
                                stdin=None if stdin is not None else subprocess.DEVNULL, timeout=300)
@@ -369,8 +388,15 @@ class Bench:
             src = [self.o.compiler.resolve(), "natir", "lib/nat/bench/kernels/control.clvr", "-o", os.path.relpath(self.work / "k.natir", ROOT), "--toolchain", "."]
             subprocess.run(src, cwd=ROOT, check=True, capture_output=True)
 
-    def run(self, p, exe):
-        w = self.work / "run"
+    def instructions(self, p, exe):
+        """instructions executed, counted by valgrind (for a machine whose counters cannot be read), or 0"""
+        log = self.work / f"count.{exe.name}"
+        r = self.run(p, exe, f"count.{exe.name}.d", [self.o.valgrind, "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", f"--log-file={log}"])
+        m = re.search(r"I\s+refs:\s+([\d,]+)", log.read_text()) if log.exists() else None
+        return float(m[1].replace(",", "")) if m and r["code"] == 0 else 0.0
+
+    def run(self, p, exe, name="run", under=()):
+        w = self.work / name
         shutil.rmtree(w, ignore_errors=True)
         (w / "out").mkdir(parents=True)
         cwd, args = w, []
@@ -393,7 +419,7 @@ class Bench:
                 args += ["compile-ir", rel(self.work / "k.natir"), "-o", rel(w / "image"), "--no-rt-cache", "--rt", "lib/nat/rt/natrt.clvr"]
             else:
                 args.append(a)
-        r = self.timed([exe, *args], cwd, p.stdin() if p.stdin else None)
+        r = self.timed([*under, exe, *args], cwd, p.stdin() if p.stdin else None)
         h = hashlib.sha256(b"%d\0" % r["code"])
         out = b"\n".join(r["out"].split(b"\n")[:p.line]) if p.line else r["out"]
         h.update(out + b"\0" + r["err"])
@@ -411,6 +437,7 @@ def main():
     ap.add_argument("--baseline", type=Path, help="another cleverc; its nat builds are timed too")
     ap.add_argument("--only", help="programs, separated by commas")
     ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--valgrind", help="path of valgrind: count the instructions of each program too (cleverc is left out: minutes each)")
     ap.add_argument("--jobs", type=int, default=4, help="builds at a time (runs are one at a time)")
     ap.add_argument("--work", type=Path, default=ROOT / "out/bench-nat-vs-llvm")
     ap.add_argument("--json", type=Path, help="write all samples here")
@@ -455,9 +482,9 @@ def main():
                 if got["hash"] != want:
                     sys.exit(f"{p.name} {x}: output changed between runs")
                 samples[p.name, x].append({k: got[k] for k in ("wall", "cpu", "cycles", "insts")})
-    med = lambda n, x, k: statistics.median(s[k] for s in samples[n, x])
+    med = lambda n, x, k: (min if LINUX else statistics.median)(s[k] for s in samples[n, x])
     head = [f"{s} {l}" for s, l in b.builds]
-    print(f"Mcycles, median of {o.rounds} interleaved rounds; ratios nat / LLVM of the same level\n")
+    print(f"CPU ms, least of {o.rounds} interleaved rounds; ratios nat / LLVM of the same level\n" if LINUX else f"Mcycles, median of {o.rounds} interleaved rounds; ratios nat / LLVM of the same level\n")
     print("| program | " + " | ".join(head) + " | O2 ratio | O3 ratio |" + (" before O2 |" if o.baseline else ""))
     print("|---|" + "---:|" * (len(head) + 2 + bool(o.baseline)))
     ratios = {l: [] for l in LEVELS}
@@ -477,6 +504,14 @@ def main():
         print(f"| {p.name} | " + " | ".join(
             f"{med(p.name, x, 'cpu') * 1e3:.0f} ({med(p.name, x, 'wall') * 1e3:.0f}); {built[p.name, x][1]:.2f}; {built[p.name, x][0].stat().st_size // 1024}"
             for x in b.builds) + " |")
+    if o.valgrind:
+        counted = [p for p, _ in ready if p.name != "cleverc"]
+        with ThreadPoolExecutor(o.jobs) as ex:
+            count = {(p.name, x): ex.submit(b.instructions, p, built[p.name, x][0]) for p in counted for x in b.builds}
+        print("\nMillion instructions of a run (valgrind; - where it cannot run the program)\n")
+        print("| program | " + " | ".join(head) + " |\n|---|" + "---:|" * len(head))
+        for p in counted:
+            print(f"| {p.name} | " + " | ".join(f"{n / 1e6:.1f}" if (n := count[p.name, x].result()) else "-" for x in b.builds) + " |")
     print("\n" + "\n".join(f"- {p.name}: {p.what}" for p, _ in ready))
     for s in skipped:
         print(f"skipped {s}")
