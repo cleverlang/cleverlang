@@ -1,0 +1,177 @@
+// The fills and copies of the nat runtime, byte by byte: __rt_zeroed, __rt_memcpy, __rt_memmove, __rt_calloc.
+// Not a program: v9_b_rt_mem.py puts it behind rt/natrt.clvr, because only the runtime may define functions
+// named `__*`, which may use the raw accesses. A NatIR main calls __t_part.
+// Every buffer is dirty before a fill or copy, so memory that happens to be zero hides nothing. Each part
+// gives 0, or a number that says which check failed for which size and alignment (__t_at).
+
+const SPAN: U64 = 262144
+
+// SPAN bytes with nothing mapped in the 64 KiB before and behind
+fun __t_guarded(): U64 {
+  val p = __syscall(SYS_MMAP, 0, SPAN +% 131072, 3, MAP_FLAGS, 0xFFFFFFFFFFFFFFFFu64, 0)
+  if (p >= 0x8000000000000000u64) { return 0 }
+  __syscall(SYS_MUNMAP, p, 65536)
+  __syscall(SYS_MUNMAP, p +% 65536 +% SPAN, 65536)
+  p +% 65536
+}
+fun __t_fill(p: U64, n: U64, b: U8) {
+  var i = 0u64
+  while (i < n) { __poke8(p +% i, b); i = i +% 1 }
+}
+// what the source holds at place i: never 0 and never 0xEE
+fun __t_byte(i: U64): U8 = (((i *% 37) +% (i >> 8)) % 200 +% 1).truncU8()
+fun __t_pattern(p: U64, n: U64) {
+  var i = 0u64
+  while (i < n) { __poke8(p +% i, __t_byte(i)); i = i +% 1 }
+}
+fun __t_all(p: U64, n: U64, b: U8): Bool {
+  var i = 0u64
+  while (i < n) { if (__peek8(p +% i) != b) { return false }; i = i +% 1 }
+  true
+}
+
+// zero n bytes at p. lo, hi: how many bytes around them are ours to look at
+fun __t_zero(p: U64, n: U64, lo: U64, hi: U64): U64 {
+  __t_fill(p -% lo, lo +% n +% hi, 255u8)
+  if (__rt_zeroed(p, n) != p) { return 1 }
+  if (!__t_all(p, n, 0u8)) { return 2 }
+  if (!__t_all(p -% lo, lo, 255u8) || !__t_all(p +% n, hi, 255u8)) { return 3 }
+  0
+}
+// copy n bytes from s, which hold __t_byte(from ..), to d
+fun __t_copy(d: U64, s: U64, n: U64, lo: U64, hi: U64, from: U64): U64 {
+  __t_fill(d -% lo, lo +% n +% hi, 0xEEu8)
+  if (__rt_memcpy(d, s, n) != d) { return 1 }
+  var i = 0u64
+  while (i < n) {
+    if (__peek8(d +% i) != __t_byte(from +% i)) { return 2 }
+    if (__peek8(s +% i) != __t_byte(from +% i)) { return 4 }
+    i = i +% 1
+  }
+  if (!__t_all(d -% lo, lo, 0xEEu8) || !__t_all(d +% n, hi, 0xEEu8)) { return 3 }
+  0
+}
+fun __t_at(r: U64, n: U64, a: U64): U64 = if (r == 0) 0u64 else r *% 100000000 +% n *% 1000 +% a
+
+fun __t_zeros(m: U64): U64 {
+  val e = m +% SPAN
+  var n = 0u64
+  while (n < 1100) {
+    if (n < 258 || (n >= 1000 && n < 1090)) {
+      var a = 0u64
+      while (a < 16) {
+        val r = __t_zero(m +% 4096 +% a, n, 48, 48)
+        if (r != 0) { return __t_at(r, n, a) }
+        a = a +% 1
+      }
+    }
+    // first and last bytes before what is not mapped
+    val r0 = __t_zero(m, n, 0, 48)
+    if (r0 != 0) { return __t_at(r0, n, 100) }
+    val r1 = __t_zero(e -% n, n, 48, 0)
+    if (r1 != 0) { return __t_at(r1, n, 101) }
+    n = n +% 1
+  }
+  // 1 KiB (and a little more) across a page boundary
+  var k = 0u64
+  while (k < 1100) {
+    val r = __t_zero(m +% 65536 -% k, 1024 +% (k & 63), 64, 64)
+    if (r != 0) { return __t_at(r, k, 102) }
+    k = k +% 1
+  }
+  val b = __t_zero(m +% 7, SPAN -% 14, 7, 7)
+  __t_at(b, 0, 103)
+}
+
+fun __t_copies(m: U64): U64 {
+  val e = m +% SPAN
+  val s = m +% 131072
+  __t_pattern(s, 4096)
+  var n = 0u64
+  while (n < 1100) {
+    if (n < 258 || (n >= 1016 && n < 1034)) {
+      var a = 0u64
+      while (a < 256) {
+        val r = __t_copy(m +% 4096 +% (a & 15), s +% (a >> 4), n, 48, 48, a >> 4)
+        if (r != 0) { return __t_at(r, n, a) }
+        a = a +% 1
+      }
+    }
+    n = n +% 1
+  }
+  // source or destination next to what is not mapped, and next to one another
+  n = 0
+  while (n < 1100) {
+    val r0 = __t_copy(m, s, n, 0, 48, 0)
+    if (r0 != 0) { return __t_at(r0, n, 300) }
+    val r1 = __t_copy(e -% n, s, n, 48, 0, 0)
+    if (r1 != 0) { return __t_at(r1, n, 301) }
+    __t_pattern(m, n)
+    val r2 = __t_copy(m +% 8192, m, n, 48, 48, 0)
+    if (r2 != 0) { return __t_at(r2, n, 302) }
+    __t_pattern(e -% n, n)
+    val r3 = __t_copy(m +% 8192, e -% n, n, 48, 48, 0)
+    if (r3 != 0) { return __t_at(r3, n, 303) }
+    __t_pattern(m +% 8192, n)
+    val r4 = __t_copy(m +% 8192 +% n, m +% 8192, n, 0, 48, 0)
+    if (r4 != 0) { return __t_at(r4, n, 304) }
+    __t_pattern(m +% 8192 +% n, n)
+    val r5 = __t_copy(m +% 8192, m +% 8192 +% n, n, 48, 0, 0)
+    if (r5 != 0) { return __t_at(r5, n, 305) }
+    // onto itself
+    __t_pattern(m +% 8192, n)
+    if (__rt_memcpy(m +% 8192, m +% 8192, n) != m +% 8192) { return __t_at(1, n, 306) }
+    var i = 0u64
+    while (i < n) { if (__peek8(m +% 8192 +% i) != __t_byte(i)) { return __t_at(2, n, 306) }; i = i +% 1 }
+    n = n +% 1
+  }
+  0
+}
+
+// overlapping moves, which end in __rt_memcpy only when the ranges are apart
+fun __t_moves(m: U64): U64 {
+  val s = m +% 16384
+  var n = 0u64
+  while (n < 300) {
+    var k = 0u64
+    while (k < 160) {
+      // d from s - 80 to s + 79
+      val d = s -% 80 +% k
+      __t_fill(s -% 128, 640, 0xEEu8)
+      __t_pattern(s, n)
+      if (__rt_memmove(d, s, n) != d) { return __t_at(1, n, k) }
+      var i = 0u64
+      while (i < n) { if (__peek8(d +% i) != __t_byte(i)) { return __t_at(2, n, k) }; i = i +% 1 }
+      k = k +% 1
+    }
+    n = n +% 1
+  }
+  0
+}
+
+// blocks that were in use come back as zeros
+fun __t_reuse(): U64 {
+  var round = 0u64
+  while (round < 3) {
+    var n = 1u64
+    while (n < 9000) {
+      val p = __rt_calloc(n)
+      if (!__t_all(p, n, 0u8)) { return __t_at(1, n, round) }
+      __t_fill(p, n, 255u8)
+      __rt_free(p, n)
+      n = n +% (if (n < 300) 1u64 else 61u64)
+    }
+    round = round +% 1
+  }
+  0
+}
+
+// 1 if part k fails, and which check, on standard output. (An exit status keeps only the low byte.)
+fun __t_part(k: U64): U64 {
+  val m = __t_guarded()
+  if (m == 0) { return 9 }
+  val r = if (k == 0) __t_zeros(m) else if (k == 1) __t_copies(m) else if (k == 2) __t_moves(m) else __t_reuse()
+  if (r == 0) { return 0 }
+  __rt_print_u64(1, r)
+  1
+}
