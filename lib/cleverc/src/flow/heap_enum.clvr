@@ -49,6 +49,51 @@ partial fun mfViaList(core: &MfCore,layout: &Buf<MfLayout>,t: U64): Bool {
   }
   false
 }
+// Can releasing a value of a type put a block on the drop worklist (`clv$cell$rel`)? Cells and listed
+// `Buf`s do, and so does whatever holds such a value, through any chain of types. By type ID: DROP_LEAF
+// for a helper type that cannot, whose drop needs no worklist, DROP_LISTS for one that can, and 0 for a
+// type without helpers, which counts as one that can.
+const DROP_LEAF: U8 = 1u8
+const DROP_LISTS: U8 = 2u8
+partial fun mfDropKinds(c: &MfEnv): Bytes {
+  val heap = c.heapTb.heap.share()
+  var kind = Bytes.zeros(c.core.types.len)
+  for (j in 0u64 until heap.len) { kind[heap[j]] = DROP_LEAF }
+  for (j in 0u64 until c.heapTb.listed.len) { kind[c.heapTb.listed[j]] = DROP_LISTS }
+  var again = true
+  while (again) {
+    again = false
+    for (j in 0u64 until heap.len) {
+      if (kind[heap[j]] == DROP_LEAF && mfReleaseLists(c,kind,heap[j])) { kind[heap[j]] = DROP_LISTS; again = true }
+    }
+  }
+  kind
+}
+partial fun mfReleaseLists(c: &MfEnv,kind: &Bytes,t: U64): Bool {
+  var of = t
+  if (c.layout[t].heapBuf) {
+    val ty = c.core.types[t].share()
+    if (!(ty is MfTy.Buf)) { return true }
+    of = ty.elem
+  }
+  if (c.layout[of].tagWidth == 0) { return mfItemsList(kind,c.layout[of].items) }
+  for (j in 0u64 until c.layout[of].variants.len) { if (mfItemsList(kind,c.layout[of].variants[j].items)) { return true } }
+  false
+}
+partial fun mfItemsList(kind: &Bytes,its: &Buf<MfDropItem>): Bool {
+  for (j in 0u64 until its.len) {
+    val it = its[j]
+    val lists = when (it) {
+      is MfDropItem.Handle -> false
+      is MfDropItem.Cell -> true
+      is MfDropItem.Enm -> kind[it.ty] != DROP_LEAF
+    }
+    if (lists) { return true }
+  }
+  false
+}
+// In place of the worklist, where nothing can go on it. (mfAbsent() in that place means: share.)
+partial fun mfNoList(): FOp = lword(0)
 // the worklist number of a listed `Buf` type, after those of the cell types
 partial fun MfTables.bufId(&this,t: U64): FOp = lword((this.cells.len+mfIdx(this.listed,t)).toU128())
 partial fun mfHRel(tb: &MfTables,j: U64): Bytes = ll2(b"clv$hrel$",tb.name(j))
@@ -89,9 +134,25 @@ partial fun MfB.items(&mut this,tb: &MfTables,its: &Buf<MfDropItem>,a: FOp,wl: F
       }
       val p = this.addrOf(a,it.off)
       val k = mfIdx(tb.heap,it.ty)
-      if (share) { this.call(mfHShare(tb,k),mfArg(p)) } else { this.call(mfHRel(tb,k),mfArgs(p,wl)) }
+      if (share) { this.call(mfHShare(tb,k),mfArg(p)) }
+      else if (wl.w == 64) { this.call(mfHDrop(tb,k),mfArg(p)) }
+      else { this.call(mfHRel(tb,k),mfArgs(p,wl)) }
     }
   }
+}
+partial fun mfSameItems(a: &Buf<MfDropItem>,b: &Buf<MfDropItem>): Bool {
+  if (a.len != b.len) { return false }
+  for (j in 0u64 until a.len) {
+    val x = a[j]
+    val y = b[j]
+    val same = when (x) {
+      is MfDropItem.Handle -> (y is MfDropItem.Handle) && y.off == x.off
+      is MfDropItem.Cell -> (y is MfDropItem.Cell) && y.off == x.off && y.content == x.content
+      is MfDropItem.Enm -> (y is MfDropItem.Enm) && y.off == x.off && y.ty == x.ty
+    }
+    if (!same) { return false }
+  }
+  true
 }
 partial fun MfB.onItems(&mut this,bs: &mut Buf<Buf<FI>>,c: &MfEnv,t: U64,a: FOp,wl: FOp) {
   val l = c.layout[t].share()
@@ -99,8 +160,17 @@ partial fun MfB.onItems(&mut this,bs: &mut Buf<Buf<FI>>,c: &MfEnv,t: U64,a: FOp,
   val tag = this.fresh(mfBv(l.tagWidth),b"tag",false)
   this.code.push(FI.Load(tag,l.tagWidth,mfAddr(a,0)))
   for (j in 0u64 until l.variants.len) {
-    if (l.variants[j].items.len > 0) {
-      val cond = this.bin(13,l.tagWidth,lloc(tag),FOp(l.tagWidth,l.variants[j].defn.discr))
+    var first = l.variants[j].items.len > 0
+    for (k in 0u64 until j) { if (mfSameItems(l.variants[k].items,l.variants[j].items)) { first = false } }
+    if (first) {
+      // variants with the same handles at the same places share one arm
+      var cond = this.bin(13,l.tagWidth,lloc(tag),FOp(l.tagWidth,l.variants[j].defn.discr))
+      for (k in j+1 until l.variants.len) {
+        if (mfSameItems(l.variants[j].items,l.variants[k].items)) {
+          val also = this.bin(13,l.tagWidth,lloc(tag),FOp(l.tagWidth,l.variants[k].defn.discr))
+          cond = this.bin(7,1,cond,also)
+        }
+      }
       val saved = this.begin()
       this.items(c.heapTb,l.variants[j].items,a,wl)
       val body = this.collect(saved)
@@ -161,7 +231,20 @@ partial fun MfB.release(&mut this,bs: &mut Buf<Buf<FI>>,c: &MfEnv,t: U64,h: FOp,
   val dec = this.collect(before)
   this.ite(bs,one,last,dec)
 }
-partial fun mfEnumFunc(bs: &mut Buf<Buf<FI>>,c: &MfEnv,j: U64,kind: U8): FFunc {
+// Without the call of the drain a drop is a leaf that every caller would take a copy of. That pays for the
+// release of one handle. More of them, or a loop over elements, stay behind a call.
+partial fun mfSmallDrop(l: &MfLayout): Bool {
+  if (l.heapBuf) { return false }
+  if (l.tagWidth == 0) { return l.items.len <= 1 }
+  var n = 0u64
+  for (j in 0u64 until l.variants.len) {
+    var first = true
+    for (k in 0u64 until j) { if (mfSameItems(l.variants[k].items,l.variants[j].items)) { first = false } }
+    if (first) { n = n+l.variants[j].items.len }
+  }
+  n <= 1
+}
+partial fun mfEnumFunc(bs: &mut Buf<Buf<FI>>,c: &MfEnv,j: U64,kind: U8,may: Bool): FFunc {
   val t = c.heapTb.heap[j]
   var b = mfBuilder()
   val a = b.param(if (kind < 3) b"a" else b"h",0)
@@ -183,6 +266,15 @@ partial fun mfEnumFunc(bs: &mut Buf<Buf<FI>>,c: &MfEnv,j: U64,kind: U8): FFunc {
     } else { b.onItems(bs,c,t,a,mfAbsent()) }
     return b.finish(bs,mfHShare(c.heapTb,j),1,255)
   }
+  if (kind == 2 && !may) {
+    if (c.layout[t].heapBuf) {
+      val h = b.ldp(a,0)
+      b.release(bs,c,t,h,mfNoList(),false)
+    } else { b.onItems(bs,c,t,a,mfNoList()) }
+    var f = b.finish(bs,mfHDrop(c.heapTb,j),1,255)
+    f.noinlineHint = !mfSmallDrop(c.layout[t])
+    return f
+  }
   if (kind == 2) {
     val wl = b.fresh(mfPtr(),b"wl",false)
     b.code.push(FI.Alloca(wl,16,16))
@@ -200,13 +292,14 @@ partial fun mfEnumFunc(bs: &mut Buf<Buf<FI>>,c: &MfEnv,j: U64,kind: U8): FFunc {
   val lo = b.param(b"from",64)
   val hi = b.param(b"to",64)
   var wl = mfAbsent()
-  if (kind == 4) {
+  if (kind == 4 && !may) { wl = mfNoList() }
+  if (kind == 4 && may) {
     val d = b.fresh(mfPtr(),b"wl",false)
     b.code.push(FI.Alloca(d,16,16))
     wl = lloc(d)
   }
   b.forElems(bs,c,t,a,lo,hi,wl)
-  if (kind == 4) { b.call(b"clv$cells$drain",mfArg(wl)) }
+  if (kind == 4 && may) { b.call(b"clv$cells$drain",mfArg(wl)) }
   b.finish(bs,mfHElems(c.heapTb,kind != 4,j),3,255)
 }
 partial fun mfCellRel(bs: &mut Buf<Buf<FI>>,c: &MfEnv): FFunc {
@@ -282,10 +375,11 @@ partial fun mfEnumHelpers(m: &mut FModule,c: &MfEnv) {
       m.datas.push(FData(ns[k].name.share(),xs,16))
     }
   }
+  val kinds = mfDropKinds(c)
   for (j in 0u64 until c.heapTb.heap.len) {
     val n = if (mfHas(c.heapTb.listed,c.heapTb.heap[j])) 6u64 else if (c.layout[c.heapTb.heap[j]].heapBuf) 5u64 else 3u64
     for (k in 0u64 until n) {
-      val f = mfEnumFunc(m.bodies,c,j,k.truncU8())
+      val f = mfEnumFunc(m.bodies,c,j,k.truncU8(),kinds[c.heapTb.heap[j]] != DROP_LEAF)
       m.funcs.push(f)
     }
   }
