@@ -21,8 +21,8 @@ const XR_RDI: U32 = 7u32
 
 partial fun setupX64(mf: &mut Mf) {
   // allocation order: caller-saved first (rdx / rcx late: division and shifts pin them)
-  val ord = [0u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 1u32, 2u32, 3u32, 12u32, 13u32, 14u32, 15u32]
-  for (k in 0u64 until 14u64) { mf.tOrderG.push(ord[k]) }
+  val ord = [0u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 1u32, 2u32, 3u32, 5u32, 12u32, 13u32, 14u32, 15u32]
+  for (k in 0u64 until 15u64) { mf.tOrderG.push(ord[k]) }
   for (r in 0u64 until 16u64) { mf.tOrderF.push((32u64 + r).truncU32()) }
   val caller = [0u32, 1u32, 2u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32]
   for (k in 0u64 until 9u64) { mf.tCaller.push(caller[k]) }
@@ -124,9 +124,7 @@ partial fun Isel.xreg(&mut this, m: &M, mf: &mut Mf, v: U32): U32 {
 
 partial fun Isel.xmatConst(&mut this, m: &M, mf: &mut Mf, r: U32, t: U8, v: U64) {
   if (isVecTy(t)) {
-    val g = mf.newVreg(0u8)
-    this.xmovi(mf, g, v)
-    this.xsplatG(mf, r, g, laneTy(t))
+    this.xsplatK(mf, r, v, laneTy(t))
     return
   }
   if (clsOf(t) == 1u8) {
@@ -144,6 +142,24 @@ partial fun Isel.xsplatG(&mut this, mf: &mut Mf, d: U32, g: U32, lt: U8) {
   // movd / movq xmm, r
   this.sdef(mf, t, g, 0x6Eu64, sseAux(0x66u64, 0u64) | (if (tyBits(lt) == 64u64) (1u64 << 25u64) else 0u64))
   this.xsplatX(mf, d, t, lt)
+}
+
+// d <- every lane = the constant v. The lanes are put together in a general register: that is one
+// instruction, where spreading a byte in the vector register takes four.
+partial fun Isel.xsplatK(&mut this, mf: &mut Mf, d: U32, v: U64, lt: U8) {
+  val bits = tyBits(lt)
+  val g = mf.newVreg(0u8)
+  if (bits >= 32u64 && v != 0u64) {
+    this.xmovi(mf, g, v)
+    this.xsplatG(mf, d, g, lt)
+    return
+  }
+  var x = if (bits >= 64u64) v else v & ((1u64 << bits) - 1u64)
+  var n = bits
+  while (n < 64u64) { x = x | (x << n); n = n * 2u64 }
+  this.xmovi(mf, g, x)
+  if (x == 0u64) { this.sdef(mf, d, g, 0x6Eu64, sseAux(0x66u64, 0u64)) }     // movd: zeros above
+  else { this.xsplatG(mf, d, g, T_I64) }
 }
 
 // d <- every lane = lane 0 of xmm t
@@ -295,7 +311,7 @@ partial fun Isel.xphiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
         val v = m.listAt(l, 2u64 * q + 1u64)
         val t = m.iTy[j.toU64()]
         val tmp = mf.newVreg(clsOf(t))
-        if (m.iOp[v.toU64()] == O_CONST && this.vr[m.li(v.toU64())] == NONE) {
+        if (m.iOp[v.toU64()] == O_CONST) {
           this.xmatConst(m, mf, tmp, t, m.iImm[v.toU64()])
         } else {
           val rv = this.xreg(m, mf, v)
@@ -359,7 +375,7 @@ partial fun Isel.xcmp(&mut this, m: &M, mf: &mut Mf, a: U32, b: U32, cc0: U64): 
   val w = xw(t)
   var rx = this.xreg(m, mf, x)
   if (signed && narrowT) { rx = this.xsext(mf, rx, t, false) }
-  if (this.isConst(m, y) && this.vr[m.li(y.toU64())] == NONE) {
+  if (this.isConst(m, y)) {
     var cv = this.cval(m, y)
     if (signed && narrowT) {
       // sign-extend the narrow constant to 32 bits
@@ -417,7 +433,8 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val c = m.iC[ii]
   if (op == O_PARAM || op == O_NOP || op == O_PHI) { return }
   if (op == O_CONST) {
-    if (this.needReg[m.li(ii)] == 1u8) {
+    // (an integer that one instruction makes is made at each use: it takes no register in between)
+    if (this.needReg[m.li(ii)] == 1u8 && (clsOf(t) == 1u8 || !(m.iImm[ii] <= 0xFFFFFFFFu64 || m.iImm[ii] >= 0xFFFFFFFF80000000u64))) {
       val r = mf.newVreg(clsOf(t))
       this.xmatConst(m, mf, r, t, m.iImm[ii])
       this.vr[m.li(ii)] = r
@@ -609,7 +626,7 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     // x86-64 is TSO: a seq_cst load is a plain (zero-extending) load
     val d = this.xreg(m, mf, i)
     val ra = this.xreg(m, mf, a)
-    val z = this.xe(mf, X_LOAD, SH_DEF, d, ra, NONE, NONE, 0u64, sizeLog(t))
+    val z = this.xe(mf, X_LOAD, SH_DEF, d, ra, NONE, NONE, 0u64, sizeLog(t) | XL_ORDERED)
     return
   }
   if (op == O_ATST) {
@@ -683,7 +700,9 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_ADCO || op == O_SBCO) {
-    if (this.vr[m.li(ii)] == NONE) { this.xcarryAlone(m, mf, i) }
+    // (one that xcarry made with its sum is fused and does not come here. A register alone says nothing:
+    // a use in a block laid out before this one has already asked for it.)
+    this.xcarryAlone(m, mf, i)
     return
   }
   if (isFltTy(t) || op == O_FPTOUI || op == O_FPTOSI || (op == O_BITCAST && isFltTy(m.iTy[a.toU64()]))) {
@@ -694,7 +713,7 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
 }
 
 partial fun Isel.xmovOrConst(&mut this, m: &M, mf: &mut Mf, d: U32, v: U32) {
-  if (this.isConst(m, v) && this.vr[m.li(v.toU64())] == NONE) {
+  if (this.isConst(m, v)) {
     val __h1 = this.cval(m, v)
     this.xmovi(mf, d, __h1)
   } else {
@@ -820,7 +839,7 @@ partial fun Isel.xstore(&mut this, m: &M, mf: &mut Mf, i: U32) {
   var ad = Buf<U64>()
   this.xaddr(m, mf, m.iB[ii], m.iImm[ii], ad)
   val aux = sizeLog(t) | (if (clsOf(t) == 1u8) 8u64 else 0u64) | (ad[2] << 8u64)
-  if (this.isConst(m, v) && this.vr[m.li(v.toU64())] == NONE && clsOf(t) == 0u8 && (t != T_I64 || xFits32(this.cval(m, v)))) {
+  if (this.isConst(m, v) && clsOf(t) == 0u8 && (t != T_I64 || xFits32(this.cval(m, v)))) {
     val __h2 = aux | ((this.cval(m, v) & 0xFFFFFFFFu64) << 16u64)
     val z = this.xe(mf, X_STOREI, SH_USE, NONE, NONE, ad[0].truncU32(), ad[1].truncU32(), ad[3], __h2)
     return

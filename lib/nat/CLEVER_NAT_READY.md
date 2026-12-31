@@ -59,6 +59,8 @@ backend          src/mir.clvr        target-neutral MIR; liveness; Chaitin–Bri
                  src/macho.clvr      Mach-O executable: __TEXT/__DATA/__LINKEDIT, LC_MAIN, dyld + libSystem
                                      (no imports: raw svc #0x80), embedded ad-hoc code signature (SHA-256 per page)
   x86-64         src/isel_x64*.clvr  two-address via SH_DU, mul/div pairs via SH_DEF2, cmp/jcc, adc chains, SSE2/SSE4.1
+                 src/peep_x64.clvr   clean-up around the allocator: memory operands, flags at hand, byte booleans, loop tests
+                 src/wrap_x64.clvr   the frame only where it is needed (rsp-based; rbp is an ordinary register)
                  src/emit_x64.clvr, src/elf64.clvr   static ELF64, `_start` → `__nat_start` → `exit_group`
 encoders         lib/isa/src/arm64.clvr, x64.clvr, bits.clvr   (package isa, shared with lib/ssa; proven)
 library entry    src/api.clvr        natCompileIrBytes: NatIR text -> image bytes in-process (runtime embedded)

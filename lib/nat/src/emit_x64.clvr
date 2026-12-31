@@ -7,8 +7,8 @@ import isa.*
 // Fixed-shape forms come from the proven packed encoders of lib/isa/src/x64.clvr; memory operands
 // (ModRM + SIB + disp8/disp32) are assembled here from the proven ModRM / SIB / REX bytes.
 //
-// Frame (rsp grows down): [ret][rbp] at rbp | ... | callee-saved | spill slots | IR slots | <- rsp
-// Leaf functions without calls, spills, slots or callee-saved registers get no frame.
+// Frame (rsp grows down): [ret] | callee-saved registers, pushed | IR slots | spill slots | outgoing
+// stack arguments | <- rsp. rsp does not move in between, and is the base of all; rbp is a register like others.
 // =============================================================================================
 
 // MIR opcodes for x86-64
@@ -56,7 +56,7 @@ const X_SSEU: U8 = 41u8      // SH_DU with a use of mB too (pinsr*, insert: d, a
 const X_CALLR: U8 = 42u8     // SH_CALL: call through register a
 const X_LEAFN: U8 = 43u8     // SH_DEF: d <- address of function imm (lea rip-relative)
 const X_STARG: U8 = 44u8     // SH_USE: [rsp + imm] <- a (outgoing stack argument); aux: 0 general, 8 xmm 64-bit, 9 xmm 128-bit
-const X_LDARG: U8 = 45u8     // SH_DEF: d <- [rbp + 16 + imm] (incoming stack argument); aux as X_STARG
+const X_LDARG: U8 = 45u8     // SH_DEF: d <- [entry rsp + 8 + imm] (incoming stack argument); aux as X_STARG
 const X_MFENCE: U8 = 46u8    // SH_NONE: mfence (0F AE F0)
 const X_LOCK_XADD: U8 = 47u8 // SH_DU: lock xadd [a], d; aux = width (xAtomicW: 0 32, 1 64, 2 8, 3 16 bits)
 const X_XCHG: U8 = 48u8      // SH_DU: xchg [a], d (implicit LOCK); aux = width
@@ -66,6 +66,13 @@ const X_JTLEA: U8 = 51u8     // SH_DEF: d <- address of the jump table of the ne
 const X_JTLD: U8 = 52u8      // SH_DEF: d <- sign-extended 32 bits at [a + b << 2]
 const X_JMPR: U8 = 53u8      // SH_USE: jump to a; imm X_JTE follow
 const X_JTE: U8 = 54u8       // SH_BR: an entry of a jump table, the distance of block imm from the table (aux 0: the last)
+const X_ALUM: U8 = 55u8      // SH_DU: d op= [a + b << s + imm]; aux: bit 0 64-bit, bits 4..6 kind, scale bits 8..9. No base (NONE): spill slot imm
+const X_CMPM: U8 = 56u8      // SH_USE: cmp [b + c << s + imm], a (aux bit 1: cmp a, [..]); aux: bit 0 64-bit, scale bits 8..9
+const X_CMPMI: U8 = 57u8     // SH_USE: cmp [b + c << s + imm], imm32; the immediate is in aux bits 16..47
+const X_IMULM: U8 = 58u8     // SH_DU: d *= [a + b << s + imm]; aux as X_ALUM
+const X_CMOVM: U8 = 59u8     // SH_DU: if cond then d <- [a + b << s + imm]; aux as X_ALUM, the condition in bits 4..7
+const XB_BYTE: U64 = 2u64       // aux of X_ALU, X_ALUI, X_TEST, X_CMPMI: on bytes; of X_SETCC: the low byte is all that counts
+const XL_ORDERED: U64 = 32u64   // aux of an X_LOAD: a seq_cst load, which no later access may pass
 
 // condition codes
 const XC_O: U64 = 0u64
@@ -148,8 +155,18 @@ partial fun xMovImm(o: &mut Obj, rd: U32, v: U64) {
 
 partial fun xRspAdjust(o: &mut Obj, n: U64, down: Bool) {
   if (n == 0u64) { return }
-  // sub / add rsp, imm32
+  // sub / add rsp, imm8 or imm32 (frameBytes in scrub.clvr looks for the two forms of sub)
+  if (n < 128u64) {
+    o.wb(xRI8(1u32, 0x83u32, if (down) 5u32 else 0u32, 4u32, n.truncU32()).toU64(), 4u64)
+    return
+  }
   o.wb(xRI32(1u32, 0x81u32, if (down) 5u32 else 0u32, 4u32, n.truncU32()), 7u64)
+}
+
+// push r (op 0x50) / pop r (0x58): REX.B only for r8..r15
+partial fun xPushPop(o: &mut Obj, r: U32, op: U32) {
+  if (r >= 8u32) { o.wb(0x41u64, 1u64) }
+  o.wb((op | (r & 7u32)).toU64(), 1u64)
 }
 
 // load / store of a whole register at [rsp + off]
@@ -163,8 +180,9 @@ partial fun xSpMem(o: &mut Obj, load: Bool, r: U32, off: U64, fp: Bool) {
 }
 
 partial fun savedRegsX(mf: &Mf, g: &mut Buf<U32>) {
-  // callee-saved: rbx, r12..r15
+  // callee-saved: rbx, rbp, r12..r15
   if (mf.usedPhys[3] == 1u8) { g.push(3u32) }
+  if (mf.usedPhys[5] == 1u8) { g.push(5u32) }
   for (r in 12u64 until 16u64) { if (mf.usedPhys[r] == 1u8) { g.push(r.truncU32()) } }
 }
 
@@ -182,43 +200,47 @@ partial fun layoutFrameX(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
     mf.slotOff.push(slotBytes)
     slotBytes = slotBytes + m.sSize[s]
   }
-  slotBytes = alignUp(slotBytes, 16u64)
-  val saveG = alignUp(g.len * 8u64, 16u64)
   var spRel = Buf<U64>.zeros(mf.spillClass.len)
   val spill = mf.layoutSpills(spRel)
   val out = alignUp(mf.regs[MR_OUTARGS], 16u64)
-  // from rsp: [outgoing stack arguments][saves][spills][slots]
+  // from rsp: [outgoing stack arguments][spills][slots][padding][saves]
   fr.v.clear()
   for (k in 0u64 until FR_SPILLOFF) { fr.v.push(0u64) }
+  val slots = alignUp(out + spill, 16u64)
   fr.v[FR_OUT] = out
   fr.v[FR_FN] = f.toU64()
-  fr.v[FR_SAVEG] = out
-  fr.v[FR_SPILL] = out + saveG
-  for (s in 0u64 until spRel.len) { fr.v.push(fr.v[FR_SPILL] + spRel[s]) }
-  fr.v[FR_SLOTS] = out + saveG + spill
-  fr.v[FR_SIZE] = alignUp(out + saveG + spill + slotBytes, 16u64)
+  fr.v[FR_SPILL] = out
+  for (s in 0u64 until spRel.len) { fr.v.push(out + spRel[s]) }
+  fr.v[FR_SLOTS] = slots
+  // rsp is a multiple of 16 behind the prologue when there is anything for it to point at, or a call
+  var size = if (slotBytes == 0u64) out + spill else slots + slotBytes
+  val pushed = 8u64 + 8u64 * g.len
+  if (size > 0u64 || mf.regs[MR_HASCALL] != 0u64) { size = alignUp(size + pushed, 16u64) - pushed }
+  fr.v[FR_SIZE] = size
   fr.v[FR_NSAVEG] = g.len
-  val leaf = mf.regs[MR_HASCALL] == 0u64 && fr.v[FR_SIZE] == 0u64 && mf.regs[MR_FORCEFRAME] == 0u64
-  fr.v[FR_HAS] = if (leaf) 0u64 else 1u64
+  // the incoming stack arguments: above the saves and the return address
+  fr.v[FR_SAVEG] = size + pushed
+  fr.v[FR_HAS] = if (size == 0u64 && g.len == 0u64) 0u64 else 1u64
+  // (the slots, by their distance below rsp at the entry)
+  mf.regs[MR_SLOTBYTES] = alignUp(slotBytes, 8u64)
 }
 
 partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   var fr = Frame(Buf<U64>())
+  // where the frame is: everywhere, or per block (Mf.wrapX64)
+  var inF = Buf<U8>()
+  val wrapped = m.regs[R_OPT] >= 2u64 && (m.regs[R_PASSMASK] & PM_POSTRA) != 0u64 && mf.placeFrameX(m, f, inF)
   layoutFrameX(m, f, mf, fr)
-  // below the saved rbp
-  o.noteSlots(f, 8u64, 8u64 + fr.v[FR_SIZE] - fr.v[FR_SLOTS])
+  val framed = fr.v[FR_HAS]
+  val bottom = fr.v[FR_SAVEG] - 8u64 - fr.v[FR_SLOTS]
+  if (mf.regs[MR_SLOTBYTES] > 0u64) { o.noteSlots(f, bottom - mf.regs[MR_SLOTBYTES], bottom) }
   // 16-byte aligned function starts
   while (o.text.len % 16u64 != 0u64) { o.text.push(0xCCu8) }
   o.fnOff[f.toU64()] = o.text.len
   val fix0 = o.fixOff.len
   var g = Buf<U32>()
   savedRegsX(mf, g)
-  if (fr.v[FR_HAS] == 1u64) {
-    o.wb(0x55u64, 1u64)                                  // push rbp
-    o.wb(xRR(1u32, 0x89u32, 4u32, 5u32).toU64(), 3u64)   // mov rbp, rsp
-    xRspAdjust(o, fr.v[FR_SIZE], true)
-    for (k in 0u64 until g.len) { xSpMem(o, false, g[k], fr.v[FR_SAVEG] + 8u64 * k, false) }
-  }
+  if (!wrapped) { emitPrologueX(o, fr, g) }
   var bOff = Buf<U64>()
   var brAt = Buf<U64>()
   var brBlk = Buf<U32>()
@@ -226,13 +248,20 @@ partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   var jtLea = Buf<U64>()     // per jump table: the disp32 of its lea, the branches before that, its X_JMPR
   var jtBr = Buf<U64>()
   var jtJmp = Buf<U64>()
+  val short = m.regs[R_OPT] >= 2u64 && (m.regs[R_PASSMASK] & PM_POSTRA) != 0u64
   for (b in 0u64 until mf.bStart.len) {
     bOff.push(o.text.len)
     bBr.push(brAt.len)
+    if (wrapped) {
+      fr.v[FR_HAS] = if (inF[b] == 0u8) 0u64 else framed
+      if (inF[b] == 2u8) { emitPrologueX(o, fr, g) }
+    }
     for (i in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
       val op = mf.mOp[i]
       if (op == X_JTE) { continue }
+      val at = o.text.len
       emitX64Inst(m, mf, o, i, fr, g, brAt, brBlk)
+      if (short) { dropRexX(mf, o, i, at) }
       if (op == X_JTLEA) {
         jtLea.push(o.text.len - 4u64)
         jtBr.push(brAt.len)
@@ -257,6 +286,30 @@ partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
     patch32(o.text, at, rel.toU64())
   }
 }
+
+// The encoders write a REX prefix always. One that says nothing (0x40) goes, but where a byte register is
+// one of spl, bpl, sil, dil, which are ah .. bh without it. Only for operations that are one instruction
+// and leave no fixup.
+partial fun dropRexX(mf: &Mf, o: &mut Obj, i: U64, at: U64) {
+  val op = mf.mOp[i]
+  val aux = mf.mAux[i]
+  val one = op == X_ALU || op == X_ALUI || op == X_ALUM || op == X_CMP || op == X_CMPI || op == X_CMPM || op == X_CMPMI || op == X_TEST || op == X_MOVI ||
+    op == X_LOAD || op == X_STORE || op == X_STOREI || op == X_MOVZX || op == X_MOV32 || op == X_LEA || op == X_IMUL || op == X_IMULI || op == X_IMULM ||
+    op == X_SHIFTI || op == X_SHIFT || op == X_CMOV || op == X_CMOVM || op == X_MULDIV || op == X_UNARY || op == X_SSE || op == X_SSEDEF || op == X_SSEU || op == X_UCOMI || op == X_FMOV
+  if (!one) { return }
+  // (the test before a jump table stays as nwTableX64 of weave_check.clvr knows it)
+  if (op == X_CMPI) { for (j in i + 1u64 until (if (i + 8u64 < mf.mOp.len) i + 8u64 else mf.mOp.len)) { if (mf.mOp[j] == X_JTLEA) { return } } }
+  var k = at
+  val end = o.text.len
+  while (k < end && (o.text[k] == 0x66u8 || o.text[k] == 0xF2u8 || o.text[k] == 0xF3u8)) { k = k + 1u64 }
+  if (k + 1u64 >= end || o.text[k] != 0x40u8) { return }
+  val bytes = ((op == X_ALU || op == X_ALUI || op == X_TEST) && (aux & XB_BYTE) != 0u64) || ((op == X_STORE || op == X_LOAD) && (aux & 7u64) == 0u64) ||
+    (op == X_MOVZX && (aux & 3u64) == 0u64) || op == X_SHIFT || op == X_SHIFTI || op == X_UNARY || op == X_MULDIV
+  if (bytes && (highX(mf.mD[i]) || highX(mf.mA[i]) || highX(mf.mB[i]))) { return }
+  while (k + 1u64 < end) { o.text[k] = o.text[k + 1u64]; k = k + 1u64 }
+  o.text.pop()
+}
+partial fun highX(r: U32): Bool = r >= 4u32 && r < 8u32
 
 // Branches that reach their target with a rel8 get one, and jumps to the next instruction go. All start
 // long; a branch that becomes short only brings others closer, so this repeats until nothing changes.
@@ -329,11 +382,20 @@ partial fun shortenX64(o: &mut Obj, fix0: U64, bOff: &mut Buf<U64>, bBr: &Buf<U6
   while (o.text.len > w) { o.text.pop() }
 }
 
+partial fun emitPrologueX(o: &mut Obj, fr: &Frame, g: &Buf<U32>) {
+  if (fr.v[FR_HAS] == 0u64) { return }
+  for (k in 0u64 until g.len) { xPushPop(o, g[k], 0x50u32) }
+  xRspAdjust(o, fr.v[FR_SIZE], true)
+}
+
 partial fun emitEpilogueX(o: &mut Obj, fr: &Frame, g: &Buf<U32>) {
   if (fr.v[FR_HAS] == 0u64) { return }
-  for (k in 0u64 until g.len) { xSpMem(o, true, g[k], fr.v[FR_SAVEG] + 8u64 * k, false) }
-  o.wb(xRR(1u32, 0x89u32, 5u32, 4u32).toU64(), 3u64)     // mov rsp, rbp
-  o.wb(0x5Du64, 1u64)                                    // pop rbp
+  xRspAdjust(o, fr.v[FR_SIZE], false)
+  var k = g.len
+  while (k > 0u64) {
+    k = k - 1u64
+    xPushPop(o, g[k], 0x58u32)
+  }
 }
 
 // the SSE register-register form, from a generic aux word
@@ -395,16 +457,19 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     return
   }
   if (op == X_MOVI) {
-    xMovImm(o, rd, imm)
+    // (aux: nothing reads the flags here, Mf.flagsX64)
+    if (imm == 0u64 && aux == 1u64) { o.wb(xRR(0u32, 0x31u32, rd, rd).toU64(), 3u64) } else { xMovImm(o, rd, imm) }
     return
   }
   if (op == X_ALU) {
-    // op r/m(d), reg(a): opcode kind*8 + 1
+    // op r/m(d), reg(a): opcode kind*8 + 1, on bytes kind*8
+    if ((aux & XB_BYTE) != 0u64) { o.wb(xRR(0u32, (imm * 8u64).truncU32(), ra, rd).toU64(), 3u64); return }
     o.wb(xRR(w, (imm * 8u64 + 1u64).truncU32(), ra, rd).toU64(), 3u64)
     return
   }
   if (op == X_ALUI) {
     val kind = ((aux >> 4u64) & 7u64).truncU32()
+    if ((aux & XB_BYTE) != 0u64) { o.wb(xRI8(0u32, 0x80u32, kind, rd, imm.truncU32()).toU64(), 4u64); return }
     if (xFits8(imm)) { o.wb(xRI8(w, 0x83u32, kind, rd, imm.truncU32()).toU64(), 4u64) }
     else { o.wb(xRI32(w, 0x81u32, kind, rd, imm.truncU32()), 7u64) }
     return
@@ -418,8 +483,36 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     else { o.wb(xRI32(w, 0x81u32, 7u32, ra, imm.truncU32()), 7u64) }
     return
   }
+  if (op == X_ALUM || op == X_IMULM || op == X_CMOVM || op == X_CMPM || op == X_CMPMI) {
+    val use = op == X_CMPM || op == X_CMPMI
+    var base = if (use) b else a
+    var idx = if (use) c else b
+    var disp = imm
+    if (base == NONE) {
+      base = 4u32
+      idx = NONE
+      disp = fr.v[FR_SPILLOFF + imm]
+    }
+    val s = (aux >> 8u64) & 3u64
+    val k = (aux >> 4u64) & 15u64
+    if (op == X_ALUM) { xMemOp(o, 0u64, w, 0u64, (k & 7u64) * 8u64 + 3u64, d, base, idx, s, disp) }
+    else if (op == X_IMULM) { xMemOp(o, 0u64, w, 1u64, 0xAFu64, d, base, idx, s, disp) }
+    else if (op == X_CMOVM) { xMemOp(o, 0u64, w, 1u64, 0x40u64 + k, d, base, idx, s, disp) }
+    else if (op == X_CMPM) { xMemOp(o, 0u64, w, 0u64, if ((aux & 2u64) != 0u64) 0x3Bu64 else 0x39u64, a, base, idx, s, disp) }
+    else {
+      val v = (aux >> 16u64) & 0xFFFFFFFFu64
+      if ((aux & XB_BYTE) != 0u64) {
+        xMemOp(o, 0u64, 0u32, 0u64, 0x80u64, 7u32, base, idx, s, disp)
+        o.wb(v, 1u64)
+        return
+      }
+      xMemOp(o, 0u64, w, 0u64, if (xFits8(v)) 0x83u64 else 0x81u64, 7u32, base, idx, s, disp)
+      o.wb(v, if (xFits8(v)) 1u64 else 4u64)
+    }
+    return
+  }
   if (op == X_TEST) {
-    o.wb(xRR(w, 0x85u32, rb, ra).toU64(), 3u64)
+    o.wb(xRR(w, if ((aux & XB_BYTE) != 0u64) 0x84u32 else 0x85u32, rb, ra).toU64(), 3u64)
     return
   }
   if (op == X_BT) {
@@ -465,7 +558,7 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == X_SETCC) {
     // setcc r8; movzx r32, r8
     o.wb(x0fRR(0u32, (0x90u64 + imm).truncU32(), 0u32, rd).toU64(), 4u64)
-    o.wb(x0fRR(0u32, 0xB6u32, rd, rd).toU64(), 4u64)
+    if ((aux & XB_BYTE) == 0u64) { o.wb(x0fRR(0u32, 0xB6u32, rd, rd).toU64(), 4u64) }
     return
   }
   if (op == X_CMOV) {
@@ -606,8 +699,8 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == X_STARG || op == X_LDARG) {
     val load = op == X_LDARG
     val r = if (load) rd else ra
-    val base = if (load) 5u32 else 4u32
-    val off = if (load) 16u64 + imm else imm
+    val base = 4u32
+    val off = if (load) fr.v[FR_SAVEG] + imm else imm
     if (aux == 0u64) {
       xMemOp(o, 0u64, 1u32, 0u64, if (load) 0x8Bu64 else 0x89u64, r, base, NONE, 0u64, off)
     } else if (aux == 9u64) {

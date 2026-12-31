@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### NatIR on x86-64
+
+- **Wrong code fixed:** a borrow read in a block laid out before the block that computes it was never computed (`clever-solc` built with `-O3` for `linux-x86_64` wrote wrong bytecode). Test: `tests/natir/borrow_order.py`.
+- **Programs take 15% less CPU time** than before (geometric mean of the 23-program suite at `-O2`, and at `-O3` without `clever-solc`, whose earlier `-O3` build was wrong; AMD EPYC 9B45, Zen 5), run 22% fewer instructions, and their files are 24% smaller; the compiler compiles itself 17% faster there. Memory operands, flags of the instruction at hand, byte booleans, loops that end in their test, `rbp` as an ordinary register, and a frame only on the paths that need one (`peep_x64.clvr`, `wrap_x64.clvr`). Against LLVM the mean is 0.84 at `-O2`; without the four programs that gain from vector instructions LLVM was not told to use, it is 1.11.
+- `tests/natir/bench_nat_vs_llvm.py` and `exe_programs.py` run on Linux; `--valgrind` counts instructions where there are no counters.
+
 ## [0.5.0] - 2026-12-30
 
 CleverLang 0.5.0 ships the **unified self-hosted zero-LLVM `clever` CLI** (`bin/clever` + `libexec/clever-lean`), **NatIR v6 Universal-Crown** (beating LLVM `-O2`/`-O3` by 18–19% geomean with full multi-core runtime support and `3.10 s` self-compilation), **in-process `libLLVM` + CGU CAS**, **native `clever lsp` / `fmt` / `check --effects` / `hash` / `script` / `cache`**, **storage-frugal CAS caches**, and fixes for all open compiler/runtime issues. How the parts fit together, and quiet-machine timings: [docs/COMPILE_SPEED_05.md](docs/COMPILE_SPEED_05.md). What is proven: [docs/verification.md](docs/verification.md).
