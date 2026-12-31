@@ -102,7 +102,9 @@ data WrAbi(val arch: U32, val argMask: U64, val calleeMask: U64, val retMask: U6
            val redZone: U32, val stackArgs: U32,
            // the declared stack objects: the bytes at distances objLo + 1 .. objHi below the entry SP
            // (arrays, records and variables whose address the program takes). See wrObjAccess.
-           val objLo: U32, val objHi: U32)
+           val objLo: U32, val objHi: U32,
+           // Low word: pc. High word: linked wipe depth, or zero for a clone handoff.
+           val sites: Buf<U64> = Buf<U64>())
 
 fun wrMaskRange(lo: U32, n: U32): U64 {
   var m = 0u64
@@ -148,6 +150,7 @@ fun wrMaskHas(m: U64, loc: U32): Bool = loc < 64u32 && ((m >> loc.toU64()) & 1u6
 // present. A WE_KEEP effect at the same site, right behind it, adds the callee's keep set: caller-saved
 // registers that hold after the call what they held before it, one bit per location. The callee is
 // checked against the same statements (wrAbiResults / wrAbiKeep), so neither side is taken on trust.
+const WCC_INDIRECT: U32 = 0x80000000u32
 const WCC_PRESENT: U32 = 0x80000000u32
 @noabort(strict)
 fun wccPack(nInt: U32, nVec: U32): U32 = WCC_PRESENT | (nInt & 31u32) | ((nVec & 31u32) << 5u32)
@@ -619,6 +622,15 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
     val e = wrCallEffect(r, t, pc)
     if (e == 0xFFFFFFFFu64) { return wrFail(r, WX_EFFECT, 0u32, 0u32, 0u32) }
     val kind = weKind(weTail(t, e))
+    // Register calls have a distinct site contract. A direct effect cannot
+    // authorize a register call (or conversely), even at the same pc.
+    if (kind == WE_CALL) {
+      val target = weResource(t, e)
+      if (cls == UC_CALLR) {
+        if (target != (WCC_INDIRECT | u.u0) || weOffset(t,e) != wccPack(1u32,0u32) ||
+            wrCallKeep(r,t,e) != 0u64) { return WX_EFFECT }
+      } else if ((target & WCC_INDIRECT) != 0u32) { return WX_EFFECT }
+    }
     // the stack is 16-byte aligned at every call that returns (a declared exit never returns: a
     // frameless leaf may branch-and-link to its trap without a frame)
     val al = if (r.arch == ARCH_X64) { (r.depth + 8u32) & 15u32 } else { r.depth & 15u32 }
@@ -660,6 +672,17 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
   } else if (cls == UC_TRAP) {
     r.ws.term = TERM_EXIT
   } else if (cls == UC_SYS) {
+    if (u.len > 4u32) {
+      val x = r.arch == ARCH_X64
+      val nr = if (x) 0u32 else 8u32
+      if (!wrIsKnown(r,nr) || r.kVal != (if (x) 56u64 else 220u64)) { return WX_EFFECT }
+      val e = wrUse(r,if (x) 6u32 else 1u32,0u32)
+      if (e != WE_OK) { return e }
+      if (x) {
+        for (f in 0u32 until 4u32) { wrSetFlag(r,f,WT_UNDEF) }
+        r.pGen = 0u32
+      }
+    }
     for (l in 0u32 until 64u32) {
       if (wrMaskHas(abi.sysUseMask, l)) {
         val e = wrUse(r, l, 0u32)
@@ -1012,7 +1035,7 @@ fun wrCheck(k: &WeaveContract, code: &Buf<U8>, abi: &WrAbi, t: &WeaveTables, cm:
       val np = wstPlanCount(sh).toU64()
       if (first != planCur) { return wrErr(WX_LAYOUT, step, pc) }
       planCur = planCur + np
-      rdUop(abi.arch, code, pc, end, u)
+      if (abi.sites.len == 0) { rdUop(abi.arch, code, pc, end, u) } else { rdReplay(abi, code, pc, end, u) }
       if (u.cls != wstTpl(sh).toU32() || u.len != wstBytes(sh).toU32() || u.len == 0u32) {
         return wrErr(WX_TEMPLATE, step, pc)
       }

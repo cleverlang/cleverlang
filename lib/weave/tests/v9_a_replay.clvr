@@ -1,0 +1,107 @@
+package weavetest
+
+import nat.*
+import weave.*
+
+// Model both preheader regressions (r12 / xmm6). A use on the zero-trip
+// exit is the control: that reload really is live and must survive.
+partial fun entryLoad(reg: U32, used: Bool): Bool {
+  var mf = newMf()
+  setupX64(mf)
+  mf.regs[MR_NSPILL] = 1
+  mf.spillClass.push(if (reg < 32) 0u8 else 1u8)
+  val pre = mf.beginBlock(0)
+  mf.add(X_LOAD,SH_DEF,reg,NONE,NONE,NONE,0,0xFFFF)
+  mf.endBlock(pre)
+  val guard = mf.beginBlock(1)
+  mf.add(X_JCC,SH_BR,NONE,NONE,NONE,NONE,3,1)
+  val src = if (reg < 32) 6u32 else 32u32
+  mf.add(X_STORE,SH_USE,NONE,src,NONE,NONE,0,0xFFFF)
+  mf.add(if (reg < 32) X_MOV else X_FMOV,SH_MOV,reg,src,NONE,NONE,0,1)
+  mf.endBlock(guard)
+  val body = mf.beginBlock(1)
+  mf.add(X_STORE,SH_USE,NONE,reg,7u32,NONE,0,3)
+  mf.add(X_JMP,SH_BR,NONE,NONE,NONE,NONE,1,0)
+  mf.endBlock(body)
+  val done = mf.beginBlock(0)
+  if (used) { mf.add(X_STORE,SH_USE,NONE,reg,7u32,NONE,0,3) }
+  mf.endBlock(done)
+  mf.slotCopiesX64()
+  mf.gapX(0) != used
+}
+
+// Use the real emitters, then corrupt every byte individually, covering
+// source, displacement, stride, comparison, backedge, clears and return.
+partial fun wipeTest(x: Bool, k: &mut WeaveContract, r: &mut ReplayState): Bool {
+  var m = natNewModule(if (x) 1u64 else 0u64,2)
+  val f = m.newFn(b"entry",T_I64,Buf<U32>())
+  m.fFlags[f.toU64()] = FF_SCRUB
+  var o = newObj()
+  if (x) {
+    var mf = newMf()
+    setupX64(mf)
+    emitEntryExitX(m,mf,o,0,1,0)
+    o.text.push(0xC3)
+  } else {
+    emitEntryExit(m,o,0,1,0)
+    o.w32(0xD65F03C0u32)
+  }
+  wpPut32(o.text,o.fixOff[0],if (x) 0xFFFFFFC0u32 else 0xD2800090u32)
+  var abi = if (x) wrAbiX64(X64_NAT_ARGS,1,0,1,0) else wrAbiA64(1,0,1,0,true)
+  if (x) { abi.argMask = abi.argMask | 1 }
+  abi.sites.push(64u64 << 32u64)
+  val t = wtNew()
+  if (natWeaveVerify(o.text,abi,t,k,r) != 0) { return false }
+  for (i in 0u64 until o.text.len) {
+    o.text[i] = o.text[i] ^ 1u8
+    if (natWeaveVerify(o.text,abi,t,k,r) == 0) { return false }
+    o.text[i] = o.text[i] ^ 1u8
+  }
+  abi.sites[0] = 80u64 << 32u64
+  if (natWeaveVerify(o.text,abi,t,k,r) == 0) { return false }
+  abi.sites[0] = 64u64 << 32u64
+  wrAbiResults(abi,2,0)
+  if (natWeaveVerify(o.text,abi,t,k,r) == 0) { return false }
+  wrAbiResults(abi,1,0)
+  var bad = newObj()
+  if (x) { bad.text.push(0x53) } else { bad.w32(0xD10043FFu32) }
+  abi.sites[0] = abi.sites[0] | bad.text.len
+  bad.text.append(o.text)
+  wrErrClass(natWeaveVerify(bad.text,abi,t,k,r)) == WX_FRAME
+}
+
+partial fun indirectTest(k: &mut WeaveContract, r: &mut ReplayState): Bool {
+  var o = newObj()
+  o.wb(0x08EC8348u64,4)
+  o.wb(0xD7FFu64,2) // call rdi
+  o.wb(0xC308C48348u64,5)
+  val a = wrAbiX64(X64_NAT_ARGS,2,0,1,0)
+  var t = wtNew()
+  if (wrErrClass(natWeaveVerify(o.text,a,t,k,r)) != WX_EFFECT) { return false }
+  wtEffect(t,4,WCC_INDIRECT | 7u32,wccPack(1,0),0,WE_CALL,WM_PLAIN)
+  if (natWeaveVerify(o.text,a,t,k,r) != 0) { return false }
+  o.text[5] = 0xD6 // rsi is also defined but is not the declared target
+  if (wrErrClass(natWeaveVerify(o.text,a,t,k,r)) != WX_EFFECT) { return false }
+  o.text[5] = 0xD7
+  t.effects[2] = wccPack(2,0)
+  wrErrClass(natWeaveVerify(o.text,a,t,k,r)) == WX_EFFECT
+}
+
+partial fun cloneTest(k: &mut WeaveContract, r: &mut ReplayState): Bool {
+  var o = newObj()
+  o.wb(0x38B8,5) // mov eax,56
+  o.wb(0x0875C08548050F,7)
+  o.wb(0x0B0FD1FF5F59ED31,8)
+  o.text.push(0xC3)
+  var a = wrAbiX64(X64_NAT_ARGS,2,0,1,0)
+  val t = wtNew()
+  if (natWeaveVerify(o.text,a,t,k,r) == 0) { return false }
+  a.sites.push(5)
+  if (natWeaveVerify(o.text,a,t,k,r) != 0) { return false }
+  for (i in 1u64 until 20u64) {
+    o.text[i] = o.text[i] ^ 1u8
+    if (natWeaveVerify(o.text,a,t,k,r) == 0) { return false }
+    o.text[i] = o.text[i] ^ 1u8
+  }
+  true
+}

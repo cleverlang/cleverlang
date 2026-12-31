@@ -1654,3 +1654,101 @@ fun rdUop(arch: U32, code: &Buf<U8>, off: U64, end: U64, u: &mut Uop) {
     rdX64(code, off, end, off, u)
   }
 }
+
+// A checked sequence is one instruction for both CFG construction and replay.
+// No edge can enter its interior, including the backedge of a wipe. Match the
+// encodings independently of the emitter. Zero length means a malformed site.
+fun wrBytes(c: &Buf<U8>, at: U64, end: U64, word: U64, n: U64): Bool {
+  if (at + n > end) { return false }
+  for (i in 0u64 until n) {
+    if (c[at+i] != (word >> (8u64*i)).truncU8()) { return false }
+  }
+  true
+}
+
+// The counter starts at SP - depth, advances by 16 per pair of zero
+// stores, and stops exactly at SP. Check every subsequent clear and RET.
+fun wrWipeA(c: &Buf<U8>, p: U64, end: U64, depth: U64, ret: U64): U64 {
+  if (!wrBytes(c,p,end,0xD2800010u64 | ((depth >> 4u64) << 5u64),4u64) ||
+      !wrBytes(c,p+4,end,0xA8817E1FCB3073F0u64,8u64) ||
+      !wrBytes(c,p+12,end,0x54FFFFC1EB3063FFu64,8u64) || wrMaskHas(ret,16u32)) { return 0u64 }
+  var q = p+20
+  for (r in 0u64 until 64u64) {
+    if (r == 16 || (r >= 18 && r < 32) || (r >= 40 && r < 48) || wrMaskHas(ret,r.truncU32())) { continue }
+    val w = if (r < 32) 0xD2800000u64 + r else 0x6F00E400u64 + (r-32)
+    if (!wrBytes(c,q,end,w,4)) { return 0 }
+    q = q+4
+  }
+  if (wrBytes(c,q,end,0xD65F03C0u64,4)) q+4-p else 0u64
+}
+
+fun wrWipeX(c: &Buf<U8>, p: U64, end: U64, depth: U64, ret: U64): U64 {
+  // First non-result GPR, or a saved rbx if all nine are results.
+  var r = 3u64
+  for (i in 0u64 until 9u64) {
+    val g = (0xBA9876120u64 >> (4*i)) & 15
+    if (!wrMaskHas(ret,g.truncU32())) { r = g; break }
+  }
+  var q = p
+  if (r == 3) {
+    if (!wrBytes(c,q,end,0x53,1)) { return 0 }
+    q = q+1
+  }
+  val lo = r & 7
+  val hi = r >> 3
+  // pxor xmm15,xmm15; mov r,-depth; movups [rsp+r],xmm15; add r,16; jne -11
+  if (wrMaskHas(ret,47u32) || !wrBytes(c,q,end,0xFFEF0F4566u64,5) ||
+      !wrBytes(c,q+5,end,0xC0C748u64 + hi + (lo << 16u64),3) ||
+      !wrBytes(c,q+8,end,0u64 -% depth,4) ||
+      !wrBytes(c,q+12,end,0x043C110F44u64 + (hi << 1u64) + (lo << 35u64),5) ||
+      !wrBytes(c,q+17,end,0xF57510C08348u64 + hi + (lo << 16u64),6)) { return 0 }
+  q = q+23
+  if (r == 3) {
+    if (!wrBytes(c,q,end,0x5B,1)) { return 0 }
+    q = q+1
+  }
+  for (i in 0u64 until 9u64) {
+    val g = (0xBA9876120u64 >> (4*i)) & 15
+    if (g == r || wrMaskHas(ret,g.truncU32())) { continue }
+    if (!wrBytes(c,q,end,0xC03148u64 + 5*(g >> 3u64) + ((9*(g & 7)) << 16u64),3)) { return 0 }
+    q = q+3
+  }
+  for (i in 0u64 until 15u64) {
+    if (wrMaskHas(ret,32u32+i.truncU32())) { continue }
+    if (!wrBytes(c,q,end,0xC0EF0F4066u64 + ((i >> 3u64)*1280) + ((9*(i & 7)) << 32u64),5)) { return 0 }
+    q = q+5
+  }
+  if (wrBytes(c,q,end,0xC3,1)) q+1-p else 0u64
+}
+
+// Linux clone returns twice. Only the parent continues in this frame.
+// The child's fresh aligned stack contains {entry, arg}. Check the test,
+// parent skip, frame reset, both pops, call through entry, and terminal trap.
+fun wrClone(c: &Buf<U8>, p: U64, end: U64, arch: U32): U64 {
+  if (arch == ARCH_X64) {
+    if (wrBytes(c,p,end,0x0875C08548050Fu64,7) && wrBytes(c,p+7,end,0x0B0FD1FF5F59ED31u64,8)) { return 15 }
+  } else if (wrBytes(c,p,end,0xB50000C0D4000001u64,8) && wrBytes(c,p+8,end,0xAA1F03FEAA1F03FDu64,8) &&
+             wrBytes(c,p+16,end,0xD63F0020A8C103E1u64,8) && wrBytes(c,p+24,end,0xD4200020u64,4)) { return 28 }
+  0u64
+}
+
+fun rdReplay(a: &WrAbi, c: &Buf<U8>, p: U64, end: U64, u: &mut Uop) {
+  for (i in 0u64 until a.sites.len) {
+    val site = a.sites[i]
+    if (site.truncU32().toU64() != p) { continue }
+    uReset(u)
+    val depth = site >> 32u64
+    if (depth == 0) {
+      u.len = wrClone(c,p,end,a.arch).truncU32()
+      u.cls = UC_SYS
+    } else if (depth >= 64 && depth <= 0xFFFF0 && (depth & 15) == 0 &&
+               (a.calleeMask & a.callKillMask & wrKeepable(a.arch)) == 0) {
+      val n = if (a.arch == ARCH_X64) wrWipeX(c,p,end,depth,a.retMask) else wrWipeA(c,p,end,depth,a.retMask)
+      u.len = n.truncU32()
+      u.cls = UC_RET
+    }
+    if (u.len == 0u32) { u.cls = UC_BAD }
+    return
+  }
+  rdUop(a.arch,c,p,end,u)
+}
