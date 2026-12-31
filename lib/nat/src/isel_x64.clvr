@@ -270,6 +270,7 @@ partial fun Isel.prepareX(&mut this, m: &M, f: U32) {
 
 partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
   sel.prepareX(m, f)
+  sel.xCounterBounds(m, lp)
   sel.regs[IS_FN] = f.toU64()
   sel.regs[IS_FLAGS] = NONE.toU64()
   sel.regs[4u64] = 0u64
@@ -791,6 +792,40 @@ partial fun Isel.xselect(&mut this, m: &M, mf: &mut Mf, i: U32) {
 
 partial fun xSizeLog(t: U8): U64 = sizeLog(t)
 
+// Bound a zero-based i32 counter, including the last header visit. The
+// single backedge can only follow the unsigned < n successor. Its +1
+// therefore produces at most n. Both inputs are zero-extended on x64.
+// rows is selector scratch (used only by row matching on ARM).
+partial fun Isel.xCounterBounds(&mut this, m: &M, lp: &Loops) {
+  this.rows.clear()
+  for (l in 0u64 until lp.header.len) {
+    if (lp.nLatch[l] != 1u32) { continue }
+    val h = lp.header[l]
+    val term = m.bLast[h.toU64()]
+    if (term == NONE || m.iOp[term.toU64()] != O_CBR) { continue }
+    val ti = term.toU64()
+    val cmp = m.iA[ti].toU64()
+    if (m.iOp[cmp] != O_ICMP || !m.isC(m.iB[cmp])) { continue }
+    val cc = m.iImm[cmp]
+    if (cc != CC_ULT && cc != CC_UGE) { continue }
+    val exit = if (cc == CC_ULT) m.iC[ti] else m.iB[ti]
+    if (m.inLoop(lp,l.truncU32(),exit)) { continue }
+    val phi = m.iA[cmp]
+    val p = phi.toU64()
+    if (m.iOp[p] != O_PHI || m.iTy[p] != T_I32 || m.iBlk[p] != h) { continue }
+    val xs = m.iX[p]
+    if (m.listLen(xs) != 4) { continue }
+    val k = if (m.listAt(xs,0) == lp.latch[l]) 0u64 else 2u64
+    if (m.listAt(xs,k) != lp.latch[l]) { continue }
+    val init = m.listAt(xs,3-k)
+    val inc = m.listAt(xs,k+1).toU64()
+    if (!m.isC(init) || m.cv(init) != 0 || m.iOp[inc] != O_ADD || m.iA[inc] != phi ||
+        !m.isC(m.iB[inc]) || m.cv(m.iB[inc]) != 1) { continue }
+    if (this.rows.len == 0) { this.rows = Buf<U32>.zeros(this.vr.len) }
+    this.rows[m.li(p)] = m.cv(m.iB[cmp]).truncU32()
+  }
+}
+
 // address of IR value addr + off: (base, index, scale, disp)
 partial fun Isel.xaddr(&mut this, m: &M, mf: &mut Mf, addr: U32, off0: U64, out: &mut Buf<U64>) {
   var base = addr
@@ -810,7 +845,7 @@ partial fun Isel.xaddr(&mut this, m: &M, mf: &mut Mf, addr: U32, off0: U64, out:
     for (side in 0u64 until 2u64) {
       if (!found) {
         val yi = y.toU64()
-        if ((m.iOp[yi] == O_SHL || m.iOp[yi] == O_MUL) && this.isConst(m, m.iB[yi])) {
+        if (m.iTy[yi] == T_I64 && (m.iOp[yi] == O_SHL || m.iOp[yi] == O_MUL) && this.isConst(m, m.iB[yi])) {
           val cv = this.cval(m, m.iB[yi])
           var s = 9u64
           if (m.iOp[yi] == O_SHL && cv <= 3u64) { s = cv }
@@ -837,13 +872,74 @@ partial fun Isel.xaddr(&mut this, m: &M, mf: &mut Mf, addr: U32, off0: U64, out:
       scale = 0u64
     }
   }
-  val rb = this.xreg(m, mf, base)
+  // Fold in the arithmetic width of the address. Crossing a zext
+  // additionally requires proof that the narrower sum cannot wrap.
+  val slot = m.iOp[base.toU64()] == O_SLOTADDR
+  var anchor = 0u64
+  if (idx != NONE) {
+    val outer = idx.toU64()
+    val narrow = m.iOp[outer] == O_ZEXT && m.iTy[m.iA[outer].toU64()] == T_I32
+    val vi = if (narrow) m.iA[outer].toU64() else outer
+    val op = m.iOp[vi]
+    // Keep a shared update (in particular a backedge value) in its
+    // register. Reopening the old index across a call for just one
+    // addressing use extends its live range without saving the add.
+    val single = this.uses[m.li(vi)] == 1u32
+    if ((narrow || (m.iTy[vi] == T_I64 && (slot || single))) &&
+        (op == O_ADD || op == O_SUB) && this.isConst(m,m.iB[vi])) {
+      val c = this.cval(m,m.iB[vi])
+      val bias = if (op == O_SUB) 0u64 -% c else c
+      val disp = off +% (bias << scale)
+      val limit = if (narrow && this.rows.len != 0) this.rows[m.li(m.iA[vi].toU64())].toU64() else 0u64
+      if ((!narrow || (limit != 0 && op == O_ADD && c <= 0xFFFFFFFFu64-limit)) && xFits32(disp)) {
+        if (!slot || disp < m.sSize[m.iImm[base.toU64()]]) {
+          idx = m.iA[vi]
+          off = disp
+        } else if (disp >= 0xFFFFFFFFFFFFFFC0u64 && m.sSize[m.iImm[base.toU64()]] >= 64) {
+          // An indexed frame access must still name its object at
+          // index zero. Share one adjusted index for the preceding
+          // 64-byte window, leaving only nonnegative displacements.
+          anchor = 0u64 -% (64u64 >> scale)
+          idx = m.iA[vi]
+          off = disp +% 64
+        }
+      }
+    }
+  }
+  var rb = this.xreg(m, mf, base)
+  var ri = if (idx == NONE) NONE else this.xreg(m,mf,idx)
+  if (slot && idx != NONE) {
+    // Localize the frame base. A long-lived, rematerializable address
+    // can otherwise turn into a separate LEA at every use. Reuse only
+    // pure addresses in this block, never a load or a stored value.
+    val start = mf.bStart[mf.bStart.len-1].toU64()
+    val id = m.iImm[base.toU64()]
+    var j = mf.mOp.len
+    var local = NONE
+    var adj = NONE
+    while (j > start && mf.mOp.len-j < 96) {
+      j = j-1
+      if (isCallShape(mf.mShape[j]) || mf.mShape[j] == SH_SYS) { break }
+      if (mf.mOp[j] == X_SLOTADDR && mf.mImm[j] == id) { local = mf.mD[j] }
+      if (anchor != 0 && mf.mOp[j] == X_LEA && mf.mA[j] == ri && mf.mB[j] == NONE &&
+          mf.mImm[j] == anchor && mf.mAux[j] == 1) { adj = mf.mD[j] }
+    }
+    if (local == NONE) {
+      local = mf.newVreg(0)
+      this.xdef(mf,X_SLOTADDR,local,NONE,id,0)
+    }
+    rb = local
+    if (anchor != 0) {
+      if (adj == NONE) {
+        adj = mf.newVreg(0)
+        this.xdef(mf,X_LEA,adj,ri,anchor,1)
+      }
+      ri = adj
+    }
+  }
   out.clear()
   out.push(rb.toU64())
-  if (idx == NONE) { out.push(NONE.toU64()) } else {
-    val ri = this.xreg(m, mf, idx)
-    out.push(ri.toU64())
-  }
+  out.push(ri.toU64())
   out.push(scale)
   out.push(off)
 }

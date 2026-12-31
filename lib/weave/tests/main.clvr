@@ -105,12 +105,14 @@ partial fun natTarget(out: &mut Out, clock: &mut Clock, tg: U64, k: &mut WeaveCo
   // wrong spill slot: a spill of the 18-live-value unit goes to the wrong frame slot
   val a64 = tg == 0u64
   val abi = natWeaveUnit(m, o, m.findFn(b"w_spill").toU64(), tg, bytes, t)
-  val site = if (a64) { wpGet32(bytes, 0x4Cu64) == 0xA90823F0u32 } else { wpGet32(bytes, 0x45u64) == 0x38244489u32 }
-  if (a64) { wpPut32(bytes, 0x4Cu64, 0xA90423F0u32) }   // stp x16, x8, [sp, #0x80] -> [sp, #0x40] (the save of x27, x28)
-  else { put8(bytes, 0x48u64, 0x40u8) }                 // mov [rsp + 0x38], rax -> [rsp + 0x40]
+  // IPRA now keeps all the ARM temporaries across w_leaf. Misplace
+  // a callee save there, and the first scalar spill on x86-64.
+  val site = if (a64) { wpGet32(bytes, 12u64) == 0xA9015BF5u32 } else { wpGet32(bytes, 22u64) == 0x60244489u32 }
+  if (a64) { wpPut32(bytes, 12u64, 0xA9025BF5u32) }  // stp x21, x22, [sp, #16] -> [sp, #32]
+  else { put8(bytes, 25u64, 104u8) }                // mov [rsp + 96], rax -> [rsp + 104]
   val res = natWeaveVerify(bytes, abi, t, k, r)
   bugs = bugs + expectBug(out, abi.arch, b"planted: wrong spill slot (nat w_spill)", site, res, r, WX_SPILL,
-                          if (a64) { 32u64 } else { 112u64 }, if (a64) { 40u64 } else { 47u64 })
+                          if (a64) { 48u64 } else { 104u64 }, 33u64)
   true
 }
 
@@ -138,6 +140,11 @@ partial fun main(io: Io): U8 {
   // ---- optimizer bugs planted in real final bytes -------------------------------------------
   out.println(b"weave stage 2: planted bugs in real lib/ssa bytes")
   var bugs = 0u64
+  if (!addressTests()) { out.println(b"FAIL biased addresses"); bugs = bugs+1 }
+  if (!entryLoad(12,false) || !entryLoad(38,false) || !entryLoad(12,true) || !entryLoad(38,true)) { out.println(b"FAIL loop entry reload"); bugs = bugs+1 }
+  if (!wipeTest(true,k,r) || !wipeTest(false,k,r)) { out.println(b"FAIL bounded wipe"); bugs = bugs+1 }
+  if (!cloneTest(k,r)) { out.println(b"FAIL clone handoff"); bugs = bugs+1 }
+  if (!indirectTest(k,r)) { out.println(b"FAIL indirect call"); bugs = bugs+1 }
   for (arch in 0u32 until 2u32) {
     val sa = if (arch == ARCH_A64) { SSA_ARCH_ARM64 } else { SSA_ARCH_X64 }
     val a64 = arch == ARCH_A64
