@@ -422,9 +422,309 @@ partial fun M.maySlot(&this, p: U32, s: U64): Bool {
   !(op == O_PARAM || (op == O_GADDR && !this.isMutGlobal(this.rootOf(p))))
 }
 
+// ---- zeros that nobody sees ----
+//
+// A function fills all its locals at the start (after inlining, those of its callees too), most of which are
+// written again before they are used, or not used at all on the way taken. A backward walk finds the bytes that
+// may still be read after such a write:
+//
+//   * a load reads its bytes, a copy its source; a store, fill or copy of a constant range writes its target;
+//   * any other use of an address in the slot (a call, a phi, a sum with an index, a store of the address) reads
+//     the whole slot, and nothing is known of a slot after such a use: what may be written behind one stays;
+//   * nothing is read at a return or a trap.
+//
+// Only constants go, and only while the slot had no other value on any way there (a forward walk): zeros that wipe
+// something stay. So does all that a function writes that is marked for secrets.
+const INIT_BYTES: U64 = 4096u64    // the most bytes of slots in one function
+const INIT_KEEP: U64 = 8u64        // a fill with at most this many words left becomes stores
+
+data Init(
+  val at: Buf<U32>,      // per value (local number): the slot that it is an address in + 1, and where
+  val off: Buf<U64>,
+  val first: Buf<U64>,   // per slot: its first bit, and its size (0: not looked at)
+  val size: Buf<U64>
+)
+
+// a range of bits in a set: on or off
+partial fun bitsPut(s: &mut Buf<U64>, base: U64, lo: U64, n: U64, on: Bool) {
+  var p = lo
+  while (p < lo + n) {
+    val w = base + p / 64u64
+    val from = p % 64u64
+    val room = 64u64 - from
+    val m = if (lo + n - p < room) lo + n - p else room
+    val mask = (if (m == 64u64) 0xFFFFFFFFFFFFFFFFu64 else (1u64 << m) - 1u64) << from
+    s[w] = if (on) s[w] | mask else s[w] & ~mask
+    p = p + m
+  }
+}
+partial fun bitsAny(s: &Buf<U64>, lo: U64, n: U64): Bool {
+  for (p in lo until lo + n) { if (((s[p / 64u64] >> (p % 64u64)) & 1u64) != 0u64) { return true } }
+  false
+}
+
+// the slot of address v + 1 (0: none that is looked at)
+partial fun M.initSlot(&this, z: &Init, v: U32): U64 {
+  if (v == NONE) { return 0u64 }
+  val l = this.li(v.toU64())
+  if (l < z.at.len) z.at[l].toU64() else 0u64
+}
+
+// The bytes that instruction i writes for sure: (slot + 1, offset, count); slot 0: none
+partial fun M.initWrites(&this, z: &Init, i: U32): (U64, U64, U64) {
+  val ii = i.toU64()
+  var to = NONE
+  var at = 0u64
+  var n = 0u64
+  if (this.iOp[ii] == O_STORE) {
+    to = this.iB[ii]
+    at = this.iImm[ii]
+    n = tySize(this.iTy[this.iA[ii].toU64()])
+  } else if (this.memCall(i) != 0u64) {
+    val c = this.listAt(this.iX[ii], 2u64)
+    to = this.listAt(this.iX[ii], 0u64)
+    n = if (this.isC(c)) this.cv(c) else 0u64
+  }
+  val sl = this.initSlot(z, to)
+  if (sl == 0u64 || n == 0u64) { return (0u64, 0u64, 0u64) }
+  val lo = z.off[this.li(to.toU64())] +% at
+  val size = z.size[sl - 1u64]
+  if (lo >= size || size - lo < n) { return (0u64, 0u64, 0u64) }
+  (sl, lo, n)
+}
+
+// the effect of i on the set of bytes that are read later, seen backwards
+partial fun M.initBack(&this, z: &Init, i: U32, uses: &Buf<U32>, s: &mut Buf<U64>, base: U64, ops: &mut Buf<U32>) {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  val (w, lo, n) = this.initWrites(z, i)
+  if (w != 0u64) { bitsPut(s, base, z.first[w - 1u64] + lo, n, false) }
+  val kind = if (op == O_CALL && uses[this.li(ii)] == 0u32) this.memCall(i) else 0u64
+  this.operandsInto(i, ops)
+  for (j in 0u64 until ops.len) {
+    val sl = this.initSlot(z, ops[j])
+    if (sl == 0u64) { continue }
+    val size = z.size[sl - 1u64]
+    var from = 0u64
+    var len = size
+    if (op == O_LOAD) {
+      from = z.off[this.li(ops[j].toU64())] +% this.iImm[ii]
+      len = tySize(this.iTy[ii])
+    } else if (op == O_STORE && this.iB[ii] == ops[j] && this.iA[ii] != ops[j]) {
+      len = 0u64
+    } else if (kind != 0u64 && j == 0u64) {
+      len = 0u64
+    } else if (kind == 2u64 && j == 1u64 && this.isC(ops[2u64])) {
+      from = z.off[this.li(ops[j].toU64())]
+      len = this.cv(ops[2u64])
+    } else if (this.initSlot(z, i) != 0u64) {
+      len = 0u64             // another address in the slot
+    }
+    if (from > size || size - from < len) {
+      from = 0u64
+      len = size
+    }
+    if (len != 0u64) { bitsPut(s, base, z.first[sl - 1u64] + from, len, true) }
+  }
+}
+
+partial fun M.unseenZeros(&mut this, f: U32): U64 {
+  if (this.isRtFn(f) || (this.fFlags[f.toU64()] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { return 0u64 }
+  // the slots that constants are written to
+  val ns = this.fNS[f.toU64()].toU64()
+  if (ns == 0u64) { return 0u64 }
+  val nl = this.nLoc(f)
+  var z = Init(Buf<U32>.zeros(nl), Buf<U64>.zeros(nl), Buf<U64>.zeros(ns), Buf<U64>.zeros(ns))
+  var bits = 0u64
+  var i = NONE
+  val bs = this.liveBlocks(f)
+  for (k in 0u64 until bs.len) {
+    i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      var a = NONE
+      if (this.iOp[ii] == O_STORE && this.isC(this.iA[ii])) { a = this.iB[ii] }
+      else if (this.memCall(i) == 1u64) { a = this.listAt(this.iX[ii], 0u64) }
+      while (a != NONE && this.iOp[a.toU64()] == O_ADD && this.isC(this.iB[a.toU64()])) { a = this.iA[a.toU64()] }
+      if (a != NONE && this.iOp[a.toU64()] == O_SLOTADDR) {
+        val sl = this.sLoc[this.iImm[a.toU64()]].toU64()
+        val size = this.sSize[this.iImm[a.toU64()]]
+        if (z.size[sl] == 0u64 && size <= INIT_BYTES - bits) {
+          z.first[sl] = bits
+          z.size[sl] = size
+          bits = bits + size
+        }
+      }
+      i = this.iNext[ii]
+    }
+  }
+  if (bits == 0u64) { return 0u64 }
+  var c = newCfg()
+  this.computeCfg(f, c)
+  // addresses in them (an address is defined before its uses in this order)
+  for (k in 0u64 until c.rpo.len) {
+    i = this.bFirst[c.rpo[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val l = this.li(ii)
+      if (this.iOp[ii] == O_SLOTADDR) {
+        val sl = this.sLoc[this.iImm[ii]]
+        if (z.size[sl.toU64()] != 0u64) { z.at[l] = sl + 1u32 }
+      } else if (this.iOp[ii] == O_ADD && this.isC(this.iB[ii]) && this.initSlot(z, this.iA[ii]) != 0u64) {
+        z.at[l] = z.at[this.li(this.iA[ii].toU64())]
+        z.off[l] = z.off[this.li(this.iA[ii].toU64())] +% this.cv(this.iB[ii])
+      }
+      i = this.iNext[ii]
+    }
+  }
+  // what is read later, at the start of each block. The effect of a block only needs its instructions with
+  // an operand in a slot
+  val uses = this.useCounts(f)
+  val ws = (bits + 63u64) / 64u64
+  var acts = Buf<U32>()
+  var from = Buf<U32>.zeros(c.rpo.len + 1u64)
+  var ops = Buf<U32>()
+  for (k in 0u64 until c.rpo.len) {
+    from[k] = acts.len.truncU32()
+    i = this.bFirst[c.rpo[k].toU64()]
+    while (i != NONE) {
+      this.operandsInto(i, ops)
+      var some = false
+      for (j in 0u64 until ops.len) { if (this.initSlot(z, ops[j]) != 0u64) { some = true } }
+      if (some) { acts.push(i) }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  from[c.rpo.len] = acts.len.truncU32()
+  var live = Buf<U64>.zeros(ws * c.rpo.len)
+  var s = Buf<U64>.zeros(ws)
+  var again = true
+  while (again) {
+    again = false
+    var k = c.rpo.len
+    while (k > 0u64) {
+      k = k - 1u64
+      for (w in 0u64 until ws) { s[w] = 0u64 }
+      for (q in 0u64 until 2u64) {
+        val x = this.succAt(c.rpo[k], q)
+        if (x != NONE) {
+          val at = c.rpoIdx[this.lb(x.toU64())].toU64() * ws
+          for (w in 0u64 until ws) { s[w] = s[w] | live[at + w] }
+        }
+      }
+      var a = from[k + 1u64].toU64()
+      while (a > from[k].toU64()) {
+        a = a - 1u64
+        this.initBack(z, acts[a], uses, s, 0u64, ops)
+      }
+      for (w in 0u64 until ws) {
+        if (live[k * ws + w] != s[w]) {
+          live[k * ws + w] = s[w]
+          again = true
+        }
+      }
+    }
+  }
+  // forwards: the slots that may have had another value, or are known elsewhere, at the start of each block
+  val sw = (ns + 63u64) / 64u64
+  var had = Buf<U64>.zeros(sw * c.rpo.len)
+  var h = Buf<U64>.zeros(sw)
+  again = true
+  while (again) {
+    again = false
+    for (k in 0u64 until c.rpo.len) {
+      for (w in 0u64 until sw) { h[w] = had[k * sw + w] }
+      for (a in from[k].toU64() until from[k + 1u64].toU64()) { this.initSpoils(z, acts[a], uses, h, ops) }
+      for (q in 0u64 until 2u64) {
+        val x = this.succAt(c.rpo[k], q)
+        if (x != NONE) {
+          val at = c.rpoIdx[this.lb(x.toU64())].toU64() * sw
+          for (w in 0u64 until sw) {
+            if ((h[w] & ~had[at + w]) != 0u64) {
+              had[at + w] = had[at + w] | h[w]
+              again = true
+            }
+          }
+        }
+      }
+    }
+  }
+  // and backwards through each block, dropping what nobody reads
+  var n = 0u64
+  var before = Buf<U8>()        // per instruction of the block: is its slot still without another value?
+  for (k in 0u64 until c.rpo.len) {
+    val lo0 = from[k].toU64()
+    var a = from[k + 1u64].toU64()
+    if (a == lo0) { continue }
+    before.clear()
+    for (w in 0u64 until sw) { h[w] = had[k * sw + w] }
+    var some = false
+    for (j in lo0 until a) {
+      val (sl, lo, len) = this.initWrites(z, acts[j])
+      val clean = sl != 0u64 && this.plainWrite(acts[j], uses) && !bitsAny(h, sl - 1u64, 1u64)
+      before.push(if (clean) 1u8 else 0u8)
+      if (clean) { some = true }
+      this.initSpoils(z, acts[j], uses, h, ops)
+    }
+    if (!some) { continue }
+    for (w in 0u64 until ws) { s[w] = 0u64 }
+    for (q in 0u64 until 2u64) {
+      val x = this.succAt(c.rpo[k], q)
+      if (x != NONE) {
+        val at = c.rpoIdx[this.lb(x.toU64())].toU64() * ws
+        for (w in 0u64 until ws) { s[w] = s[w] | live[at + w] }
+      }
+    }
+    while (a > lo0) {
+      a = a - 1u64
+      if (before[a - lo0] == 1u8 && this.dropUnseen(z, acts[a], s)) { n = n + 1u64 }
+      else { this.initBack(z, acts[a], uses, s, 0u64, ops) }
+    }
+  }
+  n
+}
+
+// does x only write a constant?
+partial fun M.plainWrite(&this, x: U32, uses: &Buf<U32>): Bool {
+  val xi = x.toU64()
+  if (this.iOp[xi] == O_STORE) { return this.isC(this.iA[xi]) }
+  this.memCall(x) == 1u64 && uses[this.li(xi)] == 0u32 && this.isC(this.listAt(this.iX[xi], 1u64)) && this.isC(this.listAt(this.iX[xi], 2u64))
+}
+
+// the slots that x gives another value than a constant, or whose address it hands on
+partial fun M.initSpoils(&this, z: &Init, x: U32, uses: &Buf<U32>, h: &mut Buf<U64>, ops: &mut Buf<U32>) {
+  if (this.iOp[x.toU64()] == O_LOAD || this.plainWrite(x, uses) || this.initSlot(z, x) != 0u64) { return }
+  this.operandsInto(x, ops)
+  for (j in 0u64 until ops.len) {
+    val sl = this.initSlot(z, ops[j])
+    if (sl != 0u64) { bitsPut(h, 0u64, sl - 1u64, 1u64, true) }
+  }
+}
+
+// Remove the constant write x, or most of a fill, if the bytes are not in s, those that are read later. True if
+// that is done, and then s holds before x as well.
+partial fun M.dropUnseen(&mut this, z: &Init, x: U32, s: &mut Buf<U64>): Bool {
+  val (sl, lo, len) = this.initWrites(z, x)
+  val b0 = z.first[sl - 1u64] + lo
+  if (!bitsAny(s, b0, len)) {
+    this.remove(x)
+    return true
+  }
+  if (this.iOp[x.toU64()] == O_STORE || len % 8u64 != 0u64 || lo % 8u64 != 0u64) { return false }
+  var left = 0u64
+  for (q in 0u64 until len / 8u64) { if (bitsAny(s, b0 + 8u64 * q, 8u64)) { left = left + 1u64 } }
+  if (left > INIT_KEEP || left * 2u64 > len / 8u64) { return false }
+  val to = this.listAt(this.iX[x.toU64()], 0u64)
+  val v = this.fillConst(x, T_I64, this.cv(this.listAt(this.iX[x.toU64()], 1u64)))
+  for (q in 0u64 until len / 8u64) { if (bitsAny(s, b0 + 8u64 * q, 8u64)) { val w = this.accessAt(x, T_I64, to, 8u64 * q, v) } }
+  bitsPut(s, 0u64, b0, len, false)
+  this.remove(x)
+  true
+}
+
 // drop the fills that are written over, and make the small fills and copies loads and stores
 partial fun M.expandMem(&mut this, f: U32): U64 {
-  var n = 0u64
+  var n = this.unseenZeros(f)
   var uses = Buf<U32>()
   val fillMost = if (this.regs[R_TARGET] == 1u64) SMALL_FILL_X64 else SMALL_FILL
   val bs = this.liveBlocks(f)
