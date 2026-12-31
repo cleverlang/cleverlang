@@ -421,6 +421,7 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
       falls = op != A_B && op != A_JTE && op != A_RET && op != A_TAIL && op != A_TRAPCALL
     }
   }
+  if (post) { mf.testBelowA64() }
   // shrink-wrap callee-saved FP/vector registers (`q8..q15`) into a cold single-entry dominated region
   var swSave = NONE
   var swInD = Buf<U8>()
@@ -2386,4 +2387,53 @@ partial fun nextLiveCount(mf: &Mf, b: U64): U64 {
 }
 partial fun Mf.copyInst(&mut this, i: U64) {
   val z = this.add(this.mOp[i], this.mShape[i], this.mD[i], this.mA[i], this.mB[i], this.mC[i], this.mImm[i], this.mAux[i])
+}
+
+// ---- loops that end in their test ----
+// A block that jumps back to a short block of nothing but a test makes the test itself:
+//   h: cmp; b.hs out; x: ..; b h   ->   h: cmp; b.hs out; x: ..; cmp; b.lo x; b out
+// A copy of instructions with the same registers, so this needs no more than the branches to be right.
+const TB_MAX: U64 = 3u64     // instructions of a test before its branch
+partial fun Mf.testBelowA64(&mut this) {
+  val nb = this.bStart.len
+  for (b in 1u64 until nb) {
+    if (this.bEnd[b] == this.bStart[b] || this.bDepth[b] == 0u32) { continue }
+    var last = this.bEnd[b].toU64() - 1u64
+    while (last > this.bStart[b].toU64() && noopA64(this, last)) { last = last - 1u64 }
+    if (this.mOp[last] != A_B || this.mImm[last] > b) { continue }
+    val h = this.mImm[last]
+    var test = NONE.toU64()
+    var n = 0u64
+    var ok = true
+    for (i in this.bStart[h].toU64() until this.bEnd[h].toU64()) {
+      if (!noopA64(this, i)) {
+        val op = this.mOp[i]
+        if (test != NONE.toU64()) { ok = false }
+        else if (isCondA64(op)) { test = i }
+        else if (op == A_CMP || op == A_CMPI || op == A_CCMP || op == A_TSTI || op == A_MOVI) { n = n + 1u64 }
+        else { ok = false }
+      }
+    }
+    if (!ok || test == NONE.toU64() || n > TB_MAX) { continue }
+    // where h goes on
+    var x = h + 1u64
+    while (x < nb && nextLiveCount(this, x) == 0u64) { x = x + 1u64 }
+    val out = this.mImm[test]
+    if (x >= nb || out == x || out >= nb) { continue }
+    val from = this.bStart[b].toU64()
+    val c0 = this.bStart[h].toU64()
+    val y = this.beginBlock(this.bDepth[b])
+    for (i in from until last) { if (this.mOp[i] != 0u8) { this.copyInst(i) } }
+    for (i in c0 until test) { if (!noopA64(this, i)) { this.copyInst(i) } }
+    this.copyInst(test)
+    val t = this.mOp.len - 1u64
+    invertA64(this, t)
+    this.mImm[t] = x
+    // (straight on when that is where the loop leaves to)
+    var nxt = b + 1u64
+    while (nxt < nb && nextLiveCount(this, nxt) == 0u64) { nxt = nxt + 1u64 }
+    if (out > nxt || out <= b) { val z = this.add(A_B, SH_BR, NONE, NONE, NONE, NONE, out, 0u64) }
+    this.endBlock(y)
+    this.replaceBlock(b)
+  }
 }
