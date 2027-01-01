@@ -9,6 +9,93 @@ package nat
 
 const UNROLL_MAX_TRIP: U64 = 64u64
 const UNROLL_BUDGET: U64 = 1600u64
+const UNROLL_LOCAL_BUDGET: U64 = 3000u64
+
+// Recognize slot + (iv - distance) * width, the form left by simplify.
+// A zero distance is the advancing store, a positive one reads a previous
+// element. This is only a profitability test, never a reason to drop a check.
+partial fun M.unrollSlot(&this, addr: U32, phi: U32, width: U64, distance: &mut U64): U32 {
+  val a = addr.toU64()
+  if (this.iOp[a] != O_ADD || this.iTy[a] != T_I64) { return NONE }
+  var slot = this.iA[a]
+  var x = this.iB[a]
+  if (this.iOp[slot.toU64()] != O_SLOTADDR) {
+    slot = this.iB[a]
+    x = this.iA[a]
+  }
+  if (this.iOp[slot.toU64()] != O_SLOTADDR) { return NONE }
+  if (width != 1u64) {
+    val xi = x.toU64()
+    val op = this.iOp[xi]
+    if ((op != O_SHL && op != O_MUL) || !this.isC(this.iB[xi])) { return NONE }
+    val k = this.cv(this.iB[xi])
+    if (op == O_SHL && k >= 64u64) { return NONE }
+    val scale = if (op == O_SHL) 1u64 << k else k
+    if (scale != width) { return NONE }
+    x = this.iA[xi]
+  }
+  distance = 0u64
+  if (this.iOp[x.toU64()] == O_SUB && this.isC(this.iB[x.toU64()])) {
+    distance = this.cv(this.iB[x.toU64()])
+    x = this.iA[x.toU64()]
+  }
+  if (x == phi) slot else NONE
+}
+
+// A small fixed slot with a straight-line prefix and a loop writing the
+// entire suffix. Constant offsets expose store forwarding across iterations
+// and make an initial fill redundant even if later users still need memory.
+partial fun M.unrollLocal(&this, iv: &Iv, start: U64, end: U64): Bool {
+  val phi = iv.v[IV_PHI]
+  if (this.iTy[phi.toU64()] != T_I64 || start == 0u64 || end > SROA_BYTES) { return false }
+  var slot = NONE
+  var ty = T_VOID
+  var reuse = 0u64
+  var stored = false
+  var i = this.bFirst[iv.v[IV_BODY].toU64()]
+  while (i != NONE) {
+    val j = i.toU64()
+    val op = this.iOp[j]
+    if (wmemBarrier(op)) { return false }
+    if (op == O_LOAD || op == O_STORE) {
+      if (stored || this.iImm[j] != 0u64) { return false }
+      val load = op == O_LOAD
+      val t = if (load) this.iTy[j] else this.iTy[this.iA[j].toU64()]
+      val addr = if (load) this.iA[j] else this.iB[j]
+      var d = 0u64
+      val p = this.unrollSlot(addr, phi, tySize(t), d)
+      if (p == NONE || (slot != NONE && (p != slot || t != ty))) { return false }
+      if (load) {
+        if (d == 0u64 || d > start) { return false }
+        if (d < end - start) { reuse += 1u64 }
+      } else {
+        if (d != 0u64) { return false }
+        stored = true
+      }
+      slot = p
+      ty = t
+    }
+    i = this.iNext[j]
+  }
+  // Require at least two loads that can forward from earlier iterations.
+  if (!stored || reuse < 2u64) { return false }
+  val width = tySize(ty)
+  val size = this.sSize[this.iImm[slot.toU64()]]
+  if (width == 0u64 || size > SROA_BYTES || size != width * end) { return false }
+  // The preheader must already define every seed element.
+  var seen = Buf<U8>.zeros(start)
+  i = this.bFirst[iv.v[IV_PRE].toU64()]
+  while (i != NONE) {
+    val j = i.toU64()
+    if (this.iOp[j] == O_STORE && this.iB[j] == slot && this.iTy[this.iA[j].toU64()] == ty) {
+      val off = this.iImm[j]
+      if (off % width == 0u64 && off / width < start) { seen[off / width] = 1u8 }
+    }
+    i = this.iNext[j]
+  }
+  for (q in 0u64 until start) { if (seen[q] == 0u8) { return false } }
+  true
+}
 
 partial fun M.unrollLoops(&mut this, f: U32): U64 {
   if (this.isRtFn(f)) { return 0u64 }
@@ -88,7 +175,8 @@ partial fun M.unrollLoop(&mut this, f: U32, lp: &Loops, l: U32, iv: &Iv): Bool {
     bodyN = bodyN + 1u64
     i = this.iNext[i.toU64()]
   }
-  if (bodyN * trip > UNROLL_BUDGET) { return false }
+  val cost = bodyN * trip
+  if (cost > UNROLL_BUDGET && (cost > UNROLL_LOCAL_BUDGET || !this.unrollLocal(iv, s0, e0))) { return false }
   // straight-line copies in a new block
   val u = this.newBlock(f)
   var cur = Buf<U32>()          // current value of each header phi
