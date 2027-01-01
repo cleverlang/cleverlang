@@ -1,0 +1,195 @@
+// Programs for three things lib/nat does on x86-64 only: graph coloring for functions that are one long block
+// (elf64.clvr, Mf.straightX), two tests in front of a loop as two branches (opt_sched.clvr, M.splitGuards), and
+// the weight of a crowded loop behind many early returns (regalloc_fast.clvr, Mf.crowdedLoops).
+// main prints one value for each function; v10_f3_alloc.py compares them with Python and the levels with each other.
+import std.io.*
+
+fun mix(h: U64, x: U64): U64 = (h ^ x) *% 0x100000001b3u64 ^ (h >> 29u64)
+
+// ---- one long block ----
+fun qr(a: &mut U32, b: &mut U32, c: &mut U32, d: &mut U32) {
+  a = a +% b
+  d = rotl(d ^ a, 16u32)
+  c = c +% d
+  b = rotl(b ^ c, 12u32)
+  a = a +% b
+  d = rotl(d ^ a, 8u32)
+  c = c +% d
+  b = rotl(b ^ c, 7u32)
+}
+partial fun double(x: &mut Array<U32, 16>) {
+  var x0 = x[0]; var x1 = x[1]; var x2 = x[2]; var x3 = x[3]
+  var x4 = x[4]; var x5 = x[5]; var x6 = x[6]; var x7 = x[7]
+  var x8 = x[8]; var x9 = x[9]; var x10 = x[10]; var x11 = x[11]
+  var x12 = x[12]; var x13 = x[13]; var x14 = x[14]; var x15 = x[15]
+  for (r in 0u64 until 10u64) {
+    qr(x0, x4, x8, x12)
+    qr(x1, x5, x9, x13)
+    qr(x2, x6, x10, x14)
+    qr(x3, x7, x11, x15)
+    qr(x0, x5, x10, x15)
+    qr(x1, x6, x11, x12)
+    qr(x2, x7, x8, x13)
+    qr(x3, x4, x9, x14)
+  }
+  x[0] = x[0] +% x0; x[1] = x[1] +% x1; x[2] = x[2] +% x2; x[3] = x[3] +% x3
+  x[4] = x[4] +% x4; x[5] = x[5] +% x5; x[6] = x[6] +% x6; x[7] = x[7] +% x7
+  x[8] = x[8] +% x8; x[9] = x[9] +% x9; x[10] = x[10] +% x10; x[11] = x[11] +% x11
+  x[12] = x[12] +% x12; x[13] = x[13] +% x13; x[14] = x[14] +% x14; x[15] = x[15] +% x15
+}
+// with a result, more parameters than there are registers for them, and shifts by what is in a register
+fun step(a: &mut U64, b: &mut U64, c: &mut U64, d: &mut U64, k: U64) {
+  a = (a +% rotl(b, c & 63u64)) ^ d
+  d = (d *% 0x9E3779B97F4A7C15u64) +% (a >> 7u64)
+  b = b ^ (a +% k)
+  c = rotl(c +% b, 29u64) -% d
+}
+partial fun longWay(p0: U64, p1: U64, p2: U64, p3: U64, p4: U64, p5: U64, p6: U64, p7: U64, p8: U64): U64 {
+  var a = p0
+  var b = p1
+  var c = p2
+  var d = p3
+  var e = p4
+  var f = p5
+  var g = p6
+  var h = p7
+  for (r in 0u64 until 8u64) {
+    step(a, b, c, d, p8 +% r)
+    step(e, f, g, h, p0 ^ r)
+    step(a, f, c, h, p4 +% r)
+    step(e, b, g, d, p6 ^ r)
+  }
+  a ^ b ^ c ^ d ^ e ^ f ^ g ^ h
+}
+
+// ---- two tests in front of a loop ----
+partial fun both(n: U64, m: U64): U64 {
+  var i = 0u64
+  var j = m
+  var s = 7u64
+  while (i < n && j > 3u64) {
+    s = mix(s, i +% j)
+    if ((s & 3u64) == 0u64) { j = j - 2u64 } else { j = j - 1u64 }
+    i = i + 1u64
+  }
+  mix(mix(s, i), j)                    // (every one of them comes from either test)
+}
+partial fun either(n: U64, m: U64): U64 {
+  var i = 0u64
+  var j = m
+  var s = 9u64
+  while (!(i == n || j == 0u64)) {
+    s = mix(s, j)
+    i = i + 1u64
+    j = j >> (s & 1u64)
+  }
+  mix(mix(s, i), j)
+}
+partial fun tight(n: U64, m: U64): U64 {       // the loop is one block
+  var i = 0u64
+  var j = 1u64
+  while (i < n && j < m) { i = i + 1u64; j = j +% (j >> 1u64) +% 1u64 }
+  i * 1000000u64 +% j
+}
+partial fun nested(n: U64, m: U64): U64 {
+  var s = 1u64
+  var i = 0u64
+  while (i < n && s != 0u64) {
+    var j = i
+    while (j < m && (s & 31u64) != 5u64) { s = mix(s, j); j = j + 1u64 }
+    if (j == m) { s = s +% 3u64 } else { s = mix(s, 77u64) }
+    i = i + 1u64
+  }
+  s
+}
+
+// ---- a crowded loop behind many checks ----
+partial fun refill(src: &Bytes, at: U64): U64 {          // (no loop: the crowded one has to be the innermost)
+  if (at + 8u64 > src.len) { return at *% 0x9E3779B97F4A7C15u64 }
+  src[at].toU64() | (src[at + 1u64].toU64() << 8u64) | (src[at + 2u64].toU64() << 16u64) | (src[at + 3u64].toU64() << 24u64) |
+    (src[at + 4u64].toU64() << 32u64) | (src[at + 5u64].toU64() << 40u64) | (src[at + 6u64].toU64() << 48u64) | (src[at + 7u64].toU64() << 56u64)
+}
+partial fun crowded(out: &mut Bytes, src: &Bytes, n: U64, a0: U64, b0: U64, c0: U64, lim: U64): U64 {
+  if (src.len == 0u64) { return 1u64 }
+  if (n > 100000u64) { return 2u64 }
+  if (a0 > 4095u64) { return 3u64 }
+  if (b0 > 4095u64) { return 4u64 }
+  if (c0 > 4095u64) { return 5u64 }
+  if (lim > 1000000u64) { return 6u64 }
+  if (n > lim || n > out.len) { return 7u64 }
+  if (src.len > 1000000u64) { return 8u64 }
+  var a = a0
+  var b = b0
+  var c = c0
+  var r1 = 1u64
+  var r2 = 4u64
+  var r3 = 8u64
+  var at = 8u64
+  var bits = 64u64
+  var win = refill(src, 0u64)
+  var left = n
+  var w = 0u64
+  var sum = 0u64
+  var far = 0u64
+  while (left > 0u64 && at < lim) {
+    val x = win & 15u64
+    val y = (win >> 4u64) & 7u64
+    val z = (win >> 7u64) & 31u64
+    win = win >> 12u64
+    bits = bits - 12u64
+    a = (a *% 5u64 +% x) & 4095u64
+    b = (b *% 3u64 +% y +% a) & 4095u64
+    c = (c +% z) ^ (b & 255u64)
+    if (y == 0u64) { val t = r1; r1 = r2; r2 = t }
+    else if (y == 1u64) { val t = r3; r3 = r2; r2 = r1; r1 = t }
+    else if (y > 5u64) { r3 = r2; r2 = r1; r1 = z + 1u64 }
+    if (r1 > w) { far = far +% longWay(x, y, z, a, b, c, r1, r2, r3); out[w] = (x ^ z).truncU8() }
+    else { out[w] = out[w - r1] ^ x.truncU8() }
+    w = w + 1u64
+    sum = mix(sum, a ^ (b << 12u64) ^ (c << 24u64) ^ (r1 << 48u64))
+    if (bits < 12u64) { win = refill(src, at); at = at + 7u64; bits = 64u64 }
+    left = left - 1u64
+  }
+  var h = mix(mix(mix(sum, a), b), c)
+  h = mix(mix(mix(h, r1), r2), r3)
+  // (a function that calls itself is not inlined)
+  if (left == 1u64) { h = h ^ crowded(out, src, 9u64, a, b, c, lim) }
+  mix(mix(mix(h, at), left), far)
+}
+
+partial fun main(io: Io) {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var x = [0u32; 16]
+  for (i in 0u64 until 16u64) { x[i] = (i.truncU32() *% 0x9E3779B9u32) ^ 0x61707865u32 }
+  for (r in 0u64 until 50u64) { double(x) }
+  var h = 0u64
+  for (i in 0u64 until 16u64) { h = mix(h, x[i].toU64()) }
+  out.println("double $h")
+  h = 0u64
+  for (i in 0u64 until 200u64) { h = mix(h, longWay(i, h, 3u64, i *% i, ~i, h >> 3u64, 77u64, i << 40u64, 5u64 +% i)) }
+  out.println("longWay $h")
+  h = 0u64
+  for (n in 0u64 until 24u64) { for (m in 0u64 until 24u64) { h = mix(h, both(n, m)) } }
+  out.println("both $h")
+  h = 0u64
+  for (n in 0u64 until 24u64) { for (m in 0u64 until 24u64) { h = mix(h, either(n, m *% 977u64)) } }
+  out.println("either $h")
+  h = 0u64
+  for (n in 0u64 until 24u64) { for (m in 0u64 until 24u64) { h = mix(h, tight(n, m *% 13u64)) } }
+  out.println("tight $h")
+  h = 0u64
+  for (n in 0u64 until 24u64) { for (m in 0u64 until 24u64) { h = mix(h, nested(n, m)) } }
+  out.println("nested $h")
+  var src = Bytes()
+  var q = 12345u64
+  for (i in 0u64 until 3000u64) { q = mix(q, i); src.push((q >> 11u64).truncU8()) }
+  h = 0u64
+  for (k in 0u64 until 12u64) {
+    var to = Bytes.zeros(3300u64)
+    h = mix(h, crowded(to, src, 300u64 * k, k, 17u64 * k, 4095u64 - k, 2500u64 + 100u64 * k))
+    for (i in 0u64 until to.len) { h = mix(h, to[i].toU64()) }
+  }
+  var none = Bytes()
+  h = mix(h, crowded(none, Bytes(), 1u64, 1u64, 1u64, 1u64, 1u64))
+  out.println("crowded $h")
+}

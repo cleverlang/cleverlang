@@ -605,11 +605,14 @@ data Occ(
 )
 
 const LEN_BASE: U64 = 1024u64  // positions added to every length: short ranges are not all that urgent
+const MR_LIFT: U64 = 16u64     // of Mf.regs: look for loops that deserve more weight (Mf.crowdedLoops)
 const BW_ONE: U64 = 64u64      // the weight of a block outside loops that every run passes through
 
 // How often each block runs, estimated: 8 times more per loop, divided evenly at branches that stay
 // in the loop, and next to nothing on the ways that never return (failed checks).
-partial fun Mf.blockWeights(&this): Buf<U64> {
+partial fun Mf.blockWeights(&this): Buf<U64> = this.weightsFrom(Buf<U8>())
+// lift: the loop headers (1) that start at a fourth when they would get less than a 32nd (see crowdedLoops)
+partial fun Mf.weightsFrom(&this, lift: &Buf<U8>): Buf<U64> {
   val nb = this.bStart.len
   var pStart = Buf<U32>()
   var pList = Buf<U32>()
@@ -640,6 +643,7 @@ partial fun Mf.blockWeights(&this): Buf<U64> {
     if (returns && warm[b] == 0u8) { w.push(1u64) }
     else {
       if (part[b] > one) { part[b] = one }
+      if (lift.len > 0u64 && lift[b] == 1u8 && part[b] < one / 32u64) { part[b] = one / 4u64 }
       var x = part[b] / (one / BW_ONE)
       if (x < 2u64) { x = 2u64 }
       for (d in 0u64 until this.bDepth[b].toU64()) { if (x < 0x4000000u64) { x = x * 8u64 } }
@@ -660,6 +664,86 @@ partial fun Mf.blockWeights(&this): Buf<U64> {
     }
   }
   w
+}
+
+// A loop behind five checks or more that may return early would start at the least weight there is, and all of its
+// blocks would have that one. Where an innermost loop carries more around than there are registers and makes calls,
+// that hides that the calls are on ways it hardly ever takes, and what every round needs goes to the stack for
+// them. It has to be the only work of the function, though: among the cases of a switch the others count as well.
+// And it needs one head: a state machine has many that all look alike here.
+// The headers of such loops, or nothing when there are none. (MR_LIFT: x86-64, and not in the runtime.)
+partial fun Mf.crowdedLoops(&this, loStart: &Buf<U32>, loList: &Buf<U32>): Buf<U8> {
+  var lift = Buf<U8>()
+  if (this.regs[MR_LIFT] == 0u64) { return lift }
+  val nb = this.bStart.len
+  var su = Buf<U32>()
+  for (b in 0u64 until nb) {
+    if (this.bDepth[b] == 0u32) { continue }
+    this.succsOf(b, su)
+    for (k in 0u64 until su.len) {
+      val h = su[k].toU64()
+      if (h > b || this.bDepth[h] != this.bDepth[b] || !this.callsInside(h, b)) { continue }
+      var n = 0u64
+      for (q in loStart[b].toU64() until loStart[b + 1u64].toU64()) { if (loList[q] >= RG_FIRSTV && this.vClass[loList[q].toU64()] == 0u8) { n = n + 1u64 } }
+      if (n <= this.ordLen(0u8) || !this.oneHead(h, b) || !this.onlyWork(h)) { continue }
+      if (lift.len == 0u64) { lift = Buf<U8>.zeros(nb) }
+      lift[h] = 1u8
+    }
+  }
+  lift
+}
+// do all ways back in the loop of the blocks h .. last go to h?
+partial fun Mf.oneHead(&this, h: U64, last: U64): Bool {
+  var su = Buf<U32>()
+  for (b in h until this.bStart.len) {
+    if (this.bDepth[b] < this.bDepth[h]) { continue }
+    this.succsOf(b, su)
+    for (k in 0u64 until su.len) {
+      val t = su[k].toU64()
+      if (t <= b && t <= last && t != h && this.bDepth[t] >= this.bDepth[h]) { return false }
+    }
+  }
+  true
+}
+// do the ways that pass by the loop of block h just return, without a loop or a call?
+partial fun Mf.onlyWork(&this, h: U64): Bool {
+  val nb = this.bStart.len
+  var pStart = Buf<U32>()
+  var pList = Buf<U32>()
+  this.predsCsr(pStart, pList)
+  var seen = Buf<U8>.zeros(nb)         // the blocks that lead to h, or that h leads to
+  seen[h] = 1u8
+  var todo = Buf<U32>()
+  var su = Buf<U32>()
+  for (back in 0u64 until 2u64) {
+    todo.push(h.truncU32())
+    while (todo.len > 0u64) {
+      val b = todo[todo.len - 1u64].toU64()
+      todo.pop()
+      if (back == 0u64) { this.succsOf(b, su) }
+      else {
+        su.clear()
+        for (k in pStart[b].toU64() until pStart[b + 1u64].toU64()) { su.push(pList[k]) }
+      }
+      for (k in 0u64 until su.len) { if (seen[su[k].toU64()] == 0u8) { seen[su[k].toU64()] = 1u8; todo.push(su[k]) } }
+    }
+  }
+  for (b in 0u64 until nb) {
+    if (seen[b] == 1u8) { continue }
+    if (this.bDepth[b] != 0u32) { return false }
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) { if (isCallShape(this.mShape[i])) { return false } }
+  }
+  true
+}
+// is there a call in the loop of the blocks h .. last, and no loop?
+partial fun Mf.callsInside(&this, h: U64, last: U64): Bool {
+  var calls = false
+  for (b in h until last + 1u64) {
+    if (this.bDepth[b] > this.bDepth[h]) { return false }
+    if (calls || this.bDepth[b] < this.bDepth[h]) { continue }        // (a way out)
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) { if (isCallShape(this.mShape[i])) { calls = true; break } }
+  }
+  calls
 }
 
 // exact segments and costs of the virtual registers; physical ranges go straight to the masks
@@ -2074,7 +2158,8 @@ partial fun Mf.allocateGreedy(&mut this): Bool {
   var loStart = Buf<U32>()
   var loList = Buf<U32>()
   this.liveOutSparse(0u64, loStart, loList)
-  var g = Gr(loStart, loList, Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), this.blockWeights(), Buf<U64>(), Buf<U64>(),
+  val weight = this.weightsFrom(this.crowdedLoops(loStart, loList))
+  var g = Gr(loStart, loList, Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), weight, Buf<U64>(), Buf<U64>(),
     filled32(nv, NONE), Buf<U8>.zeros(nv))
   var o = Occ(Buf<U64>(), Buf<U64>(), Buf<U64>())
   for (round in 1u64 until 100u64) {
