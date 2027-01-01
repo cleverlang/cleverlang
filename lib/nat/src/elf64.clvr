@@ -173,16 +173,28 @@ partial fun <C: NatTime> backendX64(m: &mut M, f: U32, o: &mut Obj, errs: &mut B
   }
   t = tick(clk, pt, PT_ISEL, t)
   val peep = m.regs[R_OPT] >= 2u64 && (m.regs[R_PASSMASK] & PM_POSTRA) != 0u64
-  if (peep) { mf.peepX64(); mf.fitX64() }
   mf.regs[MR_FORCELS] = m.regs[R_FORCELS]
   mf.regs[MR_LSVREGS] = m.regs[R_LSVREGS]
+  // (the code of the runtime is cached: it stays as it is)
+  val rt = m.isRtFn(f)
+  if (!rt) { mf.regs[MR_LIFT] = 1u64 }
+  var straight = NONE
+  if (peep) {
+    mf.peepX64()
+    if (!rt && mf.regs[MR_FORCELS] == RA_AUTO) { straight = mf.straightX() }
+    if (straight != NONE) {
+      mf.splitReturnX(straight.toU64())
+      mf.regs[MR_LSVREGS] = 0xFFFFFFFFu64
+    }
+    mf.fitX64()
+  }
   if (!mf.allocate(m.regs[R_OPT])) {
     errs.append(b"register allocation failed in ")
     m.appendSym(errs, m.fName[f.toU64()])
     errs.push(10u8)
     return false
   }
-  if (peep) { mf.peepAfterX64(m.regs[R_CPU]) }
+  if (peep) { mf.peepAfterX64(m.regs[R_CPU]); if (straight != NONE) { mf.sumsX() } }
   else if (m.regs[R_OPT] >= 2 && mf.regs[MR_NSPILL] != 0) { mf.idleLoadsX() }
   o.stats[0] = o.stats[0] + mf.regs[MR_SPILLED]
   if (mf.regs[MR_MAXV] > o.stats[1]) { o.stats[1] = mf.regs[MR_MAXV] }
@@ -191,4 +203,91 @@ partial fun <C: NatTime> backendX64(m: &mut M, f: U32, o: &mut Obj, errs: &mut B
   emitX64(m, f, mf, o)
   t = tick(clk, pt, PT_EMIT, t)
   true
+}
+
+// ---- functions that are one long block of integer code ----
+// The rounds of a cipher or a hash, unrolled: everything is alive for a short while, equally cheap and in
+// turns, so there is no order of the ranges for the greedy allocator to go by. What it spills it cuts
+// again and again. Graph coloring sees all of them at once, and with the block cut to size before it
+// (Mf.fitX64) it mostly colors in one round. It is no good where the weights differ, in loops and around
+// calls, and where products need certain registers or every load has its check; and its bit matrix is quadratic.
+// So only functions of sums, logic and rotations get it.
+const STRAIGHT_MIN: U64 = 400u64      // instructions
+const STRAIGHT_VREGS: U64 = 4096u64
+
+// the block that has (nearly) all the code of such a function, or NONE
+partial fun Mf.straightX(&this): U32 {
+  val nv = this.vClass.len - RG_FIRSTV.toU64()
+  if (nv < STRAIGHT_MIN / 4u64 || nv > STRAIGHT_VREGS) { return NONE }
+  var all = 0u64
+  var most = 0u64
+  var at = 0u64
+  for (b in 0u64 until this.bStart.len) {
+    val n = (this.bEnd[b] - this.bStart[b]).toU64()
+    all = all + n
+    if (n > most) { most = n; at = b }
+  }
+  if (most < STRAIGHT_MIN || 8u64 * most < 7u64 * all || this.bDepth[at] != 0u32) { return NONE }
+  var vecs = 0u64
+  for (v in RG_FIRSTV.toU64() until this.vClass.len) { if (this.vClass[v] == 1u8) { vecs = vecs + 1u64 } }
+  if (16u64 * vecs > nv) { return NONE }
+  var other = 0u64
+  for (i in 0u64 until this.mOp.len) {
+    val op = this.mOp[i]
+    if (isCallShape(this.mShape[i]) || this.mShape[i] == SH_SYS || op == X_JTLEA) { return NONE }
+    if (op == X_CMP || op == X_CMPI || op == X_TEST || op == X_SETCC || op == X_CMOV || op == X_IMUL || op == X_IMULI || op == X_MULDIV || op == X_MULX) { other = other + 1u64 }
+  }
+  if (32u64 * other > all) { return NONE }
+  at.truncU32()
+}
+
+// The return at the end of block b, and the copies into its registers, become a block of their own behind it:
+// Mf.fitX64 takes no block that returns.
+partial fun Mf.splitReturnX(&mut this, b: U64) {
+  val from = this.bStart[b].toU64()
+  val end = this.bEnd[b].toU64()
+  if (this.mShape[end - 1u64] != SH_RET) { return }
+  var at = end - 1u64
+  while (at > from + 1u64 && (this.mShape[at - 1u64] == SH_NONE || (this.mShape[at - 1u64] == SH_MOV && this.mD[at - 1u64] < RG_FIRSTV))) { at = at - 1u64 }
+  for (i in 0u64 until this.mOp.len) { if (this.mShape[i] == SH_BR && this.mImm[i] > b) { this.mImm[i] = this.mImm[i] + 1u64 } }
+  val last = this.bStart.len
+  this.bStart.push(0u32)
+  this.bEnd.push(0u32)
+  this.bDepth.push(0u32)
+  var k = last
+  while (k > b + 1u64) {
+    this.bStart[k] = this.bStart[k - 1u64]
+    this.bEnd[k] = this.bEnd[k - 1u64]
+    this.bDepth[k] = this.bDepth[k - 1u64]
+    k = k - 1u64
+  }
+  this.bStart[k] = at.truncU32()
+  this.bEnd[k] = end.truncU32()
+  this.bDepth[k] = this.bDepth[b]
+  this.bEnd[b] = at.truncU32()
+}
+
+// `lea d, [d + b]` whose flags nobody would read: add d, b, which is shorter and runs on every ALU
+partial fun Mf.sumsX(&mut this) {
+  for (b in 0u64 until this.bStart.len) {
+    var free = false                   // are the flags written before they are read, from here on?
+    var i = this.bEnd[b].toU64()
+    while (i > this.bStart[b].toU64()) {
+      i = i - 1u64
+      val op = this.mOp[i]
+      val d = this.mD[i]
+      if (op == X_LEA && free && this.mImm[i] == 0u64 && ((this.mAux[i] >> 8u64) & 3u64) == 0u64 && this.mB[i] != NONE && this.mA[i] != NONE && (this.mA[i] == d || this.mB[i] == d)) {
+        val a = if (this.mA[i] == d) this.mB[i] else this.mA[i]
+        this.mOp[i] = X_ALU
+        this.mShape[i] = SH_DU
+        this.mA[i] = a
+        this.mB[i] = NONE
+        this.mAux[i] = this.mAux[i] & 1u64
+        continue
+      }
+      val kind = if (op == X_ALU) this.mImm[i] else if (op == X_ALUI) (this.mAux[i] >> 4u64) & 7u64 else 0u64
+      if (op == X_CMP || op == X_CMPI || op == X_TEST || op == X_RET || ((op == X_ALU || op == X_ALUI) && kind != 2u64 && kind != 3u64)) { free = true }
+      else if (!(op == X_MOV || op == X_LOAD || op == X_STORE || op == X_LEA || op == X_MOV32 || op == X_RORX || op == X_SHIFTI)) { free = false }
+    }
+  }
 }

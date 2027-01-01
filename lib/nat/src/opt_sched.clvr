@@ -54,6 +54,94 @@ partial fun M.asCondition(&this, i: U32): U32 {
   c
 }
 partial fun M.sinkCompares(&mut this, f: U32, bs: &Buf<U32>): U64 {
+  val s = if (this.regs[R_TARGET] == 1u64 && !this.isRtFn(f)) this.splitGuards(f, bs) else 0u64
+  s + this.sinkConditions(f, if (s > 0u64) this.liveBlocks(f) else bs.share())
+}
+
+// ---- two tests in front of a loop ----
+// `while (a && b)`: the passes before make one branch of it, on the AND of two compares. x86-64 has no conditional
+// compare, so that is setcc, setcc, and, jcc, and the test is too long to be made again at the end of the loop
+// (Mf.rotateX64): every round ends in a jump to it. Nearly every round passes both tests. So where the branch of a
+// loop header leaves the loop, each compare gets a branch of its own again. Not where one looks at what was just
+// loaded, as in `i < n && a[i] == b[i]`: such a loop may end any time, and by either test.
+partial fun M.splitGuards(&mut this, f: U32, bs: &Buf<U32>): U64 {
+  if ((this.fn_flags[f.toU64()] & HAS_LOOPS) == 0u64) { return 0u64 }
+  var at = Buf<U32>()
+  for (k in 0u64 until bs.len) {
+    val t = this.bLast[bs[k].toU64()]
+    if (t == NONE || this.iOp[t.toU64()] != O_CBR) { continue }
+    val c = this.iA[t.toU64()].toU64()
+    if ((this.iOp[c] == O_AND || this.iOp[c] == O_OR) && this.iTy[c] == T_I1 && this.iBlk[c] == bs[k] && this.isCompareOf(this.iA[c], bs[k]) && this.isCompareOf(this.iB[c], bs[k])) { at.push(bs[k]) }
+  }
+  if (at.len == 0u64) { return 0u64 }
+  var g = newCfg()
+  this.computeCfg(f, g)
+  var lp = newLoops()
+  this.findLoops(f, g, lp)
+  val uses = this.useCounts(f)
+  var n = 0u64
+  for (k in 0u64 until at.len) {
+    val b = at[k]
+    val l = lp.inner[this.lb(b.toU64())]
+    val t = this.bLast[b.toU64()].toU64()
+    val c = this.iA[t].toU64()
+    val all = this.iOp[c] == O_AND
+    val out = if (all) this.iC[t] else this.iB[t]        // where one of the two tests is enough to go
+    val on = if (all) this.iB[t] else this.iC[t]
+    if (l == NONE || lp.header[l.toU64()] != b || on == b || on == out || this.inLoop(lp, l, out) || !this.inLoop(lp, l, on)) { continue }
+    val p = this.iA[c]
+    val q = this.iB[c]
+    if (p == q || uses[this.li(c)] != 1u32 || uses[this.li(p.toU64())] != 1u32 || uses[this.li(q.toU64())] != 1u32) { continue }
+    // b: p ? y : out    y: q ? on : out
+    val y = this.blockBehind(f, b)
+    this.renamePhiPred(on, b, y)
+    this.alsoFrom(out, b, y)
+    this.unlink(q)
+    this.append(y, q)
+    if (all) { this.cbr(y, q, on, out) } else { this.cbr(y, q, out, on) }
+    this.iA[t] = p
+    if (all) { this.iB[t] = y } else { this.iC[t] = y }
+    this.remove(c.truncU32())
+    n = n + 1u64
+  }
+  n
+}
+partial fun M.isCompareOf(&this, v: U32, b: U32): Bool =
+  this.iOp[v.toU64()] == O_ICMP && this.iBlk[v.toU64()] == b && !this.isLoaded(this.iA[v.toU64()]) && !this.isLoaded(this.iB[v.toU64()])
+partial fun M.isLoaded(&this, v: U32): Bool {
+  if (v == NONE) { return false }
+  val op = this.iOp[v.toU64()]
+  op == O_LOAD || ((op == O_ZEXT || op == O_SEXT || op == O_TRUNC) && this.iOp[this.iA[v.toU64()].toU64()] == O_LOAD)
+}
+// a new block of f, behind b in the order
+partial fun M.blockBehind(&mut this, f: U32, b: U32): U32 {
+  val last = this.fLastBlk[f.toU64()]
+  val y = this.newBlock(f)
+  if (last == b) { return y }
+  this.bNext[last.toU64()] = NONE
+  this.fLastBlk[f.toU64()] = last
+  this.bNext[y.toU64()] = this.bNext[b.toU64()]
+  this.bNext[b.toU64()] = y
+  y
+}
+// block y goes to s as well now, with the values that come from b
+partial fun M.alsoFrom(&mut this, s: U32, b: U32, y: U32) {
+  var j = this.bFirst[s.toU64()]
+  while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+    val l = this.iX[j.toU64()]
+    var it = Buf<U32>()
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      it.push(this.listAt(l, 2u64 * q))
+      it.push(this.listAt(l, 2u64 * q + 1u64))
+      if (this.listAt(l, 2u64 * q) == b) { it.push(y); it.push(this.listAt(l, 2u64 * q + 1u64)) }
+    }
+    val nl = this.newList(it)
+    this.iX[j.toU64()] = nl
+    j = this.iNext[j.toU64()]
+  }
+}
+
+partial fun M.sinkConditions(&mut this, f: U32, bs: &Buf<U32>): U64 {
   // conditions from other blocks
   var users = Buf<U32>()
   for (k in 0u64 until bs.len) {
