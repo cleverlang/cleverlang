@@ -729,6 +729,7 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
     }
     mf.endBlock(tb)
   }
+  if (m.regs[R_OPT] >= 1u64) { mf.keepCarryA64() }
 }
 
 // does IR value v get a register of its own? Not when it was fused into its single user
@@ -1457,7 +1458,8 @@ partial fun Isel.selCarry(&mut this, m: &M, mf: &mut Mf, i: U32) {
   if (zeroIn) {
     val z = this.e(mf, if (add) A_ADDS else A_SUBS, d, ra, rb, 0u64, sf)
   } else {
-    if (this.regs[IS_FLAGS] != cinBool.toU64()) {
+    // (after an sbcs C is the opposite of the borrow: an adc cannot take that, nor an sbc a carry)
+    if (this.regs[IS_FLAGS] != cinBool.toU64() || m.iOp[cinBool.toU64()] != (if (add) O_ADCO else O_SBCO)) {
       // put the carry into C: adc wants C = cin (cmp cin, #1); sbc wants C = !borrow (cmp zr, bin)
       val rc = this.reg(m, mf, cinBool)
       if (add) {
@@ -1523,7 +1525,9 @@ partial fun Isel.chainOnly(&this, m: &M, co: U32): Bool {
 }
 
 // AArch64: also allows a single O_ADD consuming zext(adco) via `adc d, x, xzr`
+// (the carry of an ADC goes to an ADC in the flags, the borrow of an SBC to an SBC; across, it needs a register)
 partial fun Isel.chainOnlyA64(&this, m: &M, co: U32): Bool {
+  val link = if (m.iOp[co.toU64()] == O_ADCO) O_ADC else O_SBC
   var j = m.iNext[co.toU64()]
   var steps = 0u64
   while (j != NONE && steps < 12u64) {
@@ -1536,7 +1540,7 @@ partial fun Isel.chainOnlyA64(&this, m: &M, co: U32): Bool {
       while (q != NONE && s2 < 12u64) {
         val qi = q.toU64()
         val qo = m.iOp[qi]
-        if ((qo == O_ADC || qo == O_SBC) && m.iC[qi] == j) { return true }
+        if ((qo == O_ADC || qo == O_SBC) && m.iC[qi] == j) { return qo == link }
         if (m.iOp[co.toU64()] == O_ADCO && qo == O_ADD && m.iTy[qi] != T_I8 && m.iTy[qi] != T_I16 && (m.iA[qi] == j || m.iB[qi] == j)) { return true }
         if (!(qo == O_CONST || qo == O_LOAD || qo == O_ZEXT || qo == O_GADDR || qo == O_ADD || qo == O_MUL || qo == O_UMULH)) { return false }
         q = m.iNext[qi]
@@ -1544,6 +1548,7 @@ partial fun Isel.chainOnlyA64(&this, m: &M, co: U32): Bool {
       }
       return false
     }
+    if ((op == O_ADC || op == O_SBC) && m.iC[ji] == co && op != link) { return false }
     if (((op == O_ADC || op == O_SBC) && m.iC[ji] == co) || (op == O_SELECT && m.iA[ji] == co)) { return this.uses[m.li(co.toU64())] == 1u32 }
     if (!(op == O_CONST || op == O_LOAD || op == O_GADDR || op == O_ADD || op == O_MUL || op == O_UMULH)) { return false }
     j = m.iNext[ji]
@@ -1588,4 +1593,168 @@ partial fun Isel.selCarryAlone(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val z = this.e(mf, if (add) A_ADCS else A_SBCS, tmp, ra, rb, 0u64, sf)
   val __h12 = this.reg(m, mf, i)
   val z2 = this.e(mf, A_CSET, __h12, NONE, NONE, if (add) AC_HS else AC_LO, 0u64)
+}
+
+// ---- carries that are still in the flags ----
+// A carry found by a compare (`lo < a` after `lo = a + b`) is a Bool: cset v, hs. The ADC that takes it makes
+// the flag again with cmp v, #1, and an SBC with cmp xzr, v. Nothing but a few instructions writes the flags, so
+// C often still has the value:
+//   adds x, a, b; cset v, hs; cmp v, #1; ldr c, [p]; adcs y, c, d   ->   adds x, a, b; ldr c, [p]; adcs y, c, d
+//   adds x, a, b; cset v, hs; mul c, d, e; add y, c, v              ->   adds x, a, b; mul c, d, e; adc y, c, xzr
+// The cset stays if something else reads v; otherwise deadDefs takes it away. This runs before the registers are
+// allocated. What the allocator and the passes behind it put in (copies, constants, spills) leaves the flags alone,
+// as the chains of selCarry need it to.
+
+// does the instruction leave all flags as they are? Only what is known to: for the rest, and whatever leaves the
+// block or may (calls, branches, traps), the answer is no.
+partial fun keepsFlagsA64(op: U8): Bool =
+  op == 0u8 || op == A_MOV || op == A_FMOV || op == A_MOVI || op == A_CSET || op == A_CSEL || op == A_CSINC || op == A_CSINV || op == A_CSNEG || op == A_FCSEL ||
+  op == A_ADD || op == A_SUB || op == A_ADDI || op == A_SUBI || op == A_ADDSHL || op == A_SUBSHL || op == A_ADDLSR || op == A_ADC ||
+  op == A_AND || op == A_ORR || op == A_EOR || op == A_BIC || op == A_ORN || op == A_LOGI || op == A_UBFM || op == A_SBFM || op == A_BFM || op == A_EXTR ||
+  op == A_LSLV || op == A_LSRV || op == A_ASRV || op == A_RORV || op == A_CLZ || op == A_RBIT || op == A_REV ||
+  op == A_MUL || op == A_MADD || op == A_MSUB || op == A_UMULH || op == A_SMULH || op == A_UMADDL || op == A_SMADDL ||
+  op == A_LDR || op == A_LDRR || op == A_STR || op == A_STRR || op == A_LDARG || op == A_SLOTADDR || op == A_ADRG
+
+// does it set all four from its operands?
+partial fun setsFlagsA64(op: U8): Bool =
+  op == A_CMP || op == A_CMPI || op == A_TSTI || op == A_ADDS || op == A_SUBS || op == A_ADCS || op == A_SBCS || op == A_ADDSI || op == A_SUBSI || op == A_FCMP
+
+// are the flags that instruction i sets read behind it for C alone, and set again in this block?
+partial fun Mf.onlyCarryA64(&this, i: U64, bend: U64): Bool {
+  for (j in i + 1u64 until bend) {
+    val op = this.mOp[j]
+    if (op == A_CSET || op == A_CSEL || op == A_CSINC || op == A_CSINV || op == A_CSNEG || op == A_FCSEL) {
+      if (this.mImm[j] != AC_HS && this.mImm[j] != AC_LO) { return false }
+    }
+    if (setsFlagsA64(op)) { return true }
+    if (!keepsFlagsA64(op)) { return false }
+  }
+  false
+}
+
+// does nobody read the flags that instruction i sets, before they are set again in this block?
+partial fun Mf.flagsUnreadA64(&this, i: U64, bend: U64): Bool {
+  for (j in i + 1u64 until bend) {
+    val op = this.mOp[j]
+    if (op == A_ADC || op == A_ADCS || op == A_SBCS || op == A_CSET || op == A_CSEL || op == A_CSINC || op == A_CSINV || op == A_CSNEG || op == A_FCSEL) { return false }
+    if (setsFlagsA64(op)) { return true }
+    if (!keepsFlagsA64(op)) { return false }
+  }
+  false
+}
+
+// cmp i puts a carry of 0 into C: the adcs behind it is an adds, and a copy when it adds 0 for nobody's carry
+partial fun Mf.noCarryA64(&mut this, i: U64, bend: U64): Bool {
+  var j = i + 1u64
+  while (j < bend && this.mOp[j] != A_ADCS) {
+    val op = this.mOp[j]
+    if (!keepsFlagsA64(op) || op == A_ADC || op == A_CSET || op == A_CSEL || op == A_CSINC || op == A_CSINV || op == A_CSNEG || op == A_FCSEL) { return false }
+    j = j + 1u64
+  }
+  if (j == bend) { return false }
+  this.mOp[j] = A_ADDS
+  if (this.mB[j] == 31u32 && this.mA[j] >= RG_FIRSTV && this.mA[j] != NONE && this.mAux[j] == 1u64 && this.flagsUnreadA64(j, bend)) {
+    this.mOp[j] = A_MOV
+    this.mShape[j] = SH_MOV
+    this.mB[j] = NONE
+  }
+  this.dropInst(i)
+  true
+}
+
+partial fun Mf.keepCarryA64(&mut this) {
+  var any = false
+  for (i in 0u64 until this.mOp.len) {
+    val op = this.mOp[i]
+    if (op == A_ADCS || (op == A_CSET && (this.mImm[i] == AC_HS || this.mImm[i] == AC_LO))) { any = true }
+  }
+  if (!any) { return }
+  var uses = Buf<U32>.zeros(this.vClass.len)
+  var rs = Buf<U32>()
+  for (i in 0u64 until this.mOp.len) {
+    this.usesOf(i, rs)
+    for (k in 0u64 until rs.len) { uses[rs[k].toU64()] = uses[rs[k].toU64()] + 1u32 }
+  }
+  // the registers that are 0: written once, with 0 or a copy of such a register
+  var defs = Buf<U32>.zeros(this.vClass.len)
+  var zero = Buf<U8>.zeros(this.vClass.len)
+  for (i in 0u64 until this.mOp.len) {
+    this.defsOf(i, rs)
+    for (k in 0u64 until rs.len) { defs[rs[k].toU64()] = defs[rs[k].toU64()] + 1u32 }
+  }
+  for (i in 0u64 until this.mOp.len) {
+    val op = this.mOp[i]
+    val d = this.mD[i]
+    if (d == NONE || d < RG_FIRSTV || defs[d.toU64()] != 1u32) { continue }
+    if ((op == A_MOVI && this.mImm[i] == 0u64) || ((op == A_MOV || op == A_UBFM) && zero[this.mA[i].toU64()] == 1u8)) { zero[d.toU64()] = 1u8 }
+  }
+  // the registers that have the C flag now, and those that have its opposite
+  var has = Buf<U32>()
+  var not = Buf<U32>()
+  for (b in 0u64 until this.bStart.len) {
+    has.clear()
+    not.clear()
+    val bend = this.bEnd[b].toU64()
+    for (i in this.bStart[b].toU64() until bend) {
+      val op = this.mOp[i]
+      val a = this.mA[i]
+      val y = this.mB[i]
+      if (op == A_CMPI && this.mImm[i] == 1u64 && this.mAux[i] <= 1u64 && zero[a.toU64()] == 1u8 && this.noCarryA64(i, bend)) {
+        uses[a.toU64()] = uses[a.toU64()] - 1u32
+        continue
+      }
+      if (has.len + not.len != 0u64) {
+        if ((op == A_CMPI && this.mImm[i] == 1u64 && this.mAux[i] <= 1u64 && inRegs(has, a)) || (op == A_CMP && a == 31u32 && inRegs(not, y))) {
+          // C = v >= 1 is v, C = 0 >= v is !v: what it is already
+          if (this.onlyCarryA64(i, bend)) {
+            val v = (if (op == A_CMPI) a else y).toU64()
+            uses[v] = uses[v] - 1u32
+            this.dropInst(i)
+            continue
+          }
+        }
+        // the sum with a carry that nothing else reads; an adds sets the same flags as the adcs
+        if (op == A_ADD || op == A_ADDS) {
+          val byB = inRegs(has, y) && uses[y.toU64()] == 1u32
+          if (byB || (inRegs(has, a) && uses[a.toU64()] == 1u32)) {
+            val v = (if (byB) y else a).toU64()
+            uses[v] = uses[v] - 1u32
+            if (!byB) { this.mA[i] = y }
+            this.mB[i] = 31u32
+            this.mOp[i] = if (op == A_ADD) A_ADC else A_ADCS
+          }
+        }
+      }
+      if (!keepsFlagsA64(op)) {
+        has.clear()
+        not.clear()
+        continue
+      }
+      val d = this.mD[i]
+      // a copy, or a copy of some low bits, of a 0 or 1 is the same
+      val copy = op == A_MOV || (op == A_UBFM && this.mImm[i] < 64u64)
+      val isC = (op == A_CSET && this.mImm[i] == AC_HS) || (copy && inRegs(has, a))
+      val isN = (op == A_CSET && this.mImm[i] == AC_LO) || (copy && inRegs(not, a))
+      this.defsOf(i, rs)
+      for (k in 0u64 until rs.len) {
+        outOfRegs(has, rs[k])
+        outOfRegs(not, rs[k])
+      }
+      if (isC && d >= RG_FIRSTV) { has.push(d) }
+      if (isN && d >= RG_FIRSTV) { not.push(d) }
+    }
+  }
+}
+partial fun inRegs(s: &Buf<U32>, r: U32): Bool {
+  for (k in 0u64 until s.len) { if (s[k] == r) { return true } }
+  false
+}
+partial fun outOfRegs(s: &mut Buf<U32>, r: U32) {
+  var k = 0u64
+  while (k < s.len) {
+    if (s[k] == r) {
+      s[k] = s[s.len - 1u64]
+      s.pop()
+    } else { k = k + 1u64 }
+  }
 }

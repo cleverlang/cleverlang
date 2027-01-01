@@ -46,7 +46,25 @@ partial fun MfCore.taintStmts(&this,vs: &mut Buf<Bytes>,ss: &Buf<U64>) {
 }
 // Cost and gain follow the same children except at loop bounds and chunk
 // sources. Costs beyond the function budget are indistinguishable to decide.
-data MfCost(val vs: Buf<Bytes>,val gain: U8)
+// Only range candidates (nonempty vs) need the pressure estimates. Keep
+// callCost in its original units, including for imported function summaries.
+data MfCost(val vs: Buf<Bytes>,val gain: U8,val vectors: U64 = 0,
+  val temps: U64 = 0,val indirect: U64 = 0)
+partial fun mfVectorCost(t: &MfTy): U64 {
+  if (t is MfTy.Vec) {
+    val parts = mfPieces(FTy(t.lane,t.n))
+    return if (parts == 0) t.n else parts
+  }
+  0u64
+}
+// Knowing the induction variable may fold the inner table address but
+// cannot in general fold the loaded index or the outer bounds guard.
+partial fun MfCost.index(&mut this,c: &MfEnv,idx: U64,owned: Bool,checked: Bool) {
+  if (!c.core.mentions(this.vs,idx)) { return }
+  val fixed = c.core.constGiven(this.vs,idx)
+  this.mark(true,owned && fixed)
+  if (!fixed) { this.indirect += if (checked) 3u64 else 1u64 }
+}
 partial fun MfCost.mark(&mut this,weak: Bool,strong: Bool) {
   if (strong) { this.gain = 2 } else if (weak && this.gain == 0) { this.gain = 1 }
 }
@@ -57,8 +75,7 @@ partial fun MfCost.place(&mut this,c: &MfEnv,id: U64): U64 {
   if (p is MfPlace.Index) {
     val r = c.core.places[c.core.bufRoot(p.base)].share()
     val owned = (r is MfPlace.Const) || (r is MfPlace.Var && r.mode is MfBorrowMode.Own)
-    val weak = c.core.mentions(this.vs,p.idx)
-    this.mark(weak,weak && owned && c.core.constGiven(this.vs,p.idx))
+    this.index(c,p.idx,owned,p.checked)
     return 2+this.place(c,p.base)+this.expr(c,p.idx)
   }
   if (p is MfPlace.Sub) { return this.view(c,p.base,p.off,p.n) }
@@ -77,6 +94,9 @@ partial fun MfCost.arg(&mut this,c: &MfEnv,id: U64,inl: Bool): U64 {
 }
 partial fun MfCost.expr(&mut this,c: &MfEnv,id: U64): U64 {
   val e = c.core.exprs[id].share()
+  if (this.vs.len != 0 && !(e is MfExpr.Var) && !(e is MfExpr.Const)) {
+    this.vectors += mfVectorCost(c.core.types[mfExprTy(e)])
+  }
   if (e is MfExpr.Unary) { return 1+this.expr(c,e.arg) }
   if (e is MfExpr.Cast) { return 1+this.expr(c,e.arg) }
   if (e is MfExpr.Field) { return 1+this.expr(c,e.recv) }
@@ -86,8 +106,7 @@ partial fun MfCost.expr(&mut this,c: &MfEnv,id: U64): U64 {
   if (e is MfExpr.Index) {
     val a = c.core.exprs[e.arr].share()
     val owned = (a is MfExpr.Const) || (a is MfExpr.Var && a.mode is MfBorrowMode.Own)
-    val weak = c.core.mentions(this.vs,e.idx)
-    this.mark(weak,weak && owned && c.core.constGiven(this.vs,e.idx))
+    this.index(c,e.idx,owned,e.checked)
     return 2+this.expr(c,e.arr)+this.expr(c,e.idx)
   }
   if (e is MfExpr.Ite) {
@@ -139,7 +158,10 @@ partial fun MfCost.stmts(&mut this,c: &MfEnv,ss: &Buf<U64>): U64 {
   var n = 0u64
   for (j in 0u64 until ss.len) {
     val s = c.core.stmts[ss[j]].share()
-    if (s is MfStmt.Let) { n += this.expr(c,s.init) }
+    if (s is MfStmt.Let) {
+      if (this.vs.len != 0) { this.temps += mfVectorCost(c.core.types[s.ty]) }
+      n += this.expr(c,s.init)
+    }
     if (s is MfStmt.LetTuple) { n += this.expr(c,s.init) }
     if (s is MfStmt.Ret) { n += this.expr(c,s.value) }
     if (s is MfStmt.Expr) { n += this.expr(c,s.e) }
@@ -203,8 +225,19 @@ partial fun MfEnv.expandCosts(&mut this) {
   var seen = Buf<U8>.zeros(n)
   for (j in 0u64 until n) { this.expandVisit(j,seen) }
 }
-fun mfExpandDecide(hint: U8,trips: U64,body: U64,gain: U8,left: U64): Bool {
+fun mfExpandDecide(hint: U8,trips: U64,body: U64,info: &MfCost,left: U64): Bool {
   if (hint == 1) { return false }
   if (hint == 2) { return trips <= 64 }
-  trips <= 16 && trips*body <= left && (body <= 48 || (body <= 300 && gain != 0) || gain == 2)
+  if (trips > 16 || trips*body > left) { return false }
+  // Reserve headroom for lowering (addressing, guards and shuffles can
+  // each take several instructions). Allow roughly a third of the late
+  // unroller's 1600-instruction budget in these source units. Charge
+  // each v128 operation and estimate spill/reload traffic from named
+  // vector results beyond half a 16-register bank (leave room for inputs).
+  if (info.vectors != 0 || info.indirect != 0) {
+    val excess = info.temps-mfMin64(info.temps,8)
+    val work = body+info.vectors+2*excess+info.indirect
+    if (trips*work > 512) { return false }
+  }
+  body <= 48 || (body <= 300 && info.gain != 0) || info.gain == 2
 }
