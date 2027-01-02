@@ -98,6 +98,9 @@ const ID_TAKEN: U32 = 2u32
 const ID_FULL: U32 = 4u32
 const ID_ARGS: U32 = 8u32
 const ID_KINDS: U64 = 16u64
+// and of the caller, for M.inlinable only: it is called from INLINE_BUSY places or more. That changes with functions
+// that the record of the caller knows nothing of, so records leave it out and a replay asks again (InlineFacts.busy).
+const ID_BUSY: U32 = 16u32
 
 // classes of global fixup targets
 const IG_WORD: U32 = 0u32              // a runtime word: the raw target
@@ -932,7 +935,8 @@ partial fun Incr.fold(&mut this, m: &mut M) {
 
 // ---- the inliner's view ----
 
-data InlineFacts(val size: Buf<U64>, val hasLp: Buf<U8>, val selfc: Buf<U8>, val hcall: Buf<U8>, val dirty: Buf<U8>, val callCnt: Buf<U64>, val hot: Buf<U32>)
+// (rt: functions of the runtime, by name. The names stay with the module, which the tasks of a round do not have.)
+data InlineFacts(val size: Buf<U64>, val hasLp: Buf<U8>, val selfc: Buf<U8>, val hcall: Buf<U8>, val dirty: Buf<U8>, val callCnt: Buf<U64>, val hot: Buf<U32>, val rt: Buf<U8>)
 partial fun M.inlineFacts(&this, t: &mut InlineFacts, g: U64) {
   if (this.fDefined[g] == 1u8 && t.dirty[g] == 1u8) {
     t.hasLp[g] = if (this.hasLoop(g.truncU32())) 1u8 else 0u8
@@ -942,13 +946,14 @@ partial fun M.inlineFacts(&this, t: &mut InlineFacts, g: U64) {
     t.dirty[g] = 0u8
   }
 }
+partial fun InlineFacts.busy(&this, f: U64): U32 = if (this.callCnt[f] >= INLINE_BUSY && this.rt[f] == 0u8) ID_BUSY else 0u32
 // May a call of g be inlined? (The caller's growth and a call of itself aside.) kind: ID_LOOP,
-// ID_FULL, ID_ARGS of the call. The limits are for the hot path; the whole of g may be
+// ID_FULL, ID_ARGS of the call, ID_BUSY of the caller. The limits are for the hot path; the whole of g may be
 // INLINE_RAW times as large.
-// For a loop-bearing callee, the old flat 35-byte cap threw away the single-caller (DCE), leaf
-// (no nested calls) and caller-loop (per-iter amortisation) discounts. Split them out: single
-// caller stays a net shrink to INLINE_LOOP_ONCE; a leaf loop of few sites fits to
-// INLINE_LOOP_LEAF; a leaf loop whose call is in a caller loop, to INLINE_LOOP_INLOOP.
+// A callee with a loop goes in when it is tiny, or when its only call is this one (the code shrinks), or when it
+// is a leaf and worth its copies: a small one in a loop, or in a function that many others call, whose gain is
+// theirs; a larger one where all copies together are not much code (INLINE_LOOP_SPREAD). Every program has the
+// runtime in it, used or not: there, two copies at most.
 // All inputs come from InlineFacts (size, hasLp, hcall, callCnt, hot) which Incr.note/adopt
 // log, and from `kind`, which Incr.replay re-consults via the same call — so fresh builds,
 // --jobs 1, --jobs N, and incremental replay all reach the same decision.
@@ -959,9 +964,10 @@ partial fun M.inlinable(&this, t: &InlineFacts, gi: U64, kind: U32): Bool {
   if (t.hasLp[gi] == 1u8) {
     if (t.size[gi] <= 35u64) { return true }
     if (t.callCnt[gi] == 1u64 && t.size[gi] <= INLINE_LOOP_ONCE && hot <= INLINE_LOOP_ONCE_HOT) { return true }
-    if (t.hcall[gi] == 0u8 && t.callCnt[gi] <= INLINE_LOOP_FEW && t.size[gi] <= INLINE_LOOP_LEAF && hot <= INLINE_LOOP_LEAF_HOT) { return true }
-    if (t.hcall[gi] == 0u8 && (kind & ID_LOOP) != 0u32 && t.size[gi] <= INLINE_LOOP_INLOOP && hot <= INLINE_LOOP_INLOOP_HOT) { return true }
-    return false
+    if (t.hcall[gi] != 0u8) { return false }
+    val few = if (t.rt[gi] != 0u8) t.callCnt[gi] <= 2u64 else t.callCnt[gi] * t.size[gi] <= INLINE_LOOP_SPREAD + t.size[gi]
+    if (few && t.size[gi] <= INLINE_LOOP_LEAF && hot <= INLINE_LOOP_LEAF_HOT) { return true }
+    return (kind & (ID_LOOP | ID_BUSY)) != 0u32 && t.size[gi] <= INLINE_LOOP_SMALL
   }
   if (t.callCnt[gi] == 1u64 && t.size[gi] <= INLINE_ONCE) { return true }
   val base = if ((kind & ID_LOOP) != 0u32) (if (t.hcall[gi] == 0u8) INLINE_LOOP + 40u64 else INLINE_LOOP)
@@ -972,7 +978,7 @@ partial fun M.inlinable(&this, t: &InlineFacts, gi: U64, kind: U32): Bool {
 // Could any call of g be inlined, of whatever kind? (ID_FULL and no ID_ARGS only lower the limits.)
 // Tasks unpack exactly the callees for which this is true: it must cover every kind.
 partial fun M.everInlinable(&this, t: &InlineFacts, gi: U64): Bool =
-  this.inlinable(t, gi, ID_LOOP | ID_ARGS) || this.inlinable(t, gi, ID_ARGS) || this.inlinable(t, gi, ID_FULL)
+  this.inlinable(t, gi, ID_LOOP | ID_BUSY | ID_ARGS) || this.inlinable(t, gi, ID_ARGS) || this.inlinable(t, gi, ID_FULL)
 // the state of f as a record has it: V, size, facts
 partial fun Incr.note(&mut this, m: &M, t: &mut InlineFacts, f: U64, withV: Bool) {
   m.inlineFacts(t, f)
@@ -1061,7 +1067,7 @@ partial fun Incr.replay(&mut this, m: &mut M, t: &mut InlineFacts, f: U64, cur: 
     if (g == NONE) { same = false }
     else {
       m.inlineFacts(t, g.toU64())
-      if (m.inlinable(t, g.toU64(), kind & ~ID_TAKEN) != taken) { same = false }
+      if (m.inlinable(t, g.toU64(), (kind & ~ID_TAKEN) | t.busy(f)) != taken) { same = false }
       if (taken) { for (j in 0u64 until 4u64) { if (this.rw(r, at + 2u64 + j) != this.v[4u64 * g.toU64() + j]) { same = false } } }
     }
     at = at + 6u64

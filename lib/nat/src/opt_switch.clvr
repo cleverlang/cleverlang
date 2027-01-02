@@ -751,7 +751,7 @@ const GAP_RUN: U64 = 6u64         // SW_MIN, SW_SPAN, SW_KEYS of instruction sel
 const GAP_SPAN: U64 = 4096u64
 const GAP_MOST: U64 = 1024u64
 const GAP_LEAVES: U64 = 4u64      // leaves of the search, from which on it is worth a change
-const GAP_SHARE: U64 = 4u64       // the keys are at least one in so many of the values of a run
+const GAP_SHARE: U64 = 10u64      // the keys are at least one in so many of the values of a run
 
 // the run of keys from q on that becomes a table when one in `share` of its values has to be a key: its end
 partial fun runEnd(keys: &Buf<U64>, q: U64, share: U64): U64 {
@@ -834,13 +834,13 @@ partial fun M.fillGaps(&mut this, f: U32): U64 {
     val before = leavesOf(own, 2u64, had)
     val after = leavesOf(own, GAP_SHARE, has)
     if (before < GAP_LEAVES || 2u64 * after > before) { continue }
-    if (this.fillChain(f, v, own, head, last, cur)) { n = n + 1u64 }
+    if (this.fillChain(f, v, own, head, last, cur, uses)) { n = n + 1u64 }
   }
   n
 }
 
 // more keys for the chain of tests of v from block head to block last, that lead to dfl like all others
-partial fun M.fillChain(&mut this, f: U32, v: U32, keys: &Buf<U64>, head: U32, last: U32, dfl: U32): Bool {
+partial fun M.fillChain(&mut this, f: U32, v: U32, keys: &Buf<U64>, head: U32, last: U32, dfl: U32, uses: &Buf<U32>): Bool {
   var more = Buf<U64>()
   var q = 0u64
   while (q < keys.len) {
@@ -883,9 +883,27 @@ partial fun M.fillChain(&mut this, f: U32, v: U32, keys: &Buf<U64>, head: U32, l
       p = this.iNext[p.toU64()]
     }
   }
-  // behind the head
-  val e = this.bLast[head.toU64()].toU64()
+  // The ways of the new keys leave the chain behind its head: a constant of a later block that is used behind
+  // the chain as well has to be there by then.
+  val end = this.bLast[head.toU64()]
+  val e = end.toU64()
   val next = if (this.iImm[this.iA[e].toU64()] == CC_NE) this.iB[e] else this.iC[e]
+  var b0 = next
+  while (b0 != to && b0 != dfl) {
+    val t = this.bLast[b0.toU64()].toU64()
+    val cmp = this.iA[t]
+    val on = if (this.iImm[cmp.toU64()] == CC_NE) this.iB[t] else this.iC[t]
+    var i = this.bFirst[b0.toU64()]
+    while (i != t.truncU32()) {
+      val nx = this.iNext[i.toU64()]
+      if (i != cmp && uses[this.li(i.toU64())] > (if (this.iB[cmp.toU64()] == i) 1u32 else 0u32)) {
+        this.unlink(i)
+        this.insertBefore(end, i)
+      }
+      i = nx
+    }
+    b0 = if (b0 == last) dfl else on
+  }
   var prev = head
   for (k in 0u64 until more.len) {
     val b = this.newBlock(f)
