@@ -7,6 +7,7 @@
 const SB_FS: U64 = 1u64
 const SB_NET: U64 = 2u64
 const SB_UNIX: U64 = 4u64
+const SB_TERM: U64 = 512u64
 const SB_ROOM: U64 = 8192u64
 
 // what: text; why: a NUL-terminated string, or 0; err: a negated errno, or 0
@@ -51,6 +52,8 @@ fun __sb_put(p: U64, text: U64) { __sb_add(p, __peek64(text), __peek64(text + 8)
 fun __sb_darwin(caps: U64) {
   val p = __rt_calloc(SB_ROOM)
   __sb_put(p, b"(version 1)(deny default)(allow sysctl-read (sysctl-name \"hw.optional.arm.FEAT_DIT\"))(deny dynamic-code-generation)")
+  // Darwin TIOCGWINSZ (0x40087468). No permission for changing the tty.
+  if ((caps & SB_TERM) != 0) { __sb_put(p, b"(allow file-ioctl (ioctl-command 1074295912))") }
   if ((caps & SB_FS) != 0) {
     val fd = __sb_root()
     val real = __rt_calloc(4096)
@@ -121,7 +124,7 @@ fun __sb_only(p: U64, nr: U64, code: U64, k: U64): U64 {
   val b = __sb_op(__sb_op(a, code, 1, 0, k), 6, 0, 0, SB_ERRNO | 1)
   __sb_op(b, 6, 0, 0, SB_ALLOW)
 }
-fun __sb_filter(net: Bool) {
+fun __sb_filter(net: Bool, term: Bool) {
   val f = __rt_calloc(4096)
   var p = __sb_op(f, 0x20, 0, 0, 4)
   p = __sb_op(p, 0x15, 1, 0, __sb_nr(0xc000003e, 0xc00000b7))
@@ -143,6 +146,17 @@ fun __sb_filter(net: Bool) {
   p = __sb_bits(p, __sb_nr(10, 226), 32, 4)                // mprotect
   p = __sb_bits(p, __sb_nr(30, 196), 32, 0x8000)           // shmat, SHM_EXEC
   p = __sb_deny(p, __sb_nr(329, 288), 1)                   // pkey_mprotect
+  if (term) {
+    // Linux interprets fd and request as unsigned int. Reject all other ioctls.
+    p = __sb_op(p, 0x15, 0, 7, FS_IOCTL)
+    p = __sb_op(p, 0x20, 0, 0, 24)
+    p = __sb_op(p, 0x15, 0, 3, FS_WINSZ)
+    p = __sb_op(p, 0x20, 0, 0, 16)
+    p = __sb_op(p, 0x15, 2, 0, 1)
+    p = __sb_op(p, 0x15, 1, 0, 2)
+    p = __sb_op(p, 6, 0, 0, SB_ERRNO | 1)
+    p = __sb_op(p, 6, 0, 0, SB_ALLOW)
+  } else { p = __sb_deny(p, FS_IOCTL, 1) }
   p = __sb_deny(p, 425, 1)                                 // io_uring_setup
   p = __sb_op(p, 6, 0, 0, SB_ALLOW)
   val prog = __rt_calloc(16)
@@ -178,7 +192,7 @@ fun __sb_linux(caps: U64) {
   __sb_must(b"PR_SET_NO_NEW_PRIVS failed", if (TARGET_OS == 1) __syscall(157, 38, 1, 0, 0, 0) else __syscall(167, 38, 1, 0, 0, 0))
   __sb_must(b"landlock_restrict_self failed", __syscall(446, rs, 0))
   __rt_close(rs)
-  __sb_filter((caps & SB_NET) != 0)
+  __sb_filter((caps & SB_NET) != 0, (caps & SB_TERM) != 0)
 }
 fun __rt_sandbox(caps: U64) {
   if (TARGET_OS == 0) { __sb_darwin(caps) } else { __sb_linux(caps) }
