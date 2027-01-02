@@ -99,22 +99,58 @@ partial fun M.simplify(&mut this, f: U32): U64 {
       val ii = i.toU64()
       this.fwdOperands(fw, i)
       val op = this.iOp[ii]
+      var forwarded = false
       if (wmemBarrier(op)) {
         stSlot.clear(); stOff.clear(); stInst.clear()
       } else if (op == O_LOAD) {
-        // a load that may read a pending store keeps it. The decision of M.mayAlias between the
-        // load's address and a slot, made once per load: in `mayalias` and runtime functions,
-        // and for an address whose root is not a known object (or is a writable global), every
-        // slot; a slot root, that slot; a parameter / global / loaded pointer / allocation, none
-        val r = this.rootOf(this.iA[ii])
-        val ro = this.iOp[r.toU64()]
-        val known = ro == O_PARAM || ro == O_SLOTADDR || ro == O_LOAD || (ro == O_GADDR && !this.isMutGlobal(r)) ||
-          (ro == O_CALL && (this.fFlags[this.iImm[r.toU64()]] & FF_ALLOC) != 0u64)
-        if (cons || !known) {
-          stSlot.clear(); stOff.clear(); stInst.clear()
-        } else if (ro == O_SLOTADDR) {
-          val rsl = this.iImm[r.toU64()]
-          for (q in 0u64 until stSlot.len) { if (stSlot[q] == rsl) { stSlot[q] = 0xFFFFFFFFFFFFFFFFu64 } }
+        // Local (slot, disp, width) load forwarding: a same-block load whose (slot, offset,
+        // type) matches a tracked earlier store to a non-aliased stack slot can take the
+        // stored value directly. Dominance is automatic (same block, store earlier). The
+        // store itself is left in place; if a later store overwrites it, the existing DSE
+        // below still removes it.
+        val lad = this.iA[ii]
+        val ladi = lad.toU64()
+        var lsl = 0xFFFFFFFFFFFFFFFFu64
+        var loff = this.iImm[ii]
+        if (this.iOp[ladi] == O_SLOTADDR) { lsl = this.iImm[ladi] }
+        else if (this.iOp[ladi] == O_ADD && this.iOp[this.iA[ladi].toU64()] == O_SLOTADDR && this.isC(this.iB[ladi])) {
+          lsl = this.iImm[this.iA[ladi].toU64()]
+          loff = loff + this.cv(this.iB[ladi])
+        }
+        if (lsl != 0xFFFFFFFFFFFFFFFFu64 && !cons) {
+          val lt = this.iTy[ii]
+          var q = stSlot.len
+          while (q > 0u64 && !forwarded) {
+            q = q - 1u64
+            if (stSlot[q] == lsl && stOff[q] == loff) {
+              val prev = stInst[q]
+              val storedVal = this.iA[prev.toU64()]
+              if (storedVal != NONE && this.iTy[storedVal.toU64()] == lt) {
+                this.fwdSet(fw, i, storedVal)
+                this.remove(i)
+                n = n + 1u64
+                forwarded = true
+              }
+              // most-recent tracked store for this (slot, off); stop scanning even on miss
+              q = 0u64
+            }
+          }
+        }
+        if (!forwarded) {
+          // a load that may read a pending store keeps it. The decision of M.mayAlias between the
+          // load's address and a slot, made once per load: in `mayalias` and runtime functions,
+          // and for an address whose root is not a known object (or is a writable global), every
+          // slot; a slot root, that slot; a parameter / global / loaded pointer / allocation, none
+          val r = this.rootOf(this.iA[ii])
+          val ro = this.iOp[r.toU64()]
+          val known = ro == O_PARAM || ro == O_SLOTADDR || ro == O_LOAD || (ro == O_GADDR && !this.isMutGlobal(r)) ||
+            (ro == O_CALL && (this.fFlags[this.iImm[r.toU64()]] & FF_ALLOC) != 0u64)
+          if (cons || !known) {
+            stSlot.clear(); stOff.clear(); stInst.clear()
+          } else if (ro == O_SLOTADDR) {
+            val rsl = this.iImm[r.toU64()]
+            for (q in 0u64 until stSlot.len) { if (stSlot[q] == rsl) { stSlot[q] = 0xFFFFFFFFFFFFFFFFu64 } }
+          }
         }
       } else if (op == O_STORE) {
         val adr = this.iB[ii]
@@ -136,7 +172,9 @@ partial fun M.simplify(&mut this, f: U32): U64 {
               n = n + 1u64
             }
             stInst[found] = i
-          } else {
+          } else if (stSlot.len < 32u64) {
+            // cap at 32 entries: an unbounded table turns simplify into O(N²) on long straight-line
+            // code with many local stores, which the roadmap flagged for `dns`/`db`.
             stSlot.push(sl); stOff.push(off); stInst.push(i)
           }
         }
@@ -184,17 +222,19 @@ partial fun M.simplify(&mut this, f: U32): U64 {
           }
         }
       }
-      if (this.iOp[ii] == O_TRAPIF && this.isC(this.iA[ii]) && this.cv(this.iA[ii]) == 0u64) {
-        this.remove(i)
-        n = n + 1u64
-      } else {
-        val r = this.simplifyInst(f, i)
-        if (r != NONE) {
-          if (r != i) {
-            this.fwdSet(fw, i, r)
-            this.remove(i)
-          }
+      if (!forwarded) {
+        if (this.iOp[ii] == O_TRAPIF && this.isC(this.iA[ii]) && this.cv(this.iA[ii]) == 0u64) {
+          this.remove(i)
           n = n + 1u64
+        } else {
+          val r = this.simplifyInst(f, i)
+          if (r != NONE) {
+            if (r != i) {
+              this.fwdSet(fw, i, r)
+              this.remove(i)
+            }
+            n = n + 1u64
+          }
         }
       }
       i = nx
@@ -533,32 +573,62 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       }
     }
   }
-  // 2-byte big-endian load fusion: (b0 << 8) | b1 -> bswap16(load i16 [p0]). Emitted as A_REV
-  // aux=4 (REV16) by isel_a64b and as `rol r16, 8` by isel_x64b; both already have i16 BSWAP
-  // support, so this just recognises the shape in the OR chain the frontend builds for hand-
-  // rolled 16-bit big-endian reads in parsers.
+  // 2-byte big-endian load fusion: (b0 << 8) | b1 -> bswap16(load i16 [p0]), zext to t if
+  // wider. The frontend widens bytes to T_I64 (or T_I32) before the OR for hand-rolled reads
+  // like `(__peek8(p) << 8) | __peek8(p+1)`, so the OR is not always at T_I16; both operand
+  // orders occur (`(b0<<8)|b1` and `b1|(b0<<8)`) since neither is constant. Gate cheaply on
+  // one operand being SHL(_, 8) before chasing the ZEXT/LOAD chain; this keeps every other
+  // O_OR at O(1). Emitted as A_REV aux=4 (REV16) by isel_a64b and `rol r16, 8` by isel_x64b.
+  if (op == O_OR && (t == T_I16 || t == T_I32 || t == T_I64)) {
+    val ao = this.iOp[a.toU64()]
+    val bo = this.iOp[b.toU64()]
+    val aIsShl8 = ao == O_SHL && this.isC(this.iB[a.toU64()]) && this.cv(this.iB[a.toU64()]) == 8u64
+    val bIsShl8 = bo == O_SHL && this.isC(this.iB[b.toU64()]) && this.cv(this.iB[b.toU64()]) == 8u64
+    if (aIsShl8 || bIsShl8) {
+      val hi = if (aIsShl8) a else b
+      val lo = if (aIsShl8) b else a
+      val l0 = this.byteLoadShift(hi, 8u64)
+      val l1 = this.byteLoadShift(lo, 0u64)
+      val blk = this.iBlk[ii]
+      if (l0 != NONE && l1 != NONE && this.iBlk[l0.toU64()] == blk && this.iBlk[l1.toU64()] == blk) {
+        var x0 = NONE; var o0 = 0u64; val p0 = this.byteAddrParts(l0, x0, o0)
+        var x1 = NONE; var o1 = 0u64; val p1 = this.byteAddrParts(l1, x1, o1)
+        if (p0 == p1 && x0 == x1 && o1 == o0 + 1u64) {
+          // no intervening store / barrier / call between the first byte load and i: the fused
+          // wide load reads both bytes at once. Both original byte loads were in-bounds by
+          // construction, so the 2-byte aligned/unaligned load at p0 is in-bounds too.
+          var safe = true
+          var sc = this.bFirst[blk.toU64()]
+          while (sc != NONE && sc != l0 && sc != l1) { sc = this.iNext[sc.toU64()] }
+          while (sc != NONE && sc != i && safe) {
+            val sop = this.iOp[sc.toU64()]
+            if (sop == O_STORE || wmemBarrier(sop)) { safe = false }
+            sc = this.iNext[sc.toU64()]
+          }
+          if (safe) {
+            val wld = this.before(i, O_LOAD, T_I16, this.iA[l0.toU64()], NONE, this.iImm[l0.toU64()])
+            val bs = this.before(i, O_BSWAP, T_I16, wld, NONE, 0u64)
+            return if (t == T_I16) bs else this.before(i, O_ZEXT, t, bs, NONE, 0u64)
+          }
+        }
+      }
+    }
+  }
+  // 16-bit rotate-by-8 canonicalisation: `(x << 8) | (x >> 8)` at T_I16 is a byte swap. Flow
+  // expands `byteSwap<16>` (from `loadBe16`/`storeBe16`) into this exact shape; folding it back
+  // to O_BSWAP T_I16 lets isel_a64b emit REV16 (A_REV aux=4) and isel_x64b emit `rol r16, 8`.
+  // Cheap gate: both OR operands must be shifts of the same value by constant 8.
   if (op == O_OR && t == T_I16) {
-    val l0 = this.byteLoadShift(a, 8u64)
-    val l1 = this.byteLoadShift(b, 0u64)
-    val blk = this.iBlk[ii]
-    if (l0 != NONE && l1 != NONE && this.iBlk[l0.toU64()] == blk && this.iBlk[l1.toU64()] == blk) {
-      var x0 = NONE; var o0 = 0u64; val p0 = this.byteAddrParts(l0, x0, o0)
-      var x1 = NONE; var o1 = 0u64; val p1 = this.byteAddrParts(l1, x1, o1)
-      if (p0 == p1 && x0 == x1 && o1 == o0 + 1u64) {
-        // verify no intervening store / barrier / call between the first byte load and i: the
-        // fused wide load reads both bytes at once
-        var safe = true
-        var sc = this.bFirst[blk.toU64()]
-        while (sc != NONE && sc != l0 && sc != l1) { sc = this.iNext[sc.toU64()] }
-        while (sc != NONE && sc != i && safe) {
-          val sop = this.iOp[sc.toU64()]
-          if (sop == O_STORE || wmemBarrier(sop)) { safe = false }
-          sc = this.iNext[sc.toU64()]
-        }
-        if (safe) {
-          val wld = this.before(i, O_LOAD, T_I16, this.iA[l0.toU64()], NONE, this.iImm[l0.toU64()])
-          return this.before(i, O_BSWAP, T_I16, wld, NONE, 0u64)
-        }
+    val ao = this.iOp[a.toU64()]
+    val bo = this.iOp[b.toU64()]
+    if ((ao == O_SHL && bo == O_LSHR) || (ao == O_LSHR && bo == O_SHL)) {
+      val sh = if (ao == O_SHL) a else b
+      val ls = if (ao == O_SHL) b else a
+      val shi = sh.toU64(); val lsi = ls.toU64()
+      if (this.iA[shi] == this.iA[lsi] &&
+          this.isC(this.iB[shi]) && this.cv(this.iB[shi]) == 8u64 &&
+          this.isC(this.iB[lsi]) && this.cv(this.iB[lsi]) == 8u64) {
+        return this.before(i, O_BSWAP, T_I16, this.iA[shi], NONE, 0u64)
       }
     }
   }
