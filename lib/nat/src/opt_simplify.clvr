@@ -86,7 +86,7 @@ partial fun M.cv(&this, v: U32): U64 = this.iImm[v.toU64()]
 partial fun M.simplify(&mut this, f: U32): U64 {
   var n = 0u64
   val bs = this.liveBlocks(f)
-  val cons = this.isRtFn(f) || (this.fFlags[f.toU64()] & FF_MAYALIAS) != 0u64
+  val cons = this.isRtFn(f) || (this.fFlags[f.toU64()] & (FF_MAYALIAS | FF_SECRET | FF_DIT | FF_SCRUB)) != 0u64
   var fw = this.fwdNew(f)
   for (k in 0u64 until bs.len) {
     // dead-store elimination for same-block stores to the exact same stack slot + constant offset
@@ -115,7 +115,7 @@ partial fun M.simplify(&mut this, f: U32): U64 {
         if (this.iOp[ladi] == O_SLOTADDR) { lsl = this.iImm[ladi] }
         else if (this.iOp[ladi] == O_ADD && this.iOp[this.iA[ladi].toU64()] == O_SLOTADDR && this.isC(this.iB[ladi])) {
           lsl = this.iImm[this.iA[ladi].toU64()]
-          loff = loff + this.cv(this.iB[ladi])
+          loff = loff +% this.cv(this.iB[ladi])
         }
         if (lsl != 0xFFFFFFFFFFFFFFFFu64 && !cons) {
           val lt = this.iTy[ii]
@@ -160,22 +160,40 @@ partial fun M.simplify(&mut this, f: U32): U64 {
         if (this.iOp[adri] == O_SLOTADDR) { sl = this.iImm[adri] }
         else if (this.iOp[adri] == O_ADD && this.iOp[this.iA[adri].toU64()] == O_SLOTADDR && this.isC(this.iB[adri])) {
           sl = this.iImm[this.iA[adri].toU64()]
-          off = off + this.cv(this.iB[adri])
+          off = off +% this.cv(this.iB[adri])
         }
-        if (sl != 0xFFFFFFFFFFFFFFFFu64) {
-          var found = 0xFFFFFFFFFFFFFFFFu64
-          for (q in 0u64 until stSlot.len) { if (stSlot[q] == sl && stOff[q] == off) { found = q } }
-          if (found != 0xFFFFFFFFFFFFFFFFu64) {
-            val prev = stInst[found]
-            if (this.iTy[this.iA[prev.toU64()].toU64()] == this.iTy[this.iA[ii].toU64()]) {
-              this.remove(prev)
-              n = n + 1u64
+        if (sl != 0xFFFFFFFFFFFFFFFFu64 && !cons) {
+          // Invalidate every overlapping range, even when the table is full.
+          // Unsigned distances also work across the address-space boundary.
+          val width = tySize(this.iTy[this.iA[ii].toU64()])
+          var free = stSlot.len
+          for (q in 0u64 until stSlot.len) {
+            if (stSlot[q] == sl) {
+              val prev = stInst[q]
+              val size = tySize(this.iTy[this.iA[prev.toU64()].toU64()])
+              val delta = stOff[q] -% off
+              if (delta < width || off -% stOff[q] < size) {
+                if (delta < width && size <= width - delta) {
+                  this.remove(prev)
+                  n += 1u64
+                }
+                stSlot[q] = 0xFFFFFFFFFFFFFFFFu64
+              }
             }
-            stInst[found] = i
+            if (stSlot[q] == 0xFFFFFFFFFFFFFFFFu64) { free = q }
+          }
+          if (free < stSlot.len) {
+            stSlot[free] = sl; stOff[free] = off; stInst[free] = i
           } else if (stSlot.len < 32u64) {
-            // cap at 32 entries: an unbounded table turns simplify into O(N²) on long straight-line
-            // code with many local stores, which the roadmap flagged for `dns`/`db`.
             stSlot.push(sl); stOff.push(off); stInst.push(i)
+          }
+        } else if (stSlot.len != 0u64) {
+          // A dynamic index or unknown pointer can invalidate an earlier
+          // exact store. A distinct proven object need not flush the table.
+          for (q in 0u64 until stSlot.len) {
+            if (stSlot[q] != 0xFFFFFFFFFFFFFFFFu64 && this.mayAlias(f, adr, this.iB[stInst[q].toU64()])) {
+              stSlot[q] = 0xFFFFFFFFFFFFFFFFu64
+            }
           }
         }
       }
@@ -995,6 +1013,10 @@ const SE_CELL: U8 = 2u8      // a variable that holds a handle, so no count
 data Mem(
   val fn: U32,
   val core: U32,       // M.reserveOf
+  val escaped: Buf<U8>, // local slots used other than as direct addresses
+  val begin: Buf<U32>,  // range of possible writes per local block
+  val end: Buf<U32>,
+  val writes: Buf<U32>,
   val blkW: Buf<U8>,   // per block: 1 stores or helpers, 2 any other call
   val hnd: Buf<U8>,    // per local value number: 1 surely a handle, for a length was read of it or it went to clv_buf_reserve
   val own: Buf<U32>    // per local value number: the block of M.ownBlocks that it points into + 1 (empty: there is none)
@@ -1154,6 +1176,31 @@ partial fun M.disturbs(&this, mm: &Mem, c: &Cfg, s: U32, i: U32, what: U8): Bool
   val a = this.iA[ii]
   val mine = this.ownOf(mm, a)
   if (mine != NONE) { return this.disturbsOwn(mm, c, s, i, mine) }
+  // No other address can reach a slot whose address has only direct
+  // memory uses. Calls cannot receive it, even through a derived pointer.
+  if (this.confined(mm, a)) {
+    if (op == O_STORE) { return this.sameAddr(a, this.iB[s.toU64()]) && this.clobbers(mm.fn, s, i) }
+    return op != O_CALL
+  }
+  // Only strip constant displacements here. With two variable operands
+  // the address and the index need not be distinguishable.
+  var root = a
+  for (k in 0u64 until 4u64) {
+    if (this.iOp[root.toU64()] != O_ADD || !this.isC(this.iB[root.toU64()])) { break }
+    root = this.iA[root.toU64()]
+  }
+  if (op == O_CALL || op == O_STORE) {
+    if (this.isFrozenParam(mm.fn, root) || (this.iOp[root.toU64()] == O_GADDR && !this.isMutGlobal(root))) { return false }
+    if (this.isNoaliasParam(mm.fn, root)) {
+      if (op == O_STORE && this.iB[s.toU64()] == a) { return this.clobbers(mm.fn, s, i) }
+      var dest = NONE
+      if (op == O_STORE) { dest = this.iB[s.toU64()] }
+      else if (this.memCall(s) != 0u64) { dest = this.listAt(this.iX[s.toU64()], 0u64) }
+      if (dest != NONE && (this.iOp[dest.toU64()] == O_PARAM || this.iOp[dest.toU64()] == O_SLOTADDR)) {
+        return this.mayAlias(mm.fn, root, dest)
+      }
+    }
+  }
   val word0 = this.iImm[ii] == 0u64 && this.iTy[ii] == T_I64 && what != SE_CELL
   if (op == O_STORE) {
     if (word0 && this.isBuf(mm.core, a)) { return this.writesCount(mm.core, s) }
@@ -1186,7 +1233,6 @@ partial fun M.quiet(&this, mm: &Mem, c: &Cfg, from: U32, top: U32, i: U32, what:
   if (!this.quietIn(mm, c, this.bFirst[end.toU64()], i, i, what, fuel) || !this.quietIn(mm, c, from, NONE, i, what, fuel)) { return false }
   var vis = Buf<U32>()
   var work = Buf<U32>()
-  val mine = this.ownOf(mm, this.iA[i.toU64()]) != NONE
   work.push(end)
   while (work.len > 0u64) {
     val x = this.lb(work[work.len - 1u64].toU64())
@@ -1194,9 +1240,15 @@ partial fun M.quiet(&this, mm: &Mem, c: &Cfg, from: U32, top: U32, i: U32, what:
     for (q in 0u64 until c.pCnt[x].toU64()) {
       val p = c.preds[c.pStart[x].toU64() + q]
       if (p != top && c.rpoIdx[this.lb(p.toU64())] != NONE && !hasU32(vis, p)) {
-        val w = mm.blkW[this.lb(p.toU64())]
-        if ((w == 2u8 && !mine) || vis.len >= 24u64) { return false }
-        if (w != 0u8 && !this.quietIn(mm, c, this.bFirst[p.toU64()], NONE, i, what, fuel)) { return false }
+        if (vis.len >= 24u64) { return false }
+        // For a complete predecessor, only visit possible clobbers. Include
+        // the end block in full when reached again over a back edge.
+        val block = this.lb(p.toU64())
+        for (j in mm.begin[block].toU64() until mm.end[block].toU64()) {
+          val s = mm.writes[j]
+          if (fuel == 0u64 || (this.iBlk[s.toU64()] != NONE && this.disturbs(mm, c, s, i, what))) { return false }
+          fuel -= 1u64
+        }
         vis.push(p)
         work.push(p)
       }
@@ -1376,23 +1428,42 @@ partial fun M.gvnIn(&mut this, f: U32, c: &mut Cfg): U64 {
   val bsW = this.liveBlocks(f)
   var hnd = Buf<U8>.zeros(this.nLoc(f))
   val core = this.reserveOf(f, bsW)
+  var begin = Buf<U32>.zeros(blkW.len)
+  var end = Buf<U32>.zeros(blkW.len)
+  var writes = Buf<U32>()
+  var escaped = Buf<U8>.zeros(this.fNS[f.toU64()].toU64())
+  var args = Buf<U32>()
   for (k in 0u64 until bsW.len) {
     val bk = bsW[k]
+    begin[this.lb(bk.toU64())] = writes.len.truncU32()
     var j = this.bFirst[bk.toU64()]
     while (j != NONE) {
       val jo = this.iOp[j.toU64()]
       val jl = this.lb(bk.toU64())
+      if (escaped.len != 0u64 && jo != O_LOAD) {
+        this.operandsInto(j, args)
+        for (q in 0u64 until args.len) {
+          val a = args[q]
+          if (a != NONE && this.iOp[a.toU64()] == O_SLOTADDR && !(jo == O_STORE && q == 1u64)) {
+            escaped[this.sLoc[this.iImm[a.toU64()]].toU64()] = 1u8
+          }
+        }
+      }
+      if (jo == O_STORE) { writes.push(j) }
       if (jo == O_STORE && blkW[jl] == 0u8) { blkW[jl] = 1u8 }
       if (wmemBarrier(jo) && (this.factsOf(j) & CF_READS) == 0u32) {
+        writes.push(j)
         val hp = this.bufHelper(core, j)
         if (hp == BH_NONE) { blkW[jl] = 2u8 } else if (blkW[jl] == 0u8) { blkW[jl] = 1u8 }
         if (this.grows(core, j)) { hnd[this.li(this.listAt(this.iX[j.toU64()], 0u64).toU64())] = 1u8 }
       } else if (jo == O_LOAD && this.isLenLoad(j)) { hnd[this.li(this.iA[j.toU64()].toU64())] = 1u8 }
       j = this.iNext[j.toU64()]
     }
+    end[this.lb(bk.toU64())] = writes.len.truncU32()
   }
   val deep = !this.isRtFn(f)
-  var mm = Mem(f, core, blkW, hnd, this.ownBlocks(f, c))
+  val dse = deep && (this.fFlags[f.toU64()] & (FF_SECRET | FF_DIT | FF_SCRUB | FF_MAYALIAS)) == 0u64
+  var mm = Mem(f, core, escaped, begin, end, writes, blkW, hnd, this.ownBlocks(f, c))
   var sn = Seen(filled32(256u64, NONE), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>())
   var stSeen = Buf<U64>()
   var ones = 0u64
@@ -1481,6 +1552,7 @@ partial fun M.gvnIn(&mut this, f: U32, c: &mut Cfg): U64 {
             undo.push(sslot)
             this.setLoadGen(ii, memGen)
           }
+          if (dse && this.confined(mm, this.iB[ii]) && this.killEarlier(c, sn, i, sty)) { removed += 1u64 }
           if (deep) { this.see(sn, i, this.iB[ii], this.iImm[ii], sty) }
         } else if (wmemBarrier(op) && (this.factsOf(i) & CF_READS) == 0u32) {
           val keepCow = op == O_CALL && ((cowFn != NONE && this.iImm[ii] == cowFn.toU64()) || (cloneFn != NONE && this.iImm[ii] == cloneFn.toU64()))
@@ -1754,4 +1826,53 @@ partial fun M.balanceSums(&mut this, f: U32) {
       i = this.iNext[j]
     }
   }
+}
+
+partial fun M.confined(&this, mm: &Mem, a: U32): Bool =
+  this.iOp[a.toU64()] == O_SLOTADDR && mm.escaped[this.sLoc[this.iImm[a.toU64()]].toU64()] == 0u8
+
+// A dominating store is dead only when *all* continuations reach the
+// overwrite before any read, trap or barrier. Require increasing RPO to
+// reject cycles, and spend a common budget across both arms of a diamond.
+partial fun M.mustOverwrite(&this, c: &Cfg, from: U32, to: U32, fuel: &mut U64): Bool {
+  var x = from
+  while (x != NONE && fuel != 0u64) {
+    if (x == to) { return true }
+    fuel -= 1u64
+    val j = x.toU64()
+    val op = this.iOp[j]
+    if (op == O_LOAD && this.sameAddr(this.iA[j], this.iB[to.toU64()])) { return false }
+    if (op == O_BR || op == O_CBR) {
+      val rank = c.rpoIdx[this.lb(this.iBlk[j].toU64())]
+      for (k in 0u64 until (if (op == O_BR) 1u64 else 2u64)) {
+        val b = if (k == 0u64) this.iB[j] else this.iC[j]
+        if (c.rpoIdx[this.lb(b.toU64())] <= rank || !this.mustOverwrite(c, this.bFirst[b.toU64()], to, fuel)) { return false }
+      }
+      return true
+    }
+    if (wmemBarrier(op) || op == O_TRAPIF || isTerm(op)) { return false }
+    x = this.iNext[j]
+  }
+  false
+}
+
+partial fun M.killEarlier(&mut this, c: &Cfg, sn: &Seen, i: U32, ty: U8): Bool {
+  val a = this.iB[i.toU64()]
+  val off = this.iImm[i.toU64()]
+  val size = this.sSize[this.iImm[a.toU64()]]
+  if (off >= size || tySize(ty) > size - off) { return false }
+  var k = sn.head[this.seenSlot(a, off, ty)]
+  for (q in 0u64 until 8u64) {
+    if (k == NONE) { return false }
+    val p = sn.at[k.toU64()].toU64()
+    if (this.iBlk[p] != NONE && sn.off[k.toU64()] == off && this.sameAddr(a, sn.adr[k.toU64()])) {
+      if (this.iOp[p] != O_STORE || this.iTy[this.iA[p].toU64()] != ty || this.iBlk[p] == this.iBlk[i.toU64()]) { return false }
+      var fuel = 96u64
+      if (!this.mustOverwrite(c, this.iNext[p], i, fuel)) { return false }
+      this.remove(p.truncU32())
+      return true
+    }
+    k = sn.prev[k.toU64()]
+  }
+  false
 }
