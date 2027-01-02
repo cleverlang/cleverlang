@@ -99,3 +99,130 @@ partial fun mfTailCheck(m: &mut FModule): Buf<MfBad> {
   for (v in 0u64 until m.funcs.len) { if (m.funcs[v].musttail) { mfNormalize(m,e,v,false,bad) } }
   bad
 }
+
+// Check every use, including stores and calls before the final transfer.
+// mfFrameLocals propagates address derivations. mfParamSets closes capture
+// through direct calls. Unknown consumers must not retain an iteration's frame.
+partial fun natFrameSafe(m: &FModule,f: &FFunc,sets: &MfParamSets): Bool {
+  val frame = mfFrameLocals(m.bodies,f)
+  val uses = mfUses(sets.names,m.bodies,f.body)
+  for (j in 0u64 until uses.len) {
+    val u = uses[j]
+    if (frame[u.id] == 0) { continue }
+    if (u.kind == 4 || (u.kind == 3 && (u.extra == 0 || u.target >= sets.kept[u.extra-1].len ||
+        mfMay(sets.kept,u.extra,u.target)))) { return false }
+  }
+  true
+}
+
+partial fun natTailWrapper(bs: &mut Buf<Buf<FI>>,f: &FFunc,name: &Bytes,tag: U64): FFunc {
+  var w = natHead(f,false,false)
+  val start = mfNext(w)
+  var ds = Buf<U64>()
+  for (j in 0u64 until w.results.len) {
+    ds.push(start+j)
+    w.locals.push(FLocal(start+j,b"result",w.results[j],false,0))
+  }
+  var args = mfLocals(w.params)
+  args.push(lword(tag.toU128()))
+  var code = mfInst(FI.Direct(ds.share(),lcopy(name),args))
+  code.push(FI.Ret(mfLocals(ds)))
+  w.body = mfBody(bs,code)
+  w.extents = Buf<FExtent>()
+  w.loadBounds = Buf<FBound>()
+  w.noinlineHint = true
+  w.inlineHint = false
+  w
+}
+
+// Dense IDs follow deterministic Tarjan order. Each arm gets disjoint
+// locals and labels. Only the parameter bank and tag cross a backedge.
+// Alloca stays inside the arm: NatState emits a fixed slot and an executed
+// memset at that point, so the slot starts fresh even on a self transition.
+partial fun natTailLoop(m: &mut FModule,comp: &Buf<U64>): Result<Bool,String> {
+  val first = m.funcs[comp[0]].share()
+  val multi = comp.len > 1
+  var loop = mfFunc(if (multi) ll2(b"clv$tail$",first.name) else first.name.share())
+  loop.results = first.results.share()
+  loop.preserveNone = first.preserveNone
+  loop.noinlineHint = true
+  loop.musttail = true
+  if (!multi) { loop.exportName = first.exportName.share(); loop.cold = first.cold }
+  else if (mfNames(m).find(loop.name) != 0) { return Err("@musttail dispatcher name collision") }
+  var names = Buf<Bytes>()
+  for (j in 0u64 until comp.len) { names.push(m.funcs[comp[j]].name.share()) }
+  // No invariant extent, load bound, read-only or noalias promises survive
+  // reassignment. Build fresh mutable locals instead of copying those facts.
+  val tag = first.params.len
+  for (k in 0u64 until tag) {
+    val ty = mfType(first,first.params[k])
+    loop.params.push(k)
+    loop.locals.push(FLocal(k,b"state",ty,true,0))
+    if (ty.w == 0) { loop.aliased.push(k) }
+  }
+  if (multi) { loop.locals.push(FLocal(tag,b"tag",mfBv(64),true,0)) }
+  var arms = Buf<FArm>()
+  var fallback = 0u64
+  for (j in 0u64 until comp.len) {
+    val f = m.funcs[comp[j]].share()
+    var map = MfMap(Buf<FOp>(),Buf<U64>.zeros(mfNext(f)),ll3(b"mt",lnum(j),b"_"),false)
+    for (k in 0u64 until tag) { map.ids[f.params[k]] = k }
+    for (k in 0u64 until f.locals.len) {
+      var l = f.locals[k].share()
+      if (!mfHas(f.params,l.id)) {
+        map.ids[l.id] = loop.locals.len
+        l.id = loop.locals.len
+        loop.locals.push(l)
+      }
+    }
+    val body = map.rename(m.bodies,f.body)
+    var t = mfTail(loop,true)
+    t.group = names.share()
+    val r = t.rwL(m.bodies,loop,body,MfCont(loop.results.len == 0,Buf<FOp>()))
+    loop.locals.append(t.st.temps)
+    val calls = mfCallees(m.bodies,r.id,0)
+    for (k in 0u64 until calls.len) {
+      if (mfNamed(names,calls[k])) { return Err("@musttail: unbounded edge ${String(f.name.share())} -> ${String(calls[k].share())}") }
+    }
+    if (j+1 == comp.len) { fallback = r.id }
+    else {
+      var keys = Buf<U128>()
+      keys.push(j.toU128())
+      arms.push(FArm(keys,r.id))
+    }
+    if (multi) {
+      val wrapper = natTailWrapper(m.bodies,f,loop.name,j)
+      m.funcs[comp[j]] = wrapper
+    }
+  }
+  if (multi) {
+    loop.params.push(tag)
+    fallback = mfBody(m.bodies,mfInst(FI.Switch(lloc(tag),64,arms,fallback)))
+  }
+  loop.body = mfBody(m.bodies,mfInst(FI.Loop(b"tre_loop",fallback)))
+  if (multi) { m.funcs.push(loop) } else { m.funcs[comp[0]] = loop }
+  Ok(true)
+}
+
+partial fun natBoundCalls(m: &mut FModule): Result<Bool,String> {
+  val bad = mfTailCheck(m)
+  if (bad.len != 0) { return Err(String(ll5(b"@musttail ",bad[0].func,b": ",bad[0].callee,ll2(b": ",bad[0].why)))) }
+  val graph = mfGraph(mfEdges(m))
+  val secret = natSecrets(m)
+  val sets = mfParamSets(m)
+  for (j in 0u64 until graph.comps.len) {
+    val comp = graph.comps[j].share()
+    var required = false
+    for (k in 0u64 until comp.len) { if (m.funcs[comp[k]].musttail) { required = true } }
+    if (!required) { continue }
+    for (k in 0u64 until comp.len) {
+      val f = m.funcs[comp[k]].share()
+      if (!f.musttail) { return Err("@musttail: unmarked member ${String(f.name.share())} in recursive group") }
+      if (mfOpaqueBody(f) || natIndirect(f.results)) { return Err("@musttail ${String(f.name.share())}: unsupported calling convention") }
+      if (secret[comp[k]] != 0) { return Err("@musttail ${String(f.name.share())}: a secret frame requires wiping") }
+      if (!natFrameSafe(m,f,sets)) { return Err("@musttail ${String(f.name.share())}: a frame address may escape this iteration") }
+    }
+    natTailLoop(m,comp)?
+  }
+  Ok(true)
+}
