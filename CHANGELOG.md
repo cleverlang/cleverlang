@@ -8,34 +8,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### NatIR on x86-64: registers across calls, long blocks, `--cpu=v3`
-
-@@NUMBERS@@
-
-- **Bottom-up register allocation across calls (IPRA) on x86-64**, as on arm64: functions are compiled callees first,
-  and a caller keeps values in the caller-saved registers (`rax rcx rdx rsi rdi r8..r11`, `xmm8..xmm15`) that its
-  callee does not write. Weave checks both sides of it on every call.
-- **Long blocks without calls** are ordered by what they cost on 15 registers, and get their loads and stores before
-  allocation, the value with the furthest next use first (`sched_x64.clvr`, `fit_x64.clvr`).
-- **Carry chains stay in the flags:** what would write the flags between two links goes before the chain, and
-  `setb; movzx; bt; adc` is `adc`.
-- **`--cpu=x86-64|v3|native`** for `exe --backend=nat --platform linux-x86_64`: `andn`, `rorx`, `shlx`, `shrx`, `sarx`
-  and `mulx`, with proven encoder laws. The default is unchanged: no BMI1 or BMI2 instruction.
-
-Tests: `lib/cleverc/tests/mirror/exe_x64_cpu.py` (random loops against a model, instructions, command line, cache),
-`exe_keep_cache.py` now also for x86-64, keep sets and BMI in the Weave self-test.
-
-### NatIR ARM64: tests of one value, and loops that end in their test
-
-- **Bit masks for character classes** (`lib/nat/src/opt_switch.clvr`): a group of blocks, or an `||` / `&&` tree, that only compares one integer with constants is evaluated once for each interval between those constants; when few sets of values lead to few outcomes, a test of a 64-bit mask or of a range replaces each set. Functions marked secret are left alone. A loop over character classes takes 39% fewer cycles.
-- **Bottom-tested loops** (`Mf.testBelowA64` in `emit_a64.clvr`): a block that jumps back to a short test at the top of its loop makes a copy of the test itself, which saves a branch per turn.
-- Together, in paired runs: the self-hosted back end (`natc`) takes 2.6% fewer cycles at `-O2` and 3.0% at `-O3`, `markdown` 1.0% and 1.3%. Test: `tests/natir/class_tests.py`.
-
 ---
 
-## [0.5.1] - 2026-12-31
+## [0.5.1] - 2027-01-02
 
-CleverLang 0.5.1 adds the **native CleverLang SuperProver** (`proof by bv` with checked binary LRAT certificates, zero Lean startup), **NatIR v7** on both **ARM64 and AMD64 Zen 5**, **bottom-up IPRA, inter-procedural buffer uniqueness (`rc == 1`), and parallel call-graph inlining**, a **3.5× smaller compressed Slab CAS incremental cache**, and **8 confirmed P0 + 3 P1 audit fixes** across the compiler, prover, and cache.
+CleverLang 0.5.1 ships the **native CleverLang SuperProver** (`proof by bv` with checked binary LRAT certificates, zero Lean startup), **NatIR v7–v13** beating explicit `-O3` LLVM on both the **23-program core suite (`0.96×` geomean)** and **20 real-world applications (`0.982×` geomean, including `clever-js -O3`)** on Apple M5 Max with full **AMD64 Zen 5** 3-way byte-identical cross/native self-hosting, **120/120 final-byte Weave replay**, **20.7% faster cold `-O2` self-compilation**, **zero-rewrite SSD hygiene**, and comprehensive security/soundness audit hardening.
+
+### NatIR v8–v13: Cross-Target Codegen, Vectorization, Control Flow & Audit Hardening (#194–#207)
+
+- **Benchmarks vs explicit `-O3` LLVM (Apple M5 Max, quiet alternating medians):**
+  - **23 core programs:** **`0.96×` geomean** (`18/23 ≤ 1.00×`: `markdown` `0.81×`, `k.bytes` `0.81×`, `evm` `0.88×`, `git` `0.90×`, `natc` `0.91×`, `k.field` `0.91×`, `sqlite` `0.93×`, `k.control` `0.93×`, `cleverc` `0.94×`, `solc` `0.95×`), compiling 2.7×–4× faster than LLVM.
+  - **20 real-world applications:** **`0.982×` geomean** (`Exp-19` **`0.975×`**, `Orig-15` `1.035×`), including `ebpf` `0.678×`, `svm` `0.708×`, `fx` `0.739×`, `dns` `0.742×`, `wasm` `0.896×`, `lean` `0.904×`, `llm` `1.019×`, `redis` `1.040×`, `hft` `1.043×`, `py` `1.052×`, `js` `1.123×`.
+- **x86-64 IPRA, scheduling & `--cpu=v3` (#196, #197, #204):**
+  - Bottom-up register allocation across calls (IPRA) on x86-64 (Weave-verified), long-block pre-RA scheduling & furthest-next-use spilling (`sched_x64.clvr`, `fit_x64.clvr`), flag-preserving carry chains (`adc`), and `--cpu=x86-64|v3|native` (`andn`, `rorx`, `shlx`, `shrx`, `sarx`, `mulx` with proven encoder laws).
+- **Control flow, switches & jump threading (#195, #205, #207):**
+  - Character-class bitmasks & sparse-switch gap filling into jump tables (`opt_switch.clvr`), packed 64-bit register switch tables, general jump threading with modular-range & overflow-free sum folding (`opt_sccp.clvr`), mutual `@musttail` SCC lowering (`clever-py` `N=2M` in `512 KiB` stack), and spread-budget loop inlining (`INLINE_LOOP_SPREAD`).
+- **ARM64 post-RA & register allocation (#195, #205, #207):**
+  - Bottom-tested loops (`testBelowA64`), loop tail duplication with constant-flag propagation and loop-exit inversion (`copyTails`), duplicate-`CMP` & `base+K` sum folding (`tidyA64`), per-branch selective branch relaxation (`FAR_TEST`/`FAR_JUMP`), AArch64 frequency-weighted greedy RA & coalescing (`regalloc_fast.clvr`), cold-edge splitting, `regalloc_fast` re-spill fix (`clever-js -O3`), and linear `deadDefs`.
+- **Vectorization, scalarization & runtime memory (#198, #202, #203, #205, #206):**
+  - Mixed `I32`/`F32` 128-bit vectorization & 2-TBL widening (`llm` `-65%`), `A_FCSEL` & F32 pair/quad SLP (`pen` `-27%`), nested carry-loop unroll + SROA (`zec` `-33%`), demanded-field phi splitting (`dns` `-22%`), 128-bit `STP Q`/`MOVDQU` `__rt_memset` + redundant stack-clear elimination (`layout` `-26%`), and `BSWAP16` load fusion / `rot8`.
+- **Compile speed, RSS & SSD hygiene (#205, #206, #207):**
+  - Cold 174K LOC `--dev` `-15.4%` (`892 ms` warm-RT, `nat_codegen -49%`) and cold `-O2` `-20.7%` (`1,564 ms` warm-RT), 1-core RSS `-620` to `-768 MiB`, parallel Mach-O page signing (`nat_link 4.5×` faster), `O(G+T)` `buildFew` global map, `IC_FORMAT = 9`, and bounded 64 KiB streaming zero-rewrite checks (`util.clvr::writeFile`, `base/io.clvr`, `nat_inproc.clvr`).
+- **Verification & constant-time security (#205, #206, #207):**
+  - **120/120 final-byte Weave replay PASS** (all 20 apps × 3 targets × `auto`/`linear`), grow-on-write replay frames, ARM64 TLS 1.3 `IS_FN` `WX_SPILL` fix, full `(FF_SECRET | FF_SCRUB | FF_DIT)` veto coverage, escaped stack-slot forwarding/DSE guard, `UINT64_MAX` byte-fusion overflow guard, equal-successor `CBR` phi copies, and nested `FI.Alloca` / >64-hop alias escape in `opt_zero`.
 
 ### Native SuperProver (`clever prove` & `clever laws --cex`) (#187)
 

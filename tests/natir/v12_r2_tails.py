@@ -375,9 +375,23 @@ def tall(r, count, most, nv):
 
 
 # handlers that each put a pair of constants into v1 and v2 and go to the one test; y: the immediate to compare with, or None
-def pairs(cc, w, y, ps):
+def pairs(cc, w, y, ps, loop_test=False):
     n, blocks = len(ps), [([("set", "v0", 0), ("set", "v3", 1)], ("br", 1))]
     test, fuel = n + 2, "v4"
+    if loop_test:
+        # Place the test at the loop header (b1) so NatIR jump threading leaves the header intact
+        # and ARM64 post-RA copyTails must evaluate holdsA64 directly on the copied loop-header branch.
+        a0, b0 = ps[0]
+        blocks = [([("set", "v0", 0), ("set", "v1", a0), ("set", "v2", b0), ("set", "v3", 1)], ("br", 1)),
+                  ([], ("if", (cc, w, "v1", "v2" if y is None else y), 2, 3)),
+                  ([("mul", "v3", "v3", 3), ("store", "v1", "v3")], ("br", 4)),
+                  ([("add", "v3", "v3", "v1"), ("store", "v2", "v3")], ("br", 4)),
+                  ([("sub", fuel, fuel, 1)], ("if", ("eq", 64, fuel, 0), n + 6, 5)),
+                  ([("set", "v1", "v0"), ("add", "v0", "v0", 1)], ("switch", "v1", list(range(6, n + 6)), n + 6))]
+        for a, b in ps:
+            blocks.append(([("set", "v1", a), ("set", "v2", b), ("xor", "v3", "v3", "v0")], ("br", 1)))
+        blocks.append(([], ("ret",)))
+        return blocks, 4, {"v1", "v2"} if w == 32 else ()
     blocks.append(([("sub", fuel, fuel, 1)], ("if", ("eq", 64, fuel, 0), n + 6, n + 5)))
     for a, b in ps:
         blocks.append(([("set", "v1", a), ("set", "v2", b), ("xor", "v3", "v3", "v0")], ("br", test)))
@@ -517,6 +531,7 @@ with tempfile.TemporaryDirectory(prefix="v12r2_", dir=ROOT / "lib/nat/out") as t
             fns = [pairs(cc, w, y & cut, [(x, y) for x in r.sample(EDGE, 7) + [y & cut, y + 1 & cut, y - 1 & cut, y]])
                    for cc in half for y in (0, 1, 4095, 4096, 0xFFF000, M, -4095 & M, -4096 & M)]
             fns += [pairs(cc, w, None, [(r.choice(EDGE), r.choice(EDGE)) for _ in range(9)] + [(y, y & cut) for y in r.sample(EDGE, 3)]) for cc in half for _ in range(6)]
+            fns += [pairs(cc, w, None, [(r.choice(EDGE), r.choice(EDGE)) for _ in range(9)] + [(y, y & cut) for y in r.sample(EDGE, 3)], loop_test=True) for cc in half for _ in range(2)]
             conds.append(program(f"cond{w}{k}", fns, [(5, 13)]))
 
     # random, conditions: the results, and the replay of the final bytes

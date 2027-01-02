@@ -70,7 +70,7 @@ partial fun M.maskTest(&mut this, at: U32, x: U32, lo: U64, mask: U64, no: Bool)
 }
 
 partial fun M.classTests(&mut this, f: U32): U64 {
-  if ((this.fFlags[f.toU64()] & FF_SECRET) != 0u64) { return 0u64 }
+  if ((this.fFlags[f.toU64()] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { return 0u64 }
   val bs = this.liveBlocks(f)
   // most functions have too few such compares for a mask
   var keys = 0u64
@@ -115,6 +115,7 @@ partial fun M.classTests(&mut this, f: U32): U64 {
   if (n > 0u64) {
     val cs = this.simplifyCfg(f)
     val cd = this.dce(f)
+    if (!this.verifyFn(f, b"classTests")) { return 0u64 }
   }
   if (this.fillGaps(f) > 0u64) { val ok = this.verifyFn(f, b"fillGaps") }
   0u64
@@ -782,7 +783,8 @@ partial fun M.caseOf(&this, b: U32, uses: &Buf<U32>): (U32, U64, U32, U32) {
   val e = this.bLast[b.toU64()].toU64()
   if (this.iOp[e] != O_CBR) { return (NONE, 0u64, NONE, NONE) }
   val c = this.iA[e]
-  if (this.iBlk[c.toU64()] != b || uses[this.li(c.toU64())] != 1u32) { return (NONE, 0u64, NONE, NONE) }
+  val ci = this.li(c.toU64())
+  if (this.iBlk[c.toU64()] != b || ci >= uses.len || uses[ci] != 1u32) { return (NONE, 0u64, NONE, NONE) }
   val ne = this.iImm[c.toU64()] == CC_NE
   val (v, key) = this.keyTest(c, ne)
   (v, key, if (ne) this.iC[e] else this.iB[e], if (ne) this.iB[e] else this.iC[e])
@@ -816,16 +818,21 @@ partial fun M.fillGaps(&mut this, f: U32): U64 {
     at.push(0u64)
     var last = head
     var cur = miss0
-    while (cur != head && keys.len < GAP_MOST && c.pCnt[this.lb(cur.toU64())] == 1u32 && seen[this.lb(cur.toU64())] == 0u8) {
+    var chain = Buf<U32>()
+    while (cur != head && keys.len < GAP_MOST && this.lb(cur.toU64()) < c.pCnt.len && c.pCnt[this.lb(cur.toU64())] == 1u32 && seen[this.lb(cur.toU64())] == 0u8) {
       val (w, key, hit, miss) = this.caseOf(cur, uses)
       if (w != v || hit == cur || !this.onlyCase(cur)) { break }
       seen[this.lb(cur.toU64())] = 1u8
+      chain.push(cur)
       keys.push(key)
       at.push(0u64)
       last = cur
       cur = miss
     }
-    if (keys.len < GAP_KEYS) { continue }
+    if (keys.len < GAP_KEYS) {
+      for (q in 0u64 until chain.len) { seen[this.lb(chain[q].toU64())] = 0u8 }
+      continue
+    }
     sortKV(keys, at)
     var own = Buf<U64>()
     for (q in 0u64 until keys.len) { if (q == 0u64 || keys[q] != keys[q - 1u64]) { own.push(keys[q]) } }
@@ -834,7 +841,10 @@ partial fun M.fillGaps(&mut this, f: U32): U64 {
     val before = leavesOf(own, 2u64, had)
     val after = leavesOf(own, GAP_SHARE, has)
     if (before < GAP_LEAVES || 2u64 * after > before) { continue }
-    if (this.fillChain(f, v, own, head, last, cur, uses)) { n = n + 1u64 }
+    if (this.fillChain(f, v, own, head, last, cur, uses)) {
+      seen[this.lb(head.toU64())] = 1u8
+      n = n + 1u64
+    }
   }
   n
 }
@@ -896,7 +906,8 @@ partial fun M.fillChain(&mut this, f: U32, v: U32, keys: &Buf<U64>, head: U32, l
     var i = this.bFirst[b0.toU64()]
     while (i != t.truncU32()) {
       val nx = this.iNext[i.toU64()]
-      if (i != cmp && uses[this.li(i.toU64())] > (if (this.iB[cmp.toU64()] == i) 1u32 else 0u32)) {
+      val ii = this.li(i.toU64())
+      if (i != cmp && (ii >= uses.len || uses[ii] > (if (this.iB[cmp.toU64()] == i) 1u32 else 0u32))) {
         this.unlink(i)
         this.insertBefore(end, i)
       }
