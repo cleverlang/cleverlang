@@ -353,7 +353,7 @@ data MfLinEnv(val widths: Buf<U64>, val kinds: Buf<U8>, val paramNames: Buf<Byte
   // (`mfLinProblemKey`), conditions no fact decided and candidate invariants that failed:
   // kept when a walk is undone
   val branchQueries: U64, val orderQueries: U64, val hopeless: FlowIndex, val openConds: Bytes, val failedInv: FlowIndex, val decided: U64,
-  val wsScratch: Buf<U64>, val wsUniqScratch: Buf<U64>)
+  val wsScratch: Buf<U64>, val wsUniqScratch: Buf<U64>, val slotStamp: Buf<U64>, val slotGen: U64)
 
 partial fun mfLinEnv(nLocals: U64): MfLinEnv {
   var cur = Buf<Buf<MfLinOpt>>.withCapacity(nLocals / 64u64 + 1u64)
@@ -381,7 +381,7 @@ partial fun mfLinEnv(nLocals: U64): MfLinEnv {
     Buf<U64>(), Buf<MfLFact>(), Buf<MfLFact>(),
     wins, Buf<MfLinProd>(), Buf<MfHeadAt>(),
     0u64, 0u64, flowIndex(16u64), Bytes.zeros(nLocals), flowIndex(16u64), 0u64,
-    Buf<U64>(), Buf<U64>())
+    Buf<U64>(), Buf<U64>(), Buf<U64>.zeros(nLocals), 0u64)
 }
 
 partial fun mfIsMeasureProbe(l: &Bytes): Bool = lcontains(l, b"ghost$measure")
@@ -1355,9 +1355,14 @@ partial fun MfLinEnv.toFacts(&this, goal: &Buf<MfLFact>, st: &MfSlice, upper: Bo
   out.append(st.axs)
   for (j in 0u64 until st.atoms.len) {
     val x = st.atoms[j]
-    val lx = mfLinAtom(x)
-    out.push(mfLFactLe(mfLinOfInt(mfLZero()), lx))
-    if (upper || this.widths[x] < 64u64) { out.push(mfLFactLe(lx, mfLinOfInt(mfLMaxOf(this.widths[x])))) }
+    var neg = Buf<MfLinTerm>.withCapacity(1)
+    neg.push(MfLinTerm(x,mfLNegOne()))
+    out.push(MfLFact(MfLin(neg,mfLZero())))
+    if (upper || this.widths[x] < 64u64) {
+      var pos = Buf<MfLinTerm>.withCapacity(1)
+      pos.push(MfLinTerm(x,mfLOne()))
+      out.push(MfLFact(MfLin(pos,mfLMaxOf(this.widths[x]).negate())))
+    }
   }
   out
 }
@@ -1414,7 +1419,12 @@ partial fun MfLinEnv.refuteScratch(&mut this, goal: &Buf<MfLFact>): MfOptU64 {
 partial fun MfLinEnv.refutePath(&mut this, ctx: &MfLinCtx, path: MfLinPath, goal: &Buf<MfLFact>, st0: MfSlice): MfOptU64 {
   val r0 = this.refuteWith(goal, st0.share(), false)
   if (r0.ok) { return r0 }
-  if (st0.whole) { return this.refuteWith(goal, st0, true) }
+  if (st0.whole) {
+    for (i in 0u64 until st0.atoms.len) {
+      if (this.widths[st0.atoms[i]] >= 64) { return this.refuteWith(goal, st0, true) }
+    }
+    return r0
+  }
   val small = ctx.sliceFacts / 3u64
   this.sliceInit(ctx, path, goal, small)
   val r1 = this.refuteScratch(goal)
@@ -1506,44 +1516,28 @@ partial fun MfLinEnv.joinWithExits(&mut this, ctx: &MfLinCtx, bw: &MfLinS, bwCur
     if (!liveIsBw[0]) { this.curLoad(ex[liveExIdx[0]].cur) }
     return MfLinS(livePaths[0].share(), liveJoined[0])
   }
-  // Snapshot slot values for all live states before mutating this.cur.
-  var seenSlots = Buf<U64>()
-  var uniqSlots = Buf<U64>()
+  // slotsOf already preserves first occurrence. When bw is live it is
+  // first, and writes to a distinct slot cannot affect later reads.
+  val nLive = livePaths.len
+  if (!liveIsBw[0]) { this.curLoad(ex[liveExIdx[0]].cur) }
+  var vals = Buf<MfLinOpt>.withCapacity(nLive)
   for (si in 0u64 until slots.len) {
     val x = slots[si]
-    if (!mfHas(seenSlots, x)) {
-      seenSlots.push(x)
-      uniqSlots.push(x)
+    vals.clear()
+    for (j in 0u64 until nLive) {
+      if (liveIsBw[j]) { vals.push(this.cur[x >> 6u64][x & 63u64].share()) }
+      else { vals.push(ex[liveExIdx[j]].cur[x >> 6u64][x & 63u64].share()) }
     }
-  }
-  val nLive = livePaths.len
-  var slotVals = Buf<Buf<MfLinOpt>>.withCapacity(nLive)
-  for (j in 0u64 until nLive) {
-    var row = Buf<MfLinOpt>.withCapacity(uniqSlots.len)
-    for (si in 0u64 until uniqSlots.len) {
-      val x = uniqSlots[si]
-      if (liveIsBw[j]) {
-        row.push(if (x < this.curStamp.len) this.cur[x >> 6u64][x & 63u64].share() else mfLinNone())
-      } else {
-        val ei = liveExIdx[j]
-        row.push(if (x < ex[ei].cur.len * 64u64) ex[ei].cur[x >> 6u64][x & 63u64].share() else mfLinNone())
-      }
-    }
-    slotVals.push(row)
-  }
-  if (!liveIsBw[0]) { this.curLoad(ex[liveExIdx[0]].cur) }
-  for (si in 0u64 until uniqSlots.len) {
-    val x = uniqSlots[si]
-    var same = slotVals[0][si].ok
+    var same = vals[0].ok
     var keptSame = false
     if (same) {
       for (j in 1u64 until nLive) {
-        if (!slotVals[j][si].ok || !mfLinEq(slotVals[j][si].lin, slotVals[0][si].lin)) {
+        if (!vals[j].ok || !mfLinEq(vals[j].lin, vals[0].lin)) {
           same = false; break
         }
       }
       if (same) {
-        this.curSet(x, slotVals[0][si].share())
+        this.curSet(x, vals[0].share())
         keptSame = true
       }
     }
@@ -1552,15 +1546,15 @@ partial fun MfLinEnv.joinWithExits(&mut this, ctx: &MfLinCtx, bw: &MfLinS, bwCur
       if (w != 0u64) {
         var t = 0u8
         for (j in 0u64 until nLive) {
-          if (slotVals[j][si].ok) {
-            t = t | this.taintOf(slotVals[j][si].lin)
+          if (vals[j].ok) {
+            t = t | this.taintOf(vals[j].lin)
           }
         }
         val phi = this.newAtomSimple(w, 6u8, t)
         val lphi = mfLinAtom(phi)
         for (j in 0u64 until nLive) {
-          if (slotVals[j][si].ok) {
-            val eqs = mfLinEqFacts(lphi, slotVals[j][si].lin)
+          if (vals[j].ok) {
+            val eqs = mfLinEqFacts(lphi, vals[j].lin)
             var ps = Buf<MfLinPath>.withCapacity(livePaths[j].len)
             for (k in 0u64 until livePaths[j].len) {
               ps.push(this.prependFacts(eqs, livePaths[j][k]))

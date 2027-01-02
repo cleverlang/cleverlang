@@ -5,7 +5,11 @@ enum MfBinding {
   Val(val op: FOp), Slot(val id: U64,val w: U64), Mem(val ptr: FOp), Slice(val ptr: FOp,val len: FOp)
 }
 enum MfLoc { Val(val op: FOp), Slot(val id: U64,val w: U64), Mem(val a: FAddr) }
-data MfCowKill(val top: Bool,val keys: Buf<Buf<Bytes>>)
+// A prefix trie indexed by (parent, field). Zero is the root. Terminal
+// nodes shadow descendants without deleting them or moving unrelated keys.
+data MfCowNode(val parent: U64,val field: Bytes,val terminal: Bool)
+data MfCowKill(val top: Bool,val keys: Buf<Buf<Bytes>>,val nodes: Buf<MfCowNode> = Buf<MfCowNode>(),
+  val slots: Buf<U64> = Buf<U64>())
 data MfCowSum(val top: Bool,val kills: Buf<Buf<Bytes>>,val est: Buf<Buf<Bytes>>)
 // What a full build found out about functions that a slice has and that were not edited (slice_stub.clvr), by
 // name. cost, kept and written: as in MfEnv.callCost and MfParamSets
@@ -66,26 +70,90 @@ partial fun mfContainsKey(xs: &Buf<Buf<Bytes>>,key: &Buf<Bytes>): Bool {
   for (j in 0u64 until xs.len) { if (xs[j].len == key.len && mfKeyPrefix(xs[j],key)) { return true } }
   false
 }
+partial fun MfCowKill.slot(&this,parent: U64,field: &Bytes): U64 {
+  val mask = this.slots.len-1
+  var h = parent ^ 2166136261u64
+  for (j in 0u64 until field.len) { h = (h ^ field[j].toU64()) *% 16777619u64 }
+  var p = h & mask
+  while (this.slots[p] != 0) {
+    val i = this.slots[p]-1
+    if (this.nodes[i].parent == parent && feq(this.nodes[i].field,field)) { break }
+    p = (p+1) & mask
+  }
+  p
+}
+partial fun MfCowKill.insert(&mut this,key: &Buf<Bytes>): Bool {
+  var parent = 0u64
+  for (j in 0u64 until key.len) {
+    if (this.nodes.len*2 >= this.slots.len) {
+      this.slots = Buf<U64>.zeros(this.slots.len*2)
+      for (i in 0u64 until this.nodes.len) {
+        val p = this.slot(this.nodes[i].parent,this.nodes[i].field)
+        this.slots[p] = i+1
+      }
+    }
+    val p = this.slot(parent,key[j])
+    if (this.slots[p] == 0) {
+      this.nodes.push(MfCowNode(parent,key[j].share(),false))
+      this.slots[p] = this.nodes.len
+    }
+    parent = this.slots[p]
+    if (this.nodes[parent-1].terminal) { return false }
+  }
+  this.nodes[parent-1].terminal = true
+  true
+}
 partial fun MfCowKill.add(&mut this,key: Buf<Bytes>) {
   if (this.top) { return }
-  var xs = Buf<Buf<Bytes>>()
-  xs.push(key.share())
-  for (j in 0u64 until this.keys.len) {
-    if (mfKeyPrefix(this.keys[j],key)) { return }
-    if (!mfKeyPrefix(key,this.keys[j])) { xs.push(this.keys[j].share()) }
+  if (key.len == 0) { this = mfCowTop(); return }
+  if (this.slots.len == 0 && this.keys.len < 8) {
+    for (i in 0u64 until this.keys.len) { if (mfKeyPrefix(this.keys[i],key)) { return } }
+  } else {
+    if (this.slots.len == 0) {
+      this.slots = Buf<U64>.zeros(32)
+      val old = this.keys.share()
+      for (i in 0u64 until old.len) { this.insert(old[i]) }
+    }
+    if (!this.insert(key)) { return }
   }
-  this.keys = xs
+  this.keys.push(key)
+}
+// Only observe maximal kills, in the original newest-first order.
+partial fun MfCowKill.active(&this,i: U64): Bool {
+  if (this.slots.len == 0) {
+    for (j in i+1 until this.keys.len) { if (mfKeyPrefix(this.keys[j],this.keys[i])) { return false } }
+    return true
+  }
+  var parent = 0u64
+  for (j in 0u64 until this.keys[i].len-1) {
+    parent = this.slots[this.slot(parent,this.keys[i][j])]
+    if (this.nodes[parent-1].terminal) { return false }
+  }
+  true
 }
 partial fun MfCowKill.union(&mut this,b: &MfCowKill) {
-  if (this.top || b.top) { this = MfCowKill(true,Buf<Buf<Bytes>>()); return }
-  for (j in 0u64 until b.keys.len) { this.add(b.keys[j].share()) }
+  if (this.top || b.top) { this = mfCowTop(); return }
+  for (q in 0u64 until b.keys.len) {
+    val j = b.keys.len-1-q
+    if (b.active(j)) { this.add(b.keys[j].share()) }
+  }
 }
 partial fun MfCowKill.hits(&this,key: &Buf<Bytes>): Bool {
   if (this.top) { return true }
-  for (j in 0u64 until this.keys.len) { if (mfKeyPrefix(this.keys[j],key) || mfKeyPrefix(key,this.keys[j])) { return true } }
-  false
+  if (this.slots.len == 0) {
+    for (j in 0u64 until this.keys.len) { if (mfKeyPrefix(this.keys[j],key) || mfKeyPrefix(key,this.keys[j])) { return true } }
+    return false
+  }
+  var parent = 0u64
+  for (j in 0u64 until key.len) {
+    parent = this.slots[this.slot(parent,key[j])]
+    if (parent == 0) { return false }
+    if (this.nodes[parent-1].terminal) { return true }
+  }
+  true
 }
 partial fun MfLower.cowKill(&mut this,k: &MfCowKill) {
+  if (this.st.cowFacts.len == 0 || (!k.top && k.keys.len == 0)) { return }
   var xs = Buf<Buf<Bytes>>()
   for (j in 0u64 until this.st.cowFacts.len) {
     if (!k.hits(this.st.cowFacts[j])) { xs.push(this.st.cowFacts[j].share()) }

@@ -84,15 +84,15 @@ partial fun MfLinSet.grow(&mut this) {
   }
 }
 
-partial fun MfLinSet.insert(&mut this, rows: &Buf<MfLinRow>, idx: U64): Bool {
+partial fun MfLinSet.insert(&mut this, rows: &Buf<MfLinRow>, idx: U64, lin: &MfLin): Bool {
   if (this.count * 10u64 >= this.slots.len * 6u64) { this.grow() }
   val mask = this.slots.len - 1u64
-  val h = mfLinHash(rows[idx].lin)
+  val h = mfLinHash(lin)
   var p = h & mask
   while (this.slots[p] != 0u64) {
     if (this.hashes[p] == h) {
       val o = this.slots[p] - 1u64
-      if (mfLinEq(rows[o].lin, rows[idx].lin)) { return false }
+      if (mfLinEq(rows[o].lin, lin)) { return false }
     }
     p = (p + 1u64) & mask
   }
@@ -106,11 +106,12 @@ partial fun MfLinSet.insert(&mut this, rows: &Buf<MfLinRow>, idx: U64): Bool {
 // the exact rows. `lossy` is set when a row was dropped for a strictly stronger one.
 data MfLinSeen(val dominance: Bool, val best: MfBestMap, val exact: MfLinSet, val lossy: Bool)
 
-partial fun MfLinSeen.add(&mut this, rows: &Buf<MfLinRow>, i: U64): Bool {
-  if (!this.dominance) { return this.exact.insert(rows, i) }
-  val h = mfLinTermsHash(rows[i].lin.terms)
-  if (this.best.tryUpdateWithHash(rows[i].lin.terms, rows[i].lin.k, h)) { return true }
-  if (!this.best.holds(rows[i].lin.terms, rows[i].lin.k, h)) { this.lossy = true }
+// Reserve the future index only after equality/dominance succeeds.
+partial fun MfLinSeen.add(&mut this, rows: &Buf<MfLinRow>, i: U64, l: &MfLin): Bool {
+  if (!this.dominance) { return this.exact.insert(rows, i, l) }
+  val h = mfLinTermsHash(l.terms)
+  if (this.best.tryUpdateWithHash(l.terms, l.k, h)) { return true }
+  if (!this.best.holds(l.terms, l.k, h)) { this.lossy = true }
   false
 }
 
@@ -144,8 +145,22 @@ partial fun mfLinDenseIds(hyps: &Buf<MfLFact>, dense: &mut MfU64Map): Buf<U64> {
 
 // Port of `searchFast` without divisor tiers, which no caller of the engine passes.
 partial fun mfLinSearch(hyps: &Buf<MfLFact>, lim: MfLinLimits, dominance: Bool): MfLinOutcome {
-  var dense = mfU64Map(hyps.len * 2u64 + 32u64)
-  val nAtoms = mfLinDenseIds(hyps, dense).len
+  // For compact atom ranges keep the original (already sorted) IDs.
+  // This also lets initial rows borrow the terms directly from the hypotheses.
+  var nAtoms = 0u64
+  for (k in 0u64 until hyps.len) {
+    val n = hyps[k].lin.terms.len
+    if (n != 0) {
+      val x = hyps[k].lin.terms[n-1].atom
+      if (x >= nAtoms) { nAtoms = x+1 }
+    }
+  }
+  val remap = nAtoms > 128 + hyps.len*4
+  var dense = MfU64Map(Buf<U64>(), Buf<U64>(), 0)
+  if (remap) {
+    dense = mfU64Map(hyps.len * 2u64 + 32u64)
+    nAtoms = mfLinDenseIds(hyps, dense).len
+  }
   var rows = Buf<MfLinRow>.withCapacity(hyps.len * 2u64 + 16u64)
   var active = Buf<U64>.withCapacity(hyps.len + 16u64)
   var seen = MfLinSeen(dominance, mfBestMap(if (dominance) hyps.len * 2u64 + 64u64 else 64u64),
@@ -154,13 +169,17 @@ partial fun mfLinSearch(hyps: &Buf<MfLFact>, lim: MfLinLimits, dominance: Bool):
   var cNeg = Buf<U64>.zeros(nAtoms)
   for (k in 0u64 until hyps.len) {
     val d = MfLinDeriv(0u8, k, mfLZero(), 0u64, mfLZero(), 0u64, mfNat(0u128))
-    var ts = Buf<MfLinTerm>.withCapacity(hyps[k].lin.terms.len)
-    for (j in 0u64 until hyps[k].lin.terms.len) {
-      ts.push(MfLinTerm(dense.get(hyps[k].lin.terms[j].atom) - 1u64, hyps[k].lin.terms[j].coeff.share()))
+    var l = hyps[k].lin.share()
+    if (remap) {
+      var ts = Buf<MfLinTerm>.withCapacity(l.terms.len)
+      for (j in 0u64 until l.terms.len) {
+        ts.push(MfLinTerm(dense.get(l.terms[j].atom) - 1u64, l.terms[j].coeff.share()))
+      }
+      l.terms = ts
     }
-    val i = mfLinPushRow(rows, MfLinRow(MfLin(ts, hyps[k].lin.k.share()), d))
+    val i = mfLinPushRow(rows, MfLinRow(l, d))
     if (mfLinIsContra(rows[i].lin)) { return MfLinOutcome(0u8, rows, i, false) }
-    if (!mfLinIsTrivial(rows[i].lin) && seen.add(rows, i)) {
+    if (!mfLinIsTrivial(rows[i].lin) && seen.add(rows, i, rows[i].lin)) {
       mfLinCount(rows, i, cPos, cNeg, true)
       active.push(i)
     }
@@ -171,6 +190,8 @@ partial fun mfLinSearch(hyps: &Buf<MfLFact>, lim: MfLinLimits, dominance: Bool):
   var posC = Buf<MfLInt>()
   var negC = Buf<MfLInt>()
   var next = Buf<U64>.withCapacity(hyps.len + 16u64)
+  // Charge even discarded rows to preserve the exact search budget.
+  var charged = rows.len
   val zeroNat = mfNat(0u128)
   for (round in 0u64 until lim.elim) {
     var bestX = nAtoms
@@ -216,14 +237,24 @@ partial fun mfLinSearch(hyps: &Buf<MfLFact>, lim: MfLinLimits, dominance: Bool):
           }
         }
         val comb = mfLinCombine(a, rows[p].lin, b, rows[n].lin)
-        val d = MfLinDeriv(1u8, 0u64, a, p, b, n, zeroNat.share())
-        val i = mfLinPushRowWithGcd(rows, MfLinRow(comb.lin.share(), d), comb.gcdU64)
-        if (mfLinIsContra(rows[i].lin)) { return MfLinOutcome(0u8, rows, i, false) }
-        if (rows.len > lim.rows) { return MfLinOutcome(2u8, Buf<MfLinRow>(), 0u64, seen.lossy) }
-        if (!mfLinIsTrivial(rows[i].lin) && seen.add(rows, i)) {
-          mfLinCount(rows, i, cPos, cNeg, true)
-          next.push(i)
+        val gu = comb.gcdU64
+        val g = if (gu == 0) mfLinGcdCoeffs(comb.lin) else zeroNat.share()
+        val tighten = gu > 1 || (gu == 0 && mfNatGtOne(g))
+        charged += if (tighten) 2u64 else 1u64
+        val contra = mfLinIsContra(comb.lin)
+        if (!contra && charged > lim.rows) { return MfLinOutcome(2u8, Buf<MfLinRow>(), 0u64, seen.lossy) }
+        if (mfLinIsTrivial(comb.lin)) { continue }
+        val i = rows.len + (if (tighten) 1u64 else 0u64)
+        val l = if (gu > 1) mfLinTightenU64(comb.lin, gu) else if (tighten) mfLinTighten(comb.lin, g) else comb.lin.share()
+        if (!contra && !seen.add(rows, i, l)) { continue }
+        rows.push(MfLinRow(comb.lin.share(), MfLinDeriv(1u8, 0u64, a, p, b, n, zeroNat.share())))
+        if (tighten) {
+          val divisor = if (gu > 1) mfNat(gu.toU128()) else g.share()
+          rows.push(MfLinRow(l, MfLinDeriv(2u8, 0u64, mfLZero(), i-1, mfLZero(), 0u64, divisor)))
         }
+        if (contra) { return MfLinOutcome(0u8, rows, i, false) }
+        mfLinCount(rows, i, cPos, cNeg, true)
+        next.push(i)
       }
     }
     // Swap active and next buffers to avoid per-round allocation.
@@ -297,9 +328,92 @@ partial fun mfLinCertify(hyps: &Buf<MfLFact>, out: &MfLinOutcome): MfRefuteRes {
   MfRefuteRes(3u8, 0u64, ll3(b"linear: the certificate checker rejected a refutation of ", lnum(hyps.len), b" facts"))
 }
 
+// Find a countermodel for a failed implication before building a tableau.
+// Raise one variable of each violated lower bound, checking every row again
+// after each pass. This is exact for a successful witness only. Give up on
+// big integers, a missing pivot or a long chain. Each unsigned sum fits:
+// at most 256 products of a 64-bit value by a 16-bit coefficient, plus k.
+partial fun mfLinWitness(hyps: &Buf<MfLFact>): Bool {
+  var values = Buf<U64>()
+  for (pass in 0u64 until 5u64) {
+    var changed = false
+    for (i in 0u64 until hyps.len) {
+      val n = hyps[i].lin.terms.len
+      if (n > 256 || hyps[i].lin.k.tag > 1) { return false }
+      var lhs = 0u128
+      var rhs = 0u128
+      if (hyps[i].lin.k.tag == 0) { lhs = hyps[i].lin.k.lo.toU128() }
+      else { rhs = hyps[i].lin.k.lo.toU128() }
+      var by = 0u64
+      var pivot = 0u64
+      for (j in 0u64 until n) {
+        val x = hyps[i].lin.terms[j].atom
+        val c = hyps[i].lin.terms[j].coeff.lo
+        if (x >= 4096 || c > 65535 || hyps[i].lin.terms[j].coeff.tag > 1) { return false }
+        val v = if (x < values.len) values[x].toU128()*c.toU128() else 0u128
+        if (hyps[i].lin.terms[j].coeff.tag == 0) { lhs += v }
+        else { rhs += v; pivot = x; by = c }
+      }
+      if (lhs > rhs) {
+        if (by == 0) { return false }
+        val diff = lhs-rhs
+        if (diff > 0xffffffffffffffffu128) { return false }
+        val step = (diff.truncU64()-1)/by+1
+        if (pivot >= values.len) { values.resize(pivot+1,0u64) }
+        if (values[pivot] > 0xffffffffffffffffu64-step) { return false }
+        values[pivot] += step
+        changed = true
+      }
+    }
+    if (!changed) { return true }
+  }
+  false
+}
+
+// The negated goal comes first. A contradictory constant or two
+// opposing interval/difference bounds have a one- or three-step proof.
+// A zero assignment satisfying every row also needs no elimination.
+// Status 4 asks the caller to fall back to the general search.
+partial fun mfLinDirect(hyps: &Buf<MfLFact>): MfRefuteRes {
+  var feasible = true
+  for (j in 0u64 until hyps.len) {
+    if (hyps[j].lin.k.isPos()) { feasible = false; break }
+  }
+  if (feasible) { return MfRefuteRes(0, 0, Bytes()) }
+  val a = hyps[0].lin.share()
+  val n = a.terms.len
+  var other = 0u64
+  if (n == 1 || n == 2) {
+    for (j in 1u64 until hyps.len) {
+      if (hyps[j].lin.terms.len != n || hyps[j].lin.terms[0].atom != a.terms[0].atom) { continue }
+      if (n == 2 && hyps[j].lin.terms[1].atom != a.terms[1].atom) { continue }
+      if (!mfLEq(hyps[j].lin.terms[0].coeff, a.terms[0].coeff.negate())) { continue }
+      if (n == 2 && !mfLEq(hyps[j].lin.terms[1].coeff, a.terms[1].coeff.negate())) { continue }
+      if (mfLAdd(a.k, hyps[j].lin.k).isPos()) { other = j; break }
+    }
+  }
+  if (other == 0 && !mfLinIsContra(a)) {
+    if (mfLinWitness(hyps)) { return MfRefuteRes(0, 0, Bytes()) }
+    return MfRefuteRes(4, 0, Bytes())
+  }
+  var fs = Buf<MfLFact>()
+  var cert = Buf<MfCertStep>()
+  fs.push(hyps[0].share())
+  cert.push(MfCertStep(0, 0, mfLZero(), 0, mfLZero(), 0, mfNat(0)))
+  if (other != 0) {
+    fs.push(hyps[other].share())
+    cert.push(MfCertStep(0, 1, mfLZero(), 0, mfLZero(), 0, mfNat(0)))
+    cert.push(MfCertStep(1, 0, mfLOne(), 0, mfLOne(), 1, mfNat(0)))
+  }
+  if (mfCertCheck(mfDensify(fs), cert)) { return MfRefuteRes(2, fs.len, Bytes()) }
+  MfRefuteRes(3, 0, b"linear: the certificate checker rejected a direct refutation")
+}
+
 // With dominance and, when that ends without a contradiction, once more without it on few
 // rows. When the first search dropped no row for a stronger one, the second would repeat it.
 partial fun mfLinRefute(hyps: &Buf<MfLFact>, lim: MfLinLimits): MfRefuteRes {
+  val r = mfLinDirect(hyps)
+  if (r.status != 4) { return r }
   val first = mfLinSearch(hyps, lim, true)
   if (first.status != 1u8 || !first.lossy) { return mfLinCertify(hyps, first) }
   val rows = if (lim.rows < 256u64) lim.rows else 256u64
@@ -309,5 +423,8 @@ partial fun mfLinRefute(hyps: &Buf<MfLFact>, lim: MfLinLimits): MfRefuteRes {
 }
 
 // One search with few rows.
-partial fun mfLinRefuteQuick(hyps: &Buf<MfLFact>): MfRefuteRes =
+partial fun mfLinRefuteQuick(hyps: &Buf<MfLFact>): MfRefuteRes {
+  val r = mfLinDirect(hyps)
+  if (r.status != 4) { return r }
   mfLinCertify(hyps, mfLinSearch(hyps, MfLinLimits(64u64, 384u64), true))
+}
