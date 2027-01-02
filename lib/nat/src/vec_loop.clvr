@@ -43,6 +43,8 @@ partial fun redOpOk(op: U8): Bool = op == O_ADD || op == O_XOR || op == O_OR || 
 // lane-wise operations the targets implement for vector type vt
 partial fun M.vecOpOk(&this, op: U8, lt: U8, bconst: Bool): Bool {
   val bits = tyBits(lt)
+  // Vector bitcast between equal-bit-width lane types is a no-op on both targets.
+  if (op == O_BITCAST) { return true }
   if (isFltTy(lt)) { return op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV || op == O_FMIN || op == O_FMAX }
   if (op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR) { return true }
   if (op == O_MUL) { return bits <= 32u64 && (bits != 8u64 || this.regs[R_TARGET] != 1u64) }
@@ -515,11 +517,28 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
         val t = if (op == O_LOAD) this.iTy[ii] else this.iTy[this.iA[ii].toU64()]
         if (isVecTy(t) || t == T_I1) { return false }
         if (lt == T_VOID) { lt = t }
-        if (t != lt) { return false }
+        // Same lane bit-width is enough; different element kinds of the same width (I32/F32)
+        // coexist in a 4-lane 128-bit vector via O_BITCAST between them.
+        if (tyBits(t) != tyBits(lt)) { return false }
         val addr = if (op == O_LOAD) this.iA[ii] else this.iB[ii]
         if (this.strideBase(addr, phi, tySize(t), inL) == NONE) { return false }
         if (op == O_LOAD) { loads.push(i) } else { stores.push(i) }
         vz.cls[this.li(ii)] = if (op == O_LOAD) VC_VECTOR else VC_SCALAR
+      } else if (op == O_BITCAST) {
+        // Vector lane bitcast: must preserve lane bit-width, and the source lane must fit
+        // the loop's established lane width. The bitcast becomes a vector O_BITCAST; its
+        // emitted vector type is derived from this.iTy[i] per-instruction at emit.
+        if (this.onlyAddressUse(i, uStart, uList)) {
+          vz.cls[this.li(ii)] = VC_SCALAR
+        } else {
+          val t = this.iTy[ii]
+          val st = this.iTy[this.iA[ii].toU64()]
+          if (isVecTy(t) || t == T_I1 || isVecTy(st) || st == T_I1) { return false }
+          if (tyBits(t) != tyBits(st)) { return false }
+          if (lt == T_VOID) { lt = t }
+          if (tyBits(t) != tyBits(lt)) { return false }
+          vz.cls[this.li(ii)] = VC_VECTOR
+        }
       } else if (this.isPure(i) && op != O_CONST) {
         // address arithmetic (only feeds addresses) stays scalar; the rest is lane-wise
         if (this.onlyAddressUse(i, uStart, uList)) {
@@ -527,7 +546,7 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
         } else {
           val t = this.iTy[ii]
           if (lt == T_VOID) { lt = t }
-          if (t != lt) { return false }
+          if (tyBits(t) != tyBits(lt)) { return false }
           val bconst = this.iB[ii] != NONE && this.isC(this.iB[ii])
           if (!this.vecOpOk(op, t, bconst)) { return false }
           vz.cls[this.li(ii)] = VC_VECTOR
@@ -544,7 +563,9 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   // reductions: the lane type, the other operand lane-wise, the phi used only by its update
   for (k in 0u64 until vz.accPhi.len) {
     val u = vz.accUpd[k].toU64()
-    if (this.iTy[u] != lt) { return false }
+    // reduction update must match the loop lane bit-width (same 128-bit slot)
+    if (tyBits(this.iTy[u]) != tyBits(lt)) { return false }
+    if (isFltTy(this.iTy[u])) { return false }
     val p = vz.accPhi[k].toU64()
     for (q in uStart[this.li(p)].toU64() until uStart[this.li(p) + 1u64].toU64()) {
       val us = uList[q]
@@ -684,7 +705,11 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
         if (!inside && !(shiftAmt && q == 1u64) && !(this.iOp[ii] == O_STORE && q == 1u64) && vz.splat[this.li(o.toU64())] == NONE &&
             !(vz.cls[this.li(ii)] == VC_RED && this.isAccPhi(vz, o))) {
           val src = if (this.isC(o) && ob != NONE && inL[this.lb(ob.toU64())] == 1u8) this.before(term, O_CONST, this.iTy[o.toU64()], NONE, NONE, this.iImm[o.toU64()]) else o
-          val sp = this.before(term, O_SPLAT, vt, src, NONE, 0u64)
+          // Splat to the lane type of this operand (mixed loops may mix I32/F32 at the
+          // same 128-bit width). When vecOf rejects (e.g., T_I1), skip: such operands
+          // must be handled via the invariant scalar path, which we will have rejected.
+          val svt = vecOf(this.iTy[src.toU64()])
+          val sp = this.before(term, O_SPLAT, if (svt == T_VOID) vt else svt, src, NONE, 0u64)
           vz.splat[this.li(o.toU64())] = sp
         }
       }
@@ -777,22 +802,27 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
     val op = this.iOp[ii]
     if (vz.cls[this.li(ii)] == VC_VECTOR && op == O_LOAD) {
       val ad = ptrPhis[ptrIdx[this.li(this.iA[ii].toU64())].toU64()]
+      // per-instruction vector type (loads of different lane kinds, same bit width,
+      // co-exist in one loop and go to their own 128-bit slot)
+      val lvt = vecOf(this.iTy[ii])
       for (u in 0u64 until uf) {
-        val ld = this.emit(vb, O_LOAD, vt, ad, NONE, this.iImm[ii] + u * vf * esz)
+        val ld = this.emit(vb, O_LOAD, lvt, ad, NONE, this.iImm[ii] + u * vf * tySize(this.iTy[ii]))
         vz.vmap[this.li(ii) * 4u64 + u] = ld
       }
     } else if (vz.cls[this.li(ii)] == VC_VECTOR) {
+      val ovt = vecOf(this.iTy[ii])
       for (u in 0u64 until uf) {
         val a = this.vecOperand(vz, this.iA[ii], u, true, op)
         val bb = if (this.iB[ii] == NONE) NONE else this.vecOperand(vz, this.iB[ii], u, false, op)
-        val r = this.emit(vb, op, vt, a, bb, this.iImm[ii])
+        val r = this.emit(vb, op, ovt, a, bb, this.iImm[ii])
         vz.vmap[this.li(ii) * 4u64 + u] = r
       }
     } else if (op == O_STORE) {
       val ad = ptrPhis[ptrIdx[this.li(this.iB[ii].toU64())].toU64()]
+      val sest = tySize(this.iTy[this.iA[ii].toU64()])
       for (u in 0u64 until uf) {
         val v = this.vecOperand(vz, this.iA[ii], u, true, op)
-        val st = this.mkInst(O_STORE, T_VOID, v, ad, NONE, this.iImm[ii] + u * vf * esz, 0u32)
+        val st = this.mkInst(O_STORE, T_VOID, v, ad, NONE, this.iImm[ii] + u * vf * sest, 0u32)
         this.append(vb, st)
       }
     } else if (vz.cls[this.li(ii)] == VC_RED) {

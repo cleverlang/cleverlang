@@ -278,8 +278,13 @@ partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
   sel.blkMap.clear()
   for (b in 0u64 until m.nLocB(f)) { sel.blkMap.push(NONE) }
   for (k in 0u64 until bs.len) { sel.blkMap[m.lb(bs[k].toU64())] = k.truncU32() }
+  // trap stubs are appended at the end of MIR blocks in discovery order, only for categories
+  // actually referenced during selection
   sel.trapBlk.clear()
-  for (c in 0u64 until 16u64) { sel.trapBlk.push((bs.len + c).truncU32()) }
+  for (c in 0u64 until 16u64) { sel.trapBlk.push(NONE) }
+  sel.trapOrder.clear()
+  sel.regs[IS_TRAPBASE] = bs.len
+  sel.prepPhiPreds(m, f, bs)
   sel.findSwitches(m, f, bs)
   sel.prepLow(m, bs)
   for (k in 0u64 until bs.len) {
@@ -317,36 +322,47 @@ partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
     if (sel.sw.node.len != 0u64 && sel.sw.node[k] != NONE) { sel.switchX64(m, mf, k) }
     mf.endBlock(mb)
   }
-  for (c in 0u64 until 16u64) {
+  // trap stubs: only those actually branched to, in discovery order so the block indices we
+  // handed out during selection (bs.len + k) match the mf.beginBlock order here
+  for (k in 0u64 until sel.trapOrder.len) {
+    val c = sel.trapOrder[k].toU64()
     val tb = mf.beginBlock(0u32)
-    if (sel.regs[4u64] & (1u64 << c) != 0u64) {
-      val t = mf.add(X_TRAPCALL, SH_NONE, NONE, NONE, NONE, NONE, c, 1u64)
-    }
+    val t = mf.add(X_TRAPCALL, SH_NONE, NONE, NONE, NONE, NONE, c, 1u64)
     mf.endBlock(tb)
   }
 }
 
 partial fun Isel.xphiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
+  val ls = m.lb(s.toU64())
+  val nPreds = this.phiPredLen[ls].toU64()
+  if (nPreds == 0u64) { return }
+  val off = this.phiPredStart[ls].toU64()
+  var q0 = 0u64
+  while (q0 < nPreds && this.phiPredMap[off + q0] != b) { q0 = q0 + 1u64 }
   var dsts = Buf<U32>()
   var tmps = Buf<U32>()
   var j = m.bFirst[s.toU64()]
   while (j != NONE && m.iOp[j.toU64()] == O_PHI) {
     val l = m.iX[j.toU64()]
-    for (q in 0u64 until m.listLen(l) / 2u64) {
-      if (m.listAt(l, 2u64 * q) == b) {
-        val v = m.listAt(l, 2u64 * q + 1u64)
-        val t = m.iTy[j.toU64()]
-        val tmp = mf.newVreg(clsOf(t))
-        if (m.iOp[v.toU64()] == O_CONST) {
-          this.xmatConst(m, mf, tmp, t, m.iImm[v.toU64()])
-        } else {
-          val rv = this.xreg(m, mf, v)
-          this.xmov(mf, tmp, rv)
-        }
-        val rj = this.xreg(m, mf, j)
-        dsts.push(rj)
-        tmps.push(tmp)
+    val np = m.listLen(l) / 2u64
+    var q = q0
+    if (q >= np || m.listAt(l, 2u64 * q) != b) {
+      q = 0u64
+      while (q < np && m.listAt(l, 2u64 * q) != b) { q = q + 1u64 }
+    }
+    if (q < np) {
+      val v = m.listAt(l, 2u64 * q + 1u64)
+      val t = m.iTy[j.toU64()]
+      val tmp = mf.newVreg(clsOf(t))
+      if (m.iOp[v.toU64()] == O_CONST) {
+        this.xmatConst(m, mf, tmp, t, m.iImm[v.toU64()])
+      } else {
+        val rv = this.xreg(m, mf, v)
+        this.xmov(mf, tmp, rv)
       }
+      val rj = this.xreg(m, mf, j)
+      dsts.push(rj)
+      tmps.push(tmp)
     }
     j = m.iNext[j.toU64()]
   }
