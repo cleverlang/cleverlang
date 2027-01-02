@@ -1,0 +1,60 @@
+import cleverc.flow.*
+
+// Count the fills in the rewritten tree, including nested-only allocations.
+// A write invalidates zero even through a chain beyond the alias walk limit.
+partial fun checkZero(depth: U64, aliases: U64): Bool {
+  var f = mfFunc(b"zero")
+  var bs = Buf<Buf<FI>>()
+  var xs = Buf<FI>()
+  f.locals.push(FLocal(0,b"slot",mfPtr(),false,0))
+  xs.push(FI.Alloca(0,8,8))
+  val base = mfAddr(lloc(0),0)
+  xs.push(FI.Memset(base,0,8))
+  for (j in 0u64 until aliases) {
+    f.locals.push(FLocal(j+1,b"alias",mfPtr(),false,0))
+    xs.push(FI.Mov(j+1,lloc(j)))
+  }
+  xs.push(FI.Memset(mfAddr(lloc(aliases),0),1,8))
+  xs.push(FI.Memset(base,0,8))
+  xs.push(FI.Memset(base,0,8))
+  var id = mfBody(bs,xs)
+  for (j in 0u64 until depth) {
+    var outer = Buf<FI>()
+    if (j == 0) { outer.push(FI.Block(b"exit",id)) }
+    else if (j == 1) { outer.push(FI.Loop(b"loop",id)) }
+    else if (j == 2) {
+      val empty = mfBody(bs,Buf<FI>())
+      outer.push(FI.Ite(mfBool(true),id,empty))
+    }
+    else {
+      val empty = mfBody(bs,Buf<FI>())
+      var arms = Buf<FArm>()
+      var keys = Buf<U128>()
+      keys.push(1)
+      arms.push(FArm(keys,id))
+      outer.push(FI.Switch(mfBool(true),1,arms,empty))
+    }
+    id = mfBody(bs,outer)
+  }
+  f.body = id
+  mfDropZeroFills(bs,f)
+  val ps = mfAll(bs,f.body)
+  var fills = 0u64
+  var dirty = false
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    if (i is FI.Memset) {
+      dirty = i.byte != 0
+      fills += 1
+    }
+  }
+  !dirty && (if (aliases > 64) fills >= 2 else fills == 2)
+}
+
+partial fun main(io: Io): U8 {
+  for (depth in 0u64 until 5u64) {
+    if (!checkZero(depth,0) || !checkZero(depth,2) || !checkZero(depth,65)) { return 1 }
+  }
+  io.out.println(b"zero ok")
+  0
+}

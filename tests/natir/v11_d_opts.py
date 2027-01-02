@@ -1,23 +1,13 @@
 #!/usr/bin/env python3
-"""Lane D v11 Pass-2 unit tests (focused on what actually lands in the commit):
+"""End-to-end smoke tests for big-endian reads, stack accesses and memset.
 
-* 16-bit BSWAP fusion at T_I16/T_I32/T_I64 both operand orders, and the
-  `(x<<8)|(x>>8)` rotate-8 canonicalisation that catches `loadBe16`'s
-  expanded form. Verified end-to-end: compile a driver program that uses
-  hand-rolled `(b0<<8)|b1` reads at T_I64 width, run it, check the value.
-  The driver's disassembly is grepped for REV16 (arm64) / `rol $0x8, %xw` /
-  `bswap` (x86-64) to confirm the backend emitted the fused form.
-* Local (root, disp, width) forwarding: a driver that stores to a stack
-  slot and reads back from the same (slot, offset, width) in the same block
-  returns the stored value (the load is forwarded away); a read after an
-  overlapping store gets the new value (forwarding correctly declined).
-* __rt_memset end-to-end byte correctness is already covered in depth by
-  v9_b_rt_mem.py for 0..257, 1000..1089, page boundaries, overlapping
-  copies and reuse. Re-invoke it here so v11_d_opts is a one-shot gate.
+The instruction count covers the entire linked image. v12_r1_audit.py
+checks the exact optimized instructions, partial overlaps and aliasing
+directly, before unrelated compiler passes can obscure the results.
 
     python3 tests/natir/v11_d_opts.py path/to/cleverc
 """
-import argparse, os, re, shutil, subprocess, sys, tempfile, platform
+import argparse, re, shutil, subprocess, sys, tempfile, platform
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,7 +37,7 @@ std = {{ path = "{ROOT / 'lib/std'}" }}
                         "-o", str(exe.relative_to(ROOT) if exe.is_relative_to(ROOT) else exe),
                         "--toolchain", ".", "--backend=nat", "-O3",
                         "--jobs", "2",
-                        "--rt-cache", str(workdir / f"rt-cache-{name}")],
+                        "--rt-cache", str(workdir.relative_to(ROOT) / f"rt-cache-{name}")],
                        cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0:
         check(False, f"{name}: compiles", r.stderr[:400])
@@ -84,21 +74,24 @@ private partial fun main(io: Io): U8 {
     check(r.returncode == 0 and r.stdout.strip() == "33926",
           "bswap driver: runs and returns 0x4142 + 0x4344 = 33926",
           f"exit {r.returncode}, stdout={r.stdout!r}")
+    tool = ["llvm-objdump"]
+    if not shutil.which(tool[0]) and platform.system() == "Darwin":
+        tool = ["xcrun", "llvm-objdump"]
     try:
-        dis = subprocess.run(["llvm-objdump", "-d", "--no-show-raw-insn", str(exe)],
+        dis = subprocess.run([*tool, "-d", "--no-show-raw-insn", str(exe)],
                              capture_output=True, text=True)
     except FileNotFoundError:
-        check(True, "bswap driver: skipping llvm-objdump check (tool not installed)")
+        print("skip bswap disassembly (llvm-objdump unavailable)")
         return
+    check(dis.returncode == 0, "bswap driver: disassembly succeeds", dis.stderr[:400])
     if dis.returncode == 0:
         txt = dis.stdout
         if HERE.endswith("arm64"):
             hits = len(re.findall(r"\brev16\b", txt))
             check(hits >= 1, f"bswap driver: REV16 present in arm64 disassembly (count={hits})")
         elif HERE == "linux-x86_64":
-            hits = len(re.findall(r"\brol\b.*\b(?:0x8|\$0x8|\$8)\b", txt))
-            hits += len(re.findall(r"\brorw\b|\brolw\b|\bbswap\b", txt, re.I))
-            check(hits >= 1, f"bswap driver: REV16 or bswap present in x86 disassembly (count={hits})")
+            hits = len(re.findall(r"\bro[lr]w\s+\$(?:0x)?8,", txt, re.I))
+            check(hits >= 1, f"bswap driver: 16-bit rotate by 8 present in x86 disassembly (count={hits})")
 
 
 def forwarding_test(cleverc, workdir):
@@ -108,9 +101,9 @@ def forwarding_test(cleverc, workdir):
     is picked up by the app-level benchmarks."""
     src = r"""package fwd
 import std.*
-// Two loads from the same stack slot offset: the first is after a store of `x`,
+// Three loads from the same stack slot offset: the first is after a store of `x`,
 // the second is after a store of `y` to a DIFFERENT offset (no aliasing), the
-// third is after a store to the SAME offset (aliases -> no forward).
+// third is after a store to the SAME offset (must see the new value).
 export fun fwdOk(x: U64, y: U64): U64 {
   var slot: Array<U64, 4> = [0u64; 4]
   slot[1] = x
@@ -147,7 +140,7 @@ def memset_end_to_end(cleverc):
     for line in r.stdout.splitlines():
         if line.startswith("BAD"):
             bad.append(f"v9_b_rt_mem: {line[4:].strip()}")
-    check(ok, "v9_b_rt_mem: every target/length/alignment", "see v9_b_rt_mem output" if not ok else "")
+    check(ok, "v9_b_rt_mem: every target/length/alignment", (r.stdout + r.stderr)[-1000:])
 
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

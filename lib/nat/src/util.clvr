@@ -28,27 +28,37 @@ partial fun readFile(fs: &mut Fs, path: &Bytes, ok: &mut Bool): Bytes {
   buf
 }
 
+// Fs.read retries interrupted and short system reads. Compare in bounded
+// space and require EOF on the opened file, including for empty content.
+partial fun matchesOutput(fs: &mut Fs, h: U64, content: &Bytes): Bool {
+  var chunk = Bytes.zeros(if (content.len < 65536) content.len else 65536u64)
+  var at = 0u64
+  while (at < content.len) {
+    if (chunk.len > content.len - at) { chunk.truncate(content.len - at) }
+    val got = fs.read(h, chunk)
+    if (got == 0 || got > chunk.len) { return false }
+    if (got < chunk.len) { chunk.truncate(got) }
+    if (!bytesEqAt(content, at, chunk)) { return false }
+    at += got
+  }
+  var extra = Bytes.zeros(1)
+  fs.read(h, extra) == 0
+}
+
 partial fun writeFile(fs: &mut Fs, path: &Bytes, content: &Bytes): Bool {
-  // SSD hygiene: if the destination is already byte-for-byte identical, skip
-  // the open-for-write (which would truncate and rewrite every page). Large
-  // deterministic artifacts such as Mach-O images often re-emit the same
-  // bytes when nothing upstream changed. The size check is cheap; only when
-  // it matches do we read and compare.
+  // Avoid truncating and rewriting deterministic output on a repeat build.
   val have = fs.size(path)
-  if (have == content.len) {
+  if (have != 0xFFFFFFFFFFFFFFFFu64 && have == content.len) {
     val rh = fs.open(path, 0u64)
     if (rh != 0u64) {
-      var prev = Bytes.zeros(have)
-      val gotR = fs.read(rh, prev)
-      fs.close(rh)
-      if (gotR == have && bytesEq(prev, content)) { return true }
+      val same = matchesOutput(fs, rh, content)
+      if (fs.close(rh) == 0 && same) { return true }
     }
   }
   val h = fs.open(path, 1u64)
   if (h == 0u64) { return false }
   val put = fs.write(h, content)
-  fs.close(h)
-  put == content.len
+  fs.close(h) == 0 && put == content.len
 }
 
 partial fun appendU64(out: &mut Buf<U8>, x: U64) {

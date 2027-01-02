@@ -82,11 +82,41 @@ partial fun M.before(&mut this, at: U32, op: U8, ty: U8, a: U32, b: U32, imm: U6
 partial fun M.isC(&this, v: U32): Bool = v != NONE && this.iOp[v.toU64()] == O_CONST
 partial fun M.cv(&this, v: U32): U64 = this.iImm[v.toU64()]
 
+// The general alias model treats a loaded pointer as distinct from a slot.
+// Only track slots for which no pointer can come back that way. Allow one
+// address addition, provided its result too is used only as a memory base.
+// Inspect uses (including store data and call/phi lists) across all blocks.
+partial fun M.localEscapes(&this, f: U32, bs: &Buf<U32>): Bytes {
+  var escaped = Bytes.zeros(this.fNS[f.toU64()].toU64())
+  if (escaped.len == 0) { return escaped }
+  var args = Buf<U32>()
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      if (op != O_LOAD) {
+        this.operandsInto(i, args)
+        for (q in 0u64 until args.len) {
+          if (args[q] == NONE || (op == O_STORE && q == 1)) { continue }
+          var a = args[q].toU64()
+          if (this.iOp[a] == O_ADD) { a = this.iA[a].toU64() }
+          else if (op == O_ADD && q == 0 && this.iTy[ii] == T_I64) { continue }
+          if (this.iOp[a] == O_SLOTADDR) { escaped[this.sLoc[this.iImm[a]].toU64()] = 1 }
+        }
+      }
+      i = this.iNext[ii]
+    }
+  }
+  escaped
+}
+
 // one pass over f; returns the number of rewrites
 partial fun M.simplify(&mut this, f: U32): U64 {
   var n = 0u64
   val bs = this.liveBlocks(f)
   val cons = this.isRtFn(f) || (this.fFlags[f.toU64()] & (FF_MAYALIAS | FF_SECRET | FF_DIT | FF_SCRUB)) != 0u64
+  val escaped = if (cons) Bytes() else this.localEscapes(f, bs)
   var fw = this.fwdNew(f)
   for (k in 0u64 until bs.len) {
     // dead-store elimination for same-block stores to the exact same stack slot + constant offset
@@ -162,7 +192,7 @@ partial fun M.simplify(&mut this, f: U32): U64 {
           sl = this.iImm[this.iA[adri].toU64()]
           off = off +% this.cv(this.iB[adri])
         }
-        if (sl != 0xFFFFFFFFFFFFFFFFu64 && !cons) {
+        if (sl != 0xFFFFFFFFFFFFFFFFu64 && !cons && escaped[this.sLoc[sl].toU64()] == 0) {
           // Invalidate every overlapping range, even when the table is full.
           // Unsigned distances also work across the address-space boundary.
           val width = tySize(this.iTy[this.iA[ii].toU64()])
@@ -306,12 +336,12 @@ partial fun M.byteAddrParts(&this, ld: U32, outIdx: &mut U32, outOff: &mut U64):
     val a = this.iA[adi]
     val b = this.iB[adi]
     if (this.isC(b)) {
-      outOff = outOff + this.cv(b)
+      outOff = outOff +% this.cv(b)
       return a
     }
-    if (this.iOp[b.toU64()] == O_ADD && this.isC(this.iB[b.toU64()])) {
+    if (this.iOp[b.toU64()] == O_ADD && this.iTy[b.toU64()] == T_I64 && this.isC(this.iB[b.toU64()])) {
       outIdx = this.iA[b.toU64()]
-      outOff = outOff + this.cv(this.iB[b.toU64()])
+      outOff = outOff +% this.cv(this.iB[b.toU64()])
       return a
     }
     outIdx = b
@@ -557,8 +587,10 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
   }
   if (op == O_TRUNC && this.iOp[a.toU64()] == O_ZEXT && this.iTy[this.iA[a.toU64()].toU64()] == t) { return this.iA[a.toU64()] }
   if (op == O_ZEXT && this.iTy[a.toU64()] == t) { return a }
+  // Keep the original access widths in functions with timing or wipe constraints.
+  val fuseLoads = op == O_OR && (this.fFlags[f.toU64()] & (FF_SECRET | FF_DIT | FF_SCRUB)) == 0
   // 4-byte big-endian load fusion: (((b0 << 24) | (b1 << 16)) | (b2 << 8)) | b3 -> bswap32(load i32 [p0])
-  if (op == O_OR && t == T_I32 && this.iOp[a.toU64()] == O_OR && this.iOp[this.iA[a.toU64()].toU64()] == O_OR) {
+  if (fuseLoads && t == T_I32 && this.iOp[a.toU64()] == O_OR && this.iOp[this.iA[a.toU64()].toU64()] == O_OR) {
     val or1 = a.toU64()
     val or0 = this.iA[or1].toU64()
     val l0 = this.byteLoadShift(this.iA[or0], 24u64)
@@ -573,7 +605,7 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       var x2 = NONE; var o2 = 0u64; val p2 = this.byteAddrParts(l2, x2, o2)
       var x3 = NONE; var o3 = 0u64; val p3 = this.byteAddrParts(l3, x3, o3)
       if (p0 == p1 && p0 == p2 && p0 == p3 && x0 == x1 && x0 == x2 && x0 == x3 &&
-          o1 == o0 + 1u64 && o2 == o0 + 2u64 && o3 == o0 + 3u64) {
+          o0 <= 0xFFFFFFFFFFFFFFFCu64 && o1 == o0 + 1u64 && o2 == o0 + 2u64 && o3 == o0 + 3u64) {
         // verify no store or call between the first of the four loads and i (the fused load
         // reads memory at i)
         var safe = true
@@ -597,7 +629,7 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
   // orders occur (`(b0<<8)|b1` and `b1|(b0<<8)`) since neither is constant. Gate cheaply on
   // one operand being SHL(_, 8) before chasing the ZEXT/LOAD chain; this keeps every other
   // O_OR at O(1). Emitted as A_REV aux=4 (REV16) by isel_a64b and `rol r16, 8` by isel_x64b.
-  if (op == O_OR && (t == T_I16 || t == T_I32 || t == T_I64)) {
+  if (fuseLoads && (t == T_I16 || t == T_I32 || t == T_I64)) {
     val ao = this.iOp[a.toU64()]
     val bo = this.iOp[b.toU64()]
     val aIsShl8 = ao == O_SHL && this.isC(this.iB[a.toU64()]) && this.cv(this.iB[a.toU64()]) == 8u64
@@ -611,10 +643,10 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       if (l0 != NONE && l1 != NONE && this.iBlk[l0.toU64()] == blk && this.iBlk[l1.toU64()] == blk) {
         var x0 = NONE; var o0 = 0u64; val p0 = this.byteAddrParts(l0, x0, o0)
         var x1 = NONE; var o1 = 0u64; val p1 = this.byteAddrParts(l1, x1, o1)
-        if (p0 == p1 && x0 == x1 && o1 == o0 + 1u64) {
+        if (p0 == p1 && x0 == x1 && o0 != 0xFFFFFFFFFFFFFFFFu64 && o1 == o0 + 1u64) {
           // no intervening store / barrier / call between the first byte load and i: the fused
-          // wide load reads both bytes at once. Both original byte loads were in-bounds by
-          // construction, so the 2-byte aligned/unaligned load at p0 is in-bounds too.
+          // wide load reads both bytes at once. TRAPIF is safe: the new load
+          // stays at the OR, after both bounds checks, even at an odd address.
           var safe = true
           var sc = this.bFirst[blk.toU64()]
           while (sc != NONE && sc != l0 && sc != l1) { sc = this.iNext[sc.toU64()] }
@@ -643,7 +675,7 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       val sh = if (ao == O_SHL) a else b
       val ls = if (ao == O_SHL) b else a
       val shi = sh.toU64(); val lsi = ls.toU64()
-      if (this.iA[shi] == this.iA[lsi] &&
+      if (this.iA[shi] == this.iA[lsi] && this.iTy[this.iA[shi].toU64()] == T_I16 &&
           this.isC(this.iB[shi]) && this.cv(this.iB[shi]) == 8u64 &&
           this.isC(this.iB[lsi]) && this.cv(this.iB[lsi]) == 8u64) {
         return this.before(i, O_BSWAP, T_I16, this.iA[shi], NONE, 0u64)

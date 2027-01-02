@@ -99,27 +99,32 @@ partial fun MfZero.body(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,z0: Bytes): U64 
   }
   mfBody(bs,out)
 }
-partial fun mfDropZeroFills(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
-  // Gate the per-function allocation: most Flow functions have no
-  // top-level Alloca at all, so walking the body once up front to check
-  // lets us skip allocating the three size-n buffers (which otherwise
-  // run the zero-fill cost we are trying to remove for every function).
-  var found = false
-  val body0 = bs[f.body].len
-  for (j in 0u64 until body0) {
-    val i = bs[f.body][j].share()
-    if (i is FI.Alloca) { found = true; break }
+// Ordinary lowering hoists allocations into the prologue, but other
+// producers (e.g. wrapper fusion) can emit them inside structured bodies.
+partial fun mfHasAllocaInst(bs: &Buf<Buf<FI>>,i: &FI): Bool = when (i) {
+  is FI.Alloca -> true
+  is FI.Block -> mfHasAlloca(bs,i.body)
+  is FI.Loop -> mfHasAlloca(bs,i.body)
+  is FI.Ite -> mfHasAlloca(bs,i.yes) || mfHasAlloca(bs,i.no)
+  is FI.Switch -> {
+    var found = false
+    for (k in 0u64 until i.arms.len) {
+      if (mfHasAlloca(bs,i.arms[k].body)) { found = true; break }
+    }
+    found || mfHasAlloca(bs,i.fallback)
   }
-  if (!found) { return }
+  else -> false
+}
+partial fun mfHasAlloca(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    if (mfHasAllocaInst(bs,bs[id][j])) { return true }
+  }
+  false
+}
+partial fun mfDropZeroFills(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
+  if (!mfHasAlloca(bs,f.body)) { return }
   val n = mfNext(f)
   var s = MfZero(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U8>.zeros(n),false)
-  for (j in 0u64 until bs[f.body].len) {
-    val i = bs[f.body][j].share()
-    if (i is FI.Alloca) {
-      s.size[i.d] = i.size
-      s.candidate[i.d] = if (s.candidate[i.d] == 0) 1u8 else 2u8
-    }
-  }
   val writes = mfAccess(bs,f.body,true)
   var defs = Buf<U64>.zeros(n)
   for (j in 0u64 until writes.len) { defs[writes[j]] = defs[writes[j]]+1 }
@@ -127,6 +132,10 @@ partial fun mfDropZeroFills(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
   var alias = Buf<U64>.zeros(n)
   for (j in 0u64 until ps.len) {
     val i = bs[ps[j].id][ps[j].index].share()
+    if (i is FI.Alloca && defs[i.d] == 1) {
+      s.size[i.d] = i.size
+      s.candidate[i.d] = 1
+    }
     if (i is FI.Addr && i.addr.base.w == 0 && defs[i.d] == 1 && !lis(i.addr.base,i.d)) {
       alias[i.d] = i.addr.base.v.truncU64()+1
     }
@@ -138,6 +147,9 @@ partial fun mfDropZeroFills(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
       if (alias[r] == 0) { break }
       r = alias[r]-1
     }
+    // An unresolved chain must count as an escape at the cut. Otherwise
+    // writes via a deep alias could leave the original allocation "zero".
+    if (alias[r] != 0) { alias[j] = 0; r = j }
     s.root[j] = r
     if (r != j) { s.candidate[j] = 0 }
   }

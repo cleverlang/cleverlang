@@ -1,0 +1,127 @@
+import nat.*
+
+partial fun selectTest(m: &mut M, f: U32, x64: Bool, sel: &mut Isel): Mf {
+  m.fn_flags[f.toU64()] = m.fnFlags(f) & ~HAS_PHI
+  var lp = newLoops()
+  m.prepareSelection(f,lp)
+  var mf = newMf()
+  if (x64) { setupX64(mf); selectX64(m,f,mf,sel,lp) }
+  else { setupA64(mf,0); selectA64(m,f,mf,sel,lp) }
+  mf
+}
+
+partial fun traps(x64: Bool): Bool {
+  var m = natNewModule(if (x64) 1u64 else 0u64,3)
+  var pars = Buf<U32>()
+  pars.push(T_I1.toU32())
+  var sel = newIsel()
+  for (mode in 0u64 until 3u64) {
+    val f = m.newFn(if (mode == 0) b"many" else if (mode == 1) b"empty" else b"invalid",T_VOID,pars)
+    m.fDefined[f.toU64()] = 1
+    val b = m.newBlock(f)
+    val x = m.emit(b,O_PARAM,T_I1,NONE,NONE,0)
+    val zero = m.konst(b,T_I1,0)
+    m.emit(b,O_TRAPIF,T_VOID,zero,NONE,TR_DIV)
+    if (mode == 0) {
+      m.emit(b,O_TRAPIF,T_VOID,x,NONE,15)
+      m.emit(b,O_TRAPIF,T_VOID,x,NONE,0)
+      m.emit(b,O_TRAPIF,T_VOID,x,NONE,15)
+      m.emit(b,O_TRAP,T_VOID,NONE,NONE,TR_BOUNDS)
+    } else if (mode == 1) { m.emit(b,O_RET,T_VOID,NONE,NONE,0) }
+    else { m.emit(b,O_TRAP,T_VOID,NONE,NONE,16) }
+    val mf = selectTest(m,f,x64,sel)
+    if (sel.regs[IS_FN] != mode || (mf.regs[15] != 0) != (mode == 2)) { return false }
+    if (mode != 0) {
+      if (sel.trapOrder.len != 0 || mf.bStart.len != 1 || sel.trapBlk[15] != NONE) { return false }
+    } else {
+      if (mf.bStart.len != 4 || sel.trapOrder.len != 3) { return false }
+      val codes = [15u64,0u64,TR_BOUNDS]
+      for (k in 0u64 until 3u64) {
+        val at = mf.bStart[k+1].toU64()
+        if (mf.mOp[at] != (if (x64) X_TRAPCALL else A_TRAPCALL) ||
+            mf.mImm[at] != codes[k] || sel.trapBlk[codes[k]].toU64() != k+1) { return false }
+      }
+      val targets = [1u64,2u64,1u64,3u64]
+      var j = 0u64
+      for (k in 0u64 until mf.bEnd[0].toU64()) {
+        if (mf.mShape[k] == SH_BR) {
+          if (j >= 4 || mf.mImm[k] != targets[j]) { return false }
+          j += 1
+        }
+      }
+      if (j != 4) { return false }
+    }
+  }
+  true
+}
+
+// Two phis with opposite predecessor orders. Check each source and
+// temporary, even when a CBR had two arms naming the very same block.
+partial fun copies(x64: Bool, same: Bool, duplicate: Bool): Bool {
+  var m = natNewModule(if (x64) 1u64 else 0u64,3)
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  pars.push(T_I64.toU32())
+  val f = m.newFn(b"copies",T_I64,pars)
+  m.fDefined[0] = 1
+  val b = m.newBlock(f)
+  val join = m.newBlock(f)
+  var sel = newIsel()
+  var empty = newMf()
+  if (x64) { sel.xphiCopies(m,empty,b,join) } else { sel.phiCopies(m,empty,b,join) }
+  if (empty.mOp.len != 0 || empty.regs[15] != 0) { return false }
+  val x = m.emit(b,O_PARAM,T_I64,NONE,NONE,0)
+  val y = m.emit(b,O_PARAM,T_I64,NONE,NONE,1)
+  val c = m.emit(b,O_TRUNC,T_I1,x,NONE,0)
+  var left = b
+  var right = b
+  if (same) { m.cbr(b,c,join,join) }
+  else {
+    left = m.newBlock(f)
+    right = m.newBlock(f)
+    m.cbr(b,c,left,right)
+    m.br(left,join)
+    m.br(right,join)
+  }
+  var a = Buf<U32>()
+  var z = Buf<U32>()
+  a.push(left); a.push(x)
+  z.push(right); z.push(x)
+  if (!same) { a.push(right); a.push(y); z.push(left); z.push(y) }
+  else { z[1] = y }
+  if (duplicate) { a[2] = left }
+  val la = m.newList(a)
+  val lz = m.newList(z)
+  val p = m.mkInst(O_PHI,T_I64,NONE,NONE,NONE,0,la)
+  val q = m.mkInst(O_PHI,T_I64,NONE,NONE,NONE,0,lz)
+  m.append(join,p)
+  m.append(join,q)
+  val diff = m.emit(join,O_SUB,T_I64,p,q,0)
+  m.emit(join,O_RET,T_VOID,diff,NONE,0)
+  if (x64) { sel.xphiCopies(m,empty,b,b) } else { sel.phiCopies(m,empty,b,b) }
+  if (empty.mOp.len != 0) { return false }
+  val mf = selectTest(m,f,x64,sel)
+  if (duplicate) { return mf.regs[15] == 5 }
+  if (mf.regs[15] != 0) { return false }
+  for (side in 0u64 until 2u64) {
+    val pred = m.succAt(b,side)
+    val k = mf.bStart[sel.mb(m,pred).toU64()].toU64()
+    val rev = !same && pred == right
+    if (mf.mA[k] != sel.vr[m.li((if (rev) y else x).toU64())] ||
+        mf.mA[k+1] != sel.vr[m.li((if (rev) x else y).toU64())] ||
+        mf.mD[k] != mf.mA[k+2] || mf.mD[k+1] != mf.mA[k+3] ||
+        mf.mD[k+2] != sel.vr[m.li(p.toU64())] || mf.mD[k+3] != sel.vr[m.li(q.toU64())]) { return false }
+  }
+  true
+}
+
+partial fun main(io: Io): U8 {
+  for (arch in 0u64 until 2u64) {
+    if (!traps(arch == 1)) { io.out.println("traps $arch"); return 1 }
+    if (!copies(arch == 1,false,false)) { io.out.println("copies $arch"); return 2 }
+    if (!copies(arch == 1,false,true)) { io.out.println("duplicate $arch"); return 4 }
+    if (!copies(arch == 1,true,false)) { io.out.println("same $arch"); return 3 }
+  }
+  io.out.println(b"edges ok")
+  0
+}

@@ -271,9 +271,9 @@ partial fun Isel.prepareX(&mut this, m: &M, f: U32) {
 }
 
 partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
+  sel.regs[IS_FN] = f.toU64()
   sel.prepareX(m, f)
   sel.xCounterBounds(m, lp)
-  sel.regs[IS_FN] = f.toU64()
   sel.regs[IS_FLAGS] = NONE.toU64()
   sel.regs[4u64] = 0u64
   val bs = m.blocksOf(f)
@@ -337,31 +337,29 @@ partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
 partial fun Isel.xphiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
   var j = m.bFirst[s.toU64()]
   if (j == NONE || m.iOp[j.toU64()] != O_PHI) { return }
-  val q0 = phiSlot(m, b, j)
+  var pred = b
+  val q0 = firstPhiSlot(m, pred, s, j)
+  if (pred == NONE) { mf.regs[15u64] = 5u64; return }
   var dsts = Buf<U32>()
   var tmps = Buf<U32>()
   while (j != NONE && m.iOp[j.toU64()] == O_PHI) {
     val l = m.iX[j.toU64()]
     val np = m.listLen(l) / 2u64
-    var q = q0
-    if (q >= np || m.listAt(l, 2u64 * q) != b) {
-      q = 0u64
-      while (q < np && m.listAt(l, 2u64 * q) != b) { q = q + 1u64 }
+    // The incoming order can differ between phis.
+    val q = if (q0 < np && m.listAt(l, 2u64 * q0) == pred) q0 else phiSlot(m, pred, j)
+    if (q == np) { mf.regs[15u64] = 5u64; return }
+    val v = m.listAt(l, 2u64 * q + 1u64)
+    val t = m.iTy[j.toU64()]
+    val tmp = mf.newVreg(clsOf(t))
+    if (m.iOp[v.toU64()] == O_CONST) {
+      this.xmatConst(m, mf, tmp, t, m.iImm[v.toU64()])
+    } else {
+      val rv = this.xreg(m, mf, v)
+      this.xmov(mf, tmp, rv)
     }
-    if (q < np) {
-      val v = m.listAt(l, 2u64 * q + 1u64)
-      val t = m.iTy[j.toU64()]
-      val tmp = mf.newVreg(clsOf(t))
-      if (m.iOp[v.toU64()] == O_CONST) {
-        this.xmatConst(m, mf, tmp, t, m.iImm[v.toU64()])
-      } else {
-        val rv = this.xreg(m, mf, v)
-        this.xmov(mf, tmp, rv)
-      }
-      val rj = this.xreg(m, mf, j)
-      dsts.push(rj)
-      tmps.push(tmp)
-    }
+    val rj = this.xreg(m, mf, j)
+    dsts.push(rj)
+    tmps.push(tmp)
     j = m.iNext[j.toU64()]
   }
   for (k in 0u64 until dsts.len) { this.xmov(mf, dsts[k], tmps[k]) }
@@ -526,10 +524,11 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_TRAPIF) {
-    val stub = this.useTrap(m.iImm[ii])
+    if (this.isConst(m, a) && this.cval(m, a) == 0) { return }
+    val stub = this.useTrap(mf, m.iImm[ii])
     val ci = a.toU64()
     if (this.isConst(m, a)) {
-      if (this.cval(m, a) != 0u64) { val z = mf.add(X_JMP, SH_BR, NONE, NONE, NONE, NONE, stub.toU64(), 0u64) }
+      val z = mf.add(X_JMP, SH_BR, NONE, NONE, NONE, NONE, stub.toU64(), 0u64)
       return
     }
     if ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && this.uses[m.li(ci)] == 1u32 && m.iNext[ci] == i) {
@@ -543,7 +542,7 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_TRAP) {
-    val stub = this.useTrap(m.iImm[ii])
+    val stub = this.useTrap(mf, m.iImm[ii])
     val z = mf.add(X_JMP, SH_BR, NONE, NONE, NONE, NONE, stub.toU64(), 0u64)
     return
   }
