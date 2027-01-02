@@ -106,7 +106,7 @@ partial fun lowerPack(b: &mut Buf<U8>,m: &FModule,st: &MfLowered,gpu: Bool,err: 
   putSites(b,m.sites)
   lowerFuncs(b,m,names,more,code)
 }
-suspend fun lowerWork(p: &MfEnv,next: &Atomic<U64>,done: &Channel<Bytes>) {
+suspend fun lowerWork(p: &MfEnv,calls: &Buf<Buf<U64>>,next: &Atomic<U64>,done: &Channel<Bytes>) {
   val n = p.core.program.funcs.len
   var at = next.fetchAdd(1u64)
   if (at*LP_CHUNK >= n) { return }
@@ -118,7 +118,18 @@ suspend fun lowerWork(p: &MfEnv,next: &Atomic<U64>,done: &Channel<Bytes>) {
     putNat(out,at)
     var more = flowIndex(8)
     for (j in at*LP_CHUNK until mfMin64((at+1)*LP_CHUNK,n)) {
-      if (p.lazy) { c.ownNeeded(p,j,w) }
+      if (calls.len != 0) {
+        // Reuse summary discovery. Clauses can introduce further calls.
+        w.calls.clear()
+        c.ownDecl(p,j,w)
+        for (q in 0u64 until calls[j].len) { c.ownDecl(p,calls[j][q],w) }
+        var k = 0u64
+        while (k < w.calls.len) {
+          val z = p.callee(w.calls[k])
+          if (z != 0) { c.ownDecl(p,z-1,w) }
+          k += 1
+        }
+      } else if (p.lazy) { c.ownNeeded(p,j,w) }
       val exprs = c.core.exprs.len
       val places = c.core.places.len
       val stmts = c.core.stmts.len
@@ -215,7 +226,10 @@ partial fun LowerJoin.chunk(&mut this,c: &MfEnv,bytes: &Buf<U8>): Bytes {
 // mfLowerProgramWith on several threads where that is possible. late: to be freed (wirePasses)
 suspend fun mfLowerJobs(env: &mut MfEnv,triple: Bytes,out: &mut FModule,notes: &mut MfNotes,jobs: U64,late: &mut Buf<MpProgram>): Bytes {
   val width = mfMin64(mfMin64(jobs,NP_MOST),1+env.src.exprs.len/LP_GRAIN)
-  if (width <= 1 || env.lowerAlone()) {
+  // Large raw modules can stay packed even with one worker. Keeping every
+  // expression and every unpacked body live together costs more than a queue.
+  if (width == 0 || (width == 1 && (!env.lazy || env.src.exprs.len < LP_GRAIN || env.opts.unroll)) || env.lowerAlone()) {
+    late = Buf<MpProgram>()
     wireFill(env)
     if (env.opts.assumes) { env.cowSummaries() }
     if (env.opts.unroll) { env.expandCosts() }
@@ -225,7 +239,11 @@ suspend fun mfLowerJobs(env: &mut MfEnv,triple: Bytes,out: &mut FModule,notes: &
   if (env.opts.unroll) { wireFill(env) }
   var c = env.share()
   if (c.lazy) { mfSeedJobs(c,width) }
-  if (c.opts.assumes) { c.cowSummaries() }
+  var calls = Buf<Buf<U64>>()
+  if (c.opts.assumes) {
+    if (width > 1 && c.lazy && c.opts.known.names.keys.len == 0) { calls = cowJobs(c,width) }
+    else { c.cowSummaries() }
+  }
   if (c.opts.unroll) { c.expandCosts() }
   env.cowSums = c.cowSums.share()
   env.callCost = c.callCost.share()
@@ -240,7 +258,7 @@ suspend fun mfLowerJobs(env: &mut MfEnv,triple: Bytes,out: &mut FModule,notes: &
   val next = Atomic<U64>(0u64)
   scope {
     val done = Channel<Bytes>(count+1)
-    for (w in 0u64 until width) { spawn { lowerWork(c,next,done) } }
+    for (w in 0u64 until width) { spawn { lowerWork(c,calls,next,done) } }
     late = Buf<MpProgram>()
     for (k in 0u64 until count) {
       val b = done.receive()

@@ -114,3 +114,206 @@ partial fun M.simplifyPhis(&mut this, f: U32): Bool {
   }
   changed
 }
+
+// An upper mask of the bits that may be set by a pack expression. Unknown
+// leaves can set every bit. Keep the search bounded even on a shared DAG.
+partial fun M.packBits(&this, x: U32, depth: U64): U64 {
+  val i = x.toU64()
+  val op = this.iOp[i]
+  if (op == O_CONST) { return this.cv(x) }
+  if (op == O_ZEXT) { return tyMask(this.iTy[this.iA[i].toU64()]) }
+  if (depth != 0u64) {
+    val b = this.iB[i]
+    if (op == O_OR) { return this.packBits(this.iA[i], depth - 1u64) | this.packBits(b, depth - 1u64) }
+    if (op == O_AND && this.isC(b)) { return this.cv(b) }
+    if (op == O_SHL && this.isC(b) && this.cv(b) < 64u64) { return this.packBits(this.iA[i], depth - 1u64) << this.cv(b) }
+  }
+  0xFFFFFFFFFFFFFFFFu64
+}
+
+// Locate a single source of a field. Skip OR operands only when they
+// provably contribute no bits. Constants are sliced on the incoming edge.
+partial fun M.packSource(&this, x: U32, sh: U64, mask: U64): U32 {
+  var v = x
+  val bits = mask << sh
+  for (k in 0u64 until 6u64) {
+    val i = v.toU64()
+    val a = this.iA[i]
+    val b = this.iB[i]
+    if (this.isC(v)) { return v }
+    if (this.iOp[i] != O_OR) {
+      if (sh != 0u64) {
+        if (this.iOp[i] != O_SHL || !this.isC(b) || this.cv(b) != sh) { return NONE }
+        v = a
+      }
+      if ((this.packBits(v, 3u64) & ~mask) != 0u64) { return NONE }
+      // A constant returned here would already have been unshifted.
+      return if (this.isC(v)) NONE else v
+    }
+    if ((this.packBits(a, 5u64) & bits) == 0u64) { v = b }
+    else if ((this.packBits(b, 5u64) & bits) == 0u64) { v = a }
+    else { return NONE }
+  }
+  NONE
+}
+
+// Inlined decisions often return through a tree of single-use joins.
+// Collect children first. Reject cycles, shared joins and large trees.
+partial fun M.packTree(&this, p: U32, us: &Buf<U32>, tree: &mut Buf<U32>, fuel: &mut U64): Bool {
+  val l = this.iX[p.toU64()]
+  val n = this.listLen(l) / 2u64
+  if (n < 2u64 || n > 12u64 || fuel < n) { return false }
+  fuel -= n
+  for (k in 0u64 until n) {
+    val x = this.listAt(l, k * 2u64 + 1u64)
+    if (this.iOp[x.toU64()] == O_PHI) {
+      val q = this.li(x.toU64())
+      if (us[q + 1u64] != us[q] + 1u32 || !this.packTree(x, us, tree, fuel)) { return false }
+    }
+  }
+  tree.push(p)
+  true
+}
+
+// Split a packed join only if every extraction becomes an existing value
+// or constant on every edge. A full-word return may rebuild the pack once
+// outside the loop if all other bits are known zero.
+partial fun M.splitPack(&mut this, p: U32, us: &Buf<U32>, ul: &Buf<U32>, fw: &mut Buf<U32>, lp: &Loops): Bool {
+  val pi = this.li(p.toU64())
+  val l = this.iX[p.toU64()]
+  val n = this.listLen(l) / 2u64
+  if (n < 2u64 || n > 12u64 || us[pi + 1u64] - us[pi] > 7u32) { return false }
+  var used = Buf<U32>()
+  var shifts = Buf<U64>()
+  var masks = Buf<U64>()
+  var covered = 0u64
+  var ret = NONE
+  for (j in us[pi].toU64() until us[pi + 1u64].toU64()) {
+    var v = ul[j]
+    val i = v.toU64()
+    if (this.iOp[i] == O_RET && ret == NONE && lp.depth[this.lb(this.iBlk[i].toU64())] == 0u32) {
+      ret = v
+      continue
+    }
+    if (this.iA[i] != p || !this.isC(this.iB[i])) { return false }
+    var sh = 0u64
+    if (this.iOp[i] == O_LSHR) {
+      sh = this.cv(this.iB[i])
+      if (sh == 0u64 || sh >= 64u64) { return false }
+      val q = this.li(i)
+      if (us[q + 1u64] == us[q] + 1u32) {
+        val next = ul[us[q].toU64()]
+        if (this.iOp[next.toU64()] == O_AND && this.iA[next.toU64()] == v && this.isC(this.iB[next.toU64()])) { v = next }
+      }
+    } else if (this.iOp[i] != O_AND) { return false }
+    var mask = 0xFFFFFFFFFFFFFFFFu64 >> sh
+    if (this.iOp[v.toU64()] == O_AND) { mask = mask & this.cv(this.iB[v.toU64()]) }
+    if (mask == 0u64 || (mask & (mask +% 1u64)) != 0u64) { return false }
+    if ((covered & (mask << sh)) != 0u64) {
+      var duplicate = false
+      for (k in 0u64 until used.len) {
+        if (shifts[k] == sh && masks[k] == mask) { duplicate = true }
+      }
+      if (!duplicate) { return false }
+    }
+    covered = covered | (mask << sh)
+    used.push(v); shifts.push(sh); masks.push(mask)
+  }
+  if (used.len < 2u64) { return false }
+  var tree = Buf<U32>()
+  var fuel = 32u64
+  if (!this.packTree(p, us, tree, fuel)) { return false }
+  var packed = false
+  for (r in 0u64 until tree.len) {
+    val pl = this.iX[tree[r].toU64()]
+    for (k in 0u64 until this.listLen(pl) / 2u64) {
+      val x = this.listAt(pl, k * 2u64 + 1u64)
+      if (this.iOp[x.toU64()] == O_PHI) { continue }
+      if (this.iOp[x.toU64()] == O_OR) { packed = true }
+      if (ret != NONE && (this.packBits(x, 6u64) & ~covered) != 0u64) { return false }
+      for (j in 0u64 until used.len) {
+        if (this.packSource(x, shifts[j], masks[j]) == NONE) { return false }
+      }
+    }
+  }
+  if (!packed) { return false }
+  var word = NONE
+  var lanes = Buf<U32>()
+  for (j in 0u64 until used.len) {
+    var lane = NONE
+    for (q in 0u64 until j) {
+      if (shifts[q] == shifts[j] && masks[q] == masks[j]) { lane = lanes[q] }
+    }
+    if (lane != NONE) {
+      lanes.push(lane)
+      this.fwdSet(fw, used[j], lane)
+      continue
+    }
+    var copies = Buf<U32>()
+    for (r in 0u64 until tree.len) {
+      val pl = this.iX[tree[r].toU64()]
+      var pairs = Buf<U32>()
+      for (k in 0u64 until this.listLen(pl) / 2u64) {
+        val b = this.listAt(pl, k * 2u64)
+        val x = this.listAt(pl, k * 2u64 + 1u64)
+        var v = NONE
+        if (this.iOp[x.toU64()] == O_PHI) {
+          for (q in 0u64 until r) { if (tree[q] == x) { v = copies[q] } }
+        } else {
+          v = this.packSource(x, shifts[j], masks[j])
+          if (this.isC(v)) {
+            v = this.before(this.bLast[b.toU64()], O_CONST, T_I64, NONE, NONE, (this.cv(v) >> shifts[j]) & masks[j])
+          }
+        }
+        pairs.push(b); pairs.push(v)
+      }
+      val inputs = this.newList(pairs)
+      lane = this.mkInst(O_PHI, T_I64, NONE, NONE, NONE, 0u64, inputs)
+      this.insertBefore(tree[r], lane)
+      copies.push(lane)
+    }
+    lanes.push(lane)
+    this.fwdSet(fw, used[j], lane)
+    if (ret != NONE) {
+      var part = lane
+      if (shifts[j] != 0u64) {
+        val by = this.before(ret, O_CONST, T_I64, NONE, NONE, shifts[j])
+        part = this.before(ret, O_SHL, T_I64, lane, by, 0u64)
+      }
+      word = if (word == NONE) part else this.before(ret, O_OR, T_I64, word, part, 0u64)
+    }
+  }
+  if (ret != NONE) { this.replaceIn(ret, p, word) }
+  true
+}
+
+partial fun M.splitPacks(&mut this, f: U32, lp: &Loops, c: &Cfg): U64 {
+  var us = Buf<U32>()
+  var ul = Buf<U32>()
+  var fw = this.fwdNew(f)
+  var count = 0u64
+  for (k in 0u64 until c.rpo.len) {
+    val b = c.rpo[k]
+    if (lp.depth[this.lb(b.toU64())] == 0u32) { continue }
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE && this.iOp[i.toU64()] == O_PHI && count < 16u64) {
+      val l = this.iX[i.toU64()]
+      if (this.iTy[i.toU64()] == T_I64 && (us.len == 0u64 || this.li(i.toU64()) + 1u64 < us.len)) {
+        for (j in 0u64 until this.listLen(l) / 2u64) {
+          val op = this.iOp[this.listAt(l, 2u64 * j + 1u64).toU64()]
+          if (op == O_OR || op == O_PHI) {
+            if (us.len == 0u64) { this.users(f, us, ul) }
+            if (this.splitPack(i, us, ul, fw, lp)) { count += 1u64 }
+            break
+          }
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  if (count != 0u64) {
+    this.fwdFinish(f, fw)
+    val dead = this.dce(f)
+  }
+  count
+}

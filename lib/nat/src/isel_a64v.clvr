@@ -555,11 +555,21 @@ partial fun Isel.prepFpBack(&mut this, m: &M, i: U32, ft: U8) {
   if (m.iOp[vi] != O_SELECT || this.fused[m.li(vi)] != 0u8) { return }
   val b = m.iB[vi]
   val c = m.iC[vi]
-  val x = this.fpSource(m, b, v, ft)
-  val y = this.fpSource(m, c, v, ft)
+  var x = this.fpSource(m, b, v, ft)
+  var y = this.fpSource(m, c, v, ft)
+  // A literal arm can reuse the FP compare operand when its bits agree
+  // exactly (including the sign of zero and any NaN payload).
+  val cmp = m.iA[vi].toU64()
+  if (m.iOp[cmp] == O_FCMP && m.iTy[m.iA[cmp].toU64()] == ft) {
+    val rhs = m.iB[cmp]
+    if (m.isC(rhs)) {
+      if (m.isK(b, m.cv(rhs))) { x = rhs }
+      if (m.isK(c, m.cv(rhs))) { y = rhs }
+    }
+  }
   if (x == NONE || y == NONE) { return }
-  this.fpUse(m, b)
-  this.fpUse(m, c)
+  if (!m.isC(b)) { this.fpUse(m, b) }
+  if (!m.isC(c)) { this.fpUse(m, c) }
   this.fused[m.li(vi)] = FU_FPSEL
   this.pat[m.li(vi)] = this.pats.len.truncU32()
   this.pats.push(i)
@@ -567,4 +577,31 @@ partial fun Isel.prepFpBack(&mut this, m: &M, i: U32, ft: U8) {
   this.pats.push(y)
   this.pats.push(1u32)
   this.absorb(m, i)
+}
+
+// Two ordered selects (e.g. both endpoints of an interval) may compare
+// the same operands with different predicates. Bring the second FCSEL to
+// the first FCMP, keeping both original condition codes, even on unordered
+// inputs. Before allocation, only cross independent straight-line FP code.
+partial fun Mf.shareFcmp(&mut this, start: U64, end: U64) {
+  for (i in start until end) {
+    if (this.mOp[i] != A_FCMP || i + 1u64 >= end || this.mOp[i + 1u64] != A_FCSEL) { continue }
+    val s = i + 1u64
+    val a = this.mA[i]
+    val b = this.mB[i]
+    val d = this.mD[s]
+    if (this.mA[s] != a || this.mB[s] != b || d < RG_FIRSTV || d == a || d == b || !this.flagsUnreadA64(s, end)) { continue }
+    var j = i
+    while (j > start && i - j < 24u64) {
+      j = j - 1u64
+      val op = this.mOp[j]
+      if (op == A_FCMP && this.mA[j] == a && this.mB[j] == b && this.mAux[j] == this.mAux[i]) {
+        this.dropInst(i)
+        this.moveInst(s, j + 1u64)
+        break
+      }
+      if (op != 0u8 && op != A_FCMP && op != A_FCSEL && op != A_FMUL && op != A_FSUB && op != A_FADD && op != A_FMOV && op != A_FMOVF2G) { break }
+      if (this.mD[j] == a || this.mD[j] == b || this.mD[j] == d || this.mA[j] == d || this.mB[j] == d) { break }
+    }
+  }
 }

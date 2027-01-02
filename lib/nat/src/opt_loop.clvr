@@ -544,6 +544,42 @@ partial fun M.hoistSide(&mut this, x: U32, at: U32) {
   }
 }
 
+// A scaled register load on AArch64 has no displacement. Move the
+// invariant displacement to the preheader after alias-sensitive passes
+// have used the original field offsets. Only integer addition moves.
+// x86 can encode all three components in a single addressing mode.
+partial fun M.biasIndexedLoads(&mut this, f: U32, c: &Cfg, lp: &Loops) {
+  if (this.regs[R_TARGET] == 1u64 || this.regs[R_OPT] < 3u64 || this.isRtFn(f)) { return }
+  var uses = Buf<U32>()
+  for (l in 0u64 until lp.header.len) {
+    if (lp.bodyCnt[l] != 2u32 || lp.nLatch[l] != 1u32) { continue }
+    val pre = this.preheaderOf(c, lp, l.truncU32())
+    if (pre == NONE || !this.dominates(c, pre, lp.header[l]) || this.iOp[this.bLast[pre.toU64()].toU64()] != O_BR) { continue }
+    val b = lp.latch[l]
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val j = i.toU64()
+      i = this.iNext[j]
+      val off = this.iImm[j]
+      if (this.iOp[j] != O_LOAD || off == 0u64 || off > 4095u64 || !isIntTy(this.iTy[j])) { continue }
+      val a = this.iA[j].toU64()
+      if (this.iOp[a] != O_ADD || this.iBlk[a] != b) { continue }
+      val base = this.iA[a]
+      val idx = this.iB[a].toU64()
+      if (this.iOp[idx] != O_SHL || !this.isC(this.iB[idx]) || this.cv(this.iB[idx]) != log2u(tySize(this.iTy[j]))) { continue }
+      val def = this.iBlk[base.toU64()]
+      if (def == NONE || !this.dominates(c, def, pre)) { continue }
+      if (uses.len == 0u64) { uses = this.useCounts(f) }
+      if (uses[this.li(a)] != 1u32) { continue }
+      val t = this.bLast[pre.toU64()]
+      val disp = this.before(t, O_CONST, T_I64, NONE, NONE, off)
+      val biased = this.before(t, O_ADD, T_I64, base, disp, 0u64)
+      this.iA[a] = biased
+      this.iImm[j] = 0u64
+    }
+  }
+}
+
 // ---- loop rotation for 2-block loops {h, b} -> pre-guard h + bottom-tested b ----
 partial fun M.rotateLoops(&mut this, f: U32): U64 {
   var ops = Buf<U32>()
@@ -552,6 +588,7 @@ partial fun M.rotateLoops(&mut this, f: U32): U64 {
   this.computeCfg(f, c)
   var lp = newLoops()
   this.findLoops(f, c, lp)
+  this.biasIndexedLoads(f, c, lp)
   var uStart = Buf<U32>()
   var uList = Buf<U32>()
   for (l in 0u64 until lp.header.len) {

@@ -102,19 +102,24 @@ partial fun M.unrollLoops(&mut this, f: U32): U64 {
   var count = 0u64
   var again = true
   var guard = 0u64
-  while (again && guard < 64u64) {
+  // Reserve up to 32 additional rewrites for short carry chains in
+  // large inlined functions. Keep the ordinary expansion limit intact.
+  while (again && guard < 96u64) {
     again = false
     guard = guard + 1u64
     var c = newCfg()
     this.computeCfg(f, c)
     var lp = newLoops()
     this.findLoops(f, c, lp)
+    if (guard == 1u64 && this.regs[R_OPT] >= 3u64) { count += this.splitPacks(f, lp, c) }
     var l = lp.header.len
     while (l > 0u64 && !again) {
       l = l - 1u64
       var iv = newIv()
-      if (lp.bodyCnt[l] == 2u32 && this.findIV(c, lp, l.truncU32(), iv) && iv.v[IV_LATCH] == iv.v[IV_BODY]) {
-        if (this.unrollLoop(f, lp, l.truncU32(), iv)) {
+      val small = lp.bodyCnt[l] == 2u32
+      if (lp.bodyCnt[l] <= 12u32 && this.findIV(c, lp, l.truncU32(), iv)) {
+        if ((small && iv.v[IV_LATCH] == iv.v[IV_BODY] && this.unrollLoop(f, lp, l.truncU32(), iv, guard > 64u64)) ||
+            (!small && this.unrollNest(f, c, lp, l.truncU32(), iv))) {
           count = count + 1u64
           again = true
           val e = this.simplifyCfg(f)
@@ -125,7 +130,7 @@ partial fun M.unrollLoops(&mut this, f: U32): U64 {
   count
 }
 
-partial fun M.unrollLoop(&mut this, f: U32, lp: &Loops, l: U32, iv: &Iv): Bool {
+partial fun M.unrollLoop(&mut this, f: U32, lp: &Loops, l: U32, iv: &Iv, extra: Bool): Bool {
   val h = lp.header[l.toU64()]
   val b = iv.v[IV_BODY]
   val pre = iv.v[IV_PRE]
@@ -135,6 +140,7 @@ partial fun M.unrollLoop(&mut this, f: U32, lp: &Loops, l: U32, iv: &Iv): Bool {
   val s0 = this.cv(start)
   val e0 = this.cv(n)
   if (iv.v[IV_SIGNED] == 1u32 || e0 <= s0) { return false }
+  if (e0 > tyMask(this.iTy[n.toU64()])) { return false }
   val trip = e0 - s0
   if (trip > UNROLL_MAX_TRIP) { return false }
   // header: only phis, the compare and the branch
@@ -162,21 +168,27 @@ partial fun M.unrollLoop(&mut this, f: U32, lp: &Loops, l: U32, iv: &Iv): Bool {
     }
     i = this.iNext[ii]
   }
-  // the compare must have no other use than the branch
   // body must end in an unconditional back-edge to header (no early exit / cbr / ret / trap)
   val bt = this.bLast[b.toU64()]
   if (bt == NONE || this.iOp[bt.toU64()] != O_BR || this.iB[bt.toU64()] != h) { return false }
   // body size budget
+  var carry = false
   var bodyN = 0u64
   i = this.bFirst[b.toU64()]
   while (i != NONE) {
     val op = this.iOp[i.toU64()]
     if (op == O_PHI || op == O_CALL || op == O_CALLI || (isTerm(op) && op != O_BR)) { return false }
+    if (op >= O_ADC && op <= O_SBCO) { carry = true }
     bodyN = bodyN + 1u64
     i = this.iNext[i.toU64()]
   }
   val cost = bodyN * trip
+  if (extra && (!carry || cost > 512u64 || trip > 8u64)) { return false }
   if (cost > UNROLL_BUDGET && (cost > UNROLL_LOCAL_BUDGET || !this.unrollLocal(iv, s0, e0))) { return false }
+  // The ordinary copier does not clone the header comparison. A use
+  // inside the body or at exit would otherwise refer to a dead definition.
+  val uses = this.useCounts(f)
+  if (uses[this.li(iv.v[IV_CMP].toU64())] != 1u32) { return false }
   // straight-line copies in a new block
   val u = this.newBlock(f)
   var cur = Buf<U32>()          // current value of each header phi
@@ -226,4 +238,131 @@ partial fun M.unrollLoop(&mut this, f: U32, lp: &Loops, l: U32, iv: &Iv): Bool {
   // the old loop is unreachable now
   this.removeUnreachable(f)
   true
+}
+
+// Build a complete schedule before editing the CFG. A straight sequence of
+// child loops can have a different trip count on every outer iteration
+// (including zero). Only the outer header can leave the nest, so only its
+// definitions can be live on exit.
+partial fun M.unrollNest(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: &Iv): Bool {
+  val h = lp.header[l.toU64()]
+  val start = iv.v[IV_START]
+  val bound = iv.v[IV_N]
+  if (iv.v[IV_SIGNED] != 0u32 || !this.isC(start) || !this.isC(bound)) { return false }
+  val lo = this.cv(start)
+  val hi = this.cv(bound)
+  if (hi <= lo || hi - lo > 8u64 || hi > tyMask(this.iTy[start.toU64()])) { return false }
+  var path = Buf<U32>()
+  var carry = false
+  var local = false
+  var cost = 0u64
+  for (it in lo until hi) {
+    path.push(h)
+    var b = iv.v[IV_BODY]
+    while (b != h) {
+      if (!this.inLoop(lp, l, b) || path.len >= 128u64) { return false }
+      val child = lp.inner[this.lb(b.toU64())]
+      if (child == l) {
+        val t = this.bLast[b.toU64()].toU64()
+        path.push(b)
+        if (this.iOp[t] == O_BR) { b = this.iB[t] }
+        else if (this.iOp[t] == O_CBR) {
+          // A guarded child may have an extra zero-trip test before
+          // its preheader. Both successors must stay inside the nest.
+          val cmp = this.iA[t].toU64()
+          if (this.iOp[cmp] != O_ICMP || this.iImm[cmp] != CC_ULT || !this.isC(this.iB[cmp]) ||
+              !this.inLoop(lp, l, this.iB[t]) || !this.inLoop(lp, l, this.iC[t])) { return false }
+          val a = this.iA[cmp]
+          if (a != iv.v[IV_PHI] && a != iv.v[IV_NEXT]) { return false }
+          val v = if (a == iv.v[IV_PHI]) it else it + 1u64
+          b = if (v < (this.cv(this.iB[cmp]) & tyMask(this.iTy[a.toU64()]))) this.iB[t] else this.iC[t]
+        } else { return false }
+      } else {
+        var sub = newIv()
+        val k = child.toU64()
+        if (lp.header[k] != b || lp.bodyCnt[k] != 2u32 || !this.findIV(c, lp, child, sub) ||
+            sub.v[IV_PRE] != path[path.len - 1u64] || sub.v[IV_SIGNED] != 0u32 || sub.v[IV_BODY] != sub.v[IV_LATCH] || !this.isC(sub.v[IV_N])) { return false }
+        val t = this.bLast[sub.v[IV_BODY].toU64()].toU64()
+        if (this.iOp[t] != O_BR || this.iB[t] != b) { return false }
+        val s = sub.v[IV_START]
+        val end = this.cv(sub.v[IV_N])
+        if (end > tyMask(this.iTy[s.toU64()])) { return false }
+        var first = it
+        if (s == iv.v[IV_NEXT]) { first += 1u64 }
+        else if (this.isC(s)) { first = this.cv(s) & tyMask(this.iTy[s.toU64()]) }
+        else if (s != iv.v[IV_PHI]) { return false }
+        if (end > first && end - first > 8u64) { return false }
+        while (first < end) {
+          path.push(b)
+          path.push(sub.v[IV_BODY])
+          first += 1u64
+        }
+        path.push(b)
+        b = sub.v[IV_EXIT]
+      }
+    }
+  }
+  path.push(h)
+  var pred = iv.v[IV_PRE]
+  for (j in 0u64 until path.len) {
+    var i = this.bFirst[path[j].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      cost += 1u64
+      if (cost > UNROLL_BUDGET || wmemBarrier(op) || op == O_PARAM) { return false }
+      if (op == O_PHI && this.phiIn(i, pred) == NONE) { return false }
+      if (op >= O_ADC && op <= O_SBCO) { carry = true }
+      if (op == O_STORE && this.iOp[this.rootOf(this.iB[ii]).toU64()] == O_SLOTADDR) { local = true }
+      i = this.iNext[ii]
+    }
+    pred = path[j]
+  }
+  if (!carry || !local) { return false }
+  val u = this.newBlock(f)
+  var map = filled32(this.nLoc(f), NONE)
+  var args = Buf<U32>()
+  pred = iv.v[IV_PRE]
+  for (j in 0u64 until path.len) {
+    // Phi copies are simultaneous, even for swaps on the back edge.
+    args.clear()
+    val head = this.bFirst[path[j].toU64()]
+    var i = head
+    while (i != NONE && this.iOp[i.toU64()] == O_PHI) {
+      args.push(this.unrolled(map, this.phiIn(i, pred)))
+      i = this.iNext[i.toU64()]
+    }
+    var p = head
+    for (k in 0u64 until args.len) {
+      map[this.li(p.toU64())] = args[k]
+      p = this.iNext[p.toU64()]
+    }
+    while (i != NONE && !isTerm(this.iOp[i.toU64()])) {
+      val ii = i.toU64()
+      val copy = this.mkInst(this.iOp[ii], this.iTy[ii], this.unrolled(map, this.iA[ii]),
+        this.unrolled(map, this.iB[ii]), this.unrolled(map, this.iC[ii]), this.iImm[ii], this.iX[ii])
+      this.append(u, copy)
+      map[this.li(ii)] = copy
+      i = this.iNext[ii]
+    }
+    pred = path[j]
+  }
+  this.br(u, iv.v[IV_EXIT])
+  this.retarget(iv.v[IV_PRE], h, u)
+  this.renamePhiPred(iv.v[IV_EXIT], h, u)
+  this.removeUnreachable(f)
+  var fw = this.fwdNew(f)
+  var i = this.bFirst[h.toU64()]
+  while (i != NONE && !isTerm(this.iOp[i.toU64()])) {
+    this.fwdSet(fw, i, map[this.li(i.toU64())])
+    i = this.iNext[i.toU64()]
+  }
+  this.fwdFinish(f, fw)
+  true
+}
+
+partial fun M.unrolled(&this, map: &Buf<U32>, v: U32): U32 {
+  if (v == NONE) { return NONE }
+  val x = map[this.li(v.toU64())]
+  if (x == NONE) v else x
 }

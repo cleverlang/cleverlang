@@ -945,13 +945,24 @@ partial fun M.inlineFacts(&this, t: &mut InlineFacts, g: U64) {
 // May a call of g be inlined? (The caller's growth and a call of itself aside.) kind: ID_LOOP,
 // ID_FULL, ID_ARGS of the call. The limits are for the hot path; the whole of g may be
 // INLINE_RAW times as large.
-// Avoid inlining looping functions into callers (keeps 0 spills & clean param noalias),
-// boost single-caller acyclic helpers (0 net code growth) and hot-loop acyclic helpers.
+// For a loop-bearing callee, the old flat 35-byte cap threw away the single-caller (DCE), leaf
+// (no nested calls) and caller-loop (per-iter amortisation) discounts. Split them out: single
+// caller stays a net shrink to INLINE_LOOP_ONCE; a leaf loop of few sites fits to
+// INLINE_LOOP_LEAF; a leaf loop whose call is in a caller loop, to INLINE_LOOP_INLOOP.
+// All inputs come from InlineFacts (size, hasLp, hcall, callCnt, hot) which Incr.note/adopt
+// log, and from `kind`, which Incr.replay re-consults via the same call — so fresh builds,
+// --jobs 1, --jobs N, and incremental replay all reach the same decision.
 partial fun M.inlinable(&this, t: &InlineFacts, gi: U64, kind: U32): Bool {
   if (this.fDefined[gi] == 0u8 || (this.fFlags[gi] & FF_NOINLINE) != 0u64 || t.selfc[gi] != 0u8) { return false }
   val hot = t.hot[gi].toU64()
   if ((kind & ID_FULL) != 0u32) { return t.hasLp[gi] == 0u8 && hot <= INLINE_TINY && t.size[gi] <= INLINE_TINY * INLINE_RAW }
-  if (t.hasLp[gi] == 1u8) { return t.size[gi] <= 35u64 }
+  if (t.hasLp[gi] == 1u8) {
+    if (t.size[gi] <= 35u64) { return true }
+    if (t.callCnt[gi] == 1u64 && t.size[gi] <= INLINE_LOOP_ONCE && hot <= INLINE_LOOP_ONCE_HOT) { return true }
+    if (t.hcall[gi] == 0u8 && t.callCnt[gi] <= INLINE_LOOP_FEW && t.size[gi] <= INLINE_LOOP_LEAF && hot <= INLINE_LOOP_LEAF_HOT) { return true }
+    if (t.hcall[gi] == 0u8 && (kind & ID_LOOP) != 0u32 && t.size[gi] <= INLINE_LOOP_INLOOP && hot <= INLINE_LOOP_INLOOP_HOT) { return true }
+    return false
+  }
   if (t.callCnt[gi] == 1u64 && t.size[gi] <= INLINE_ONCE) { return true }
   val base = if ((kind & ID_LOOP) != 0u32) (if (t.hcall[gi] == 0u8) INLINE_LOOP + 40u64 else INLINE_LOOP)
     else if (t.hcall[gi] == 0u8) INLINE_MAX * 2u64 else INLINE_MAX
