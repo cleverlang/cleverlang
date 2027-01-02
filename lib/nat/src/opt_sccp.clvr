@@ -502,6 +502,36 @@ partial fun M.webUse(&this, w: &mut Web, v: U32, u: U32): Bool {
   this.sharesItems(w.core, u) || this.dropsHandle(w.core, u)
 }
 
+// M.reserveOf, also when clv_buf_drop is not behind it: at -O3 the front end puts that helper into those that call
+// it, and most programs are left without one. (No records of functions are kept at -O3, so the code of f may depend
+// on that.) What tells clv_buf_reserve from a function of the program with this name is FF_NOINLINE then, which the
+// front end gives to the helper. M.bufHelper takes a call of the place behind it for a drop, so f must have none.
+partial fun M.growerOf(&this, f: U32, bs: &Buf<U32>): U32 {
+  val r = this.reserveOf(f, bs)
+  if (r != NONE || this.isRtFn(f) || this.regs[R_OPT] < 3u64) { return r }
+  var core = 0u64
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE && core == 0u64) {
+      if (this.isReserve(i)) {
+        val g = this.iImm[i.toU64()]
+        if (g > 0u64 && this.named(g, b"clv_buf_reserve", true) && this.named(g - 1u64, b"clv_buf_allocu", true) && (this.fFlags[g] & FF_NOINLINE) != 0u64 &&
+            this.fRet[g] == T_I64 && this.fRet[g - 1u64] == T_I64 && this.fNPar[g - 1u64] == 3u32) { core = g }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  if (core == 0u64) { return NONE }
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (this.iOp[i.toU64()] == O_CALL && this.iImm[i.toU64()] == core + 1u64) { return NONE }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  core.truncU32()
+}
+
 // what is known of each value of f as a private buffer (OB_*, by local number; empty: there is none).
 // fold: tests of a count that need the place they are at are folded here. Without it nothing changes, and
 // `lent` gets the parameters (a bit for each) that are the address of a variable whose handle stays private.
@@ -514,7 +544,7 @@ partial fun M.privateBufs(&mut this, f: U32, fold: Bool, folded: &mut Bool, lent
   var cells = Buf<U32>()
   var seeds = Buf<U32>()
   val bs = this.liveBlocks(f)
-  val core = this.reserveOf(f, bs)
+  val core = this.growerOf(f, bs)
   // (a function that never calls clv_buf_reserve has no test of a count to fold)
   if (core == NONE && fold) { return none }
   for (k in 0u64 until bs.len) {
@@ -794,7 +824,7 @@ partial fun M.callFacts(&mut this, f: U32): U32 {
   var folded = false
   var lent = 0u32
   val own = this.privateBufs(f, false, folded, lent, us, ul)
-  val core = this.reserveOf(f, bs)
+  val core = this.growerOf(f, bs)
   for (k in 0u64 until ps.len) {
     val q = this.iImm[ps[k].toU64()]
     if (!this.staysInside(f, ps[k], core, us, ul)) { facts = facts & ~(1u32 << (CF_BORROW + q).truncU32()) }
@@ -946,7 +976,803 @@ partial fun M.sccp(&mut this, f: U32): Bool {
       }
     }
   }
+  if (this.threadTests(f) > 0u64) { changed = true }
   changed
+}
+
+// ---- what the branches before say about a test ----
+//
+// A question is a compare, `x + off cc k` or `a cc b`, or a condition that is branched on again. The branches that
+// control has passed on the way answer it: for x and a constant by the set of values that are left, for two values
+// by their order. M.factsElim knows what dominates a place, as differences between unsigned values. This adds the
+// equalities, the signed order, and what holds on every way into a join, for a phi each way about its own value.
+//
+// An unsigned compare of two values is asked once more, as `a + off <= b` in whole numbers: `if (at + 8 <= len)` says
+// that at <= len and that len - at is 8 or more, which are the checks of an access to 8 bytes at `at`. For that no sum
+// may wrap. The index is of 32 bits here, most of the time, and the sum of 64: its type is enough to know.
+//
+// The walk goes up only, from a block to the one before it or to its dominator, and stops where the value is made:
+// above that a branch speaks of another one (the value of the iteration before, maybe).
+const JT_BACK: U64 = 24u64      // blocks that one question looks at
+const JT_JOIN: U64 = 2u64       // joins on the way whose ways in are all asked, of at most
+const JT_WAYS: U32 = 4u32       // so many ways each
+const ASK_NOT: U64 = 99u64      // no compare
+const ASK_SUM: U64 = 98u64      // a + off <= b in whole numbers; k and m: the answer when that holds and when it does not
+const ASK_MOST: U64 = 0x0100000000000000u64     // constants of such a question are below that (sums of a few stay far from the end of I64)
+
+data Ask(
+  val same: U32,    // the condition itself, or NONE
+  val cc: U64,
+  val a: U32,       // a cc b
+  val b: U32,
+  val base: U32,    // with a constant b = k: a is base + off
+  val off: U64,
+  val k: U64,
+  val m: U64        // the mask of the type of a
+)
+
+// The values x with `x cc k`, all numbers of the type with mask m: the result r, r + 1, .., r + n, around the end
+// of the type if need be (some: are there any?). The signed order is the unsigned one of x + s.
+fun spanOf(cc: U64, k: U64, m: U64, n: &mut U64, some: &mut Bool): U64 {
+  val signed = cc >= CC_SLT
+  val s = if (signed) (m >> 1) + 1u64 else 0u64
+  val u = (k +% s) & m
+  val c = if (signed) cc - (CC_SLT - CC_ULT) else cc
+  some = !(c == CC_ULT && u == 0u64) && !(c == CC_UGT && u == m)
+  if (!some) { return 0u64 }
+  n = if (c == CC_EQ) 0u64 else if (c == CC_NE) m - 1u64 else if (c == CC_ULT) u - 1u64 else if (c == CC_ULE) u
+    else if (c == CC_UGT) m - u - 1u64 else m - u
+  if (c == CC_EQ || c == CC_UGE) k else if (c == CC_NE || c == CC_UGT) (k +% 1u64) & m else s
+}
+// are a, .., a + na all among b, .., b + nb?
+fun spanIn(a: U64, na: U64, b: U64, nb: U64, m: U64): Bool {
+  val d = (a -% b) & m
+  nb == m || (d <= nb && na <= nb - d)
+}
+// the orders (1 less, 2 equal, 4 greater) of x and y that `x cc y` leaves, in the signed or the unsigned sense
+fun ordersOf(cc: U64, signed: Bool): U64 {
+  if (cc == CC_EQ) { return 2u64 }
+  if (cc == CC_NE) { return 5u64 }
+  val c = if (cc >= CC_SLT) cc - (CC_SLT - CC_ULT) else cc
+  val r = if (c == CC_ULT) 1u64 else if (c == CC_ULE) 3u64 else if (c == CC_UGT) 4u64 else 6u64
+  if ((cc >= CC_SLT) == signed) r else (r & 2u64) | 5u64
+}
+// `x cc y` with x and y the other way round
+fun ccTurned(cc: U64): U64 =
+  if (cc == CC_ULT) CC_UGT else if (cc == CC_UGT) CC_ULT else if (cc == CC_ULE) CC_UGE else if (cc == CC_UGE) CC_ULE
+  else if (cc == CC_SLT) CC_SGT else if (cc == CC_SGT) CC_SLT else if (cc == CC_SLE) CC_SGE else if (cc == CC_SGE) CC_SLE else cc
+
+// v without the constants added to it (off: their sum)
+partial fun M.baseOf(&this, v: U32, off: &mut U64): U32 {
+  var x = v
+  for (s in 0u64 until 4u64) {
+    if (this.iOp[x.toU64()] != O_ADD || !this.isC(this.iB[x.toU64()])) { return x }
+    off = off +% this.cv(this.iB[x.toU64()])
+    x = this.iA[x.toU64()]
+  }
+  x
+}
+
+// the question `a + offA cc b + offB` (with cc ASK_NOT when it is none that can be asked)
+partial fun M.ask(&this, cc: U64, a: U32, b: U32, offA: U64, offB: U64): Ask {
+  var q = Ask(NONE, ASK_NOT, a, b, NONE, 0u64, 0u64, 0u64)
+  val t = this.iTy[a.toU64()]
+  if (!isIntTy(t) || t == T_I1 || this.isC(a)) { return q }
+  if (this.isC(b)) {
+    var off = offA
+    q.m = tyMask(t)
+    q.base = this.baseOf(a, off)
+    q.off = off
+    q.k = (this.cv(b) +% offB) & q.m
+    if (!this.isC(q.base)) { q.cc = cc }
+  } else if (offA == 0u64 && offB == 0u64) { q.cc = cc }
+  q
+}
+// the question whether the condition v holds
+partial fun M.askWhether(&this, v: U32): Ask {
+  val vi = v.toU64()
+  var q = if (this.iOp[vi] == O_ICMP) this.ask(this.iImm[vi], this.iA[vi], this.iB[vi], 0u64, 0u64)
+    else Ask(NONE, ASK_NOT, NONE, NONE, NONE, 0u64, 0u64, 0u64)
+  q.same = v
+  q
+}
+
+// The largest value that v can have
+partial fun M.mostOf(&this, v: U32, depth: U64): U64 {
+  val vi = v.toU64()
+  val bound = this.valueBound(v)
+  if (bound != 0u64) { return bound - 1u64 }
+  val m = tyMask(this.iTy[vi])
+  if (depth > 0u64 && this.iOp[vi] == O_ZEXT) { return this.mostOf(this.iA[vi], depth - 1u64) }
+  if (depth > 0u64 && this.iOp[vi] == O_ADD && this.isC(this.iB[vi])) {
+    val x = this.mostOf(this.iA[vi], depth - 1u64)
+    val k = this.cv(this.iB[vi]) & m
+    if (k <= m - x) { return x + k }
+  }
+  m
+}
+// The value that v is made of by adding constants (off: their sum) and zero extensions. sure: as long as that is so in
+// whole numbers
+partial fun M.partOfSum(&this, v: U32, off: &mut I64, sure: Bool): U32 {
+  var x = v
+  for (s in 0u64 until 8u64) {
+    val xi = x.toU64()
+    if (this.iOp[xi] == O_ADD && this.isC(this.iB[xi])) {
+      val m = tyMask(this.iTy[xi])
+      val k = this.cv(this.iB[xi]) & m
+      if (sure && (k >= ASK_MOST || k > m - this.mostOf(this.iA[xi], 4u64))) { return x }
+      off = off +% k.truncI64()
+    } else if (this.iOp[xi] != O_ZEXT) { return x }
+    x = this.iA[xi]
+  }
+  x
+}
+// `x + w <= y`, as a question whose answer is `then` when that holds and `other` when it does not
+partial fun M.askSum(&this, x: U32, y: U32, w: I64, then: U64, other: U64): Ask {
+  var ox = 0i64
+  var oy = 0i64
+  val a = this.partOfSum(x, ox, true)
+  val b = this.partOfSum(y, oy, true)
+  Ask(NONE, if (this.isC(a) || this.isC(b) || a == b) ASK_NOT else ASK_SUM, a, b, NONE, (w + ox - oy).truncU64(), then, other)
+}
+// the compare v so
+partial fun M.sumAsked(&this, v: U32): Ask {
+  val vi = v.toU64()
+  val x = this.iA[vi]
+  val y = this.iB[vi]
+  val cc = this.iImm[vi]
+  val none = Ask(NONE, ASK_NOT, NONE, NONE, NONE, 0u64, 0u64, 0u64)
+  if (!isIntTy(this.iTy[x.toU64()]) || this.iTy[x.toU64()] == T_I1) { return none }
+  if (this.isC(y)) {
+    // l - s < k is not so when s + k <= l. (If that is not so, s may be above l.)
+    val k = this.cv(y) & tyMask(this.iTy[x.toU64()])
+    if (this.iOp[x.toU64()] != O_SUB || k >= ASK_MOST) { return none }
+    val l = this.iA[x.toU64()]
+    val s = this.iB[x.toU64()]
+    return if (cc == CC_ULT) this.askSum(s, l, k.truncI64(), 2u64, 0u64) else if (cc == CC_ULE) this.askSum(s, l, k.truncI64() + 1i64, 2u64, 0u64)
+      else if (cc == CC_UGE) this.askSum(s, l, k.truncI64(), 1u64, 0u64) else if (cc == CC_UGT) this.askSum(s, l, k.truncI64() + 1i64, 1u64, 0u64) else none
+  }
+  if (cc == CC_ULE) this.askSum(x, y, 0i64, 1u64, 2u64) else if (cc == CC_ULT) this.askSum(x, y, 1i64, 1u64, 2u64)
+    else if (cc == CC_UGT) this.askSum(x, y, 0i64, 2u64, 1u64) else if (cc == CC_UGE) this.askSum(x, y, 1i64, 2u64, 1u64) else none
+}
+// `x cc y` holds: what does that say about such a question?
+partial fun M.sumsSay(&this, x: U32, cc: U64, y: U32, q: &Ask): U64 {
+  val up = cc == CC_ULT || cc == CC_ULE || cc == CC_EQ         // p + w <= r
+  if (!up && cc != CC_UGT && cc != CC_UGE) { return 0u64 }
+  val p = if (up) x else y
+  val r = if (up) y else x
+  var quick = 0i64
+  val a = this.partOfSum(p, quick, false)
+  val b = this.partOfSum(r, quick, false)
+  val qa = this.partOfSum(q.a, quick, false)
+  val qb = this.partOfSum(q.b, quick, false)
+  if (!(a == qa && b == qb) && !(a == qb && b == qa)) { return 0u64 }
+  var op = 0i64
+  var or = 0i64
+  val sp = this.partOfSum(p, op, true)
+  val sr = this.partOfSum(r, or, true)
+  val w = (if (cc == CC_ULT || cc == CC_UGT) 1i64 else 0i64) + op - or
+  val want = q.off.truncI64()
+  if (sp == q.a && sr == q.b) {
+    if (w >= want) { return q.k }
+    if (cc == CC_EQ && 0i64 - w >= 1i64 - want) { return q.m }
+  }
+  if (sp == q.b && sr == q.a) {
+    if (w >= 1i64 - want) { return q.m }
+    if (cc == CC_EQ && 0i64 - w >= want) { return q.k }
+  }
+  0u64
+}
+
+// The condition c holds (yes) or does not: 1 then q is true, 2 q is false, 0 that says nothing about q.
+partial fun M.saysOf(&this, c: U32, yes: Bool, q: &Ask, depth: U64): U64 {
+  val ci = c.toU64()
+  val op = this.iOp[ci]
+  if (c == q.same) { return if (yes) 1u64 else 2u64 }
+  if (this.iTy[ci] == T_I1 && op == (if (yes) O_AND else O_OR) && depth > 0u64) {
+    val r = this.saysOf(this.iA[ci], yes, q, depth - 1u64)
+    return if (r != 0u64) r else this.saysOf(this.iB[ci], yes, q, depth - 1u64)
+  }
+  if (op != O_ICMP || q.cc == ASK_NOT) { return 0u64 }
+  val cc = if (yes) this.iImm[ci] else ccNot(this.iImm[ci])
+  val x = this.iA[ci]
+  val y = this.iB[ci]
+  if (q.cc == ASK_SUM) { return this.sumsSay(x, cc, y, q) }
+  if (q.base != NONE) {
+    if (this.iTy[x.toU64()] != this.iTy[q.base.toU64()]) { return 0u64 }
+    if (this.isC(y)) { return this.valuesSay(x, cc, this.cv(y) & q.m, q) }
+    // what is less than another value is not the greatest one
+    val r = this.edgeSays(x, cc, q)
+    return if (r != 0u64) r else this.edgeSays(y, ccTurned(cc), q)
+  }
+  val turned = x == q.b && y == q.a
+  if (!turned && (x != q.a || y != q.b)) { return 0u64 }
+  val signed = q.cc >= CC_SLT
+  val left = ordersOf(if (turned) ccTurned(cc) else cc, signed)
+  val want = ordersOf(q.cc, signed)
+  if ((left & ~want) == 0u64) { 1u64 } else if ((left & want) == 0u64) { 2u64 } else { 0u64 }
+}
+// (the same when that is `x cc k`, for a question about the same value and a constant)
+partial fun M.valuesSay(&this, x: U32, cc: U64, k: U64, q: &Ask): U64 {
+  var off = 0u64
+  if (this.baseOf(x, off) != q.base) { return 0u64 }
+  var n = 0u64
+  var some = false
+  val at = (spanOf(cc, k, q.m, n, some) -% off) & q.m
+  if (!some) { return 0u64 }
+  for (r in 1u64 until 3u64) {
+    var nq = 0u64
+    var any = false
+    val aq = (spanOf(if (r == 1u64) q.cc else ccNot(q.cc), q.k, q.m, nq, any) -% q.off) & q.m
+    if (any && spanIn(at, n, aq, nq, q.m)) { return r }
+  }
+  0u64
+}
+partial fun M.edgeSays(&this, x: U32, cc: U64, q: &Ask): U64 {
+  val s = (q.m >> 1) + 1u64
+  if (cc == CC_ULT) { this.valuesSay(x, CC_NE, q.m, q) } else if (cc == CC_UGT) { this.valuesSay(x, CC_NE, 0u64, q) }
+  else if (cc == CC_SLT) { this.valuesSay(x, CC_NE, s - 1u64, q) } else if (cc == CC_SGT) { this.valuesSay(x, CC_NE, s, q) } else { 0u64 }
+}
+
+// What the branches passed on the way over p -> to say about q; to = NONE: those before p.
+partial fun M.saidBefore(&this, c: &Cfg, p: U32, to0: U32, q: &Ask, joins: U64, fuel: &mut U64): U64 {
+  var b = p
+  var to = to0
+  while (fuel > 0u64) {
+    fuel = fuel - 1u64
+    val e = this.bLast[b.toU64()].toU64()
+    if (to != NONE && this.iOp[e] == O_CBR && this.iB[e] != this.iC[e]) {
+      val r = this.saysOf(this.iA[e], this.iB[e] == to, q, 2u64)
+      if (r != 0u64) { return r }
+    }
+    if (this.madeIn(q, b)) { return if (joins > 0u64) this.saidOnAll(c, b, q, joins - 1u64, fuel) else 0u64 }
+    val l = this.lb(b.toU64())
+    val n = c.pCnt[l]
+    if (n == 0u32 || c.rpoIdx[l] == NONE || c.idom[l] == b) { return 0u64 }
+    if (n == 1u32) {
+      to = b
+      b = c.preds[c.pStart[l].toU64()]
+    } else {
+      if (joins > 0u64) {
+        val r = this.saidOnAll(c, b, q, joins - 1u64, fuel)
+        if (r != 0u64) { return r }
+      }
+      // what holds before the ways part holds here
+      to = NONE
+      b = c.idom[l]
+    }
+  }
+  0u64
+}
+// does q ask about a value of block b?
+partial fun M.madeIn(&this, q: &Ask, b: U32): Bool =
+  if (q.cc == ASK_NOT) this.iBlk[q.same.toU64()] == b
+  else if (q.base != NONE) this.iBlk[q.base.toU64()] == b
+  else this.iBlk[q.a.toU64()] == b || this.iBlk[q.b.toU64()] == b
+
+// ... on all ways into the join b, when they agree. Each way is asked about the value that it gives to a phi of b.
+partial fun M.saidOnAll(&this, c: &Cfg, b: U32, q: &Ask, joins: U64, fuel: &mut U64): U64 {
+  val l = this.lb(b.toU64())
+  val n = c.pCnt[l]
+  val here = this.madeIn(q, b)
+  if (n < 2u32 || n > JT_WAYS || this.isHeader(c, b) || (here && (q.cc == ASK_NOT || q.base == NONE || this.iOp[q.base.toU64()] != O_PHI))) { return 0u64 }
+  var all = 0u64
+  for (k in 0u64 until n.toU64()) {
+    val p = c.preds[c.pStart[l].toU64() + k]
+    var r = 0u64
+    if (here) {
+      val x = this.phiIn(q.base, p)
+      if (x == NONE) { return 0u64 }
+      if (this.isC(x)) { r = if (holds(q.cc, (this.cv(x) +% q.off) & q.m, q.k, q.m)) 1u64 else 2u64 } else {
+        var off = q.off
+        val base = this.baseOf(x, off)
+        r = this.saidBefore(c, p, b, Ask(NONE, q.cc, NONE, NONE, base, off, q.k, q.m), joins, fuel)
+      }
+    } else { r = this.saidBefore(c, p, b, q, joins, fuel) }
+    if (r == 0u64 || (all != 0u64 && r != all)) { return 0u64 }
+    all = r
+  }
+  all
+}
+fun holds(cc: U64, x: U64, k: U64, m: U64): Bool {
+  var n = 0u64
+  var some = false
+  val at = spanOf(cc, k, m, n, some)
+  some && spanIn(x, 0u64, at, n, m)
+}
+
+// ---- tests that go one way only ----
+//
+// The compares and branches that are settled before become constants. Of two tests of a value one may be the other's:
+// in `a && b` the one that implies the other is enough, in `a || b` the one that follows from it; and before
+// `if (x > 9) no` there is no use in `if (x > 200) no`. Such tests are in the code as written, a check of the range of a
+// result behind one of its sign, and behind the bounds check of an index each check that the callee has made itself.
+partial fun M.foldTests(&mut this, f: U32, c: &Cfg): U64 {
+  var fw = this.fwdNew(f)
+  var traps = Buf<U8>()
+  var n = 0u64
+  for (k in 0u64 until c.rpo.len) {
+    val b = c.rpo[k]
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val nx = this.iNext[ii]
+      val op = this.iOp[ii]
+      this.fwdOperands(fw, i)
+      var r = 0u64             // 1 always true, 2 always false
+      if (op == O_ICMP && this.iTy[ii] == T_I1) {
+        r = this.saidAt(c, b, i)
+        if (r == 1u64 && this.ofCheck(f, c, traps, i)) { r = 0u64 }
+        if (r != 0u64) { this.toBool(i, r == 1u64) }
+      } else if (op == O_TRAPIF && this.isC(this.iA[ii])) {
+        if ((this.cv(this.iA[ii]) & 1u64) == 0u64) { this.remove(i); r = 2u64 }
+      } else if ((op == O_AND || op == O_OR) && this.iTy[ii] == T_I1 && this.iOp[this.iA[ii].toU64()] == O_ICMP && this.iOp[this.iB[ii].toU64()] == O_ICMP) {
+        val x = this.iA[ii]
+        val y = this.iB[ii]
+        val xy = this.saysOf(x, op == O_AND, this.askWhether(y), 0u64)       // of y, when x leaves it open
+        val yx = this.saysOf(y, op == O_AND, this.askWhether(x), 0u64)
+        r = if (op == O_AND && (xy == 2u64 || yx == 2u64)) 2u64 else if (op == O_OR && (xy == 1u64 || yx == 1u64)) 1u64 else 0u64
+        if (r == 1u64 && this.ofCheck(f, c, traps, i)) { r = 0u64 }
+        else if (r != 0u64) { this.toBool(i, r == 1u64) } else if (xy != 0u64 || yx != 0u64) {
+          this.fwdSet(fw, i, if (xy != 0u64) x else y)
+          this.remove(i)
+          r = 3u64
+        }
+      } else if (op == O_CBR && this.iB[ii] != this.iC[ii] && this.iOp[this.iA[ii].toU64()] == O_ICMP) {
+        r = if (this.iBlk[this.iA[ii].toU64()] != b) this.saidAt(c, b, this.iA[ii]) else 0u64
+        if (r == 0u64 && this.testedAgain(b, this.iC[ii], false)) { r = 2u64 }
+        if (r == 0u64 && this.testedAgain(b, this.iB[ii], true)) { r = 1u64 }
+        if (r != 0u64) {
+          val x = this.before(i, O_CONST, T_I1, NONE, NONE, if (r == 1u64) 1u64 else 0u64)
+          this.iA[ii] = x
+        }
+      }
+      if (r != 0u64) { n = n + 1u64 }
+      i = nx
+    }
+  }
+  this.fwdFinish(f, fw)
+  n
+}
+// Is the condition i one that a check fires on? If it always holds it stays what it is then: `trapif 1` in the middle
+// of a block is a jump there, which the machine passes do not expect. (As in M.factsElim.)
+// traps: 1 for each such value of f, by local number; empty before the first call
+partial fun M.ofCheck(&this, f: U32, c: &Cfg, traps: &mut Buf<U8>, i: U32): Bool {
+  if (traps.len == 0u64) {
+    traps = Buf<U8>.zeros(this.nLoc(f))
+    for (k in 0u64 until c.rpo.len) {
+      var j = this.bFirst[c.rpo[k].toU64()]
+      while (j != NONE) {
+        if (this.iOp[j.toU64()] == O_TRAPIF) { val l = this.li(this.iA[j.toU64()].toU64()); traps[l] = 1u8 }
+        j = this.iNext[j.toU64()]
+      }
+    }
+  }
+  val l = this.li(i.toU64())
+  l >= traps.len || traps[l] != 0u8
+}
+partial fun M.toBool(&mut this, i: U32, yes: Bool) {
+  val ii = i.toU64()
+  this.iOp[ii] = O_CONST
+  this.iImm[ii] = if (yes) 1u64 else 0u64
+  this.iA[ii] = NONE
+  this.iB[ii] = NONE
+}
+// the condition v, where block b begins: 1 true, 2 false, 0 not known
+partial fun M.saidAt(&this, c: &Cfg, b: U32, v: U32): U64 {
+  val q = this.askWhether(v)
+  if (q.cc == ASK_NOT) { return 0u64 }
+  var fuel = JT_BACK
+  val r = this.saidBefore(c, b, NONE, q, JT_JOIN, fuel)
+  if (r != 0u64) { return r }
+  val s = this.sumAsked(v)
+  if (s.cc == ASK_NOT) { return 0u64 }
+  fuel = JT_BACK
+  this.saidBefore(c, b, NONE, s, JT_JOIN, fuel)
+}
+// Block a tests and goes to y (if the condition holds, for on) or to s. Does y only test again, and send to s all that a
+// sends there (with the same values for its phis)?
+partial fun M.testedAgain(&this, a: U32, y: U32, on: Bool): Bool {
+  val ea = this.bLast[a.toU64()].toU64()
+  val ey = this.bLast[y.toU64()].toU64()
+  val s = if (on) this.iC[ea] else this.iB[ea]
+  if (y == a || s == y || this.iOp[ey] != O_CBR || this.iB[ey] == this.iC[ey] || (this.iB[ey] != s && this.iC[ey] != s)) { return false }
+  if (this.iOp[this.iA[ey].toU64()] != O_ICMP || this.iBlk[this.iA[ey].toU64()] != y || !this.bareTest(y)) { return false }
+  if (this.saysOf(this.iA[ea], !on, this.askWhether(this.iA[ey]), 0u64) != (if (this.iB[ey] == s) 1u64 else 2u64)) { return false }
+  var p = this.bFirst[s.toU64()]
+  while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+    val u = this.phiIn(p, a)
+    val v = this.phiIn(p, y)
+    if (u != v && !(this.isC(u) && this.isC(v) && this.cv(u) == this.cv(v))) { return false }
+    p = this.iNext[p.toU64()]
+  }
+  true
+}
+// does block b compare and branch, and nothing else?
+partial fun M.bareTest(&this, b: U32): Bool {
+  val t = this.bLast[b.toU64()]
+  var i = this.bFirst[b.toU64()]
+  while (i != t) {
+    val ii = i.toU64()
+    if (i != this.iA[t.toU64()] && this.iOp[ii] != O_CONST && !(this.iOp[ii] == O_ADD && this.isC(this.iB[ii]))) { return false }
+    i = this.iNext[ii]
+  }
+  true
+}
+
+// ---- tests that the way into their block decides ----
+//
+//   j: k = phi [p1: 0], [p2: 1], [p3: x]; ..; if (k == 0) t else o
+//
+// The result code of an inlined function, or a flag that some ways set, is tested where the ways join. The
+// ways on which that test is a constant get a copy of j that goes to its target at once (jump threading);
+// j stays for the others. M.threadConsts leaves out a j when nothing it defines is used behind both targets.
+// Here the values of j may be used anywhere: they are variables while the blocks change, and M.promote puts
+// phis where the copies meet. A copy computes what j does, in the same order, for the same way in, so any
+// instruction may be copied; only small blocks are.
+//
+// What the branches before say about the test counts when it is settled so on every way in, and nobody is left to
+// test. A test that stays for some ways was guessed right on the others: what they save by not making it is less than
+// what it costs to have the blocks in another order.
+//
+// j and the target are no loop headers: a loop keeps its one way in. Functions that handle secrets stay as
+// they are, as do those of the runtime.
+const JT_COPY: U64 = 6u64       // instructions of j besides its phis and the last compare
+const JT_PHIS: U64 = 24u64
+const JT_DEPTH: U64 = 3u64      // of the computation of the condition
+const JT_ROUNDS: U64 = 4u64     // the block behind j may test the same value again
+const JT_GROWTH: U64 = 48u64    // copied instructions of a function, and one more for every JT_SHARE it has
+const JT_SHARE: U64 = 16u64
+
+// the value that v, seen in j, has on the way from p, as one from before j (and off added to it); NONE: computed in j
+partial fun M.fromBefore(&this, j: U32, p: U32, v: U32, off: &mut U64): U32 {
+  var x = v
+  for (s in 0u64 until 4u64) {
+    val xi = x.toU64()
+    if (this.isC(x) || this.iBlk[xi] != j) { return x }
+    if (this.iOp[xi] == O_PHI) { return this.phiIn(x, p) }
+    if (this.iOp[xi] != O_ADD || !this.isC(this.iB[xi])) { return NONE }
+    off = off +% this.cv(this.iB[xi])
+    x = this.iA[xi]
+  }
+  NONE
+}
+// the condition v, seen in j, on the way from p: 1 true, 2 false, 0 the branches on the way do not say
+partial fun M.saidOn(&this, c: &Cfg, j: U32, p: U32, v: U32): U64 {
+  val vi = v.toU64()
+  var fuel = JT_BACK
+  if (this.iBlk[vi] != j || this.iOp[vi] == O_PHI) {
+    val x = if (this.iBlk[vi] == j) this.phiIn(v, p) else v
+    return if (x == NONE) 0u64 else this.saidBefore(c, p, j, this.askWhether(x), JT_JOIN, fuel)
+  }
+  if (this.iOp[vi] != O_ICMP) { return 0u64 }
+  var offA = 0u64
+  var offB = 0u64
+  val a = this.fromBefore(j, p, this.iA[vi], offA)
+  val b = this.fromBefore(j, p, this.iB[vi], offB)
+  if (a == NONE || b == NONE) { return 0u64 }
+  val q = this.ask(this.iImm[vi], a, b, offA, offB)
+  if (q.cc == ASK_NOT) 0u64 else this.saidBefore(c, p, j, q, JT_JOIN, fuel)
+}
+
+// the constant that v, a value seen in block j, is on the way from p (ok: is it one?)
+partial fun M.onEdge(&this, c: &Cfg, j: U32, p: U32, v: U32, depth: U64, ok: &mut Bool, said: &mut Bool): U64 {
+  val vi = v.toU64()
+  val op = this.iOp[vi]
+  val t = this.iTy[vi]
+  ok = false
+  if (!isIntTy(t)) { return 0u64 }
+  if (op == O_CONST) {
+    ok = true
+    return this.cv(v) & tyMask(t)
+  }
+  val inside = this.iBlk[vi] == j
+  val x = if (inside && op == O_PHI) this.phiIn(v, p) else if (inside) NONE else v
+  if (x != NONE) {
+    if (this.isC(x)) {
+      ok = true
+      return this.cv(x) & tyMask(t)
+    }
+    if (t != T_I1) { return 0u64 }
+    val e = this.bLast[p.toU64()].toU64()
+    if (this.iOp[e] == O_CBR && this.iA[e] == x) {       // the condition on which p comes here
+      ok = true
+      return if (this.iB[e] == j) 1u64 else 0u64
+    }
+    val r = this.saidOn(c, j, p, v)
+    ok = r != 0u64
+    said = said || ok
+    return if (r == 1u64) 1u64 else 0u64
+  }
+  if (depth == 0u64 || op == O_PHI || !this.isPure(v)) { return 0u64 }
+  val a = this.iA[vi]
+  val b = this.iB[vi]
+  val d = this.iC[vi]
+  var ka = true
+  var kb = true
+  var kc = true
+  val xa = if (a == NONE) 0u64 else this.onEdge(c, j, p, a, depth - 1u64, ka, said)
+  if (op == O_SELECT) { return if (ka) this.onEdge(c, j, p, if (xa != 0u64) b else d, depth - 1u64, ok, said) else 0u64 }
+  val xb = if (b == NONE) 0u64 else this.onEdge(c, j, p, b, depth - 1u64, kb, said)
+  val zero = (a != NONE && ka && xa == 0u64) || (b != NONE && kb && xb == 0u64)
+  val one = (a != NONE && ka && xa == 1u64) || (b != NONE && kb && xb == 1u64)
+  if ((op == O_AND && zero) || (op == O_OR && t == T_I1 && one)) {
+    ok = true
+    return if (op == O_AND) 0u64 else 1u64
+  }
+  if (!ka || !kb) {
+    val r = if (op == O_ICMP) this.saidOn(c, j, p, v) else 0u64
+    ok = r != 0u64
+    said = said || ok
+    return if (r == 1u64) 1u64 else 0u64
+  }
+  val xc = if (d == NONE) 0u64 else this.onEdge(c, j, p, d, depth - 1u64, kc, said)
+  if (!kc) { return 0u64 }
+  foldOp(op, t, if (a == NONE) T_VOID else this.iTy[a.toU64()], xa, xb, xc, this.iImm[vi], ok)
+}
+
+// the way in from p: 1 to the first target of j, 2 to the second one, 0 not known (said: from branches before)
+partial fun M.wayOut(&this, c: &Cfg, j: U32, p: U32, said: &mut Bool): U64 {
+  val e = this.bLast[p.toU64()].toU64()
+  if (this.iOp[e] == O_CBR && this.iB[e] == this.iC[e]) { return 0u64 }
+  var ok = false
+  val x = this.onEdge(c, j, p, this.iA[this.bLast[j.toU64()].toU64()], JT_DEPTH, ok, said)
+  if (!ok) { 0u64 } else if (x != 0u64) { 1u64 } else { 2u64 }
+}
+
+// Do the ways through x and y meet again at once? M.ifConvert makes that selects, with no test left to take on
+// any way; to thread it would leave a branch on the others.
+partial fun M.soonJoined(&this, x: U32, y: U32): Bool {
+  val fx = this.forwardOf(x)
+  val fy = this.forwardOf(y)
+  (fx != NONE && (fx == y || fx == fy)) || (fy != NONE && fy == x)
+}
+// Did the two ways into j part just before? (`a || b` as a value: the phis of j become selects as well)
+partial fun M.justParted(&this, c: &Cfg, j: U32): Bool {
+  if (c.pCnt[this.lb(j.toU64())] != 2u32) { return false }
+  val p = this.partOf(c, j, 0u32)
+  val q = this.partOf(c, j, 1u32)
+  p == q && p != j
+}
+// the block that decides on way k into j: the predecessor, or the one before it when that only leads on
+partial fun M.partOf(&this, c: &Cfg, j: U32, k: U32): U32 {
+  val p = c.preds[(c.pStart[this.lb(j.toU64())] + k).toU64()]
+  val l = this.lb(p.toU64())
+  if (c.pCnt[l] == 1u32 && this.forwardOf(p) == j) { c.preds[c.pStart[l].toU64()] } else { p }
+}
+
+// what a copy of j costs; NONE: j is not such a block
+partial fun M.copyCost(&this, j: U32): U64 {
+  val none = NONE.toU64()
+  var i = this.bFirst[j.toU64()]
+  val t = this.bLast[j.toU64()]
+  if (i == NONE || this.iOp[t.toU64()] != O_CBR) { return none }
+  val x = this.iB[t.toU64()]
+  val y = this.iC[t.toU64()]
+  if (x == y || x == j || y == j) { return none }
+  val cond = this.iA[t.toU64()]
+  var phis = 0u64
+  var n = 0u64
+  while (i != t) {
+    val op = this.iOp[i.toU64()]
+    if (op == O_PHI) { phis = phis + 1u64 }
+    else if (i != cond && op != O_CONST && op != O_VGET && op != O_VSET) {
+      if (!this.isPure(i) && op != O_LOAD && op != O_STORE) { return none }
+      n = n + 1u64
+    }
+    if (n > JT_COPY || phis > JT_PHIS) { return none }
+    i = this.iNext[i.toU64()]
+  }
+  n
+}
+
+// the value v of j is a variable for the rest of f
+partial fun M.asVariable(&mut this, f: U32, j: U32, v: U32, uStart: &Buf<U32>, uList: &Buf<U32>) {
+  val l = this.li(v.toU64())
+  if (l + 1u64 >= uStart.len || this.iTy[v.toU64()] == T_VOID) { return }
+  var x = NONE
+  var got = Buf<U32>()        // pairs (block, the value read there)
+  for (q in uStart[l].toU64() until uStart[l + 1u64].toU64()) {
+    val u = uList[q]
+    val ub = this.iBlk[u.toU64()]
+    if (ub == NONE) { continue }
+    val isPhi = this.iOp[u.toU64()] == O_PHI
+    val ways = if (isPhi) this.listLen(this.iX[u.toU64()]) / 2u64 else 1u64
+    for (r in 0u64 until ways) {
+      val at = this.iX[u.toU64()].toU64() + 1u64 + 2u64 * r
+      if (isPhi && this.lst[at + 1u64] != v) { continue }
+      val b = if (isPhi) this.lst[at] else ub
+      if (b == j) { continue }
+      if (x == NONE) {
+        x = this.vTy.len.truncU32()
+        this.vTy.push(this.iTy[v.toU64()])
+        this.vFn.push(f)
+      }
+      var g = NONE
+      for (h in 0u64 until got.len / 2u64) { if (got[2u64 * h] == b) { g = got[2u64 * h + 1u64] } }
+      if (g == NONE) {
+        g = this.before(this.behindPhis(b), O_VGET, this.iTy[v.toU64()], NONE, NONE, x.toU64())
+        got.push(b)
+        got.push(g)
+      }
+      if (isPhi) { this.lst[at + 1u64] = g } else { this.replaceIn(u, v, g) }
+    }
+  }
+  if (x == NONE) { return }
+  val at = if (this.iOp[v.toU64()] == O_PHI) this.behindPhis(j) else this.iNext[v.toU64()]
+  val s = this.before(at, O_VSET, T_VOID, v, NONE, x.toU64())
+}
+partial fun M.behindPhis(&this, b: U32): U32 {
+  var i = this.bFirst[b.toU64()]
+  while (this.iOp[i.toU64()] == O_PHI) { i = this.iNext[i.toU64()] }
+  i
+}
+
+// a copy of j for the ways in from ps, which all lead to tgt
+partial fun M.copyFor(&mut this, f: U32, j: U32, ps: &Buf<U32>, tgt: U32) {
+  val n = this.newBlock(f)
+  var old = Buf<U32>()
+  var new = Buf<U32>()
+  val t = this.bLast[j.toU64()]
+  var i = this.bFirst[j.toU64()]
+  // The phis first, those of one constant behind them. The others stay phis even with one way in: when the block
+  // before is copied as well, its copy leads here too, with a value of its own.
+  while (this.iOp[i.toU64()] == O_PHI) {
+    var x = this.phiIn(i, ps[0])
+    var alike = this.isC(x)
+    var items = Buf<U32>()
+    for (q in 0u64 until ps.len) {
+      val y = this.phiIn(i, ps[q])
+      alike = alike && this.isC(y) && this.cv(y) == this.cv(x)
+      items.push(ps[q])
+      items.push(y)
+    }
+    if (alike) { x = NONE } else {
+      val l = this.newList(items)
+      x = this.mkInst(O_PHI, this.iTy[i.toU64()], NONE, NONE, NONE, 0u64, l)
+      this.append(n, x)
+    }
+    old.push(i)
+    new.push(x)
+    i = this.iNext[i.toU64()]
+  }
+  for (q in 0u64 until old.len) {
+    if (new[q] == NONE) { new[q] = this.konst(n, this.iTy[old[q].toU64()], this.cv(this.phiIn(old[q], ps[0]))) }
+  }
+  while (i != t) {
+    val ii = i.toU64()
+    val c = this.mkInst(this.iOp[ii], this.iTy[ii], renamed(old, new, this.iA[ii]), renamed(old, new, this.iB[ii]), renamed(old, new, this.iC[ii]), this.iImm[ii], this.iX[ii])
+    this.iBound[c.toU64()] = this.iBound[ii]
+    this.append(n, c)
+    old.push(i)
+    new.push(c)
+    i = this.iNext[ii]
+  }
+  this.br(n, tgt)
+  var q = this.bFirst[tgt.toU64()]
+  while (this.iOp[q.toU64()] == O_PHI) {
+    this.phiAdd(q, n, renamed(old, new, this.phiIn(q, j)))
+    q = this.iNext[q.toU64()]
+  }
+  for (k in 0u64 until ps.len) { this.retarget(ps[k], j, n) }
+}
+partial fun renamed(old: &Buf<U32>, new: &Buf<U32>, v: U32): U32 {
+  if (v != NONE) { for (q in 0u64 until old.len) { if (old[q] == v) { return new[q] } } }
+  v
+}
+
+// Is j nothing but one more test of the value that p has just tested? Chains of such tests are left whole for the
+// passes that make a range or a set of them (M.rangeTests, M.classTests).
+partial fun M.sameChain(&this, j: U32, p: U32): Bool {
+  val x = this.tested(j)
+  x != NONE && x == this.tested(p) && this.bareTest(j)
+}
+// the value (without constants added to it) that the branch of b compares with a constant
+partial fun M.tested(&this, b: U32): U32 {
+  val t = this.bLast[b.toU64()].toU64()
+  if (this.iOp[t] != O_CBR) { return NONE }
+  val i = this.iA[t].toU64()
+  if (this.iOp[i] != O_ICMP || !this.isC(this.iB[i])) { return NONE }
+  var off = 0u64
+  this.baseOf(this.iA[i], off)
+}
+
+// one round over the blocks of f
+partial fun M.threadRound(&mut this, f: U32, c: &Cfg, budget: &mut U64): U64 {
+  val bs = this.liveBlocks(f)
+  var js = Buf<U32>()
+  var at = Buf<U64>()           // block k of js: its ways in from at[k] on,
+  var ways = Buf<U32>()         // pairs (the block before, the target it gets to: 1 or 2)
+  for (k in 1u64 until bs.len) {
+    val j = bs[k]
+    val cost = this.copyCost(j)
+    if (cost > budget) { continue }
+    val l = this.lb(j.toU64())
+    if (c.pCnt[l] < 2u32 || this.isHeader(c, j)) { continue }
+    val t = this.bLast[j.toU64()].toU64()
+    if (this.isHeader(c, this.iB[t]) && this.isHeader(c, this.iC[t])) { continue }
+    val from = ways.len
+    var plain = Buf<U32>()       // the ways that need nothing of what branches before said
+    for (q in 0u64 until c.pCnt[l].toU64()) {
+      val p = c.preds[c.pStart[l].toU64() + q]
+      if (this.sameChain(j, p)) { continue }
+      var said = false
+      val w = this.wayOut(c, j, p, said)
+      if (w == 0u64 || this.isHeader(c, if (w == 1u64) this.iB[t] else this.iC[t])) { continue }
+      ways.push(p)
+      ways.push(w.truncU32())
+      if (!said) { plain.push(p); plain.push(w.truncU32()) }
+    }
+    // (what branches before say: for the end of the test, or not at all)
+    if (ways.len - from < 2u64 * c.pCnt[l].toU64() && plain.len < ways.len - from) {
+      while (ways.len > from) { ways.pop() }
+      for (q in 0u64 until plain.len) { ways.push(plain[q]) }
+    }
+    if (ways.len == from) { continue }
+    if (this.soonJoined(this.iB[t], this.iC[t]) || this.justParted(c, j)) { while (ways.len > from) { ways.pop() }; continue }
+    js.push(j)
+    at.push(from)
+  }
+  if (js.len == 0u64) { return 0u64 }
+  at.push(ways.len)
+  // From here on what a block of js defines is used in it, and by the phis behind it for the way from it: the
+  // blocks can change one after another, whatever they use of each other.
+  var uStart = Buf<U32>()
+  var uList = Buf<U32>()
+  this.users(f, uStart, uList)
+  for (k in 0u64 until js.len) {
+    var i = this.bFirst[js[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      if (this.iOp[i.toU64()] != O_VSET && this.iOp[i.toU64()] != O_VGET) { this.asVariable(f, js[k], i, uStart, uList) }
+      i = nx
+    }
+  }
+  var n = 0u64
+  for (k in 0u64 until js.len) {
+    val j = js[k]
+    val t = this.bLast[j.toU64()].toU64()
+    var left = c.pCnt[this.lb(j.toU64())].toU64()
+    for (side in 1u64 until 3u64) {
+      val cost = this.copyCost(j)
+      var ps = Buf<U32>()
+      for (q in at[k] / 2u64 until at[k + 1u64] / 2u64) { if (ways[2u64 * q + 1u64].toU64() == side) { ps.push(ways[2u64 * q]) } }
+      if (ps.len == 0u64 || cost > budget) { continue }
+      this.copyFor(f, j, ps, if (side == 1u64) this.iB[t] else this.iC[t])
+      var i = this.bFirst[j.toU64()]
+      while (this.iOp[i.toU64()] == O_PHI) {
+        this.prunePhi(i)
+        i = this.iNext[i.toU64()]
+      }
+      // (the last ways in take j with them)
+      left = left - ps.len
+      if (left > 0u64) { budget = budget - cost }
+      n = n + 1u64
+    }
+  }
+  this.mem2reg(f)
+  val sp = this.simplifyPhis(f)
+  n
+}
+
+partial fun M.threadTests(&mut this, f: U32): U64 {
+  if (this.regs[R_OPT] < 2u64 || (this.fFlags[f.toU64()] & FF_SECRET) != 0u64 || this.isRtFn(f) || (this.fn_flags[f.toU64()] & HAS_BRANCH) == 0u64) { return 0u64 }
+  var c = newCfg()
+  this.buildCfg(f, c, false)
+  var n = this.foldTests(f, c)
+  if (n > 0u64) {
+    val cs = this.simplifyCfg(f)
+    this.buildCfg(f, c, false)
+  }
+  var budget = JT_GROWTH + this.nLoc(f) / JT_SHARE
+  for (round in 0u64 until JT_ROUNDS) {
+    val k = this.threadRound(f, c, budget)
+    if (k == 0u64) { return n }
+    n = n + k
+    val cs = this.simplifyCfg(f)
+    if (round + 1u64 < JT_ROUNDS) { this.buildCfg(f, c, false) }
+  }
+  n
 }
 
 // the flags of edge from -> to in `ex`: bit 1 = the terminator's first target (br, cbr taken),
