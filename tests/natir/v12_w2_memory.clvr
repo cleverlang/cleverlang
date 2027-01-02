@@ -1,0 +1,124 @@
+import nat.*
+
+// Probe the pass directly, before SROA can erase a slot or CFG cleanup
+// can collapse a diamond. NatIR text does not encode the secret flags.
+partial fun diamond(mode: U64, flags: U64): Bool {
+  var m = newM()
+  m.regs[R_OPT] = 3
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  val f = m.newFn(b"diamond", T_I64, pars)
+  m.fDefined[0] = 1
+  m.fFlags[0] = flags
+  val b = m.newBlock(f)
+  val left = m.newBlock(f)
+  val right = m.newBlock(f)
+  val join = m.newBlock(f)
+  val x = m.emit(b, O_PARAM, T_I64, NONE, NONE, 0)
+  val slot = m.newSlot(f, 16, 8)
+  val ptr = m.emit(b, O_SLOTADDR, T_I64, NONE, NONE, slot)
+  val zero = m.konst(b, T_I64, 0)
+  if (flags != 0) {
+    // The zero below wipes a previous non-constant value.
+    val dataStore = m.emit(b, O_STORE, T_VOID, x, ptr, 0)
+  }
+  val first = m.emit(b, O_STORE, T_VOID, zero, ptr, 0)
+  val test = m.emit(b, O_ICMP, T_I1, x, zero, CC_NE)
+  m.cbr(b, test, left, right)
+  if (mode == 1) {
+    val part = m.emit(left, O_TRUNC, T_I32, x, NONE, 0)
+    val w = m.emit(left, O_STORE, T_VOID, part, ptr, 4)
+  } else if (mode == 2) {
+    val barrier = m.emit(left, O_FENCE, T_VOID, NONE, NONE, 0)
+  } else if (mode == 3) {
+    val w = m.emit(left, O_STORE, T_VOID, x, ptr, 8)
+  } else if (mode == 4) {
+    val read = m.emit(left, O_LOAD, T_I32, ptr, NONE, 0)
+  } else if (mode == 5 || mode == 6) {
+    val g = m.newFn(b"writer", T_VOID, pars)
+    var args = Buf<U32>()
+    args.push(if (mode == 5) ptr else x)
+    val l = m.newList(args)
+    val call = m.mkInst(O_CALL, T_VOID, NONE, NONE, NONE, g.toU64(), l)
+    m.append(left, call)
+  }
+  m.br(left, join)
+  m.br(right, join)
+  if (mode == 0 || mode == 4) {
+    val w = m.emit(join, O_STORE, T_VOID, x, ptr, 0)
+  }
+  val read = m.emit(join, O_LOAD, T_I64, ptr, NONE, 0)
+  val ret = m.emit(join, O_RET, T_VOID, read, NONE, 0)
+  if (flags != 0) { val simplified = m.simplify(f) }
+  val n = m.gvn(f)
+  if ((m.iBlk[first.toU64()] == NONE) != (mode == 0 && flags == 0)) { return false }
+  val result = m.iA[ret.toU64()]
+  if (mode == 0 || mode == 4) { return result == x }
+  if (mode == 3 || mode == 6) { return result == zero }
+  result == read
+}
+
+partial fun overlap(dynamic: Bool): Bool {
+  var m = newM()
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  val f = m.newFn(b"local", T_I64, pars)
+  m.fDefined[0] = 1
+  val b = m.newBlock(f)
+  val x = m.emit(b, O_PARAM, T_I64, NONE, NONE, 0)
+  val slot = m.newSlot(f, 16, 8)
+  val ptr = m.emit(b, O_SLOTADDR, T_I64, NONE, NONE, slot)
+  val first = m.emit(b, O_STORE, T_VOID, x, ptr, 0)
+  val part = m.konst(b, T_I32, 31)
+  val dst = if (dynamic) m.emit(b, O_ADD, T_I64, ptr, x, 0) else ptr
+  val second = m.emit(b, O_STORE, T_VOID, part, dst, 4)
+  val read = m.emit(b, O_LOAD, T_I64, ptr, NONE, 0)
+  val ret = m.emit(b, O_RET, T_VOID, read, NONE, 0)
+  val n = m.simplify(f)
+  m.iA[ret.toU64()] == read && m.iBlk[first.toU64()] == b && m.iBlk[second.toU64()] == b
+}
+
+// A scalar tail can be reached both directly and through a vector loop.
+// The last outside predecessor need not dominate the loop header.
+partial fun bias(single: Bool): Bool {
+  var m = newM()
+  m.regs[R_OPT] = 3
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  val f = m.newFn(b"tail", T_VOID, pars)
+  m.fDefined[0] = 1
+  val entry = m.newBlock(f)
+  val pre = m.newBlock(f)
+  val head = m.newBlock(f)
+  val body = m.newBlock(f)
+  val done = m.newBlock(f)
+  val base = m.emit(entry, O_PARAM, T_I64, NONE, NONE, 0)
+  val zero = m.konst(entry, T_I64, 0)
+  val three = m.konst(entry, T_I64, 3)
+  val cond = m.emit(entry, O_ICMP, T_I1, base, zero, CC_NE)
+  if (single) { m.br(entry, pre) } else { m.cbr(entry, cond, pre, head) }
+  m.br(pre, head)
+  m.cbr(head, cond, body, done)
+  val idx = m.emit(body, O_SHL, T_I64, base, three, 0)
+  val addr = m.emit(body, O_ADD, T_I64, base, idx, 0)
+  val read = m.emit(body, O_LOAD, T_I64, addr, NONE, 32)
+  m.br(body, head)
+  val ret = m.emit(done, O_RET, T_VOID, NONE, NONE, 0)
+  var c = newCfg()
+  var lp = newLoops()
+  m.computeCfg(f, c)
+  m.findLoops(f, c, lp)
+  m.biasIndexedLoads(f, c, lp)
+  (m.iImm[read.toU64()] == 0) == single && (m.iA[addr.toU64()] != base) == single
+}
+
+partial fun main(io: Io): U8 {
+  for (mode in 0u64 until 7u64) {
+    if (!diamond(mode, 0)) { io.out.println("bad diamond $mode"); return 1u8 }
+  }
+  if (!diamond(0, FF_SECRET) || !diamond(0, FF_SCRUB) || !diamond(0, FF_DIT)) { return 2u8 }
+  if (!overlap(false) || !overlap(true)) { return 3u8 }
+  if (!bias(false) || !bias(true)) { return 4u8 }
+  io.out.println(b"ok")
+  0u8
+}
