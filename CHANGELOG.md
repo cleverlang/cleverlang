@@ -29,8 +29,12 @@ CleverLang 0.5.1 ships the **native CleverLang SuperProver** (`proof by bv` with
   - Mixed `I32`/`F32` 128-bit vectorization & 2-TBL widening (`llm` `-65%`), `A_FCSEL` & F32 pair/quad SLP (`pen` `-27%`), nested carry-loop unroll + SROA (`zec` `-33%`), demanded-field phi splitting (`dns` `-22%`), 128-bit `STP Q`/`MOVDQU` `__rt_memset` + redundant stack-clear elimination (`layout` `-26%`), and `BSWAP16` load fusion / `rot8`.
 - **Compile speed, RSS & SSD hygiene (#205, #206, #207):**
   - Cold 174K LOC `--dev` `-15.4%` (`892 ms` warm-RT, `nat_codegen -49%`) and cold `-O2` `-20.7%` (`1,564 ms` warm-RT), 1-core RSS `-620` to `-768 MiB`, parallel Mach-O page signing (`nat_link 4.5×` faster), `O(G+T)` `buildFew` global map, `IC_FORMAT = 9`, and bounded 64 KiB streaming zero-rewrite checks (`util.clvr::writeFile`, `base/io.clvr`, `nat_inproc.clvr`).
-- **Verification & constant-time security (#205, #206, #207):**
+- **Verification & constant-time security (#205, #206, #211):**
   - **120/120 final-byte Weave replay PASS** (all 20 apps × 3 targets × `auto`/`linear`), grow-on-write replay frames, ARM64 TLS 1.3 `IS_FN` `WX_SPILL` fix, full `(FF_SECRET | FF_SCRUB | FF_DIT)` veto coverage, escaped stack-slot forwarding/DSE guard, `UINT64_MAX` byte-fusion overflow guard, equal-successor `CBR` phi copies, and nested `FI.Alloca` / >64-hop alias escape in `opt_zero`.
+- **0.5.0 Regression Fixes (#207, #208, #209, #210):**
+  - **Native CLI paths outside CWD (#207):** Proc-gated `hostfs` mode allows the native `clever` CLI to resolve sibling `../` dependencies, absolute paths, and `-o /abs` / `-o ../` outputs directly without Lean fallback, while keeping ordinary compiled Clever programs (`main(io: Io)`) strictly CWD-sandboxed (`issue_207_paths.py`, `exe_security_parity.py`).
+  - **Exponential DNF blowup in `proof by bv` and `proof by simp` (#208, #209):** Added $O(|t|)$ zero-allocation branch-count bounding, verified endpoint-equality single-branch rules (`a != 0`, `a != 2^w - 1`), and `.total` short-circuiting in `Clever/Kernel/Linear.lean` & `Nonlinear.lean` (`#208` `N=20` drops `37.9 s / 3,110 MB → 0.03 s / 52 MB` in Lean and `7 ms / 10.6 MB` in the native SuperProver; `#209` `Ord.leTransitive<Bool>` & 3-constructor enum `tra` drop from OOM to `0.08 s / 55 MB`, with `clever gate` proving 87/87 laws).
+  - **Serialized `clever gate` Lean model compilation (#210):** `Clever/Proof/Prove.lean::runModel` now honors `CLEVER_PROVE_JOBS=1` and `--jobs 1` on `clever gate`/`clever prove`, compiling `real` and `skel` models sequentially to halve peak RSS (`2.14 GB → 1.11 GB`, byte-identical receipts).
 
 ### Native SuperProver (`clever prove` & `clever laws --cex`) (#187)
 
