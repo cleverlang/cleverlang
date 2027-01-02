@@ -5,9 +5,10 @@ package nat
 //
 //   classTests   `x == c1 || x == c2 || ..`, as an OR of compares or as branches: a test of one bit of
 //                a mask for each window of 64 values.
+//   fillGaps     `x == c1 -> b1, x == c2 -> b2, ..` with gaps between the constants: one jump table.
 //
-// It only takes branches away: no branch depends on more than it did. It runs after the passes
-// that learn from single compares (BCE, factsElim, the range tests of the loops).
+// No branch depends on more than it did. They run after the passes that learn from single compares
+// (BCE, factsElim, the range tests of the loops).
 // =============================================================================================
 
 const CT_MIN: U64 = 4u64       // constants of a mask
@@ -69,7 +70,7 @@ partial fun M.maskTest(&mut this, at: U32, x: U32, lo: U64, mask: U64, no: Bool)
 }
 
 partial fun M.classTests(&mut this, f: U32): U64 {
-  if ((this.fFlags[f.toU64()] & FF_SECRET) != 0u64) { return 0u64 }
+  if ((this.fFlags[f.toU64()] & (FF_SECRET | FF_SCRUB | FF_DIT)) != 0u64) { return 0u64 }
   val bs = this.liveBlocks(f)
   // most functions have too few such compares for a mask
   var keys = 0u64
@@ -109,7 +110,15 @@ partial fun M.classTests(&mut this, f: U32): U64 {
     }
     if (again) { this.removeUnreachable(f) }
   }
-  n
+  if (keys < GAP_KEYS) { return n }
+  // (behind this nothing takes the blocks of a switch apart or together)
+  if (n > 0u64) {
+    val cs = this.simplifyCfg(f)
+    val cd = this.dce(f)
+    if (!this.verifyFn(f, b"classTests")) { return 0u64 }
+  }
+  if (this.fillGaps(f) > 0u64) { val ok = this.verifyFn(f, b"fillGaps") }
+  0u64
 }
 
 // i: an OR of equalities, or an AND of inequalities, of one value and others
@@ -727,6 +736,193 @@ partial fun M.onlyFromRegion(&this, r: &Region, u: U32, v: U32): Bool {
   val l = this.iX[u.toU64()]
   for (q in 0u64 until this.listLen(l) / 2u64) {
     if (this.listAt(l, 2u64 * q + 1u64) == v && r.num[this.lb(this.listAt(l, 2u64 * q).toU64())] == 0u32) { return false }
+  }
+  true
+}
+
+// ---- switches with gaps ----
+//
+// Instruction selection turns a chain of tests `v == k1`, `v == k2`, .. into a search (isel_a64b.clvr): a run
+// of keys that fills half of its range is a jump table, the keys around it are compared. Keys that fill a
+// third of their range are so a walk through several tests, each with a branch to guess. A test for a key
+// that leads where all other values go changes nothing. With enough of them the run is one table; they take
+// the entries which a table has for its gaps anyway.
+const GAP_KEYS: U64 = 8u64        // keys of a chain: with less the compares stay as they are
+const GAP_RUN: U64 = 6u64         // SW_MIN, SW_SPAN, SW_KEYS of instruction selection
+const GAP_SPAN: U64 = 4096u64
+const GAP_MOST: U64 = 1024u64
+const GAP_LEAVES: U64 = 4u64      // leaves of the search, from which on it is worth a change
+const GAP_SHARE: U64 = 10u64      // the keys are at least one in so many of the values of a run
+
+// the run of keys from q on that becomes a table when one in `share` of its values has to be a key: its end
+partial fun runEnd(keys: &Buf<U64>, q: U64, share: U64): U64 {
+  var end = q
+  for (j in q + GAP_RUN - 1u64 until keys.len) {
+    val span = keys[j] - keys[q]
+    if (span >= GAP_SPAN) { break }
+    if (span + 1u64 <= share * (j - q + 1u64)) { end = j }
+  }
+  end
+}
+// leaves of the search (entries: what its tables have)
+partial fun leavesOf(keys: &Buf<U64>, share: U64, entries: &mut U64): U64 {
+  var n = 0u64
+  var q = 0u64
+  entries = 0u64
+  while (q < keys.len) {
+    val end = runEnd(keys, q, share)
+    if (end != q) { entries = entries + (keys[end] - keys[q] + 1u64) }
+    n = n + 1u64
+    q = end + 1u64
+  }
+  n
+}
+
+// block b ends in a test `v == constant` that only it uses: (v, the constant, the block for equal, the other)
+partial fun M.caseOf(&this, b: U32, uses: &Buf<U32>): (U32, U64, U32, U32) {
+  val e = this.bLast[b.toU64()].toU64()
+  if (this.iOp[e] != O_CBR) { return (NONE, 0u64, NONE, NONE) }
+  val c = this.iA[e]
+  val ci = this.li(c.toU64())
+  if (this.iBlk[c.toU64()] != b || ci >= uses.len || uses[ci] != 1u32) { return (NONE, 0u64, NONE, NONE) }
+  val ne = this.iImm[c.toU64()] == CC_NE
+  val (v, key) = this.keyTest(c, ne)
+  (v, key, if (ne) this.iC[e] else this.iB[e], if (ne) this.iB[e] else this.iC[e])
+}
+partial fun M.onlyCase(&this, b: U32): Bool {
+  val e = this.bLast[b.toU64()]
+  val c = this.iA[e.toU64()]
+  var i = this.bFirst[b.toU64()]
+  while (i != e) {
+    if (i != c && this.iOp[i.toU64()] != O_CONST) { return false }
+    i = this.iNext[i.toU64()]
+  }
+  true
+}
+
+partial fun M.fillGaps(&mut this, f: U32): U64 {
+  val bs = this.liveBlocks(f)
+  val uses = this.useCounts(f)
+  var c = newCfg()
+  this.predLists(f, c)
+  var seen = Buf<U8>.zeros(this.nLocB(f))
+  var n = 0u64
+  for (k in 0u64 until bs.len) {
+    val head = bs[k]
+    if (seen[this.lb(head.toU64())] != 0u8) { continue }
+    val (v, key0, hit0, miss0) = this.caseOf(head, uses)
+    if (v == NONE || hit0 == miss0) { continue }
+    var keys = Buf<U64>()
+    var at = Buf<U64>()
+    keys.push(key0)
+    at.push(0u64)
+    var last = head
+    var cur = miss0
+    var chain = Buf<U32>()
+    while (cur != head && keys.len < GAP_MOST && this.lb(cur.toU64()) < c.pCnt.len && c.pCnt[this.lb(cur.toU64())] == 1u32 && seen[this.lb(cur.toU64())] == 0u8) {
+      val (w, key, hit, miss) = this.caseOf(cur, uses)
+      if (w != v || hit == cur || !this.onlyCase(cur)) { break }
+      seen[this.lb(cur.toU64())] = 1u8
+      chain.push(cur)
+      keys.push(key)
+      at.push(0u64)
+      last = cur
+      cur = miss
+    }
+    if (keys.len < GAP_KEYS) {
+      for (q in 0u64 until chain.len) { seen[this.lb(chain[q].toU64())] = 0u8 }
+      continue
+    }
+    sortKV(keys, at)
+    var own = Buf<U64>()
+    for (q in 0u64 until keys.len) { if (q == 0u64 || keys[q] != keys[q - 1u64]) { own.push(keys[q]) } }
+    var had = 0u64
+    var has = 0u64
+    val before = leavesOf(own, 2u64, had)
+    val after = leavesOf(own, GAP_SHARE, has)
+    if (before < GAP_LEAVES || 2u64 * after > before) { continue }
+    if (this.fillChain(f, v, own, head, last, cur, uses)) {
+      seen[this.lb(head.toU64())] = 1u8
+      n = n + 1u64
+    }
+  }
+  n
+}
+
+// more keys for the chain of tests of v from block head to block last, that lead to dfl like all others
+partial fun M.fillChain(&mut this, f: U32, v: U32, keys: &Buf<U64>, head: U32, last: U32, dfl: U32, uses: &Buf<U32>): Bool {
+  var more = Buf<U64>()
+  var q = 0u64
+  while (q < keys.len) {
+    val end = runEnd(keys, q, GAP_SHARE)
+    val span = keys[end] - keys[q] + 1u64
+    var miss = if (end != q && span > 2u64 * (end - q + 1u64)) (span + 1u64) / 2u64 - (end - q + 1u64) else 0u64
+    var j = q
+    var x = keys[q]
+    while (miss > 0u64) {
+      if (x == keys[j]) { j = j + 1u64 } else { more.push(x); miss = miss - 1u64 }
+      x = x + 1u64
+    }
+    q = end + 1u64
+  }
+  if (more.len == 0u64 || keys.len + more.len > GAP_MOST) { return false }
+  // one way to dfl for all of them, so that its phis take their values once
+  var to = dfl
+  val first = this.bFirst[dfl.toU64()]
+  if (this.iOp[first.toU64()] == O_PHI) {
+    var p = first
+    while (this.iOp[p.toU64()] == O_PHI) {
+      val x = this.phiIn(p, last)
+      if (x == NONE) { return false }
+      if (last != head && !this.isC(x) && this.iOp[x.toU64()] == O_ICMP) { return false }   // (of the chain)
+      p = this.iNext[p.toU64()]
+    }
+    to = this.newBlock(f)
+    p = first
+    while (this.iOp[p.toU64()] == O_PHI) {
+      val x = this.phiIn(p, last)
+      val y = if (this.isC(x)) this.konst(to, this.iTy[p.toU64()], this.cv(x)) else x
+      this.phiAdd(p, to, y)
+      p = this.iNext[p.toU64()]
+    }
+    this.br(to, dfl)
+    this.retarget(last, dfl, to)
+    p = first
+    while (this.iOp[p.toU64()] == O_PHI) {
+      this.prunePhi(p)
+      p = this.iNext[p.toU64()]
+    }
+  }
+  // The ways of the new keys leave the chain behind its head: a constant of a later block that is used behind
+  // the chain as well has to be there by then.
+  val end = this.bLast[head.toU64()]
+  val e = end.toU64()
+  val next = if (this.iImm[this.iA[e].toU64()] == CC_NE) this.iB[e] else this.iC[e]
+  var b0 = next
+  while (b0 != to && b0 != dfl) {
+    val t = this.bLast[b0.toU64()].toU64()
+    val cmp = this.iA[t]
+    val on = if (this.iImm[cmp.toU64()] == CC_NE) this.iB[t] else this.iC[t]
+    var i = this.bFirst[b0.toU64()]
+    while (i != t.truncU32()) {
+      val nx = this.iNext[i.toU64()]
+      val ii = this.li(i.toU64())
+      if (i != cmp && (ii >= uses.len || uses[ii] > (if (this.iB[cmp.toU64()] == i) 1u32 else 0u32))) {
+        this.unlink(i)
+        this.insertBefore(end, i)
+      }
+      i = nx
+    }
+    b0 = if (b0 == last) dfl else on
+  }
+  var prev = head
+  for (k in 0u64 until more.len) {
+    val b = this.newBlock(f)
+    val x = this.konst(b, this.iTy[v.toU64()], more[k])
+    val eq = this.emit(b, O_ICMP, T_I1, v, x, CC_EQ)
+    this.cbr(b, eq, to, next)
+    this.retarget(prev, next, b)
+    prev = b
   }
   true
 }

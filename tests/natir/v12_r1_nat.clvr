@@ -1,0 +1,173 @@
+import nat.*
+
+// Check the actual SSA replacements before other passes can promote the slot.
+// Modes 1–4 exercise overlap, dynamic indexing and direct/derived escapes.
+// Modes 5–10 cover barriers, type mismatches and runtime conservatism.
+// Mode 11 overlaps from below at capacity. 12–14 must forward across a
+// disjoint store, through another forwarded value and at a wrapped offset.
+partial fun memory(mode: U64, flags: U64): Bool {
+  var m = natNewModule(0,3)
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  val st = if (mode == 7) T_I1 else if (mode == 8) T_F32 else T_I64
+  val lt = if (mode == 7) T_I8 else if (mode == 8) T_I32 else T_I64
+  val f = m.newFn(if (mode == 9) b"__runtime" else b"local",lt,pars)
+  m.fDefined[0] = 1
+  m.fFlags[0] = flags
+  val b = m.newBlock(f)
+  val x = m.emit(b,O_PARAM,T_I64,NONE,NONE,0)
+  val slot = m.newSlot(f,288,8)
+  val p = m.emit(b,O_SLOTADDR,T_I64,NONE,NONE,slot)
+  val val0 = if (st == T_I64) x else m.konst(b,st,1)
+  val part = m.konst(b,T_I32,17)
+  var dst = p
+  if (mode == 3 || mode == 4) {
+    // The slot address was saved, then reloaded in another block.
+    val k = m.konst(b,T_I64,8)
+    val saved = if (mode == 3) p else m.emit(b,O_ADD,T_I64,p,k,0)
+    m.emit(b,O_STORE,T_VOID,saved,x,0)
+    m.emit(b,O_FENCE,T_VOID,NONE,NONE,0)
+  }
+  val body = m.newBlock(f)
+  m.br(b,body)
+  val first = m.emit(body,O_STORE,T_VOID,val0,p,8)
+  if (mode == 1) { m.emit(body,O_STORE,T_VOID,part,p,13) }
+  if (mode == 2) { dst = m.emit(body,O_ADD,T_I64,p,x,0); m.emit(body,O_STORE,T_VOID,part,dst,8) }
+  if (mode == 3 || mode == 4) {
+    dst = m.emit(body,O_LOAD,T_I64,x,NONE,0)
+    m.emit(body,O_STORE,T_VOID,part,dst,if (mode == 3) 8u64 else 0u64)
+  }
+  if (mode == 5) { m.emit(body,O_FENCE,T_VOID,NONE,NONE,0) }
+  if (mode == 6) { m.emit(body,O_ATLD,T_I64,x,NONE,0) }
+  if (mode == 10) {
+    val callee = m.newFn(b"other",T_VOID,Buf<U32>())
+    m.emit(body,O_CALL,T_VOID,NONE,NONE,callee.toU64())
+  }
+  if (mode == 11) {
+    for (k in 2u64 until 33u64) { m.emit(body,O_STORE,T_VOID,x,p,8*k) }
+    m.emit(body,O_STORE,T_VOID,part,p,6)
+  }
+  if (mode == 12) { m.emit(body,O_STORE,T_VOID,part,p,16) }
+  if (mode == 13) {
+    val v = m.emit(body,O_LOAD,T_I64,p,NONE,8)
+    m.emit(body,O_STORE,T_VOID,v,p,8)
+  }
+  if (mode == 14) {
+    val minus = m.konst(body,T_I64,0xFFFFFFFFFFFFFFFFu64)
+    dst = m.emit(body,O_ADD,T_I64,p,minus,0)
+  }
+  val read = m.emit(body,O_LOAD,lt,if (mode == 14) dst else p,NONE,if (mode == 14) 9u64 else 8u64)
+  val ret = m.emit(body,O_RET,T_VOID,read,NONE,0)
+  val changes = m.simplify(f)
+  if (mode == 3 || mode == 4) {
+    if (m.iA[ret.toU64()] != read) { return false }
+    val numbered = m.gvn(f)
+  }
+  val forward = flags == 0 && (mode == 0 || mode >= 12)
+  m.iA[ret.toU64()] == (if (forward) x else read) &&
+    (m.iBlk[read.toU64()] == NONE) == forward && (m.iBlk[first.toU64()] == NONE) == (mode == 13)
+}
+
+// Check both the replacement shape and the exact selected opcode/width.
+partial fun swap(t: U8, flip: Bool, mode: U64, x64: Bool): Bool {
+  var m = natNewModule(if (x64) 1u64 else 0u64,3)
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  val f = m.newFn(b"swap",t,pars)
+  m.fDefined[0] = 1
+  if (mode == 13) { m.fFlags[0] = FF_SCRUB }
+  if (mode == 14) { m.fFlags[0] = FF_DIT }
+  if (mode == 4 || mode == 8) { m.fFlags[0] = FF_SECRET }
+  val b = m.newBlock(f)
+  val p = m.emit(b,O_PARAM,T_I64,NONE,NONE,0)
+  val eight = m.konst(b,t,8)
+  var guard = NONE
+  var hi = NONE
+  var lo = NONE
+  if (mode >= 7 && mode <= 9) {
+    val x = m.emit(b,O_TRUNC,T_I16,p,NONE,0)
+    hi = m.emit(b,O_SHL,t,x,eight,0)
+    lo = m.emit(b,if (mode == 9) O_ASHR else O_LSHR,t,x,eight,0)
+  } else {
+    val off = if (mode == 1) 0xFFFFFFFFFFFFFFFFu64 else 1u64
+    val a = m.emit(b,O_LOAD,T_I8,p,NONE,off)
+    if (mode == 2) { m.emit(b,O_STORE,T_VOID,a,p,1) }
+    if (mode == 3) { m.emit(b,O_FENCE,T_VOID,NONE,NONE,0) }
+    if (mode == 10) {
+      val g = m.newFn(b"effect",T_VOID,Buf<U32>())
+      m.emit(b,O_CALL,T_VOID,NONE,NONE,g.toU64())
+    }
+    if (mode == 11) { m.emit(b,O_ATLD,T_I8,p,NONE,1) }
+    if (mode == 6) {
+      val cond = m.emit(b,O_TRUNC,T_I1,p,NONE,0)
+      guard = m.emit(b,O_TRAPIF,T_VOID,cond,NONE,TR_BOUNDS)
+    }
+    val z = m.emit(b,O_LOAD,T_I8,p,NONE,off +% (if (mode == 12) 2u64 else 1u64))
+    val h = m.emit(b,O_ZEXT,t,a,NONE,0)
+    hi = m.emit(b,O_SHL,t,h,eight,0)
+    lo = m.emit(b,if (mode == 5) O_SEXT else O_ZEXT,t,z,NONE,0)
+  }
+  val either = m.emit(b,O_OR,t,if (flip) lo else hi,if (flip) hi else lo,0)
+  val ret = m.emit(b,O_RET,T_VOID,either,NONE,0)
+  val changes = m.simplify(f)
+  var v = m.iA[ret.toU64()]
+  if (mode != 0 && mode != 6 && mode != 7 && mode != 8) { return v == either }
+  if (t != T_I16) {
+    if (m.iOp[v.toU64()] != O_ZEXT) { return false }
+    v = m.iA[v.toU64()]
+  }
+  if (m.iOp[v.toU64()] != O_BSWAP || m.iTy[v.toU64()] != T_I16) { return false }
+  if (mode < 7) {
+    val ld = m.iA[v.toU64()].toU64()
+    if (mode == 6) {
+      var cursor = m.iNext[guard.toU64()]
+      while (cursor != NONE && cursor.toU64() != ld) { cursor = m.iNext[cursor.toU64()] }
+      if (cursor == NONE || m.iBlk[guard.toU64()] != b) { return false }
+    }
+    if (m.iOp[ld] != O_LOAD || m.iTy[ld] != T_I16 || m.iA[ld] != p || m.iImm[ld] != 1) { return false }
+  }
+  m.fn_flags[0] = m.fnFlags(f)
+  var lp = newLoops()
+  m.prepareSelection(f,lp)
+  var sel = newIsel()
+  var mf = newMf()
+  if (x64) { setupX64(mf); selectX64(m,f,mf,sel,lp) }
+  else { setupA64(mf,0); selectA64(m,f,mf,sel,lp) }
+  for (j in 0u64 until mf.mOp.len) {
+    if (x64 && mf.mOp[j] == X_SHIFTI && mf.mAux[j] == 1 && mf.mImm[j] == 8) { return true }
+    if (!x64 && mf.mOp[j] == A_REV && mf.mAux[j] == 4) { return true }
+  }
+  false
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() != 0) {
+    val path = args.bytes(0)
+    var contents = Bytes()
+    if (args.len() > 1) {
+      contents = Bytes.zeros(131073)
+      val arg = args.bytes(1)
+      contents[131072] = arg[0]
+    }
+    if (!writeFile(fs,path,contents)) { return 7 }
+    return 0
+  }
+  for (mode in 0u64 until 15u64) {
+    if (!memory(mode,0)) { out.println("memory $mode"); return 1 }
+  }
+  if (!memory(0,FF_MAYALIAS) || !memory(0,FF_SECRET) || !memory(0,FF_DIT) || !memory(0,FF_SCRUB)) { return 2 }
+  for (arch in 0u64 until 2u64) {
+    for (side in 0u64 until 2u64) {
+      for (mode in 0u64 until 15u64) {
+        if (!swap(T_I16,side == 1,mode,arch == 1) ||
+            ((mode < 7 || mode > 9) && (!swap(T_I32,side == 1,mode,arch == 1) || !swap(T_I64,side == 1,mode,arch == 1)))) {
+          out.println("swap $arch $side $mode")
+          return 3
+        }
+      }
+    }
+  }
+  out.println(b"nat ok")
+  0
+}

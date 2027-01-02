@@ -37,14 +37,15 @@ const INLINE_CALL: U64 = 40u64
 // caller's icache / branch predictor, so cap well below that.)
 const INLINE_LOOP_ONCE: U64 = 200u64
 const INLINE_LOOP_ONCE_HOT: U64 = 120u64
-// a loop-bearing leaf (no inner calls) used at this few sites, by its own size
-const INLINE_LOOP_FEW: U64 = 2u64
+// a loop-bearing leaf (no inner calls), by its own size, when its copies come to this many instructions at most
+const INLINE_LOOP_SPREAD: U64 = 1000u64
 const INLINE_LOOP_LEAF: U64 = 140u64
 // and by hot-path cost, to keep the growth of every caller it lands in tight
 const INLINE_LOOP_LEAF_HOT: U64 = 105u64
-// a loop-bearing leaf whose call is in a caller loop, at more sites: smaller size still pays
-const INLINE_LOOP_INLOOP: U64 = 60u64
-const INLINE_LOOP_INLOOP_HOT: U64 = 45u64
+// a loop-bearing leaf at any number of sites: for a call in a loop or in a busy function
+const INLINE_LOOP_SMALL: U64 = 60u64
+// a function with this many calls of it is busy: a building block of others
+const INLINE_BUSY: U64 = 4u64
 // in fn_flags, next to those of M.fnFlags: something was inlined into the function
 const HAS_INLINED: U64 = 65536u64
 // growth of a caller in a round, in units
@@ -452,8 +453,9 @@ partial fun inlineOrder(m: &M, calls: &Buf<Buf<U32>>): Buf<U32> {
 
 partial fun M.inlineStart(&this, scan: Bool): InlineFacts {
   val nf = this.fName.len
-  var t = InlineFacts(Buf<U64>(), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>(), Buf<U64>(), Buf<U32>.zeros(nf))
+  var t = InlineFacts(Buf<U64>(), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>(), Buf<U64>(), Buf<U32>.zeros(nf), Buf<U8>())
   for (f in 0u64 until nf) {
+    t.rt.push(if (this.isRtFn(f.truncU32())) 1u8 else 0u8)
     t.size.push(if (scan && this.fDefined[f] == 1u8) this.inlineCost(this.instCount(f.truncU32())) else 0u64)
     t.dirty.push(1u8)
   }
@@ -672,7 +674,7 @@ partial fun inlineShard(m: &M): M {
 data InlineTask(val mp: PackMaps, val mark: Buf<U32>, val haveP: Buf<U32>, val haveA: Buf<U64>)
 partial fun inlineTask(nf: U64): InlineTask =
   InlineTask(PackMaps(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>.zeros(1u64)), Buf<U32>.zeros(nf), Buf<U32>.zeros(nf), Buf<U64>.zeros(nf))
-partial fun noFacts(): InlineFacts = InlineFacts(Buf<U64>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U64>(), Buf<U32>())
+partial fun noFacts(): InlineFacts = InlineFacts(Buf<U64>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U64>(), Buf<U32>(), Buf<U8>())
 // (a task may read the parent's tables but not share them)
 partial fun InlineFacts.take(&mut this, t: &InlineFacts) {
   this.size.clear(); this.size.append(t.size)
@@ -682,6 +684,7 @@ partial fun InlineFacts.take(&mut this, t: &InlineFacts) {
   this.dirty.clear(); this.dirty.append(t.dirty)
   this.callCnt.clear(); this.callCnt.append(t.callCnt)
   this.hot.clear(); this.hot.append(t.hot)
+  this.rt.clear(); this.rt.append(t.rt)
 }
 // one round of function f in module w: its new record goes to `out`, if it has changed
 partial fun inlineOne(m: &M, t0: &InlineFacts, calls: &Buf<Buf<U32>>, bodies: &Bodies, f: U64, w: &mut M, t: &mut InlineFacts, task: &mut InlineTask, none: &mut Incr, out: &mut Buf<U32>) {
@@ -1018,6 +1021,7 @@ partial fun M.inlineInto(&mut this, f: U64, t: &mut InlineFacts, x: &mut Incr, t
   val fu = f.truncU32()
   val start = t.size[f]
   val full = this.regs[R_OPT] >= 3u64
+  val busy = t.busy(f)
   val hotRoom = start + (if (full) INLINE_GROWTH else INLINE_HOT)
   val coldRoom = start + (if (full) INLINE_GROWTH else INLINE_COLD)
   var fw = this.fwdNew(fu)
@@ -1060,7 +1064,7 @@ partial fun M.inlineInto(&mut this, f: U64, t: &mut InlineFacts, x: &mut Incr, t
           val public = (this.fFlags[gi] & FF_SECRET) == 0u64 || (this.fFlags[f] & FF_SECRET) != 0u64
           val room = t.size[f] < (if (bLoop) hotRoom else coldRoom)
           val call = this.argsKind(i) | (if (bLoop) ID_LOOP else 0u32) | (if (room) 0u32 else ID_FULL)
-          val fits = g != fu && public && this.inlinable(t, gi, call)
+          val fits = g != fu && public && this.inlinable(t, gi, call | busy)
           if (x.on && g != fu && this.fDefined[gi] == 1u8) {
             if (fits && x.virt[gi] == 1u8) { x.needBody.push(x.fsid[gi]) }
             x.decide(tr, gi, call, fits)

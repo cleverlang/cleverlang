@@ -288,7 +288,10 @@ partial fun emitMem(o: &mut Obj, load: Bool, rt: U32, rn: U32, off: U64, szl: U6
 // emit function f's MIR (registers allocated) into o
 partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   val post = m.regs[R_OPT] >= 2u64 && (m.regs[R_PASSMASK] & PM_POSTRA) != 0u64
-  if (post) { mf.tidyA64() }
+  if (post) {
+    mf.copyTails()
+    mf.tidyA64()
+  }
   var fr = Frame(Buf<U64>())
   layoutFrame(m, f, mf, fr)
   if (post) { mf.pairA64(m, f, fr) }
@@ -432,13 +435,12 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   if (!sw && fr.v[FR_HAS] != 0u64 && fl.len > 0u64 && promiseOf(m, f.toU64()) == 0u64) {
     if (!findFpShrinkWrap(mf, fl, swSave, swInD, swExitPos)) { swSave = NONE }
   }
-  // the body; conditional branches reach +-1 MiB: when one does not, emit again with every
-  // conditional branch as `b.!cc +8; b target` (+-128 MiB)
+  // the body. tbz / tbnz reach +-32 KiB, the other conditional branches +-1 MiB: those that do not reach their
+  // targets are marked, and it is emitted again with a longer form of each of them
   val fix0 = o.fixOff.len
-  // (tbz / tbnz reach +-32 KiB: they get the long form first, with the tables inline)
-  var long = if (m.regs[R_LONGBR] != 0u64) 2u64 else 0u64
-  while (!emitBodyA64(m, mf, o, fr, g, fl, swSave, swInD, swExitPos, sw, inF, long) && long < 2u64) {
-    long = long + 1u64
+  var far = Buf<U8>()
+  if (m.regs[R_LONGBR] != 0u64) { for (i in 0u64 until mf.mOp.len + 1u64) { far.push(FAR_JUMP) } }
+  while (!emitBodyA64(m, mf, o, fr, g, fl, swSave, swInD, swExitPos, sw, inF, far)) {
     while (o.text.len > start) { o.text.pop() }
     while (o.fixOff.len > fix0) {
       o.fixOff.pop()
@@ -665,9 +667,16 @@ partial fun memPairInfo(m: &M, mf: &Mf, fr: &Frame, ii: U64, outBase: &mut U32, 
   false
 }
 
-// prologue, blocks and branch patching; false when a short branch is out of range
+// The longer forms of a conditional branch, a byte of `far` for each instruction (none: all are short). FAR_TEST:
+// tbz a, #n, t as tst a, #1 << n; b.eq t, which reaches as far as the others do and still is no jump for what goes
+// straight on. FAR_JUMP: b.!cc +8; b t (+-128 MiB). One byte more says that the tables of jumps stand where the
+// jumps are, not behind the code.
+const FAR_TEST: U8 = 1u8
+const FAR_JUMP: U8 = 2u8
+// prologue, blocks and branch patching. False: something did not reach, and far says what, for the next time
 partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>,
-    swSave: U32, swInD: &Buf<U8>, swExitPos: &Buf<U64>, sw: Bool, inF: &Buf<U8>, long: U64): Bool {
+    swSave: U32, swInD: &Buf<U8>, swExitPos: &Buf<U64>, sw: Bool, inF: &Buf<U8>, far: &mut Buf<U8>): Bool {
+  val nOps = mf.mOp.len
   val doFPro = swSave == NONE
   if (entryDit(m, fr.v[FR_FN])) { emitDitEnter(m, o) }
   if (!sw) { emitPrologueA64(o, fr, g, fl, doFPro) }
@@ -676,6 +685,9 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
   var brOff = Buf<U64>()
   var brBlk = Buf<U32>()
   var brKind = Buf<U8>()
+  var brAt = Buf<U32>()       // the instruction of each, and its block
+  var brIn = Buf<U32>()
+  var bBr = Buf<U32>()        // how many there are in front of each block
   // jump tables: the adr of each (0: its place), its place, its first A_JTE, how many
   var jtAdr = Buf<U64>()
   var jtAt = Buf<U64>()
@@ -683,6 +695,7 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
   var jtLen = Buf<U64>()
   for (b in 0u64 until mf.bStart.len) {
     bOff.push(o.text.len)
+    bBr.push(brOff.len.truncU32())
     if (swSave != NONE && b == swSave.toU64()) { saveRegsF(o, fr, fl, false) }
     if (sw && inF[b] == 2u8) { emitPrologueA64(o, fr, g, fl, true) }
     val epi = if (sw) (if (inF[b] != 0u8) 2u64 else 0u64) else if (swSave == NONE || swInD[b] == 1u8) 2u64 else 1u64
@@ -833,14 +846,21 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
           o.w32(0xB8A00800u32 | (if ((mf.mAux[ii] & 2u64) != 0u64) 0x5000u32 else 0x7000u32) | (hw(mf.mA[ii]) << 16u32) | (16u32 << 5u32) | 17u32)
           o.w32(encAddReg(1u32, 16u32, 16u32, 17u32))
           o.w32(encBr(16u32))
-          if (long != 0u64) {
+          if (far.len != 0u64 && far[nOps] != 0u8) {
             jtAt.push(o.text.len)
             for (j in 0u64 until n) { o.w32(0u32) }
           } else { jtAt.push(0u64) }
           ii = bend
           break
         }
-        if ((long == 2u64 && isCondA64(bop)) || (long == 1u64 && (bop == A_TBZ || bop == A_TBNZ))) {
+        if (far.len != 0u64 && far[ii] == FAR_TEST && isCondA64(bop)) {
+          val bit = (mf.mAux[ii] >> 8u64).truncU32() & 63u32
+          o.w32(encLogImm(1u32, 3u32, 31u32, hw(mf.mA[ii]), 1u32, (64u32 - bit) & 63u32, 0u32))
+          brOff.push(o.text.len)
+          brBlk.push(mf.mImm[ii].truncU32())
+          brKind.push(1u8)
+          o.w32(encBcond(0u32, if (bop == A_TBZ) 0u32 else 1u32))
+        } else if (far.len != 0u64 && far[ii] == FAR_JUMP && isCondA64(bop)) {
           // inverted short branch over an unconditional one
           if (bop == A_BCC) { o.w32(encBcond(2u32, mf.mC[ii] ^ 1u32)) }
           else { o.w32(encTestA64(mf, ii, true, 2u32)) }
@@ -851,6 +871,7 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
         } else {
           emitA64Inst(m, mf, o, ii, fr, g, fl, epi, brOff, brBlk, brKind)
         }
+        while (brAt.len < brOff.len) { brAt.push(ii.truncU32()); brIn.push(b.truncU32()) }
         ii = jj
       }
       if (!keepX17) { x17SpOff = 0xFFFFFFFFFFFFFFFFu64 }
@@ -865,20 +886,55 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
     }
     val at = jtAt[k]
     val d = at - jtAdr[k]
-    if (d >= 0x100000u64) { return false }
+    if (d >= 0x100000u64) {
+      while (far.len <= nOps) { far.push(0u8) }
+      far[nOps] = FAR_JUMP
+      return false
+    }
     patch32(o.text, jtAdr[k], encAdr(16u32, 0u32, (d >> 2u64).truncU32()).toU64())
     for (j in 0u64 until jtLen[k]) {
       patch32(o.text, at + 4u64 * j, (bOff[mf.mImm[jtFirst[k] + j]] -% at) & 0xFFFFFFFFu64)
     }
   }
+  // does every branch reach? One that gets a longer form moves what is behind it, and others may not reach any
+  // more then: look again until no more are added
+  var reach = true
+  var again = true
+  var grown = Buf<U32>()      // how many of those are in front of each branch
+  while (again) {
+    again = false
+    for (k in 0u64 until brOff.len) {
+      if (brKind[k] != 1u8 && brKind[k] != 2u8) { continue }
+      val b = brBlk[k].toU64()
+      var d = bOff[b] -% brOff[k]
+      if (grown.len != 0u64) { d = d +% 4u64 *% (grown[bBr[b].toU64()].toU64() -% grown[k].toU64()) }
+      val most = if (brKind[k] == 2u8) 0x8000u64 else 0x100000u64
+      if (d < most || d > 0u64 -% most) { continue }
+      while (far.len <= nOps) { far.push(0u8) }
+      val i = brAt[k].toU64()
+      val bitTest = mf.mOp[i] == A_TBZ || mf.mOp[i] == A_TBNZ
+      // (both longer forms have two instructions)
+      brKind[k] = if (far[i] == 0u8) 3u8 else 0u8
+      far[i] = if (far[i] == 0u8 && bitTest && mf.flagsDeadA64(i, mf.bEnd[brIn[k].toU64()].toU64())) FAR_TEST else FAR_JUMP
+      again = true
+    }
+    if (again) {
+      reach = false
+      grown.clear()
+      var n = 0u32
+      for (k in 0u64 until brOff.len) {
+        grown.push(n)
+        if (brKind[k] == 3u8) { n = n + 1u32 }
+      }
+      grown.push(n)
+    }
+  }
+  if (!reach) { return false }
   // patch branches
   for (k in 0u64 until brOff.len) {
     val at = brOff[k]
     val tgt = bOff[brBlk[k].toU64()]
     val d = tgt -% at
-    // +-1 MiB for b.cond / cbz / cbnz
-    if (brKind[k] != 0u8 && d >= 0x100000u64 && d < 0xFFFFFFFFFFF00000u64) { return false }
-    if (brKind[k] == 2u8 && d >= 0x8000u64 && d < 0xFFFFFFFFFFFF8000u64) { return false }
     val old = get32(o.text, at).truncU32()
     var nw = old
     if (brKind[k] == 0u8) { nw = (old & 0xFC000000u32) | dispImm26(d) }
@@ -1416,8 +1472,12 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
 //   - a reload of a slot whose value a register still has is a copy of that register;
 //   - an operand that is a copy is read from the original instead;
 //   - `d <- ..; .. ; e <- d` with d dead after it writes e;
-//   - a `movi` of the constant that the register still has goes.
-// Then copies, constants and reloads nobody reads, and spills to slots nobody loads, go away.
+//   - a `movi` of the constant that the register still has goes, and so does a compare like the last one, when the
+//     flags and its operands are still the same;
+//   - a branch on a constant goes, or always goes there;
+//   - a + K, for a K that takes two instructions, is what a register has that got a + K' before, and a little.
+// Then copies, constants and reloads nobody reads, and spills to slots nobody loads, go away. (Not worth it: a + K in
+// two adds of 12 bits. It saves an instruction and takes a cycle longer, and much of zstd waits for such an address.)
 // None of it depends on values, only on which registers and slots the code names.
 
 // ver counts the writes of each register: a fact about a register holds while its number does
@@ -1452,14 +1512,27 @@ partial fun Mf.tidyA64(&mut this) {
   val slots = this.spillClass.len
   var h = Held(Buf<U64>.zeros(64u64), Buf<U32>(), Buf<U64>.zeros(64u64), Buf<U32>.zeros(slots), Buf<U64>.zeros(slots), Buf<U64>.zeros(1u64))
   for (r in 0u64 until 64u64) { h.src.push(NONE) }
-  // the vector constant that a register got last, and the number of that write (0: none)
-  var vecK = Buf<U64>.zeros(64u64)
-  var vecVer = Buf<U64>.zeros(64u64)
+  // the constant that a register got last, and the number of that write (0: none)
+  var conK = Buf<U64>.zeros(64u64)
+  var conVer = Buf<U64>.zeros(64u64)
+  // the compare that set the flags (POS_NONE: something else did), the numbers of its operands, and the flags when
+  // those are constants (POS_NONE: they are not)
+  var cmp = POS_NONE
+  var cmpA = 0u64
+  var cmpB = 0u64
+  var flags = POS_NONE
+  // register r is sumA[r] + sumK[r] while the writes of r and of sumA[r] are still those of these numbers
+  var sumA = Buf<U32>.zeros(32u64)
+  var sumK = Buf<U64>.zeros(32u64)
+  var sumVer = Buf<U64>.zeros(32u64)
+  var sumAVer = Buf<U64>.zeros(32u64)
+  var settled = false         // a branch went
   var target = Buf<U8>.zeros(nb)
   for (i in 0u64 until this.mOp.len) { if (this.mShape[i] == SH_BR && this.mImm[i] < nb) { target[this.mImm[i]] = 1u8 } }
   var ds = Buf<U32>()
   for (b in 0u64 until nb) {
     if (b == 0u64 || target[b] == 1u8) { h.reset() }
+    cmp = POS_NONE
     for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
       val op = this.mOp[i]
       if (op == 0u8) { continue }
@@ -1510,17 +1583,92 @@ partial fun Mf.tidyA64(&mut this) {
         }
         continue
       }
-      if (op == A_VMOVI && this.mD[i] < 64u32) {
+      if ((op == A_VMOVI || op == A_MOVI) && this.mD[i] < 64u32) {
         // (every write of the register, a call's and one of a lane or a scalar part too, gives it a new number)
         val d = this.mD[i].toU64()
-        if (vecVer[d] != 0u64 && vecVer[d] == h.ver[d] && vecK[d] == this.mImm[i]) {
+        if (conVer[d] != 0u64 && conVer[d] == h.ver[d] && conK[d] == this.mImm[i]) {
           this.dropInst(i)
           continue
         }
         h.wrote(d)
-        vecK[d] = this.mImm[i]
-        vecVer[d] = h.ver[d]
+        conK[d] = this.mImm[i]
+        conVer[d] = h.ver[d]
         continue
+      }
+      if (op == A_CMP || op == A_CMPI) {
+        val va = h.ver[this.mA[i].toU64()]
+        val vb = if (op == A_CMP) h.ver[this.mB[i].toU64()] else 0u64
+        if (cmp != POS_NONE && this.mOp[cmp] == op && this.mA[cmp] == this.mA[i] && this.mB[cmp] == this.mB[i] && this.mImm[cmp] == this.mImm[i] &&
+            this.mAux[cmp] == this.mAux[i] && cmpA == va && cmpB == vb) {
+          this.dropInst(i)
+          continue
+        }
+        cmp = i
+        cmpA = va
+        cmpB = vb
+        flags = POS_NONE
+        val a = this.mA[i].toU64()
+        val c = if (op == A_CMP) this.mB[i].toU64() else a
+        if (a < 31u64 && c < 31u64 && conVer[a] != 0u64 && conVer[a] == va && conVer[c] != 0u64 && conVer[c] == h.ver[c]) {
+          flags = cmpFlagsA64(op, conK[a], if (op == A_CMP) conK[c] else this.mImm[i], this.mAux[i])
+        }
+        continue
+      }
+      if (isCondA64(op)) {
+        val a = if (op == A_BCC) 0u64 else this.mA[i].toU64()
+        val known = if (op == A_BCC) cmp != POS_NONE && flags != POS_NONE else a < 31u64 && conVer[a] != 0u64 && conVer[a] == h.ver[a]
+        if (known) {
+          settled = true
+          if (if (op == A_BCC) holdsA64(this.mC[i], flags) else bitsTestA64(op, this.mAux[i], conK[a])) {
+            this.mOp[i] = A_B
+            this.mA[i] = NONE
+            this.mC[i] = NONE
+            this.mAux[i] = 0u64
+            for (j in i + 1u64 until this.bEnd[b].toU64()) { this.dropInst(j) }
+          } else { this.dropInst(i) }
+          if (op == A_BCC && this.flagsDeadA64(cmp, this.bEnd[b].toU64())) {
+            this.dropInst(cmp)
+            cmp = POS_NONE
+          }
+        }
+        continue
+      }
+      if (!keepsFlagsA64(op)) { cmp = POS_NONE }
+      if ((op == A_ADD || op == A_ADDI) && this.mAux[i] == 1u64 && this.mA[i] < 31u32 && this.mD[i] < 31u32) {
+        var a = this.mA[i]
+        var k = this.mImm[i]
+        var sum = op == A_ADDI
+        if (op == A_ADD && this.mB[i] < 31u32) {
+          // (the constant is either operand)
+          var c = this.mB[i]
+          if (conVer[c.toU64()] == 0u64 || conVer[c.toU64()] != h.ver[c.toU64()]) { c = a; a = this.mB[i] }
+          sum = conVer[c.toU64()] != 0u64 && conVer[c.toU64()] == h.ver[c.toU64()]
+          k = conK[c.toU64()]
+        }
+        if (sum) {
+          val va = h.ver[a.toU64()]
+          if (op == A_ADD && movesA64(k) > 1u64) {
+            for (r in 0u64 until 31u64) {
+              val more = k -% sumK[r]
+              if (sumVer[r] == 0u64 || sumVer[r] != h.ver[r] || sumA[r] != a || sumAVer[r] != va || (more >= 4096u64 && 0u64 -% more >= 4096u64)) { continue }
+              this.mOp[i] = if (more < 4096u64) A_ADDI else A_SUBI
+              this.mA[i] = r.truncU32()
+              this.mB[i] = NONE
+              this.mImm[i] = if (more < 4096u64) more else 0u64 -% more
+              break
+            }
+          }
+          val d = this.mD[i]
+          h.wrote(d.toU64())
+          sumVer[d.toU64()] = 0u64
+          if (a != d) {
+            sumA[d.toU64()] = a
+            sumK[d.toU64()] = k
+            sumAVer[d.toU64()] = va
+            sumVer[d.toU64()] = h.ver[d.toU64()]
+          }
+          continue
+        }
       }
       this.defsOf(i, ds)
       for (k in 0u64 until ds.len) { h.wrote(ds[k].toU64()) }
@@ -1528,7 +1676,13 @@ partial fun Mf.tidyA64(&mut this) {
     // the next block goes on from here only by falling through
     if (b + 1u64 < nb && this.endsA64(b)) { target[b + 1u64] = 1u8 }
   }
+  if (settled) { this.dropUnreachedA64() }
   this.sweepA64()
+}
+// blocks that nothing leads to lose their instructions
+partial fun Mf.dropUnreachedA64(&mut this) {
+  val c = flowA64(this)
+  for (b in 0u64 until c.live.len) { if (c.live[b] == 0u8) { for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) { this.dropInst(i) } } }
 }
 
 // does control never leave block b at its end?
@@ -1562,34 +1716,33 @@ partial fun Mf.sweepA64(&mut this) {
   var use = Buf<U64>.zeros(nb)
   var def = Buf<U64>.zeros(nb)
   var liveIn = Buf<U64>.zeros(nb)
-  var liveOut = Buf<U64>.zeros(nb)
-  var from = Buf<U32>()
-  var to = Buf<U32>()
-  var succ = Buf<U32>()
-  for (b in 0u64 until nb) {
-    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
-      use[b] = use[b] | (uf[i] & ~def[b])
-      def[b] = def[b] | df[i]
-    }
-    this.succsOf(b, succ)
-    for (k in 0u64 until succ.len) {
-      from.push(b.truncU32())
-      to.push(succ[k])
-    }
-  }
+  // the branches of block b are sAt[b] until sAt[b + 1]: where each goes, and what b has written by then. (What a
+  // block writes behind a branch in its middle can be live where that leads.)
   var sAt = Buf<U32>()
   var sTo = Buf<U32>()
-  csrGroup(from, to, nb, sAt, sTo)
+  var sDef = Buf<U64>()
+  var falls = Buf<U8>()
+  for (b in 0u64 until nb) {
+    sAt.push(sTo.len.truncU32())
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      use[b] = use[b] | (uf[i] & ~def[b])
+      if (this.mShape[i] == SH_BR && this.mImm[i] < nb) {
+        sTo.push(this.mImm[i].truncU32())
+        sDef.push(def[b])
+      }
+      def[b] = def[b] | df[i]
+    }
+    falls.push(if (b + 1u64 < nb && !this.endsA64(b)) 1u8 else 0u8)
+  }
+  sAt.push(sTo.len.truncU32())
   var changed = true
   while (changed) {
     changed = false
     var b = nb
     while (b > 0u64) {
       b = b - 1u64
-      var o = 0u64
-      for (q in sAt[b].toU64() until sAt[b + 1u64].toU64()) { o = o | liveIn[sTo[q].toU64()] }
-      liveOut[b] = o
-      val n = use[b] | (o & ~def[b])
+      var n = use[b] | (if (falls[b] == 1u8) liveIn[b + 1u64] & ~def[b] else 0u64)
+      for (q in sAt[b].toU64() until sAt[b + 1u64].toU64()) { n = n | (liveIn[sTo[q].toU64()] & ~sDef[q]) }
       if (n != liveIn[b]) {
         liveIn[b] = n
         changed = true
@@ -1597,9 +1750,9 @@ partial fun Mf.sweepA64(&mut this) {
     }
   }
   for (b in 0u64 until nb) {
-    var live = liveOut[b]
+    var live = if (falls[b] == 1u8) liveIn[b + 1u64] else 0u64
     val first = this.bStart[b].toU64()
-    // where blocks are left in the middle, what lives there is live from there up
+    // where the block is left, what lives there is live from there up
     var i = this.bEnd[b].toU64()
     while (i > first) {
       i = i - 1u64
@@ -2403,6 +2556,251 @@ partial fun nextLiveCount(mf: &Mf, b: U64): U64 {
 }
 partial fun Mf.copyInst(&mut this, i: U64) {
   val z = this.add(this.mOp[i], this.mShape[i], this.mD[i], this.mA[i], this.mB[i], this.mC[i], this.mImm[i], this.mAux[i])
+}
+
+// ---- short tails, and tests whose outcome is known ----
+// The handlers of an interpreter, or the arms of an `if` in a loop, all end in a jump to the same few instructions:
+// a test, and a branch on. Each turn of the loop pays for that jump, and such code runs as fast as the core can
+// fetch it. So a block that jumps to a short one gets a copy of it instead, and of what follows while that is
+// short too. Where the jumping block has just set what the copy tests, the copy goes straight on:
+//   a: ..; x8 = 0; b j       j: cbnz x8, x      k: x14 = x13; cmp x14, x1; b.lo h; b y
+//   a: ..; x8 = 0; x14 = x13; cmp x14, x1; b.lo h; b y        (and tidyA64 drops what nobody reads any more)
+// The same instructions run in the same order with the same registers, whatever they compute. Copies take space:
+// one is only kept when it goes to the head of a loop or comes from one, when it settles a test, or when it is very
+// short. The head of a loop is only copied to blocks inside that loop, where the copy makes the test at the bottom;
+// from outside it would be a second way in. A jump through a table keeps the test in front of it: its block stays one.
+const TAIL_BLOCK: U64 = 4u64     // the most instructions of a block that is copied
+const TAIL_ALL: U64 = 6u64       // the most of those that one block gets
+const TAIL_STEPS: U64 = 6u64     // the most blocks they come from
+const TAIL_TINY: U64 = 2u64      // very short
+const TAIL_HIT: U64 = 0x100000000u64
+
+// what is known at the end of a copy: the constants in the registers of `has`; flags[0]: the flags of the last compare
+// (N Z C V), flags[1]: when that was one of constants. cmps: the compares of constants
+data Known(val value: Buf<U64>, val has: Buf<U64>, val flags: Buf<U64>, val cmps: Buf<U64>)
+
+partial fun Mf.copyTails(&mut this) {
+  val nb = this.bStart.len
+  var jumps = Buf<U32>()
+  for (b in 1u64 until nb) { if (this.bDepth[b] > 0u32 && this.lastJumpA64(b) != POS_NONE) { jumps.push(b.truncU32()) } }
+  if (jumps.len == 0u64) { return }
+  val c = flowA64(this)
+  // the instructions of each block (more than TAIL_BLOCK: it is not copied)
+  var size = Buf<U64>()
+  for (b in 0u64 until nb) { size.push(this.tailSizeA64(b)) }
+  // heads of loops: where a block leads back to one that the walk has not left yet
+  var head = Buf<U8>.zeros(nb)
+  var seen = Buf<U8>.zeros(nb)
+  var work = Buf<U32>()
+  work.push(0u32)
+  while (work.len > 0u64) {
+    val b = work[work.len - 1u64].toU64()
+    if (seen[b] != 0u8) {
+      work.pop()
+      seen[b] = 2u8
+      continue
+    }
+    seen[b] = 1u8
+    for (q in c.sAt[b].toU64() until c.sAt[b + 1u64].toU64()) {
+      val s = c.sTo[q].toU64()
+      if (seen[s] == 0u8) { work.push(c.sTo[q]) } else if (seen[s] == 1u8) { head[s] = 1u8 }
+    }
+  }
+  val idom = this.idoms(c.pAt, c.pTo)
+  // (copies come from the blocks as they were)
+  val at = this.bStart.share()
+  val end = this.bEnd.share()
+  var k = Known(Buf<U64>.zeros(64u64), Buf<U64>.zeros(1u64), Buf<U64>.zeros(2u64), Buf<U64>())
+  var chain = Buf<U32>()
+  var grew = Buf<U32>()
+  for (q in 0u64 until jumps.len) {
+    val b = jumps[q].toU64()
+    if (c.live[b] == 0u8) { continue }
+    val jump = this.lastJumpA64(b)
+    var next = b + 1u64
+    while (next < nb && nextLiveA64(this, this.bStart[next].toU64(), this.bEnd[next].toU64()) == this.bEnd[next].toU64()) { next = next + 1u64 }
+    var to = this.mImm[jump]
+    var goodTo = to
+    var good = 0u64
+    var sum = 0u64
+    var loops = false
+    var y = NONE
+    chain.clear()
+    while (chain.len < TAIL_STEPS && to < nb && to != b && to != next && this.bDepth[to] > 0u32 && size[to] <= TAIL_BLOCK && sum + size[to] <= TAIL_ALL) {
+      if (head[to] == 1u8) {
+        if (!dominates(idom, to.truncU32(), b.truncU32())) { break }
+        loops = true
+      }
+      var again = false
+      for (j in 0u64 until chain.len) { if (chain[j].toU64() == to) { again = true } }
+      if (again) { break }
+      chain.push(to.truncU32())
+      if (y == NONE) {
+        y = this.beginBlock(this.bDepth[b])
+        for (i in at[b].toU64() until jump) { if (!noopA64(this, i)) { this.copyInst(i) } }
+        k.has[0] = 0u64
+        k.cmps.clear()
+        for (i in this.bStart[y.toU64()].toU64() until this.mOp.len) { k.see(this, i) }
+      }
+      val n0 = this.mOp.len
+      val way = this.copyTailA64(to, at[to].toU64(), end[to].toU64(), head, loops || sum + size[to] <= TAIL_TINY, k)
+      sum = sum + (this.mOp.len - n0)
+      to = way & 0xFFFFFFFFu64
+      if (way >= TAIL_HIT) {
+        good = this.mOp.len
+        goodTo = to
+      }
+    }
+    if (y == NONE) { continue }
+    if (good == 0u64) {
+      while (this.mOp.len > this.bStart[y.toU64()].toU64()) { this.popInst() }
+      this.bStart.pop(); this.bEnd.pop(); this.bDepth.pop()
+      continue
+    }
+    while (this.mOp.len > good) { this.popInst() }
+    for (j in 0u64 until k.cmps.len) { if (k.cmps[j] < good && this.flagsDeadA64(k.cmps[j], good)) { this.dropInst(k.cmps[j]) } }
+    // a test that leaves the loop goes the other way round: it is the one that falls through
+    val last = this.mOp.len - 1u64
+    if (last >= this.bStart[y.toU64()].toU64() && goodTo < nb && goodTo != next && isCondA64(this.mOp[last]) && this.bDepth[this.mImm[last]] < this.bDepth[goodTo]) {
+      val out = this.mImm[last]
+      invertA64(this, last)
+      this.mImm[last] = goodTo
+      goodTo = out
+    }
+    val z = this.add(A_B, SH_BR, NONE, NONE, NONE, NONE, goodTo, 0u64)
+    this.endBlock(y)
+    this.replaceBlock(b)
+    grew.push(b.truncU32())
+  }
+  if (grew.len == 0u64) { return }
+  for (q in 0u64 until grew.len) { for (i in at[grew[q].toU64()].toU64() until end[grew[q].toU64()].toU64()) { this.dropInst(i) } }
+  this.dropUnreachedA64()
+}
+
+// the jump at the end of block b (POS_NONE: there is none)
+partial fun Mf.lastJumpA64(&this, b: U64): U64 {
+  var i = this.bEnd[b].toU64()
+  while (i > this.bStart[b].toU64()) {
+    i = i - 1u64
+    if (!noopA64(this, i)) { return if (this.mOp[i] == A_B) i else POS_NONE }
+  }
+  POS_NONE
+}
+partial fun Mf.tailSizeA64(&this, b: U64): U64 {
+  var n = 0u64
+  for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+    if (noopA64(this, i)) { continue }
+    val op = this.mOp[i]
+    if (op == A_B) { continue }
+    if ((!isCondA64(op) && !passableA64(this, i)) || n == TAIL_BLOCK) { return TAIL_BLOCK + 1u64 }
+    n = n + 1u64
+  }
+  n
+}
+partial fun Mf.popInst(&mut this) {
+  this.mOp.pop(); this.mShape.pop(); this.mD.pop(); this.mA.pop(); this.mB.pop(); this.mC.pop(); this.mImm.pop(); this.mAux.pop()
+}
+
+// Append a copy of block t (the instructions from until end), up to where it is certain to leave. The result is
+// the block it goes on to, and TAIL_HIT when the copy saves a jump: one of its tests is settled, or it ends in a
+// jump or has a branch that goes to the head of a loop (free: wherever in the loop).
+partial fun Mf.copyTailA64(&mut this, t: U64, from: U64, end: U64, head: &Buf<U8>, free: Bool, k: &mut Known): U64 {
+  var hit = 0u64
+  k.flags[1] = 0u64
+  for (i in from until end) {
+    if (noopA64(this, i)) { continue }
+    val to = this.mImm[i]
+    if (this.mOp[i] == A_B) { return to | (if (free || head[to] == 1u8) TAIL_HIT else hit) }
+    if (isCondA64(this.mOp[i])) {
+      val w = k.test(this, i)
+      if (w == 1u64) { return to | TAIL_HIT }
+      if (w == 0u64) { hit = TAIL_HIT; continue }
+      if (this.bDepth[to] >= this.bDepth[t] && (free || head[to] == 1u8)) { hit = TAIL_HIT }
+    }
+    this.copyInst(i)
+    k.see(this, this.mOp.len - 1u64)
+  }
+  (t + 1u64) | hit
+}
+
+partial fun Known.knows(&this, r: U32): Bool = r < 31u32 && ((this.has[0] >> r.toU64()) & 1u64) == 1u64
+// what instruction i makes of it
+partial fun Known.see(&mut this, mf: &Mf, i: U64) {
+  val op = mf.mOp[i]
+  val d = mf.mD[i]
+  if (op == A_MOVI && d < 31u32) {
+    this.value[d.toU64()] = mf.mImm[i]
+    this.has[0] = this.has[0] | (1u64 << d.toU64())
+    return
+  }
+  if (op == A_MOV && d < 31u32 && this.knows(mf.mA[i])) {
+    this.value[d.toU64()] = this.value[mf.mA[i].toU64()]
+    this.has[0] = this.has[0] | (1u64 << d.toU64())
+    return
+  }
+  if (op == A_CMPI || op == A_CMP) {
+    this.flags[1] = 0u64
+    if (this.knows(mf.mA[i]) && (op == A_CMPI || this.knows(mf.mB[i]))) {
+      this.flags[0] = cmpFlagsA64(op, this.value[mf.mA[i].toU64()], if (op == A_CMP) this.value[mf.mB[i].toU64()] else mf.mImm[i], mf.mAux[i])
+      this.flags[1] = 1u64
+      this.cmps.push(i)
+    }
+    return
+  }
+  val sh = mf.mShape[i]
+  if (sh == SH_USE || sh == SH_BR || sh == SH_DEF || sh == SH_MOV || sh == SH_DU) {
+    if (!keepsFlagsA64(op) && !isCondA64(op)) { this.flags[1] = 0u64 }
+    if (d < 31u32) { this.has[0] = this.has[0] & ~(1u64 << d.toU64()) }
+  } else {
+    this.flags[1] = 0u64
+    this.has[0] = 0u64
+  }
+}
+// does conditional branch i go its way? 1: yes, 0: no, 2: that depends
+partial fun Known.test(&this, mf: &Mf, i: U64): U64 {
+  val op = mf.mOp[i]
+  val aux = mf.mAux[i]
+  if (op == A_BCC) { return if (this.flags[1] == 1u64) (if (holdsA64(mf.mC[i], this.flags[0])) 1u64 else 0u64) else 2u64 }
+  if (!this.knows(mf.mA[i])) { return 2u64 }
+  if (bitsTestA64(op, aux, this.value[mf.mA[i].toU64()])) 1u64 else 0u64
+}
+// does cbz / cbnz / tbz / tbnz of a register with the value x go its way?
+partial fun bitsTestA64(op: U8, aux: U64, x: U64): Bool {
+  if (op == A_CBZ || op == A_CBNZ) { return ((if ((aux & 2u64) != 0u64) x & 0xFFFFFFFFu64 else x) == 0u64) == (op == A_CBZ) }
+  (((x >> ((aux >> 8u64) & 63u64)) & 1u64) == 1u64) == (op == A_TBNZ)
+}
+// the flags (N Z C V from bit 3 down) of a compare (A_CMP, A_CMPI) of x0 with y0, the other register or the immediate
+partial fun cmpFlagsA64(op: U8, x0: U64, y0: U64, aux: U64): U64 {
+  val wide = (aux & 1u64) != 0u64
+  val neg = op == A_CMPI && (aux & 4u64) != 0u64      // cmn: x0 + y0
+  val mask = if (wide) 0xFFFFFFFFFFFFFFFFu64 else 0xFFFFFFFFu64
+  val top = if (wide) 63u64 else 31u64
+  val x = x0 & mask
+  val y = (if (op == A_CMPI && (aux & 2u64) != 0u64) y0 << 12u64 else y0) & mask
+  val r = (if (neg) x +% y else x -% y) & mask
+  val c = if (neg) r < x else x >= y
+  val v = ((if (neg) (x ^ r) & (y ^ r) else (x ^ y) & (x ^ r)) >> top) & 1u64
+  (((r >> top) & 1u64) << 3u64) | (if (r == 0u64) 4u64 else 0u64) | (if (c) 2u64 else 0u64) | v
+}
+// does condition cc hold with these flags?
+partial fun holdsA64(cc: U32, f: U64): Bool {
+  val n = ((f >> 3u64) & 1u64) == 1u64
+  val z = ((f >> 2u64) & 1u64) == 1u64
+  val c = ((f >> 1u64) & 1u64) == 1u64
+  val v = (f & 1u64) == 1u64
+  val k = cc >> 1u32
+  if (k == 7u32) { return true }
+  val yes = if (k == 0u32) z else if (k == 1u32) c else if (k == 2u32) n else if (k == 3u32) v else if (k == 4u32) c && !z else if (k == 5u32) n == v else n == v && !z
+  yes == ((cc & 1u32) == 0u32)
+}
+// does nobody read the flags that there are behind instruction i? (They never outlive their block.)
+partial fun Mf.flagsDeadA64(&this, i: U64, end: U64): Bool {
+  for (j in i + 1u64 until end) {
+    val op = this.mOp[j]
+    if (op == A_BCC || op == A_CCMP || op == A_ADC || op == A_ADCS || op == A_SBCS || op == A_CSET || op == A_CSEL || op == A_CSINC || op == A_CSINV || op == A_CSNEG || op == A_FCSEL) { return false }
+    if (setsFlagsA64(op)) { return true }
+  }
+  true
 }
 
 // ---- loops that end in their test ----

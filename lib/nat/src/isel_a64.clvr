@@ -762,36 +762,79 @@ partial fun phiSlot(m: &M, b: U32, first: U32): U64 {
   q
 }
 
+// A CBR with identical destinations has just one SSA predecessor.
+// splitCriticalEdges can nevertheless insert two adjacent BR-only blocks,
+// redirecting the single phi input to the first. Recover that input for
+// the second block only when both edges come from the same branch.
+partial fun splitPhiPred(m: &M, b: U32, s: U32): U32 {
+  if (m.bFirst[b.toU64()] != m.bLast[b.toU64()]) { return NONE }
+  val bs = m.blocksOf(m.bFn[b.toU64()])
+  var sibling = NONE
+  for (k in 0u64 until bs.len) {
+    val t = m.bLast[bs[k].toU64()]
+    if (t == NONE) { continue }
+    val i = t.toU64()
+    if (m.iOp[i] != O_CBR && m.iOp[i] != O_BR) { continue }
+    if (m.iB[i] == b) { return NONE }
+    if (m.iOp[i] == O_CBR && m.iC[i] == b) {
+      if (sibling != NONE) { return NONE }
+      sibling = m.iB[i]
+    }
+  }
+  if (sibling == NONE || m.lb(sibling.toU64()) + 1 != m.lb(b.toU64())) { return NONE }
+  val br = m.bFirst[sibling.toU64()]
+  if (br == NONE || br != m.bLast[sibling.toU64()] || m.iOp[br.toU64()] != O_BR || m.iB[br.toU64()] != s) { return NONE }
+  // Reject ambiguous lists (e.g. a duplicated predecessor masking a
+  // missing one). Every phi must describe the same unsplit edge.
+  var j = m.bFirst[s.toU64()]
+  while (j != NONE && m.iOp[j.toU64()] == O_PHI) {
+    val l = m.iX[j.toU64()]
+    var found = false
+    for (k in 0u64 until m.listLen(l) / 2) {
+      val from = m.listAt(l, 2 * k)
+      if (from == b || (from == sibling && found)) { return NONE }
+      if (from == sibling) { found = true }
+    }
+    if (!found) { return NONE }
+    j = m.iNext[j.toU64()]
+  }
+  sibling
+}
+
+partial fun firstPhiSlot(m: &M, pred: &mut U32, s: U32, j: U32): U64 {
+  val q = phiSlot(m, pred, j)
+  if (q < m.listLen(m.iX[j.toU64()]) / 2) { return q }
+  pred = splitPhiPred(m, pred, s)
+  if (pred == NONE) { return q }
+  phiSlot(m, pred, j)
+}
+
 // copies for the phis of successor s (the current block is its predecessor b)
 partial fun Isel.phiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
   var j = m.bFirst[s.toU64()]
   if (j == NONE || m.iOp[j.toU64()] != O_PHI) { return }
-  val q0 = phiSlot(m, b, j)
+  var pred = b
+  val q0 = firstPhiSlot(m, pred, s, j)
+  if (pred == NONE) { mf.regs[15u64] = 5u64; return }
   var dsts = Buf<U32>()
   var tmps = Buf<U32>()
   while (j != NONE && m.iOp[j.toU64()] == O_PHI) {
     val l = m.iX[j.toU64()]
     val np = m.listLen(l) / 2u64
-    var q = q0
-    // robustness: if this phi's list does not agree with the canonical order at q0, fall back
-    // to a direct scan (it still yields the correct incoming value)
-    if (q >= np || m.listAt(l, 2u64 * q) != b) {
-      q = 0u64
-      while (q < np && m.listAt(l, 2u64 * q) != b) { q = q + 1u64 }
+    // The incoming order can differ between phis.
+    val q = if (q0 < np && m.listAt(l, 2u64 * q0) == pred) q0 else phiSlot(m, pred, j)
+    if (q == np) { mf.regs[15u64] = 5u64; return }
+    val v = m.listAt(l, 2u64 * q + 1u64)
+    val t = m.iTy[j.toU64()]
+    val tmp = mf.newVreg(clsOf(t))
+    if (m.iOp[v.toU64()] == O_CONST && this.vr[m.li(v.toU64())] == NONE) {
+      this.matConst(m, mf, tmp, t, m.iImm[v.toU64()])
+    } else {
+      val __h1 = this.reg(m, mf, v)
+      this.mov(mf, tmp, __h1)
     }
-    if (q < np) {
-      val v = m.listAt(l, 2u64 * q + 1u64)
-      val t = m.iTy[j.toU64()]
-      val tmp = mf.newVreg(clsOf(t))
-      if (m.iOp[v.toU64()] == O_CONST && this.vr[m.li(v.toU64())] == NONE) {
-        this.matConst(m, mf, tmp, t, m.iImm[v.toU64()])
-      } else {
-        val __h1 = this.reg(m, mf, v)
-        this.mov(mf, tmp, __h1)
-      }
-      dsts.push(this.reg(m, mf, j))
-      tmps.push(tmp)
-    }
+    dsts.push(this.reg(m, mf, j))
+    tmps.push(tmp)
     j = m.iNext[j.toU64()]
   }
   var vecs = 0u64
@@ -802,7 +845,10 @@ partial fun Isel.phiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
   }
 }
 
-partial fun Isel.useTrap(&mut this, code: U64): U32 {
+partial fun Isel.useTrap(&mut this, mf: &mut Mf, code: U64): U32 {
+  // Text IR carries a U64 immediate. Reject unsupported categories through
+  // the normal selection error path before indexing the fixed table.
+  if (code >= this.trapBlk.len) { mf.regs[15u64] = 6u64; return 0u32 }
   if (this.trapBlk[code] == NONE) {
     val baseBlk = this.regs[IS_TRAPBASE]
     val n = this.trapOrder.len
@@ -1039,10 +1085,11 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_TRAPIF) {
-    val stub = this.useTrap(m.iImm[ii])
+    if (this.isConst(m, a) && this.cval(m, a) == 0) { return }
+    val stub = this.useTrap(mf, m.iImm[ii])
     val ci = a.toU64()
     if (this.isConst(m, a)) {
-      if (this.cval(m, a) != 0u64) { val z = mf.add(A_B, SH_BR, NONE, NONE, NONE, NONE, stub.toU64(), 0u64) }
+      val z = mf.add(A_B, SH_BR, NONE, NONE, NONE, NONE, stub.toU64(), 0u64)
       return
     }
     if (this.bitBranch(m, mf, i, stub, NONE, NONE)) { return }
@@ -1073,7 +1120,7 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_TRAP) {
-    val stub = this.useTrap(m.iImm[ii])
+    val stub = this.useTrap(mf, m.iImm[ii])
     val z = mf.add(A_B, SH_BR, NONE, NONE, NONE, NONE, stub.toU64(), 0u64)
     return
   }
