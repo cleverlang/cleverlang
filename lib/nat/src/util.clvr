@@ -178,20 +178,32 @@ partial fun sha256Into(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>) {
 // table is 256 bytes and never changes; hoisting it saves the allocation and
 // its 64 pushes from each page's hash.
 partial fun sha256IntoWith(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>, ks: &Buf<U32>) {
+  val h = shaWords(src, off, n, ks)
+  for (i in 0u64 until 8u64) { put32be(out, h[i].toU64()) }
+}
+
+// Stack-only compression and padding. Each signing task owns its schedule.
+// Assemble the final partial word in big endian order, including the pad bit.
+partial fun shaWords(src: &Bytes, off: U64, n: U64, ks: &Buf<U32>): Array<U32, 8> {
   var h = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
-  var tail = Bytes()
-  val full = n / 64u64 * 64u64
-  for (i in full until n) { tail.push(src[off + i]) }
-  tail.push(0x80u8)
-  while (tail.len % 64u64 != 56u64) { tail.push(0u8) }
+  val full = n / 64u64
+  val rem = n % 64u64
+  val last = if (rem < 56u64) 16u64 else 32u64
+  var tail = [0u32; 32]
+  for (i in 0u64 until rem + 1u64) {
+    val byte = if (i == rem) 0x80u32 else src[off + full * 64u64 + i].toU32()
+    tail[i / 4u64] = tail[i / 4u64] | (byte << (24u32 - 8u32 * (i % 4u64).truncU32()))
+  }
   val bits = n *% 8u64
-  for (i in 0u64 until 8u64) { tail.push((bits >> (56u64 - 8u64 * i)).truncU8()) }
+  tail[last - 2u64] = (bits >> 32u64).truncU32()
+  tail[last - 1u64] = bits.truncU32()
   var w = [0u32; 64]
-  val nblk = full / 64u64 + tail.len / 64u64
-  for (blk in 0u64 until nblk) {
-    for (t in 0u64 until 16u64) {
-      val p = blk * 64u64 + 4u64 * t
-      w[t] = if (p < full) src.loadBe32(off + p) else tail.loadBe32(p - full)
+  for (blk in 0u64 until full + last / 16u64) {
+    if (blk < full) {
+      val base = off + blk * 64u64
+      for (t in 0u64 until 16u64) { w[t] = src.loadBe32(base + 4u64 * t) }
+    } else {
+      for (t in 0u64 until 16u64) { w[t] = tail[(blk - full) * 16u64 + t] }
     }
     for (t in 16u64 until 64u64) {
       val x = w[t - 15u64]
@@ -208,21 +220,30 @@ partial fun sha256IntoWith(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>, ks:
     var ff = h[5]
     var gg = h[6]
     var hh = h[7]
-    for (t in 0u64 until 64u64) {
+    // Two rounds at a time. Only a and e need intermediate names.
+    for (pair in 0u64 until 32u64) {
+      val t = pair * 2u64
       val s1 = rotr32(ee, 6u32) ^ rotr32(ee, 11u32) ^ rotr32(ee, 25u32)
       val ch = (ee & ff) ^ (~ee & gg)
       val t1 = hh +% s1 +% ch +% ks[t] +% w[t]
       val s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
       val mj = (a & bb) ^ (a & cc) ^ (bb & cc)
       val t2 = s0 +% mj
-      hh = gg
-      gg = ff
-      ff = ee
-      ee = dd +% t1
-      dd = cc
-      cc = bb
-      bb = a
-      a = t1 +% t2
+      val a1 = t1 +% t2
+      val e1 = dd +% t1
+      val u1 = rotr32(e1, 6u32) ^ rotr32(e1, 11u32) ^ rotr32(e1, 25u32)
+      val ch1 = (e1 & ee) ^ (~e1 & ff)
+      val v1 = gg +% u1 +% ch1 +% ks[t+1] +% w[t+1]
+      val u0 = rotr32(a1, 2u32) ^ rotr32(a1, 13u32) ^ rotr32(a1, 22u32)
+      val mj1 = (a1 & a) ^ (a1 & bb) ^ (a & bb)
+      hh = ff
+      gg = ee
+      ff = e1
+      ee = cc +% v1
+      dd = bb
+      cc = a
+      bb = a1
+      a = v1 +% u0 +% mj1
     }
     h[0] = h[0] +% a
     h[1] = h[1] +% bb
@@ -233,7 +254,7 @@ partial fun sha256IntoWith(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>, ks:
     h[6] = h[6] +% gg
     h[7] = h[7] +% hh
   }
-  for (i in 0u64 until 8u64) { put32be(out, h[i].toU64()) }
+  h
 }
 
 // append the k-th space-separated word of `table` (or `?`)

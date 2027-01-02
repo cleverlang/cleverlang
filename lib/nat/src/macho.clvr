@@ -11,6 +11,7 @@ import isa.*
 // a SuperBlob with one CodeDirectory (SHA-256 of every 16 KiB page), computed here.
 // =============================================================================================
 
+const OS_SIGN_JOBS: U64 = 10u64    // Obj.stats: zero for non-sharded builds
 const MO_PAGE: U64 = 0x4000u64
 const MO_BASE: U64 = 0x100000000u64
 const RT_GLOBALS: U64 = 4096u64     // bytes of writable runtime globals (start of __data)
@@ -121,7 +122,28 @@ partial fun textBase(m: &M, o: &Obj, target: U64): U64 {
   MO_BASE + alignUp(32u64 + lcSize, 64u64)
 }
 
-// the whole executable image; entry = IR function run by dyld as main(argc, argv)
+// The writer is synchronous. Fork over disjoint CodeDirectory slots, with
+// contiguous groups of pages to bound scheduling work by the requested width.
+partial fun signPages(img: &Bytes, limit: U64, page: U64, count: U64, jobs: U64, ks: &Buf<U32>): Bytes {
+  var hashes = Bytes.zeros(count * 32u64)
+  val grain = 1u64 + (count - 1u64) / jobs
+  par for (group, chunk in hashes.chunks(grain * 32u64)) {
+    for (k in 0u64 until chunk.len / 32u64) {
+      val start = (group * grain + k) * page
+      val h = shaWords(img, start, if (limit - start < page) limit - start else page, ks)
+      for (i in 0u64 until 8u64) {
+        val at = k * 32u64 + i * 4u64
+        chunk[at] = (h[i] >> 24u32).truncU8()
+        chunk[at+1] = (h[i] >> 16u32).truncU8()
+        chunk[at+2] = (h[i] >> 8u32).truncU8()
+        chunk[at+3] = h[i].truncU8()
+      }
+    }
+  }
+  hashes
+}
+
+// The whole image. dyld runs entry as main(argc, argv).
 partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
   var dev = DevMap()
   machoLinked(m,o,entry,ident,dev)
@@ -145,8 +167,7 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   val textVa = MO_BASE + textOff
   val constVa = MO_BASE + constOff
   val dataVa = MO_BASE + dataOff
-  var img = Bytes()
-  if (!resolveA64(m, o, textVa, constVa, dataVa)) { return img }
+  if (!resolveA64(m, o, textVa, constVa, dataVa)) { return Bytes() }
   // __LINKEDIT: the fixups, 16 bytes (an empty string table), then the signature at a
   // 16-aligned offset
   val fixups = importFixups(used, dataOff)
@@ -158,6 +179,7 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   val cdLen = 88u64 + identLen + 32u64 * nPages
   val sbLen = 12u64 + 8u64 + cdLen
   val linkSize = sigOff + sbLen - linkOff
+  var img = Bytes.withCapacity(sigOff + sbLen)
   // header
   put32(img, 0xFEEDFACFu64)
   put32(img, 0x0100000Cu64)
@@ -276,20 +298,23 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   val hashes = dev.next.len
   val reuse = dev.generation != 0 && dev.old.len == hashes+48+8*m.regs[R_IMPORTS] && dev.prev.len == img.len+32*nPages && dev.old.loadLe64(dev.old.len-8) == icSum(dev.prev,0)
   if (reuse) { dev.signature = sigOff }
-  // Build the SHA-256 round-constant table once for the whole image and
-  // reuse it across every page hash. Allocating the 64 U32 table inside
-  // sha256Into showed up in profiles for `nat_link` / Mach-O signing, and
-  // the table never changes.
   val ks = shaTable()
-  for (p in 0u64 until nPages) {
-    val s = p * page
-    val e = if (s + page < sigOff) s + page else sigOff
-    if (reuse && dev.samePage(img,s,e)) {
-      hs.append(dev.prev.sub(img.len+32*p,32))
-    } else {
-      sha256IntoWith(img, s, e - s, hs, ks)
-      if (reuse) { dev.dirty.push(s) }
-      dev.hashed += 1
+  val jobs = o.stats[OS_SIGN_JOBS]
+  if (!reuse && jobs > 1u64 && nPages >= 32u64) {
+    hs = signPages(img, sigOff, page, nPages, jobs, ks)
+    dev.hashed += nPages
+  } else {
+    hs = Bytes.withCapacity(nPages * 32u64)
+    for (p in 0u64 until nPages) {
+      val s = p * page
+      val e = if (s + page < sigOff) s + page else sigOff
+      if (reuse && dev.samePage(img,s,e)) {
+        hs.append(dev.prev.sub(img.len+32*p,32))
+      } else {
+        sha256IntoWith(img, s, e - s, hs, ks)
+        if (reuse) { dev.dirty.push(s) }
+        dev.hashed += 1
+      }
     }
   }
   img.append(hs)

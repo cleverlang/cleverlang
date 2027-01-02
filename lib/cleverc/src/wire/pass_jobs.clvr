@@ -23,8 +23,7 @@ data PassOut(val w: Buf<U32>,val names: FlowIndex,val prims: FlowIndex,val primN
   val roots: Buf<U32>,val nodes: U64)
 partial fun passOut(): PassOut = PassOut(Buf<U32>(),flowIndex(256),flowIndex(16),Buf<U32>(),Buf<U32>(),Buf<U32>(),0)
 partial fun PassOut.known(&mut this,x: &Bytes): U32 {
-  var k = this.names.find(x)
-  if (k == 0) { k = this.names.add(x) }
+  val k = this.names.add(x)
   (k-1).truncU32()
 }
 partial fun PassOut.name(&mut this,x: &Bytes) { val k = this.known(x); this.w.push(k) }
@@ -386,12 +385,21 @@ partial fun PassOut.finish(&this,chunk: U64): Buf<U32> {
   out
 }
 suspend fun passWork(a: &CoreArena,xs: &Buf<Func>,next: &Atomic<U64>,done: &Channel<Buf<U32>>) {
+  // The result owns a flat copy. Keep the variable-sized word arrays for
+  // the next chunk, but never carry its name or primitive numbering over.
+  var o = passOut()
   while (true) {
     val lo = next.fetchAdd(PJ_CHUNK)
     if (lo >= xs.len) { return }
-    var o = passOut()
     for (i in lo until mfMin64(lo+PJ_CHUNK,xs.len)) { o.func(a,xs[i]) }
     done.send(o.finish(lo/PJ_CHUNK))
+    o.w.clear()
+    o.origin.clear()
+    o.roots.clear()
+    o.primNames.clear()
+    o.nodes = 0
+    o.names = flowIndex(256)
+    o.prims = flowIndex(16)
   }
 }
 
@@ -489,6 +497,7 @@ partial fun WirePass.take(&mut this,b: Buf<U32>) {
   val roots = r.next()
   val prims = r.next()
   val names = r.next()
+  r.names = Buf<String>.withCapacity(names)
   var p = r.at+names
   for (j in 0u64 until names) {
     val len = r.next()
@@ -519,7 +528,18 @@ partial fun WirePass.take(&mut this,b: Buf<U32>) {
     val col = r.next()
     val form = r.form(head & 127,(head & 128) != 0,here)
     var kids = mpNoKids()
-    for (k in 0u64 until head >> 8) { kids.push(r.next()+base) }
+    val count = head >> 8
+    if (count != 0) {
+      kids.len = count
+      kids.a = (r.next()+base).truncU32()
+      if (count >= 2) { kids.b = (r.next()+base).truncU32() }
+      if (count > 2) {
+        kids.more = Buf<U64>.withCapacity(count)
+        kids.more.push(kids.a.toU64())
+        kids.more.push(kids.b.toU64())
+        for (k in 2u64 until count) { kids.more.push(r.next()+base) }
+      }
+    }
     this.ir.nodes.push(MpNode(ty,MpPos(line,col),form,kids))
   }
 }

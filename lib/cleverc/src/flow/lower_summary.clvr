@@ -260,3 +260,170 @@ partial fun MfLower.cowLet(&mut this,c: &MfEnv,s: &MfStmt,old: MfPoison) {
     }
   }
 }
+
+// Discover call edges in exactly the preorder of cowVisit. The borrowed
+// source arena stays pinned for the scope. Only function IDs cross tasks.
+partial fun cowEdges(p: &MfEnv,next: &Atomic<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  var walk = SeedWalk(false,Buf<U64>(),flowIndex(0),Buf<U64>())
+  val n = p.core.program.funcs.len
+  while (true) {
+    val lo = next.fetchAdd(16)
+    if (lo >= n) { return out }
+    for (j in lo until mfMin64(lo+16,n)) {
+      if (!p.core.program.funcs[j].body.present) { continue }
+      walk.calls.clear()
+      walk.expr(p.src,p.core.program.funcs[j].body.id)
+      out.push(j)
+      val at = out.len
+      out.push(0)
+      for (k in 0u64 until walk.calls.len) {
+        val z = p.callee(walk.calls[k])
+        if (z != 0) { out.push(z-1) }
+      }
+      out[at] = out.len-at-1
+    }
+  }
+  out
+}
+
+data CowPlan(val seen: Bytes,val rank: Buf<U64>,val levels: Buf<Buf<U64>>)
+// A DFS backedge sees the original unknown summary. Give every other
+// callee a strictly earlier level. Ties are independent, including self calls.
+partial fun CowPlan.visit(&mut this,calls: &Buf<Buf<U64>>,j: U64) {
+  if (this.seen[j] != 0) { return }
+  this.seen[j] = 1
+  var level = 0u64
+  for (q in 0u64 until calls[j].len) {
+    val k = calls[j][q]
+    this.visit(calls,k)
+    if (this.rank[k] > level) { level = this.rank[k] }
+  }
+  this.rank[j] = level+1
+  if (this.levels.len == level) { this.levels.push(Buf<U64>()) }
+  this.levels[level].push(j)
+}
+
+partial fun putCowPaths(b: &mut Buf<U8>,paths: &Buf<Buf<Bytes>>) {
+  putNat(b,paths.len)
+  for (k in 0u64 until paths.len) { putStrings(b,paths[k]) }
+}
+partial fun putCowResult(b: &mut Buf<U8>,sum: &MfCowSum) {
+  putBool(b,sum.top)
+  if (!sum.top) { putCowPaths(b,sum.kills); putCowPaths(b,sum.est) }
+}
+partial fun FReader.cowPaths(&mut this): Buf<Buf<Bytes>> {
+  val n = this.readCount()
+  var paths = Buf<Buf<Bytes>>.withCapacity(n)
+  for (k in 0u64 until n) { paths.push(this.readStrings()) }
+  paths
+}
+partial fun FReader.cowResult(&mut this): MfCowSum {
+  if (this.readBool()) { return mfCowUnknown() }
+  val kills = this.cowPaths()
+  MfCowSum(false,kills,this.cowPaths())
+}
+
+// The summary walk only needs parameter names and modes, types and the
+// name index. Leave layouts, literals, clauses and unreferenced headers behind.
+partial fun cowEnv(p: &MfEnv): MfEnv {
+  var core = MfCore(ownProgram(),Buf<MfTy>(),Buf<MfLabels>(),Buf<MfValue>(),Buf<MfExpr>(),Buf<MfPlace>(),Buf<MfStmt>())
+  for (j in 0u64 until p.core.types.len) { core.types.push(ownTy(p.core.types[j])) }
+  val n = p.core.program.funcs.len
+  core.program.funcs = Buf<MfFunc>.withCapacity(n)
+  val none = ownNoFunc()
+  var sums = Buf<MfCowSum>.withCapacity(n)
+  for (j in 0u64 until n) { core.program.funcs.push(none.share()); sums.push(mfCowUnknown()) }
+  MfEnv(core,Buf<MfLayout>(),MfTables(Buf<U64>(),Buf<U64>()),Buf<Bytes>(),ownIndex(p.funcs),flowIndex(0),
+    mfLowerOptions(),sums,Buf<U64>())
+}
+partial fun MfEnv.cowParams(&mut this,p: &MfEnv,j: U64) {
+  if (this.core.program.funcs[j].params.len != 0) { return }
+  for (q in 0u64 until p.core.program.funcs[j].params.len) {
+    this.core.program.funcs[j].params.push(MfParam(p.core.program.funcs[j].params[q].pos,
+      lcopy(p.core.program.funcs[j].params[q].name),p.core.program.funcs[j].params[q].ty,
+      p.core.program.funcs[j].params[q].mode,p.core.program.funcs[j].params[q].labels))
+  }
+}
+suspend fun cowWork(p: &MfEnv,calls: &Buf<Buf<U64>>,todo: &Channel<Bytes>,done: &Channel<Bytes>) {
+  var c = cowEnv(p)
+  while (true) {
+    val task = todo.receive()
+    if (task.len == 0) { return }
+    var r = mfReader(task)
+    var out = Bytes()
+    while (r.pos[0] < r.bytes.len) {
+      val j = r.readNat()
+      for (q in 0u64 until calls[j].len) {
+        val k = calls[j][q]
+        c.cowParams(p,k)
+        c.cowSums[k] = r.cowResult()
+      }
+      c.cowParams(p,j)
+      var f = c.core.program.funcs[j].share()
+      val id = c.core.takeExpr(p.src,p.core.program.funcs[j].body.id)
+      f.body = MfOption(true,id)
+      putNat(out,j)
+      putCowResult(out,c.cowSummary(f))
+      c.core.exprs.clear()
+      c.core.places.clear()
+      c.core.stmts.clear()
+    }
+    done.send(out)
+  }
+}
+suspend fun cowJobs(c: &mut MfEnv,width: U64): Buf<Buf<U64>> {
+  val p = c.share()
+  val n = p.core.program.funcs.len
+  var calls = Buf<Buf<U64>>.withCapacity(n)
+  var sums = Buf<MfCowSum>.withCapacity(n)
+  for (j in 0u64 until n) { calls.push(Buf<U64>()); sums.push(mfCowUnknown()) }
+  val next = Atomic<U64>(0)
+  scope {
+    val edges = Channel<Buf<U64>>(width)
+    for (w in 0u64 until width) { spawn { val part = cowEdges(p,next); edges.send(part) } }
+    for (w in 0u64 until width) {
+      val part = edges.receive()
+      var at = 0u64
+      while (at < part.len) {
+        val j = part[at]
+        val count = part[at+1]
+        at += 2
+        calls[j] = part.sub(at,count).toBuf()
+        at += count
+      }
+    }
+  }
+  var plan = CowPlan(Bytes.zeros(n),Buf<U64>.zeros(n),Buf<Buf<U64>>())
+  for (j in 0u64 until n) { plan.visit(calls,j) }
+  scope {
+    val todo = Channel<Bytes>(n+width)
+    val done = Channel<Bytes>(n+width)
+    for (w in 0u64 until width) { spawn { cowWork(p,calls,todo,done) } }
+    for (level in 0u64 until plan.levels.len) {
+      val fs = plan.levels[level].share()
+      val grain = mfMin64(8,1+fs.len/(2*width))
+      var batches = 0u64
+      for (i in 0u64 until (fs.len+grain-1)/grain) {
+        var task = Bytes()
+        for (k in i*grain until mfMin64(fs.len,(i+1)*grain)) {
+          val j = fs[k]
+          if (!p.core.program.funcs[j].body.present || p.core.program.funcs[j].isSuspend || p.core.program.funcs[j].isExtern) { continue }
+          putNat(task,j)
+          for (q in 0u64 until calls[j].len) { putCowResult(task,sums[calls[j][q]]) }
+        }
+        if (task.len != 0) { todo.send(task); batches += 1 }
+      }
+      for (k in 0u64 until batches) {
+        var r = mfReader(done.receive())
+        while (r.pos[0] < r.bytes.len) {
+          val j = r.readNat()
+          sums[j] = r.cowResult()
+        }
+      }
+    }
+    for (w in 0u64 until width) { todo.send(Bytes()) }
+  }
+  c.cowSums = sums
+  calls
+}
