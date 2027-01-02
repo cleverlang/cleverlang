@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.5" src="https://img.shields.io/badge/version-0.5.0-ff7a1f?style=flat-square">
+  <img alt="version 0.5.1" src="https://img.shields.io/badge/version-0.5.1-ff7a1f?style=flat-square">
   <img alt="license Apache-2.0 WITH LLVM-exception" src="https://img.shields.io/badge/license-Apache--2.0_WITH_LLVM--exception-ff4fa0?style=flat-square">
   <img alt="proofs checked by Lean 4.34" src="https://img.shields.io/badge/proofs-Lean_4.34-2bd47d?style=flat-square">
   <img alt="self-hosted zero-LLVM compiler" src="https://img.shields.io/badge/self--hosted-zero_LLVM-3b82f6?style=flat-square">
@@ -24,7 +24,7 @@
 
 **Agents write code faster than anyone can review. CleverLang is a fast systems language with formal verification and a self-hosted zero-LLVM compiler built in.**
 
-Next to a function you, or your agent, write a `law`: what the function must do. The compiler either proves it for every input (checked by Lean 4) or hands back the exact minimal counterexample that breaks it, so the agent can fix the code before anyone reads it. CleverLang reads like Kotlin, is memory-safe without lifetime annotations, compiles itself in **3.10 seconds with zero LLVM**, beats LLVM by **18–19% geomean** on native runtime benchmarks, and targets native ARM64/x86-64, WebAssembly, JavaScript, WGSL/Metal/CUDA GPU kernels, bare metal, and Lean 4 from one source.
+Next to a function you, or your agent, write a `law`: what the function must do. The compiler either proves it for every input (natively via the built-in SuperProver with checked binary LRAT certificates, or via Lean 4) or hands back the exact minimal counterexample that breaks it, so the agent can fix the code before anyone reads it. CleverLang reads like Kotlin, is memory-safe without lifetime annotations, compiles itself in **1.56 seconds (`-O2`) / 0.89 seconds (`--dev`) with zero LLVM**, beats explicit `-O3` LLVM on both the **23-program core suite (`0.96×`)** and **20 real-world applications (`0.982×`)**, and targets native ARM64/x86-64, WebAssembly, JavaScript, WGSL/Metal/CUDA GPU kernels, bare metal, and Lean 4 from one source.
 
 > **CleverLang 0.5** is pre-1.0 software. The self-hosted compiler, NatIR backend, standard library, and verification tools are tested and used to build real systems (post-quantum crypto, TLS 1.3, compilers, GPU shaders), though some interfaces may still evolve before 1.0.
 
@@ -149,7 +149,7 @@ On macOS (Apple silicon) and Linux (x86-64 and ARM64):
 curl -fsSL https://pkg.cleverlang.org/install.sh | sh
 ```
 
-*(Also mirrored at `https://cleverlang.org/install.sh` and [GitHub Releases](https://github.com/cleverlang/cleverlang/releases/tag/v0.5.0). Already installed? Run `clever toolchain update`, or pin a specific version with `CLEVER_VERSION=0.5.0`.)*
+*(Also mirrored at `https://cleverlang.org/install.sh` and [GitHub Releases](https://github.com/cleverlang/cleverlang/releases/tag/v0.5.1). Already installed? Run `clever toolchain update`, or pin a specific version with `CLEVER_VERSION=0.5.1`.)*
 
 The installer is itself a CleverLang program running inside the kernel sandbox: files under `~/.clever` only, no network, no child processes. It installs **`bin/clever`** (the self-hosted zero-LLVM native compiler, with `bin/cleverc` routed to it) alongside **`libexec/clever-lean`** (the Lean 4.34 trust root for `clever prove`, `clever gate`, `clever test`, and GPU/C backends), verifies every SHA-256 checksum before unpacking, and offers to install Lean via elan if you want `clever prove`. Native executables via NatIR require **zero LLVM and zero C compiler**.
 
