@@ -67,6 +67,7 @@ partial fun Isel.prepWide(&mut this, m: &M, bs: &Buf<U32>) {
           if (!(t == T_I64 && this.prepMask(m, i))) { this.prepField(m, i, t) }
         } else if (t == T_I64 && (op == O_MUL || op == O_ADD || op == O_SUB)) { this.prepWiden(m, i, op) }
         else if (op == O_EXTRACT) { this.prepLane(m, i, t) }
+        else if (op == O_BITCAST && (t == T_F32 || t == T_F64)) { this.prepFpBack(m, i, t) }
       }
       i = m.iNext[ii]
     }
@@ -509,4 +510,61 @@ partial fun spreadLane(v: U64, t: U8): U64 {
     b = b * 2u64
   }
   w
+}
+
+// A same-block cast back to FP supplies a destination for an integer select.
+// Reuse that destination in subsequent selects, including when the original
+// bits also feed integer users. Only bypass casts with exactly matching widths.
+const FU_FPSEL: U8 = 15u8  // pat -> (FP destination, left, right, FP use count)
+const FU_FPBACK: U8 = 16u8 // pat -> FP source of a redundant round trip
+
+partial fun Isel.fpSource(&this, m: &M, v: U32, at: U32, ft: U8): U32 {
+  val vi = v.toU64()
+  val l = m.li(vi)
+  if (m.iBlk[vi] != m.iBlk[at.toU64()]) { return NONE }
+  if (this.fused[l] == FU_FPSEL) { return this.pats[this.pat[l].toU64()] }
+  if (m.iOp[vi] == O_BITCAST && this.fused[l] == 0u8 && m.iTy[m.iA[vi].toU64()] == ft) { return m.iA[vi] }
+  NONE
+}
+
+partial fun Isel.fpUse(&mut this, m: &M, v: U32) {
+  val l = m.li(v.toU64())
+  if (this.fused[l] == FU_FPSEL) {
+    val q = this.pat[l].toU64() + 3u64
+    this.pats[q] = this.pats[q] + 1u32
+  } else {
+    // An unfused FP-to-integer cast has no pattern record. Count only
+    // proven FP users, keeping the original FMOV for any other use.
+    val n = if (this.pat[l] == NONE) 1u32 else this.pat[l] + 1u32
+    this.pat[l] = n
+    if (n == this.uses[l]) { this.absorb(m, v) }
+  }
+}
+
+partial fun Isel.prepFpBack(&mut this, m: &M, i: U32, ft: U8) {
+  val v = m.iA[i.toU64()]
+  val vi = v.toU64()
+  if (m.iTy[vi] != (if (ft == T_F32) T_I32 else T_I64) || m.iBlk[vi] != m.iBlk[i.toU64()]) { return }
+  val src = this.fpSource(m, v, i, ft)
+  if (src != NONE) {
+    this.fpUse(m, v)
+    this.fused[m.li(i.toU64())] = FU_FPBACK
+    this.pat[m.li(i.toU64())] = src
+    return
+  }
+  if (m.iOp[vi] != O_SELECT || this.fused[m.li(vi)] != 0u8) { return }
+  val b = m.iB[vi]
+  val c = m.iC[vi]
+  val x = this.fpSource(m, b, v, ft)
+  val y = this.fpSource(m, c, v, ft)
+  if (x == NONE || y == NONE) { return }
+  this.fpUse(m, b)
+  this.fpUse(m, c)
+  this.fused[m.li(vi)] = FU_FPSEL
+  this.pat[m.li(vi)] = this.pats.len.truncU32()
+  this.pats.push(i)
+  this.pats.push(x)
+  this.pats.push(y)
+  this.pats.push(1u32)
+  this.absorb(m, i)
 }
