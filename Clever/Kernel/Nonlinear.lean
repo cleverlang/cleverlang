@@ -269,16 +269,22 @@ theorem checkNlBranch_sound (A : Env) (b : Branch) (c : NlBranch) (hwf : b.wf) (
 
 /-- Check a `nlinarith` certificate for `claim`. -/
 def checkNonlinear (claim : Tm .bool) (cert : NlCert) : Bool :=
-  checkNlBranches (negBranches claim) cert
+  let c := liftIteConj 2048 8 claim
+  if negBranchCountUpTo cert.length c > cert.length then false
+  else checkNlBranches (negBranchesCore c) cert
 
 /-- Soundness of `checkNonlinear`: an accepted certificate proves `Valid claim`. -/
 theorem checkNonlinear_sound (claim : Tm .bool) (cert : NlCert)
     (h : checkNonlinear claim cert = true) : Valid claim := by
   intro A
   exact Classical.byContradiction fun hne => by
-    obtain ⟨b, hb, hwf, hsat⟩ := negBranches_complete claim A hne
-    obtain ⟨c, hc⟩ := checkNlBranches_sound (negBranches claim) cert h b hb
-    exact checkNlBranch_sound A b c hwf hsat hc
+    unfold checkNonlinear at h
+    dsimp only at h
+    split at h
+    · cases h
+    · obtain ⟨b, hb, hwf, hsat⟩ := negBranches_complete claim A hne
+      obtain ⟨c, hc⟩ := checkNlBranches_sound (negBranches claim) cert h b hb
+      exact checkNlBranch_sound A b c hwf hsat hc
 
 /-! ## The single rules, stated on their own (audited by `tests/kernel/audit.lean`) -/
 

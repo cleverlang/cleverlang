@@ -21,7 +21,7 @@ import Clever.Proof.ViaLean
 namespace Clever.Cli.Core
 
 def usage : List String :=
-  ["clever prove F [-o F.proofs.json] [--cache DIR] [--verify M] [--via lean] [--incremental] [--all-deps] [--strict]",
+  ["clever prove F [-o F.proofs.json] [--cache DIR] [--jobs N] [--verify M] [--via lean] [--incremental] [--all-deps] [--strict]",
    "    --all-deps  also prove the impl laws of the prelude and of dependencies (std included); by default only F's package's laws are proven",
    "    --strict    exit 4 unless every law in scope is proven (by default only a failed law does that, not an unproven one)"]
 
@@ -37,23 +37,31 @@ def dispatch (argv : List String) : Option (IO UInt32) :=
   | "prove" :: rest =>
     let (out, rest) := takeOpt "-o" rest
     let (cache, rest) := takeOpt "--cache" rest
+    let (jobsStr, rest) := takeOpt "--jobs" rest
     let (verify, rest) := takeOpt "--verify" rest
     let (via, rest) := takeOpt "--via" rest
+    let jobs? : Option (Option Nat) := match jobsStr with
+      | none => some none
+      | some s => match s.toNat? with
+        | some n => if n ≥ 1 then some (some n) else none
+        | none => none
     let inc := rest.contains "--incremental"
     let allDeps := rest.contains "--all-deps"
     let strict := rest.contains "--strict"
     let rest := rest.filter fun a => a != "--incremental" && a != "--all-deps" && a != "--strict"
     -- what `--incremental` shows licenses nothing: no manifest, no check of one
     if inc && (out.isSome || verify.isSome || via.isSome) then none else
-    match rest, via with
-    | [file], none => some do
+    match jobs?, rest, via with
+    | some j, [file], none => some do
+      if let some n := j then Proof.setProveJobs n
       -- a package directory: every module's laws (one run per file that states one)
       if (← System.FilePath.isDir file) && out.isNone && verify.isNone then
         Proof.cmdProveDir file fun f => Proof.cmdProve f none cache none (incremental := inc) (allDeps := allDeps) (strict := strict)
       else Proof.cmdProve file out cache verify (incremental := inc) (allDeps := allDeps) (strict := strict)
-    | [file], some "lean" =>
-      some (Proof.cmdProve file out cache verify Proof.ViaLean.report (allDeps := allDeps) (strict := strict))
-    | _, _ => none
+    | some j, [file], some "lean" => some do
+      if let some n := j then Proof.setProveJobs n
+      Proof.cmdProve file out cache verify Proof.ViaLean.report (allDeps := allDeps) (strict := strict)
+    | _, _, _ => none
   | _ => none
 
 end Clever.Cli.Core
