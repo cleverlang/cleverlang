@@ -68,12 +68,14 @@ data TplCtx(val extra: Buf<Param>,
   val checkOnly: Bool,
   val name: Bytes)
 
-data NamedLocal(val name: Bytes, val local: Local)
-data NamePos(val name: Bytes, val pos: Pos)
+// Large lexical scopes are binary runs, newest first within each run.
+// The oldest entry carries the number of earlier runs in the same scope.
+data NamedLocal(val name: Bytes, val local: Local, val prior: U64 = 0, val ix: NameIndex? = null)
+data NamePos(val name: Bytes, val pos: Pos, val insertion: U64 = 0)
 data NamedNarrow(val name: Bytes, val narrow: Narrow)
 data NamedConst(val name: Bytes, val c: Const)
 data FState(val scopes: Buf<Buf<NamedLocal>>,
-  val used: Buf<Bytes>,
+  val used: NameIndex,
   val counter: U64,
   val ranges: Buf<NamedRange>,
   val ret: U64?,
@@ -103,7 +105,7 @@ data FState(val scopes: Buf<Buf<NamedLocal>>,
   // the number of the next lambda: an edit above one renames none
   val lamNext: U64 = 0,
   // the function comes from a prelude of a script
-  val inPrelude: Bool = false)
+  val inPrelude: Bool = false, val collectCalls: Bool = false)
 
 data FunSig(val params: Buf<Param>, val ret: U64, val tparams: Buf<Bytes>, val retLabels: U64)
 
@@ -157,13 +159,13 @@ data St(val fieldRecv: Bool,
   val extraLoopHints: Buf<LoopHint>,
   val hiddenErrs: Buf<PosAlias>,
   val aliasSrc: Buf<PosAlias>,
-  val platform: Platform)
+  val platform: Platform, val aliasSlots: Buf<U64> = Buf<U64>())
 
 fun emptyFState(): FState {
   var scopes = Buf<Buf<NamedLocal>>()
   scopes.push(Buf<NamedLocal>())
   FState(scopes,
-    Buf<Bytes>(),
+    nameIndex(),
     0u64,
     Buf<NamedRange>(),
     null,
@@ -346,6 +348,35 @@ fun aliasLookup(xs: &Buf<PosAlias>, p: Pos, n: &Bytes): Bytes? {
   }
   null
 }
+// Positions are immutable for an elaboration job. Probe in source table
+// order so duplicate keys resolve to the same first alias as aliasLookup.
+fun aliasHash(p: Pos): U64 = (p.line *% 2654435761u64) ^ (p.col *% 16777619u64)
+partial fun St.indexAliases(&mut this) {
+  if (this.aliasSrc.len < 16 || this.aliasSlots.len != 0) { return }
+  var size = 32u64
+  while (size < this.aliasSrc.len*2) { size *= 2 }
+  var slots = Buf<U64>.zeros(size)
+  for (i in 0u64 until this.aliasSrc.len) {
+    var k = aliasHash(this.aliasSrc[i].pos) & (size-1)
+    for (j in 0u64 until size) {
+      if (slots[k] == 0) { slots[k] = i+1; break }
+      k = (k+1) & (size-1)
+    }
+  }
+  this.aliasSlots = slots
+}
+fun St.localAlias(&this,p: Pos,n: &Bytes): Bytes? {
+  if (this.aliasSlots.len == 0) { return aliasLookup(this.aliasSrc,p,n) }
+  val mask = this.aliasSlots.len-1
+  var k = aliasHash(p) & mask
+  for (j in 0u64 until this.aliasSlots.len) {
+    val z = this.aliasSlots[k]
+    if (z == 0) { return null }
+    if (this.aliasSrc[z-1].pos == p && coreEq(this.aliasSrc[z-1].name,n)) { return Some(this.aliasSrc[z-1].text.share()) }
+    k = (k+1) & mask
+  }
+  null
+}
 fun St.hiddenErr(&this, p: Pos, n: &Bytes): Bytes? = aliasLookup(this.hiddenErrs,p,n)
 fun St.unknownVar(&this, p: Pos, n: &Bytes): Bytes {
   if (coreContains(this.f.poisoned,n)) { return b"\x1fpoisoned" }
@@ -375,21 +406,62 @@ partial fun FState.freshFrom(&mut this, base: &Bytes): Bytes {
   while (true) {
     this.counter = this.counter + 1u64
     n = coreEnclose(base,b"'",coreNat(this.counter))
-    if (!coreContains(this.used,n)) { break }
+    if (!this.used.has(n)) { break }
   }
-  this.used = corePrepend(n.share(),this.used)
+  this.used.add(n.share())
   n
 }
 partial fun FState.freshName(&mut this, base: &Bytes): Bytes {
-  if (coreContains(this.used,base)) { return this.freshFrom(base) }
+  if (this.used.has(base)) { return this.freshFrom(base) }
   val n = corePart(base,0u64,base.len)
-  this.used = corePrepend(n.share(),this.used)
+  this.used.add(n.share())
   n
 }
 partial fun FState.freshTemp(&mut this): Bytes = this.freshFrom(b"tmp")
 fun FState.pushScope(&mut this) { this.scopes.push(Buf<NamedLocal>()) }
+fun FState.scopeBase(&this): U64 {
+  val k = this.scopes.len-1
+  val n = this.scopes[k].len
+  if (n == 0) k else k-this.scopes[k][n-1].prior
+}
 fun FState.popScope(&mut this) {
-  if (this.scopes.len != 0u64) { this.scopes.truncate(this.scopes.len-1u64) }
+  if (this.scopes.len != 0) { val base = this.scopeBase(); this.scopes.truncate(base) }
+}
+// Only merge equal-sized runs. The order observed by localNames (including
+// ties in spelling suggestions) is identical to a newest-first list.
+fun FState.pushLocal(&mut this,x: NamedLocal) {
+  val base = this.scopeBase()
+  var run = Buf<NamedLocal>()
+  run.push(x)
+  for (j in base until this.scopes.len) {
+    val top = this.scopes.len-1
+    if (this.scopes[top].len != 0 && this.scopes[top].len != run.len) { break }
+    run[run.len-1].ix = null
+    run.append(this.scopes[top])
+    this.scopes.truncate(top)
+  }
+  val last = run.len-1
+  run[last].prior = this.scopes.len-base
+  if (run.len >= 16) {
+    var ix = nameIndex()
+    for (j in 0u64 until run.len) { ix.add(run[j].name.share()) }
+    run[last].ix = Some(ix)
+  }
+  this.scopes.push(run)
+}
+fun findLocal(run: &Buf<NamedLocal>,n: &Bytes): Local? {
+  if (run.len == 0) { return null }
+  val ix = run[run.len-1].ix.share()
+  // String views can be inserted directly at the front of an existing run.
+  if (ix != null && ix.names.len == run.len) {
+    val z = ix.find(n)
+    if (z == 0) { return null }
+    return Some(run[z-1].local.share())
+  }
+  for (i in 0u64 until run.len) {
+    if (coreEq(run[i].name,n)) { return Some(run[i].local.share()) }
+  }
+  null
 }
 fun St.recordIx(&mut this, e: IndexEntry) {
   val ix = this.index.share()
@@ -402,9 +474,8 @@ fun St.recordIx(&mut this, e: IndexEntry) {
 fun FState.lookupScoped(&this,n: &Bytes): Local? {
   for (j in 0u64 until this.scopes.len) {
     val k = this.scopes.len - 1u64 - j
-    for (i in 0u64 until this.scopes[k].len) {
-      if (coreEq(this.scopes[k][i].name,n)) { return Some(this.scopes[k][i].local.share()) }
-    }
+    val l = findLocal(this.scopes[k],n)
+    if (l != null) { return Some(l.share()) }
   }
   null
 }
@@ -422,7 +493,7 @@ fun FState.lookupLocal(&this,n: &Bytes): Local? {
   null
 }
 fun St.lookupLocalAt(&this,p: Pos,n: &Bytes): Local? {
-  val src = aliasLookup(this.aliasSrc,p,n)
+  val src = this.localAlias(p,n)
   if (src != null) {
     if (coreEq(src,b"it") || coreEq(src,b"this")) { return this.f.lookupScoped(src) }
     return null
@@ -597,9 +668,8 @@ partial fun St.bindLocal(&mut this,sx: &SyntaxArena,pool: &TypePool,p: Pos,n: &B
     ty: U64,kind: LocalKind): Result<Local,Bytes> {
   val k = if (kind == LocalKind.Val && this.isCapBinding(sx,pool,ty)) LocalKind.Var else kind
   if (this.f.scopes.len == 0u64) { this.f.pushScope() }
-  val top = this.f.scopes.len - 1u64
-  for (i in 0u64 until this.f.scopes[top].len) {
-    if (coreEq(this.f.scopes[top][i].name,n)) { return Err(p.errorAt(coreEnclose(b"`",n,b"` is already declared in this scope"))) }
+  for (i in this.f.scopeBase() until this.f.scopes.len) {
+    if (findLocal(this.f.scopes[i],n) != null) { return Err(p.errorAt(coreEnclose(b"`",n,b"` is already declared in this scope"))) }
   }
   if (k == LocalKind.Val && p.line != 0u64) {
     val outer = this.f.lookupScoped(n)
@@ -618,7 +688,7 @@ partial fun St.bindLocal(&mut this,sx: &SyntaxArena,pool: &TypePool,p: Pos,n: &B
   }
   val l = Local(u,ty,k,p)
   val pair = NamedLocal(corePart(n,0u64,n.len),l.share())
-  this.f.scopes[top] = corePrepend(pair,this.f.scopes[top])
+  this.f.pushLocal(pair)
   Ok(l)
 }
 

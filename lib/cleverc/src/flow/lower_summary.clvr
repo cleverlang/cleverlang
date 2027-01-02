@@ -112,12 +112,18 @@ partial fun MfEnv.cowSummary(&this,f: &MfFunc): MfCowSum {
   if (k.top) { return mfCowUnknown() }
   var sum = MfCowSum(false,Buf<Buf<Bytes>>(),Buf<Buf<Bytes>>())
   var bound = Buf<Bytes>()
-  for (j in 0u64 until k.keys.len) {
+  var hasMut = false
+  for (q in 0u64 until f.params.len) { if (f.params[q].mode is MfBorrowMode.RefMut) { hasMut = true } }
+  for (i in 0u64 until k.keys.len) {
+    val j = k.keys.len-1-i
+    if (!k.active(j)) { continue }
     if (k.keys[j].len == 1) { bound.push(k.keys[j][0].share()) }
     for (q in 0u64 until f.params.len) {
       if (!(f.params[q].mode is MfBorrowMode.Own) && feq(k.keys[j][0],f.params[q].name)) { sum.kills.push(k.keys[j].share()); break }
     }
   }
+  // Only RefMut parameters can escape in sum.est.
+  if (!hasMut) { return sum }
   val body = this.core.exprs[f.body.id].share()
   if (body is MfExpr.Block) {
     var est = Buf<Buf<Bytes>>()
@@ -131,7 +137,7 @@ partial fun MfEnv.cowSummary(&this,f: &MfFunc): MfCowSum {
       var next = Buf<Buf<Bytes>>()
       for (q in 0u64 until est.len) { if (!ks.hits(est[q])) { next.push(est[q].share()) } }
       est = next
-      if (this.core.cowRet(id,stmt)) {
+      if ((!capped || cap.len != 0) && this.core.cowRet(id,stmt)) {
         if (!capped) { cap = est.share(); capped = true }
         else {
           var common = Buf<Buf<Bytes>>()
@@ -139,6 +145,7 @@ partial fun MfEnv.cowSummary(&this,f: &MfFunc): MfCowSum {
           cap = common
         }
       }
+      if (capped && cap.len == 0) { return sum }
       if (stmt) {
         val adds = this.cowAdds(this.core.stmts[id])
         for (q in 0u64 until adds.len) { if (!ks.hits(adds[q]) && !mfContainsKey(est,adds[q])) { est.push(adds[q].share()) } }
@@ -162,6 +169,27 @@ partial fun MfEnv.cowVisit(&mut this,j: U64,seen: &mut Buf<U8>) {
   if (known != 0) {
     val sum = this.opts.known.cow[known-1].share()
     this.cowSums[j] = sum
+    return
+  }
+  if (this.lazy && f.body.present) {
+    // Discover callees directly in source preorder, just like walkExpr.
+    // The temporary lowering arena is empty across recursive visits.
+    var w = SeedWalk(false,Buf<U64>(),flowIndex(0),Buf<U64>())
+    w.expr(this.src,f.body.id)
+    for (q in 0u64 until w.calls.len) {
+      val z = this.callee(w.calls[q])
+      if (z != 0) { this.cowVisit(z-1,seen) }
+    }
+    if (f.isSuspend || f.isExtern) { return }
+    var local = f.share()
+    val src = this.src.share()
+    val e = this.core.takeExpr(src,f.body.id)
+    local.body = MfOption(true,e)
+    val result = this.cowSummary(local)
+    this.cowSums[j] = result
+    this.core.exprs.clear()
+    this.core.stmts.clear()
+    this.core.places.clear()
     return
   }
   if (f.body.present) {
@@ -191,10 +219,7 @@ partial fun MfLower.cowKnown(&this,key: &Buf<Bytes>): Bool =
 partial fun MfLower.cowAdd(&mut this,key: &Buf<Bytes>) {
   if (key.len == 0 || !this.cowOn || this.st.ghost || this.parUniqueBufs || !this.poison.present || this.poison.kill.hits(key)) { return }
   if (!mfContainsKey(this.st.cowFacts,key)) {
-    var facts = Buf<Buf<Bytes>>()
-    facts.push(key.share())
-    facts.append(this.st.cowFacts)
-    this.st.cowFacts = facts
+    this.st.cowFacts.push(key.share())
   }
 }
 partial fun MfLower.cowScope(&mut this,kill: MfCowKill) {
