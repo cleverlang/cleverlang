@@ -94,8 +94,10 @@ def proveNlBranch? (b : Branch) (lim : Clever.Flow.Linear.Limits := {}) : Option
   return none
 
 /-- Search for an `nlinarith` certificate refuting every negated branch of `claim`. -/
-def proveNonlinear? (claim : Tm .bool) (lim : Clever.Flow.Linear.Limits := {}) : Option NlCert := do
-  let certs ← (negBranches claim).mapM fun b => proveNlBranch? b lim
+def proveNonlinear? (claim : Tm .bool) (lim : Clever.Flow.Linear.Limits := {})
+    (maxBranches : Nat := defaultMaxLinearBranches) : Option NlCert := do
+  let bs ← negBranchesBounded? 4096 maxBranches claim
+  let certs ← bs.mapM fun b => proveNlBranch? b lim
   if checkNonlinear claim certs then some certs else none
 
 end Clever.Proof.Tactic

@@ -370,16 +370,16 @@ private def fastBV? (g : Tm .bool) : Option Proof := do
       else
         let wrap (p : Proof) : Proof := if g' == g then p else .simp g p
         if !hasBitwiseOp g' then
-          match proveLinear? g' { elim := 48, rows := 3000 } with
+          match proveLinear? g' { elim := 48, rows := 3000 } 64 with
           | some cert => some (wrap (.linear g' cert))
           | none =>
             if hasNonlinearOp g' then
-              match proveNonlinear? g' { elim := 48, rows := 3000 } with
+              match proveNonlinear? g' { elim := 48, rows := 3000 } 64 with
               | some cert => some (wrap (.nlinear g' cert))
               | none => none
             else none
         else
-          match proveLinear? g' { elim := 24, rows := 600 } with
+          match proveLinear? g' { elim := 24, rows := 600 } 64 with
           | some cert => some (wrap (.linear g' cert))
           | none => none
 

@@ -37,7 +37,7 @@ open Clever.Trust
 open Clever.Tools
 
 def usage : List String :=
-  ["clever gate F [-o receipt.json] [--json] [--declassify FILE] [--write-declassify] [--caps FILE] [--write-caps] [--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]"]
+  ["clever gate F [-o receipt.json] [--json] [--declassify FILE] [--write-declassify] [--caps FILE] [--write-caps] [--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--jobs N] [--stamp]"]
 
 /-- The checks, in the order they run. -/
 def checkIds : List String :=
@@ -87,6 +87,7 @@ structure Opts where
   allow    : List String := []
   route    : String := "c"
   cache    : Option String := none
+  jobs     : Option Nat := none
   stamp    : Bool := false
 
 def compilerVersion : String := "0.4.3"
@@ -453,6 +454,7 @@ def cmdGate (file : String) (o : Opts) : IO UInt32 := do
   unless ["c", "direct"].contains o.route do
     IO.eprintln s!"clever gate: --wasm-route {o.route}: c or direct"
     return 2
+  if let some n := o.jobs then Proof.setProveJobs n
   let src ← try Driver.loadSource file catch x => IO.eprintln s!"clever: cannot read {file}: {x}"; return 2
   let core ← match Driver.frontend src with
     | .ok c => pure c
@@ -525,6 +527,10 @@ partial def parse (o : Opts) : List String → Option (Opts × List String)
     parse { o with allow := o.allow ++ (a.splitOn ",").filter (· != "") } rest
   | "--wasm-route" :: r :: rest => parse { o with route := r } rest
   | "--cache" :: d :: rest => parse { o with cache := some d } rest
+  | "--jobs" :: n :: rest =>
+    match n.toNat? with
+    | some k => if k ≥ 1 then parse { o with jobs := some k } rest else none
+    | none => none
   | "--stamp" :: rest => parse { o with stamp := true } rest
   | a :: rest =>
     if a.startsWith "-" then none

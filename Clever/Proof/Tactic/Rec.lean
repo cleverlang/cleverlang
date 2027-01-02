@@ -657,7 +657,7 @@ private def wordClose (cx : Cx) (g : G)
 def bvClose (cx : Cx) (g : G) : IO (Option Proof) :=
   wordClose cx g fun t => do
     if cx.useLinear then
-      if let some cert := Clever.Kernel.proveLinear? t { elim := 48, rows := 1600 } then
+      if let some cert := Clever.Kernel.proveLinear? t { elim := 48, rows := 1600 } 64 then
         return some (.linear cert)
     return (← cx.bv t).map Proof.bv
 
@@ -665,7 +665,7 @@ def bvClose (cx : Cx) (g : G) : IO (Option Proof) :=
 def boundClose (cx : Cx) (g : G) : IO (Option Proof) :=
   wordClose cx g fun t => do
     if cx.useLinear then
-      if let some cert := Clever.Kernel.proveLinear? t { elim := 48, rows := 1600 } then
+      if let some cert := Clever.Kernel.proveLinear? t { elim := 48, rows := 1600 } 64 then
         return some (.linear cert)
     return (← cx.bv t).map Proof.bv
 
