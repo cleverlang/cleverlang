@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
 """Stress the selective small-patch path's global-address map.
 
-Builds a program with many globals, then edits a single hot function
-(no new globals, no layout change). Verifies:
-  1. The selective patch path completes (`selective=true`).
-  2. The second build's image runs and prints what the edited source says.
-  3. Running the build again is a cache hit and byte-identical to the first.
+Builds a program with many real data globals (Bytes literals, which are
+never folded to immediates), then edits a single hot function without
+adding/removing/resizing any global. Verifies:
+
+  1. The buildFew path ran for the incremental rebuild:
+     * `[pages] selective=true`,
+     * `patch_reloc_sign` (DevMap.patchTime, only set in natFew on success) is > 0,
+     * the .pages tail holds N entries per natExecutableIncr's (len-16-size)/12 parse.
+  2. The second build's image runs and differs from the first.
+  3. Rebuilding v2 at v2 source is a cache hit and byte-identical.
 
 The purpose: the sid -> va lookup inside buildFew was O(G*T); this test
 exercises the map over a non-trivial G to guard against a regression.
 
 Usage: python3 tests/natir/v11_e_incr_globals.py path/to/cleverc [--work DIR]
 """
-import argparse, os, pathlib, platform, re, shutil, subprocess, sys
+import argparse, os, pathlib, platform, re, shutil, struct, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HOST = sys.platform == "darwin" and platform.machine() == "arm64"
 
-PKG = '''package demo
-'''
 
 def globals_block(n):
-    # n const globals: simple 8-byte literal data
-    return "\n".join(f'const K{i}: U64 = {0x1000 + i}u64' for i in range(n))
+    # Real data globals: Bytes literals, never folded to immediates.
+    # Each is a unique 32-byte literal to force a private global and VA.
+    return "\n".join(
+        f'const K{i}: Bytes = b"global_{i:06d}_DATA_FOR_SID_MAP!!"'
+        for i in range(n)
+    )
 
 def helper(ver):
     return f'''
@@ -38,7 +45,9 @@ fun fold(x: U64, n: U64): U64 {{
 '''
 
 def main_src(nglob, ver):
-    sums = " +% ".join(f'K{i}' for i in range(nglob))
+    # Fold the globals into the result so the linker keeps them.
+    # Use a loop that reads k-th byte of k-th global so no global is dead.
+    sums = " +% ".join(f'K{i}[0u64].toU64()' for i in range(nglob))
     return f'''package demo
 import std.io.*
 {globals_block(nglob)}
@@ -104,15 +113,31 @@ def main():
     assert p2.returncode == 0
     log = (W / "v2.log").read_text()
 
-    # The D3 guard: the buildFew path's global map must succeed.
-    # In selective mode the compiler prints "[pages] ... selective=true".
+    # The buildFew path is natFew's success branch; it leaves selective=true AND
+    # sets DevMap.patchTime (printed as [time] patch_reloc_sign). Layout-digest's
+    # patchSlots also sets selective, so both must agree.
     sel = re.search(r"\[pages\].*selective=(true|false)", log)
     assert sel, "no [pages] line: " + log[:1000]
-    assert sel.group(1) == "true", "selective patch failed: " + log[log.find("[pages]"): log.find("[pages]") + 500]
+    assert sel.group(1) == "true", "selective patch failed:\n" + log[log.find("[pages]"): log.find("[pages]") + 500]
+    tm = re.search(r"\[time\] patch_reloc_sign ([0-9.]+) ms", log)
+    assert tm, "no patch_reloc_sign line: " + log[:1500]
+    assert float(tm.group(1)) > 0.0, "patch_reloc_sign was 0 -> buildFew did NOT fire:\n" + log[:2000]
+
+    # Also confirm that the .pages tail carries one (sid, va) per program global,
+    # in the format natExecutableIncr parses at lib/cleverc/src/flow/nat_incr.clvr:380.
+    pages_path = next(iter(cache.glob("*.pages")))
+    b = pages_path.read_bytes()
+    assert len(b) >= 80, "pages file too small"
+    size = struct.unpack_from("<Q", b, len(b) - 16)[0]
+    tail_bytes = len(b) - 16 - size
+    assert tail_bytes % 12 == 0 and tail_bytes > 0, (tail_bytes, len(b), size)
+    entries = tail_bytes // 12
+    # NGLOB Bytes globals + at least one runtime global (@stack, @arg0, ...)
+    assert entries >= NGLOB, f"pages table has {entries} entries, expected >= {NGLOB}"
 
     r2 = run(out)
     assert r2.returncode == 0 and r2.stdout != r1.stdout, "v2 output must differ"
-    print(f"ok  v11_e: selective patch with {NGLOB} globals succeeded", flush=True)
+    print(f"ok  v11_e: buildFew hit with {entries} global entries in .pages (>= {NGLOB})", flush=True)
 
     # v3: rebuild without changing source — cache hit, no rebuild
     p3 = build(CC, src, out, W / "v3.log", cache, rt_cache, toolchain)
