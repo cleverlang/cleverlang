@@ -1600,7 +1600,7 @@ suspend fun buildModuleIncr(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
       val key = x.layoutDigest(m)
       x.dev.layoutKey = key
       val symbols = x.fsid.share()
-      x.dev.layout(o,symbols)
+      x.dev.layout(o,symbols,target)
     }
   }
   if (!selective) { joinAliases(m, o) }
@@ -1645,6 +1645,10 @@ partial fun Incr.layoutDigest(&this,m: &M): U64 {
 
 // Speculate on private buffers so any mismatch can take the ordinary join.
 partial fun Incr.patchSlots(&mut this,m: &mut M,o: &mut Obj,ix: &ShardIndex,parts: &Buf<Buf<U32>>): Bool {
+  val target = m.regs[R_TARGET]
+  val elf = target != 0u64
+  val x64 = target == 1u64
+  val base = if (elf) ELF_BASE else MO_BASE
   val b = this.dev.old.share()
   if (b.len < 64 || this.base == 0 || b.loadLe32(8) >= 20 || b.loadLe64(0) != icSum(b,8)) { return false }
   val n = b.loadLe32(12).toU64()
@@ -1655,14 +1659,25 @@ partial fun Incr.patchSlots(&mut this,m: &mut M,o: &mut Obj,ix: &ShardIndex,part
   val co = b.loadLe64(meta+24)
   val da = b.loadLe64(meta+32)
   val prev = this.dev.prev.share()
-  // SuperBlob header (20), CodeDirectory (88), "clever-nat" and NUL (11).
-  val hashes = sig+%119
-  if (sig > prev.len || co > da || da >= sig || sig-da < MO_PAGE || hashes+32*((sig+4095)/4096) != prev.len || b.loadLe64(b.len-8) != icSum(prev,0)) { return false }
+  // Mach-O: SuperBlob header (20), CodeDirectory (88), "clever-nat" and NUL (11). ELF: no signature.
+  val hashes = if (elf) 0u64 else sig+%119
+  if (elf) {
+    if (sig != prev.len || co > da || da >= sig || sig-da < ELF_PAGE) { return false }
+  } else {
+    if (sig > prev.len || co > da || da >= sig || sig-da < MO_PAGE || hashes+32*((sig+4095)/4096) != prev.len) { return false }
+  }
+  if (b.loadLe64(b.len-8) != icSum(prev,0)) { return false }
   var work = m.share()
   var tmp = o.share()
+  tmp.text.clear()
+  tmp.fixOff.clear()
+  tmp.fixKind.clear()
+  tmp.fixTgt.clear()
   var trial = this.share()
   var next = b.share()
-  val text = textBase(m,o,0)-MO_BASE
+  val textOff = if (elf) 64u64 + 2u64 * 56u64 else textBase(m,o,0)-MO_BASE
+  val stub = if (!elf) 0u64 else if (x64) 32u64 else 20u64
+  val text = textOff+stub
   var slot = text
   var j = 0u64
   var total = slot
@@ -1680,7 +1695,7 @@ partial fun Incr.patchSlots(&mut this,m: &mut M,o: &mut Obj,ix: &ShardIndex,part
     if (j >= n || b.loadLe32(at) != this.fsid[f]) { return false }
     val cap = b.loadLe32(at+4).toU64()
     val used = b.loadLe32(at+8).toU64()
-    if (cap == 0 || cap%64 != 0 || used%4 != 0) { return false }
+    if (cap == 0 || cap%64 != 0 || (!x64 && used%4 != 0)) { return false }
     val part = ix.part[f].toU64()
     if (part == 0) {
       if (used > cap) {
@@ -1691,25 +1706,35 @@ partial fun Incr.patchSlots(&mut this,m: &mut M,o: &mut Obj,ix: &ShardIndex,part
       val p = this.rw(r,IR_CODE).toU64()+5
       if (this.rw(r,p) != 0) { val end = trial.addGlobals(work,r,p,f.truncU32()) }
     } else {
-      val start = tmp.text.len
       val fix = tmp.fixOff.len
       val g0 = work.gOff.len
       joinCode(work,tmp,parts[part-1],ix.at[f])
+      val start = tmp.fnOff[f]
       for (g in g0 until work.gOff.len) { trial.gOwner.push(f.truncU32()) }
       val size = tmp.text.len-start
-      if (size%4 != 0 || size == 0) { return false }
+      if ((!x64 && size%4 != 0) || size == 0) { return false }
       patch32(next,at+8,size)
       var dest = slot
       if (size > cap) {
         dest = tail
         tail += size
         if (tail > co || tail-total > (total-text)/10) { return false }
-        patch32(img,slot,encB(dispImm26(dest-slot)).toU64())
+        if (x64) {
+          img[slot] = 0xE9u8
+          patch32(img,slot+1u64,xRel32(dest,slot+5u64).toU64())
+        } else {
+          patch32(img,slot,encB(dispImm26(dest-slot)).toU64())
+        }
         ranges.push(dest); ranges.push(tail)
       }
       ranges.push(slot); ranges.push(slot+cap)
-      var p = slot+(if (size > cap) 4u64 else size)
-      while (p < slot+cap) { patch32(img,p,0xd4200000); p += 4 }
+      val jumpLen = if (x64) 5u64 else 4u64
+      var p = slot+(if (size > cap) jumpLen else size)
+      if (x64) {
+        while (p < slot+cap) { img[p] = 0xCCu8; p += 1 }
+      } else {
+        while (p < slot+cap) { patch32(img,p,0xd4200000); p += 4 }
+      }
       for (k in 0u64 until size) { img[dest+k] = tmp.text[start+k] }
       for (k in fix until tmp.fixOff.len) { tmp.fixOff[k] = dest+(tmp.fixOff[k]-start) }
     }
@@ -1722,17 +1747,22 @@ partial fun Incr.patchSlots(&mut this,m: &mut M,o: &mut Obj,ix: &ShardIndex,part
   if (tail < oldTail) {
     ranges.push(tail); ranges.push(oldTail)
     var p = tail
-    while (p < oldTail) { patch32(img,p,0xd4200000); p += 4 }
+    if (x64) {
+      while (p < oldTail) { img[p] = 0xCCu8; p += 1 }
+    } else {
+      while (p < oldTail) { patch32(img,p,0xd4200000); p += 4 }
+    }
   }
   for (i in 0u64 until imports) {
     val off = b.loadLe64(meta+40+8*i)
-    if (off != NC_NONE) { tmp.fnOff[i] = text+off }
+    if (off != NC_NONE) { tmp.fnOff[i] = textOff+off }
   }
   layoutData(work,tmp)
   tmp.text = img
   var aliases = work.share()
   joinAliases(aliases,tmp)
-  if (!resolveA64(work,tmp,MO_BASE,MO_BASE+co,MO_BASE+da)) { return false }
+  val resolved = if (x64) resolveX64(work,tmp,base,base+co,base+da) else resolveA64(work,tmp,base,base+co,base+da)
+  if (!resolved) { return false }
   var d = this.dev.share()
   d.selective = true
   d.signature = sig
@@ -1746,15 +1776,18 @@ partial fun Incr.patchSlots(&mut this,m: &mut M,o: &mut Obj,ix: &ShardIndex,part
       if (seen[page] != 0) { continue }
       seen[page] = 1
       val start = page*4096
-      if (!d.samePage(tmp.text,start,start+4096)) {
+      val lim = icLeast(start+4096,sig)
+      if (!d.samePage(tmp.text,start,lim)) {
         d.dirty.push(start)
-        var hash = Bytes()
-        sha256Into(tmp.text,start,4096,hash)
-        for (k in 0u64 until 32u64) { tmp.text[d.hashStart+32*page+k] = hash[k] }
+        if (!elf) {
+          var hash = Bytes()
+          sha256Into(tmp.text,start,lim-start,hash)
+          for (k in 0u64 until 32u64) { tmp.text[d.hashStart+32*page+k] = hash[k] }
+        }
       }
     }
   }
-  d.hashed = d.dirty.len
+  d.hashed = if (elf) 0u64 else d.dirty.len
   d.next = next
   this.dev = d
   this.gOwner = trial.gOwner.share()
@@ -1786,11 +1819,12 @@ partial fun pagesPlaces(x: &mut Incr, m: &M, o: &Obj) {
   val meta = 16+12*next.loadLe32(12).toU64()
   val co = next.loadLe64(meta+24)
   val da = next.loadLe64(meta+32)
+  val base = if (m.regs[R_TARGET] != 0u64) ELF_BASE else MO_BASE
   var w = o.share()
   layoutData(m,w)
   for (j in 0u64 until x.gsid.len) {
     next.pushLe32(x.gsid[j])
-    next.pushLe64(globalVa(m,w,j,MO_BASE+co,MO_BASE+da))
+    next.pushLe64(globalVa(m,w,j,base+co,base+da))
   }
   pagesSeal(next,size)
   x.dev.next = next
@@ -1976,6 +2010,10 @@ suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>
   val ix = indexParts(m,parts)
   t = tick(clk,wall,SW_CODE,t)
   // the map
+  val target = m.regs[R_TARGET]
+  val elf = target != 0u64
+  val x64 = target == 1u64
+  val base = if (elf) ELF_BASE else MO_BASE
   val b = dev.old.share()
   if (b.len < 64 || b.loadLe32(8) >= 20 || b.loadLe64(0) != icSum(b,8)) { return false }
   val n = b.loadLe32(12).toU64()
@@ -1985,14 +2023,19 @@ suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>
   val sig = b.loadLe64(meta+16)
   val co = b.loadLe64(meta+24)
   val da = b.loadLe64(meta+32)
-  val hashes = sig+%119
+  val hashes = if (elf) 0u64 else sig+%119
   val end = dev.prev.len
-  if (sig > end || co > da || da >= sig || sig-da < MO_PAGE || hashes+32*((sig+4095)/4096) != end || end <= IC_CHUNK) { return false }
+  if (elf) {
+    if (sig != end || co > da || da >= sig || sig-da < ELF_PAGE) { return false }
+  } else {
+    if (sig > end || co > da || da >= sig || sig-da < MO_PAGE || hashes+32*((sig+4095)/4096) != end || end <= IC_CHUNK) { return false }
+  }
   var o = newObj()
-  val text = textBase(m,o,0)-MO_BASE
+  val textOff = if (elf) 64u64 + 2u64 * 56u64 else textBase(m,o,0)-MO_BASE
+  val stub = if (!elf) 0u64 else if (x64) 32u64 else 20u64
   var place = Buf<U32>.zeros(m.fName.len)
   for (f in 0u64 until m.fName.len) { o.fnOff.push(NC_NONE); x.fnOf[x.fsid[f].toU64()] = f.truncU32() }
-  var slot = text
+  var slot = textOff+stub
   var spill = 0u64
   for (j in 0u64 until n) {
     val at = 16+12*j
@@ -2006,7 +2049,7 @@ suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>
   if (slot > co) { return false }
   for (i in 0u64 until imports) {
     val off = b.loadLe64(meta+40+8*i)
-    if (off != NC_NONE) { o.fnOff[i] = text+off }
+    if (off != NC_NONE) { o.fnOff[i] = textOff+off }
   }
   val places = o.fnOff.share()
   // the code, and records with it
@@ -2021,14 +2064,14 @@ suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>
     if (part == 0 || place[f] == 0) { return false }
     if (parts[part-1][ix.at[f]+SR_OK] == 0) { return false }
     val at = 16+12*(place[f].toU64()-1)
-    val start = o.text.len
     val fix = o.fixOff.len
     joinCode(m,o,parts[part-1],ix.at[f])
+    val start = o.fnOff[f]
     val size = o.text.len-start
     val cap = b.loadLe32(at+4).toU64()
-    if (m.gOff.len != g0 || size == 0 || size%4 != 0 || size > cap || b.loadLe32(at+8).toU64() > cap) { return false }
+    if (m.gOff.len != g0 || size == 0 || (!x64 && size%4 != 0) || size > cap || b.loadLe32(at+8).toU64() > cap) { return false }
     patch32(next,at+8,size)
-    while (o.text.len < start+cap) { o.text.pushLe32(0xd4200000) }
+    devTraps(o.text,start+cap,x64)
     for (q in fix until o.fixOff.len) { o.fixOff[q] = places[f]+(o.fixOff[q]-start) }
     from.push(start)
     x.encode(m,f,true,parts[part-1],ix.at[f],pre,fresh)
@@ -2036,8 +2079,13 @@ suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>
   for (f in 0u64 until o.fnOff.len) { o.fnOff[f] = places[f] }
   for (q in 0u64 until o.fixOff.len) {
     val kind = o.fixKind[q]
-    if (kind == FX_BL || kind == FX_B || kind == FX_ADRF) { if (o.fnOff[o.fixTgt[q]] == NC_NONE) { return false } }
-    else if (kind != FX_ADRP) { return false }
+    if (x64) {
+      if (kind == FX_REL32 || kind == FX_RIPFN) { if (o.fnOff[o.fixTgt[q]] == NC_NONE) { return false } }
+      else if (kind != FX_RIPLEA) { return false }
+    } else {
+      if (kind == FX_BL || kind == FX_B || kind == FX_ADRF) { if (o.fnOff[o.fixTgt[q]] == NC_NONE) { return false } }
+      else if (kind != FX_ADRP) { return false }
+    }
   }
   // the globals are where the map says (built once: O(G + T) instead of O(G * T)).
   // vaMax is bounded by x.rec.len (valid sid range), which Incr.sid guarantees. A stray
@@ -2062,13 +2110,18 @@ suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>
     val s = x.gsid[g].toU64()
     if (vaHere[s] == 0u8) { return false }
     val va = vaOf[s]
-    if (m.gMut[g] != 0) { o.gMOff[g] = va-%(MO_BASE+da) } else { m.gOff[g] = va-%(MO_BASE+co) }
+    if (m.gMut[g] != 0) { o.gMOff[g] = va-%(base+da) } else { m.gOff[g] = va-%(base+co) }
   }
   var key = 0u64
   val sealed = x.fewSeal(fs,fresh,program,key)
   if (sealed.len == 0) { return false }
-  var terms = icTerms(dev.prev,0,end,jobs)
-  if (icAll(terms) != b.loadLe64(b.len-8)) { return false }
+  var terms = Buf<U64>()
+  if (end > IC_CHUNK) {
+    terms = icTerms(dev.prev,0,end,jobs)
+    if (icAll(terms) != b.loadLe64(b.len-8)) { return false }
+  } else {
+    if (icSum(dev.prev,0) != b.loadLe64(b.len-8)) { return false }
+  }
 
   // Nothing can fail from here on, but for a branch that is too long: then the caller has no image any more
   // and builds one (natExecutableIncr).
@@ -2084,7 +2137,7 @@ suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>
   }
   o.text = img
   img = Bytes()
-  val fits = resolveA64(m,o,MO_BASE,MO_BASE+co,MO_BASE+da)
+  val fits = if (x64) resolveX64(m,o,base,base+co,base+da) else resolveA64(m,o,base,base+co,base+da)
   img = o.text.share()
   o.text = Bytes()
   if (!fits) { return false }
@@ -2100,23 +2153,31 @@ suspend fun buildFew(m: &mut M, opt: U64, jobs: U64, x: &mut Incr, fs: &Buf<U32>
   }
   for (k in 0u64 until dev.dirty.len) {
     val start = dev.dirty[k]
-    var hash = Bytes()
-    sha256Into(img,start,4096,hash)
-    val at = hashes+32*(start/4096)
-    for (q in 0u64 until 32u64) { img[at+q] = hash[q] }
-    chunks.push(start/IC_CHUNK); chunks.push(at/IC_CHUNK); chunks.push((at+31)/IC_CHUNK)
+    chunks.push(start/IC_CHUNK)
+    if (!elf) {
+      var hash = Bytes()
+      sha256Into(img,start,4096,hash)
+      val at = hashes+32*(start/4096)
+      for (q in 0u64 until 32u64) { img[at+q] = hash[q] }
+      chunks.push(at/IC_CHUNK); chunks.push((at+31)/IC_CHUNK)
+    }
   }
-  for (k in 0u64 until chunks.len) { terms[chunks[k]] = icChunk(img,0,end,chunks[k]) }
+  var sum = 0u64
+  if (end > IC_CHUNK) {
+    for (k in 0u64 until chunks.len) { terms[chunks[k]] = icChunk(img,0,end,chunks[k]) }
+    sum = icAll(terms)
+  } else {
+    sum = icSum(img,0)
+  }
   dev.selective = true
   dev.signature = sig
   dev.hashStart = hashes
   dev.generation = b.loadLe32(8).toU64()+1
-  dev.hashed = dev.dirty.len
+  dev.hashed = if (elf) 0u64 else dev.dirty.len
   dev.overflow = spill
   patch32(next,8,dev.generation)
   patch32(next,meta+8,key & 0xffffffff)
   patch32(next,meta+12,key >> 32)
-  val sum = icAll(terms)
   patch32(next,b.len-8,sum & 0xffffffff)
   patch32(next,b.len-4,sum >> 32)
   val all = icSum(next,8)

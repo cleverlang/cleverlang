@@ -343,12 +343,18 @@ data DevMap(val enabled: Bool = false, val prev: Bytes = Bytes(), val old: Bytes
   val selective: Bool = false, val layoutKey: U64 = 0, val packKey: U64 = 0,
   val hashStart: U64 = 0, val patchTime: U64 = 0)
 
-partial fun devTraps(out: &mut Buf<U8>, end: U64) {
-  while (out.len < end) { out.pushLe32(0xd4200000u32) }
+partial fun devTraps(out: &mut Buf<U8>, end: U64, x64: Bool) {
+  if (x64) {
+    while (out.len < end) { out.push(0xCCu8) }
+  } else {
+    while (out.len < end) { out.pushLe32(0xd4200000u32) }
+  }
 }
 
-partial fun DevMap.layout(&mut this, o: &mut Obj, symbols: &Buf<U32>) {
+partial fun DevMap.layout(&mut this, o: &mut Obj, symbols: &Buf<U32>, target: U64) {
+  val x64 = target == 1u64
   val n = this.funcs.len
+  val stub = if (n > 0u64) o.fnOff[this.funcs[0]] else 0u64
   val b = this.old.share()
   var reuse = b.len >= 16+12*n && b.loadLe64(0) == icSum(b,8) && b.loadLe32(8) < 20 && b.loadLe32(12).toU64() == n
   var total = 0u64
@@ -366,12 +372,13 @@ partial fun DevMap.layout(&mut this, o: &mut Obj, symbols: &Buf<U32>) {
       if (size > cap) { extra += size }
     }
   }
-  if (total > o.text.len+128*n || extra > total/10 || total+extra >= 134217728) { reuse = false }
+  if (stub+total > o.text.len+128*n || extra > total/10 || stub+total+extra >= 134217728) { reuse = false }
   if (reuse) { this.generation = b.loadLe32(8).toU64()+1 }
   this.next.pushLe64(0)
   this.next.pushLe32(this.generation.truncU32())
   this.next.pushLe32(n.truncU32())
   var text = Buf<U8>.withCapacity(o.text.len+128*n)
+  if (stub > 0u64) { text.append(o.text.sub(0u64,stub)) }
   var spill = Bytes()
   for (j in 0u64 until n) {
     val f = this.funcs[j]
@@ -385,19 +392,24 @@ partial fun DevMap.layout(&mut this, o: &mut Obj, symbols: &Buf<U32>) {
     o.fnOff[f] = slot
     var dest = slot
     if (size > cap) {
-      dest = total+spill.len
-      text.pushLe32(encB(dispImm26(dest-slot)))
+      dest = stub+total+spill.len
+      if (x64) {
+        text.push(0xE9u8)
+        text.pushLe32(xRel32(dest,slot+5u64))
+      } else {
+        text.pushLe32(encB(dispImm26(dest-slot)))
+      }
       spill.append(o.text.sub(start,size))
     } else { text.append(o.text.sub(start,size)) }
-    devTraps(text,slot+cap)
+    devTraps(text,slot+cap,x64)
     val limit = if (j+1 < n) this.fixes[j+1] else o.fixOff.len
     for (k in this.fixes[j] until limit) { o.fixOff[k] = dest+(o.fixOff[k]-start) }
   }
   this.overflow = spill.len
-  val reserve = alignUp(text.len/10,16)
+  val reserve = alignUp((text.len-stub)/10,16)
   val end = text.len+reserve
   text.append(spill)
-  devTraps(text,end)
+  devTraps(text,end,x64)
   o.text = text
 }
 

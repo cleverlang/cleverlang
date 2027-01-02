@@ -89,6 +89,11 @@ partial fun putShdr(b: &mut Buf<U8>, name: U64, ty: U64, flags: U64, addr: U64, 
 }
 
 partial fun elfImage(m: &M, o: &mut Obj): Bytes {
+  var dev = DevMap()
+  elfLinked(m, o, dev)
+}
+
+partial fun elfLinked(m: &M, o: &mut Obj, dev: &mut DevMap): Bytes {
   val textOff = 64u64 + 2u64 * 56u64
   val codeLen = o.text.len
   val constOff = alignUp(textOff + codeLen, 16u64)
@@ -152,6 +157,30 @@ partial fun elfImage(m: &M, o: &mut Obj): Bytes {
   putShdr(img, 7u64, 1u64, 2u64, constVa, constOff, constLen, 16u64)
   putShdr(img, 15u64, 1u64, 3u64, dataVa, dataOff, dataFile, 8u64)
   putShdr(img, 21u64, 3u64, 0u64, 0u64, strOff, shstr.len, 1u64)
+  if (dev.enabled) {
+    val hashes = dev.next.len
+    val reuse = dev.generation != 0 && dev.old.len == hashes + 48u64 + 8u64 * m.regs[R_IMPORTS] && dev.prev.len == img.len && dev.old.loadLe64(dev.old.len - 8u64) == icSum(dev.prev, 0u64)
+    if (reuse) {
+      dev.signature = img.len
+      val nPages = (img.len + 4095u64) / 4096u64
+      for (p in 0u64 until nPages) {
+        val s = p * 4096u64
+        val e = if (s + 4096u64 < img.len) s + 4096u64 else img.len
+        if (!dev.samePage(img, s, e)) { dev.dirty.push(s) }
+      }
+    }
+    dev.hashStart = 0u64
+    dev.next.pushLe64(dev.layoutKey)
+    dev.next.pushLe64(dev.packKey)
+    dev.next.pushLe64(img.len)
+    dev.next.pushLe64(constOff)
+    dev.next.pushLe64(dataOff)
+    for (j in 0u64 until m.regs[R_IMPORTS]) { dev.next.pushLe64(o.fnOff[j]) }
+    dev.next.pushLe64(icSum(img, 0u64))
+    val sum = icSum(dev.next, 8u64)
+    patch32(dev.next, 0u64, sum & 0xffffffffu64)
+    patch32(dev.next, 4u64, sum >> 32u64)
+  }
   img
 }
 
