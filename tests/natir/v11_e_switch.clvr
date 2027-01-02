@@ -1,0 +1,58 @@
+import nat.*
+
+// NatIR text has no secret flag. Construct the same chain in the
+// arena, including the flag the secure lowering sets on the whole function.
+partial fun checkRegion(secret: Bool, nibble: Bool, wide: Bool, computed: Bool = false, opt: U64 = 3u64): Bool {
+  var m = newM()
+  m.regs[R_OPT] = opt
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  val f = m.newFn(b"classify",T_I8,pars)
+  m.fDefined[0] = 1
+  if (secret) { m.fFlags[0] = FF_SECRET }
+  var b = m.newBlock(f)
+  val join = m.newBlock(f)
+  var x = m.emit(b,O_PARAM,T_I64,NONE,NONE,0)
+  if (computed) {
+    val mask = m.konst(b,T_I64,255)
+    x = m.emit(b,O_AND,T_I64,x,mask,0)
+  }
+  var pairs = Buf<U32>()
+  for (k in 0u64 until 7u64) {
+    val off = if (k == 6) (if (wide) 20u64 else if (nibble) 15u64 else 7u64) else k
+    val key = m.konst(b,T_I64,100+off)
+    val v = m.konst(b,T_I8,k+(if (nibble) 1u64 else 190u64))
+    val cond = m.emit(b,O_ICMP,T_I1,x,key,CC_EQ)
+    val next = m.newBlock(f)
+    m.cbr(b,cond,join,next)
+    pairs.push(b)
+    pairs.push(v)
+    b = next
+  }
+  val fallback = m.konst(b,T_I8,0)
+  m.br(b,join)
+  pairs.push(b)
+  pairs.push(fallback)
+  val l = m.newList(pairs)
+  val phi = m.mkInst(O_PHI,T_I8,NONE,NONE,NONE,0,l)
+  m.append(join,phi)
+  val ret = m.emit(join,O_RET,T_VOID,phi,NONE,0)
+  val n = m.classTests(f)
+  var shifts = 0u64
+  var guards = 0u64
+  for (i in 0u64 until m.iOp.len) {
+    if (m.iOp[i] == O_LOAD || m.iOp[i] == O_GADDR) { return false }
+    if (m.iOp[i] == O_LSHR) { shifts += 1 }
+    if (m.iOp[i] == O_ICMP && m.iImm[i] == CC_ULT) { guards += 1 }
+  }
+  if (secret || wide || computed || opt < 3) { n == 0 && shifts == 0 && guards == 0 }
+  else { n == 1 && shifts == 1 && guards == 1 }
+}
+partial fun main(io: Io): U8 {
+  if (!checkRegion(false,false,false) || !checkRegion(false,true,false)) { return 1u8 }
+  if (!checkRegion(true,false,false) || !checkRegion(true,true,false)) { return 2u8 }
+  if (!checkRegion(false,true,true) || !checkRegion(false,false,true)) { return 3u8 }
+  if (!checkRegion(false,false,false,true) || !checkRegion(false,false,false,false,2)) { return 4u8 }
+  io.out.println(b"guarded public lookup, no secret or over-wide lookup")
+  0u8
+}
