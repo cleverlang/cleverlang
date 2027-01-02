@@ -327,14 +327,17 @@ def page_edits():
         if i <= 25: assert gen == (i-23 if i >= 23 else i % 21), log
         if i in (1, 2, 3, 4, 20, 22, 24, 25, 29):
             assert "selective=true" in log, log
-            if can_clone:
+            if can_clone and i != 25:
                 assert "cloned=true" in log, log
         if i in (21, 23, 27, 28, 30): assert "selective=false" in log, log
-        if i == 25: assert hashed == 0 and "[slice] used: funcs=0 changed=0" in log, log
+        if i == 25: assert hashed == 0 and "[slice] used: funcs=0 changed=0" in log and "cloned=false" in log, log
         if i == 1: assert 0 < hashed <= 3, log
         assert bool(spill) == (i in (2, 3)), log
         subprocess.run(["codesign", "-v", "--strict", out], check=True)
-        assert out.stat().st_ino != prev
+        if i == 25:
+            assert out.stat().st_ino == prev
+        else:
+            assert out.stat().st_ino != prev
         prev = out.stat().st_ino
         clean = d / "clean"
         exe(clean, src, ["--dev", "--rt-cache", str(cache)])

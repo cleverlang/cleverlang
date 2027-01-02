@@ -100,18 +100,26 @@ partial fun MfZero.body(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,z0: Bytes): U64 
   mfBody(bs,out)
 }
 partial fun mfDropZeroFills(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
+  // Gate the per-function allocation: most Flow functions have no
+  // top-level Alloca at all, so walking the body once up front to check
+  // lets us skip allocating the three size-n buffers (which otherwise
+  // run the zero-fill cost we are trying to remove for every function).
+  var found = false
+  val body0 = bs[f.body].len
+  for (j in 0u64 until body0) {
+    val i = bs[f.body][j].share()
+    if (i is FI.Alloca) { found = true; break }
+  }
+  if (!found) { return }
   val n = mfNext(f)
   var s = MfZero(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U8>.zeros(n),false)
-  var found = false
   for (j in 0u64 until bs[f.body].len) {
     val i = bs[f.body][j].share()
     if (i is FI.Alloca) {
-      found = true
       s.size[i.d] = i.size
       s.candidate[i.d] = if (s.candidate[i.d] == 0) 1u8 else 2u8
     }
   }
-  if (!found) { return }
   val writes = mfAccess(bs,f.body,true)
   var defs = Buf<U64>.zeros(n)
   for (j in 0u64 until writes.len) { defs[writes[j]] = defs[writes[j]]+1 }

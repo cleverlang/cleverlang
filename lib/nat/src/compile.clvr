@@ -467,24 +467,13 @@ partial fun spreadVec(m: &mut M, usesV: &mut Buf<U8>, caller: &Buf<U32>, callee:
   }
 }
 
-partial fun <C: NatTime> backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
-  var t = clk.natNow()
-  var lp = newLoops()
-  m.prepareSelection(f, lp)
-  var mf = newMf()
-  setupA64(mf, m.regs[R_TARGET])
-  var sel = newIsel()
-  selectA64(m, f, mf, sel, lp)
-  if (mf.regs[15u64] != 0u64) {
-    errs.append(b"instruction selection failed (code ")
-    appendU64(errs, mf.regs[15u64])
-    errs.append(b") in ")
-    m.appendSym(errs, m.fName[f.toU64()])
-    errs.push(10u8)
-    return false
-  }
-  // flag-setting compares and calls are kept even when their result register is unused
-  var se = Buf<U8>()
+// A64 opcodes whose effect outlives their vreg: flag-setting compares
+// (kept even when their result register is unused), calls, atomics,
+// barriers and system calls. Built into one small Buf of opcode bytes
+// that Mf.deadDefs scans per instruction. Extracted as a function so the
+// twenty-odd const pushes aren't inlined into every function's backend.
+partial fun a64SideEffectOps(): Buf<U8> {
+  var se = Buf<U8>.withCapacity(22u64)
   se.push(A_CMP)
   se.push(A_CMPI)
   se.push(A_TSTI)
@@ -507,6 +496,26 @@ partial fun <C: NatTime> backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut B
   se.push(A_ATCAS)
   se.push(A_ATLD)
   se.push(A_ATST)
+  se
+}
+
+partial fun <C: NatTime> backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
+  var t = clk.natNow()
+  var lp = newLoops()
+  m.prepareSelection(f, lp)
+  var mf = newMf()
+  setupA64(mf, m.regs[R_TARGET])
+  var sel = newIsel()
+  selectA64(m, f, mf, sel, lp)
+  if (mf.regs[15u64] != 0u64) {
+    errs.append(b"instruction selection failed (code ")
+    appendU64(errs, mf.regs[15u64])
+    errs.append(b") in ")
+    m.appendSym(errs, m.fName[f.toU64()])
+    errs.push(10u8)
+    return false
+  }
+  val se = a64SideEffectOps()
   t = tick(clk, pt, PT_ISEL, t)
   val dd = mf.deadDefs(se)
   mf.regs[MR_FORCELS] = m.regs[R_FORCELS]

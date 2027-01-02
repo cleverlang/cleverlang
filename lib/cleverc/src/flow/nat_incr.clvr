@@ -27,7 +27,7 @@ import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS,R_CPU}
 // again. One that another stands for has no record.
 
 // flags of a record: the NS_ flags of its scan, and how it was built
-const NI_SCAN: U32 = 127
+const NI_SCAN: U32 = 1151       // bits 0..6 and NS_TERM
 const NI_REC: U32 = 128         // recursive
 const NI_ENTRY: U32 = 256       // a secret entry (nat_secure.clvr)
 const NI_SCALAR: U32 = 512      // its vectors are scalar code
@@ -234,6 +234,13 @@ partial fun natDataDigests(datas: &Buf<FData>): Buf<U32> {
 
 // ---- the build ----
 
+// A slice can contain stubs without the annotation or the dispatcher. Keep
+// whole-program lowering for these modules. The machine pack still uses the
+// digests of the rewritten wrappers and the complete dispatcher body.
+partial fun natNeedsWhole(m: &FModule): Bool {
+  for (j in 0u64 until m.funcs.len) { if (m.funcs[j].musttail) { return true } }
+  false
+}
 // a function without its body: what callers and attributes need
 partial fun natStub(f: &FFunc,body: U64): FFunc {
   var g = f.share()
@@ -320,7 +327,7 @@ partial fun natSameCalls(x: &Incr,s: U64,at: &Buf<U64>,sids: &Buf<U32>,rep: &Buf
   }
   true
 }
-data NatIncr(val x: Incr,val pack: Bytes = Bytes(),val total: U64 = 0,val hits: U64 = 0,val tries: U64 = 0,val folded: U64 = 0,val places: Bytes = Bytes(),val known: NatKnown = natUnknown())
+data NatIncr(val x: Incr,val pack: Bytes = Bytes(),val total: U64 = 0,val hits: U64 = 0,val tries: U64 = 0,val folded: U64 = 0,val places: Bytes = Bytes(),val known: NatKnown = natUnknown(),val needTerm: Bool = false)
 partial fun natConfig(rt: &NatRuntime,m: &FModule,platform: &String,level: U64): Buf<U32> {
   var w = Buf<U32>()
   nkText(w,b"incr-v5")
@@ -397,6 +404,19 @@ suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program:
 }
 suspend fun natAllIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program: &FModule,keys: &Buf<U32>,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,
     tidy: Bool,t: &mut NatStats,old: Bytes,inc: &mut NatIncr): Result<Bytes,String> {
+  val first = natWithRuntime(fs,c,rt,program,keys,args,platform,level,jobs,tidy,t,old.share(),inc)?
+  if (first != null) { return Ok(first.share()) }
+  // The runtime ABI is part of the pack key. Reopen with the full ABI
+  // before any machine work if the reachable plan needs terminal I/O.
+  inc.needTerm = false
+  inc.hits = 0
+  val full = natTerminalRuntime(fs,c,rt,platform,level,t)
+  val image = natWithRuntime(fs,c,full,program,keys,args,platform,level,jobs,tidy,t,old,inc)?
+  if (image == null) { return Err("nat: terminal runtime unavailable") }
+  Ok(image.share())
+}
+suspend fun natWithRuntime(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program: &FModule,keys: &Buf<U32>,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,
+    tidy: Bool,t: &mut NatStats,old: Bytes,inc: &mut NatIncr): Result<Bytes?,String> {
   val target = natTarget(platform)
   val t0 = c.now()
   var x = incrOpen(old,natConfig(rt,program,platform,level),jobs)
@@ -447,7 +467,8 @@ suspend fun natAllIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program: &FModu
     val r = natTry(fs,c,rt,program,args,target,level,jobs,tidy,t,sids,names,folds,rep,x,inc)
     if (r is Err) { return Err(r.error.share()) }
     val image = r!!
-    if (image != null) { inc.x = x; return Ok(image.share()) }
+    if (image != null) { inc.x = x; return Ok(Some(image.share())) }
+    if (inc.needTerm) { return Ok(null) }
     val d = x.needDirty.share()
     val b = x.needBody.share()
     if (d.len == 0 && b.len == 0) { return Err("nat: internal error: an incremental build makes no progress") }
@@ -726,6 +747,7 @@ suspend fun natTry(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,m: &FModule,args: &
   val count = p.heads.funcs.len
   x.flags = 0
   for (q in 0u64 until p.flags.len) { x.flags = x.flags | p.flags[q].truncU32() }
+  if (!rt.terminal && (x.flags.toU64() & NS_TERM) != 0) { inc.needTerm = true; return Ok(null) }
   val divSym = x.sid(mfDivName(64))
   // virt, by function of the plan: 1 has a record and is only declared
   var virt = Bytes()

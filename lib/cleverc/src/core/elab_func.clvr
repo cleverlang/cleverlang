@@ -55,7 +55,9 @@ partial fun CoreArena.wrapDivergence(&mut this,p: Pos,b: U64,r: U64): U64 {
 }
 partial fun ElabContext.elabFunBody(&mut this,h: &ResolveHooks,d: &FunDecl,ps: &Buf<Param>,ret: U64?,tpl: TplCtx?): Result<BodyResult,Bytes> {
   val saved = this.s.f.share()
+  this.s.indexAliases()
   var f = emptyFState()
+  f.collectCalls = true
   f.ctx = Ctxt.Func
   f.ret = ret
   f.inConstFun = d.isConst
@@ -111,7 +113,7 @@ partial fun ElabContext.elabFunBody(&mut this,h: &ResolveHooks,d: &FunDecl,ps: &
     }
     is SyntaxFunBody.None -> {}
   }
-  val calls = this.s.f.calls.share()
+  val calls = bodyCalls(this.s.f.calls)
   val labels = this.s.f.bindLabels.share()
   val invs = this.s.f.invsOut.share()
   val ro = this.wrapRoLets(h,b)
@@ -120,8 +122,27 @@ partial fun ElabContext.elabFunBody(&mut this,h: &ResolveHooks,d: &FunDecl,ps: &
   Ok(BodyResult(Some(x),r,calls,labels,invs))
 }
 fun optName(n: PosName?): Bytes? = if (n != null) Some(n.name.share()) else null
+// Regular calls were appended with their insertion position. The distance
+// from there to their final position counts later prepends by other producers.
+// Merge those front entries before each call, leaving true appends at the end.
+fun bodyCalls(xs: &Buf<NamePos>): Buf<NamePos> {
+  var out = Buf<NamePos>.withCapacity(xs.len)
+  var front = 0u64
+  for (j in 0u64 until xs.len) {
+    val i = xs.len-1-j
+    val at = xs[i].insertion
+    if (at != 0) {
+      val end = i+1-at
+      for (k in front until end) { out.push(xs[k].share()) }
+      front = end
+      out.push(NamePos(xs[i].name.share(),xs[i].pos))
+    }
+  }
+  for (i in front until xs.len) { if (xs[i].insertion == 0) { out.push(xs[i].share()) } }
+  out
+}
 fun reverseEdges(contract: &Buf<NamePos>,body: &Buf<NamePos>): Buf<NamePos> {
-  var edges = Buf<NamePos>()
+  var edges = Buf<NamePos>.withCapacity(body.len+contract.len)
   for (i in 0u64 until body.len) { edges.push(body[body.len-1u64-i].share()) }
   for (i in 0u64 until contract.len) { edges.push(contract[contract.len-1u64-i].share()) }
   edges

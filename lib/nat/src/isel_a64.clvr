@@ -222,7 +222,8 @@ data Isel(
   val fused: Buf<U8>,       // IR instructions folded into a user (emit nothing)
   val blkMap: Buf<U32>,     // IR block -> MIR block
   val order: Buf<U32>,      // IR blocks in layout order
-  val trapBlk: Buf<U32>,    // MIR stub block per trap code
+  val trapBlk: Buf<U32>,    // MIR stub block per trap code (NONE: not used yet)
+  val trapOrder: Buf<U8>,   // trap codes in order of first use (selection-time discovery)
   val low: Buf<U8>,         // 0: a narrow value that may have dirty upper bits (empty: none does; isel_a64b.clvr)
   val sw: Sw,               // the switches of the function (isel_a64b.clvr)
   val pat: Buf<U32>,        // per value with FU_PAT: where its record in pats is (isel_a64v.clvr)
@@ -247,11 +248,12 @@ const IS_FN: U64 = 1u64
 const IS_CURB: U64 = 2u64       // current IR block index in order
 const IS_NEXTMB: U64 = 3u64     // MIR block that follows the current one in layout
 const IS_CMP: U64 = 5u64        // the IR compare whose result the flags hold (NONE)
+const IS_TRAPBASE: U64 = 7u64   // base MIR block index where trap stubs begin (= bs.len at selection start)
 
 partial fun newIsel(): Isel {
   var regs = Buf<U64>()
   for (i in 0u64 until 8u64) { regs.push(0u64) }
-  Isel(regs, Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), newSw(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>())
+  Isel(regs, Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), newSw(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>())
 }
 
 partial fun setupA64(mf: &mut Mf, target: U64) {
@@ -460,12 +462,14 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
     this.needReg.push(0u8)
     this.fused.push(0u8)
   }
+  var ops = Buf<U32>()
+  var am = Buf<U32>()
   this.uses = m.useCounts(f)
   val bs = m.blocksOf(f)
   for (k in 0u64 until bs.len) {
     var i = m.bFirst[bs[k].toU64()]
     while (i != NONE) {
-      val ops = m.operands(i)
+      m.operandsInto(i, ops)
       val op = m.iOp[i.toU64()]
       for (j in 0u64 until ops.len) {
         val v = ops[j]
@@ -484,24 +488,18 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
       if (op == O_ICMP || op == O_FCMP) {
         // a compare used only as the condition of selects / branches / traps of its block
         // keeps its result in the flags (never materialized)
-        var onlyFlags = this.uses[m.li(i.toU64())] > 0u32
-        var j = m.iNext[i.toU64()]
+        // Count just the eligible condition slots. If they account for
+        // every use, no data operand or other block can need a register.
+        val total = this.uses[m.li(i.toU64())]
         var seen = 0u32
-        while (j != NONE) {
-          val jo = m.iOp[j.toU64()]
-          val ops2 = m.operands(j)
-          var usesI = false
-          for (q in 0u64 until ops2.len) { if (ops2[q] == i) { usesI = true } }
-          if (usesI) {
-            seen = seen + 1u32
-            val asCond = m.iA[j.toU64()] == i && (jo == O_SELECT || jo == O_CBR || jo == O_TRAPIF)
-            val notOther = !(m.iB[j.toU64()] == i || m.iC[j.toU64()] == i)
-            if (!(asCond && (jo != O_SELECT || notOther))) { onlyFlags = false }
-          }
-          j = m.iNext[j.toU64()]
+        var j = m.iNext[i.toU64()]
+        while (j != NONE && seen < total) {
+          val ji = j.toU64()
+          val jo = m.iOp[ji]
+          if ((jo == O_SELECT || jo == O_CBR || jo == O_TRAPIF) && m.iA[ji] == i) { seen = seen + 1u32 }
+          j = m.iNext[ji]
         }
-        if (seen != this.uses[m.li(i.toU64())]) { onlyFlags = false }
-        if (onlyFlags) { this.fused[m.li(i.toU64())] = 2u8 }
+        if (total > 0u32 && seen == total) { this.fused[m.li(i.toU64())] = 2u8 }
         // fuse single-use `x & #bitmask` into `tst x, #bitmask` when compared == 0 / != 0
         if (op == O_ICMP) {
           val cc = m.iImm[i.toU64()]
@@ -586,7 +584,6 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
         val ii = i.toU64()
         val addr = if (op == O_LOAD) m.iA[ii] else m.iB[ii]
         val vt = if (op == O_LOAD) m.iTy[ii] else m.iTy[m.iA[ii].toU64()]
-        var am = Buf<U32>()
         val kind = addrMode(m, addr, m.iImm[ii], sizeLog(vt), am)
         if (kind == 1u64) {
           val add = am[3]
@@ -672,8 +669,12 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
   sel.blkMap.clear()
   for (b in 0u64 until m.nLocB(f)) { sel.blkMap.push(NONE) }
   for (k in 0u64 until bs.len) { sel.blkMap[m.lb(bs[k].toU64())] = k.truncU32() }
+  // trap stubs are appended at the end of MIR blocks, in discovery order, only for categories
+  // actually referenced during selection. Record bs.len as the base block index for the first stub.
   sel.trapBlk.clear()
-  for (c in 0u64 until 16u64) { sel.trapBlk.push((bs.len + c).truncU32()) }
+  for (c in 0u64 until 16u64) { sel.trapBlk.push(NONE) }
+  sel.trapOrder.clear()
+  sel.regs[IS_TRAPBASE] = bs.len
   sel.findSwitches(m, f, bs)
   sel.prepLow(m, bs)
   if (m.regs[R_OPT] >= 2u64) {
@@ -711,22 +712,28 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
     var i = m.bFirst[b.toU64()]
     while (i != NONE) {
       val nx = m.iNext[i.toU64()]
-      if (sel.fused[m.li(i.toU64())] == 0u8) { sel.inst(m, mf, i) }
-      else if (sel.fused[m.li(i.toU64())] == FU_ROOT) { sel.condReg(m, mf, i) }
-      else if (sel.fused[m.li(i.toU64())] == FU_ROW) { sel.rowInst(m, mf, i) }
-      else if (sel.fused[m.li(i.toU64())] == FU_PAT) { sel.wideInst(m, mf, i) }
-      else if (sel.fused[m.li(i.toU64())] == 2u8) { sel.regs[IS_CMP] = NONE.toU64() }
+      val fu = sel.fused[m.li(i.toU64())]
+      if (fu == 0u8 || fu == FU_FPSEL) { sel.inst(m, mf, i) }
+      else if (fu == FU_FPBACK) {
+        val src = sel.reg(m, mf, sel.pat[m.li(i.toU64())])
+        val dst = sel.reg(m, mf, i)
+        sel.mov(mf, dst, src)
+      }
+      else if (fu == FU_ROOT) { sel.condReg(m, mf, i) }
+      else if (fu == FU_ROW) { sel.rowInst(m, mf, i) }
+      else if (fu == FU_PAT) { sel.wideInst(m, mf, i) }
+      else if (fu == 2u8) { sel.regs[IS_CMP] = NONE.toU64() }
       i = nx
     }
     if (sel.sw.node.len != 0u64 && sel.sw.node[k] != NONE) { sel.switchA64(m, mf, k) }
     mf.endBlock(mb)
   }
-  // trap stubs (empty unless used)
-  for (c in 0u64 until 16u64) {
+  // trap stubs: only those actually branched to, in discovery order so the block indices we
+  // handed out during selection (bs.len + k) match the mf.beginBlock order here
+  for (k in 0u64 until sel.trapOrder.len) {
+    val c = sel.trapOrder[k].toU64()
     val tb = mf.beginBlock(0u32)
-    if (sel.regs[4u64] & (1u64 << c) != 0u64) {
-      val t = mf.add(A_TRAPCALL, SH_NONE, NONE, NONE, NONE, NONE, c, 1u64)
-    }
+    val t = mf.add(A_TRAPCALL, SH_NONE, NONE, NONE, NONE, NONE, c, 1u64)
     mf.endBlock(tb)
   }
   if (m.regs[R_OPT] >= 1u64) { mf.keepCarryA64() }
@@ -735,33 +742,51 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
 // does IR value v get a register of its own? Not when it was fused into its single user
 // (shifted operands, madd, flag-only compares, csinc increments); constants are materialized at
 // each use
-partial fun Isel.hasReg(&this, m: &M, v: U32): Bool = this.fused[m.li(v.toU64())] == 0u8 || this.fused[m.li(v.toU64())] == FU_PAT || m.iOp[v.toU64()] == O_CONST
+partial fun Isel.hasReg(&this, m: &M, v: U32): Bool = this.fused[m.li(v.toU64())] == 0u8 || this.fused[m.li(v.toU64())] == FU_PAT || this.fused[m.li(v.toU64())] == FU_FPSEL || m.iOp[v.toU64()] == O_CONST
 
 // is IR value v defined by an instruction we may fuse into user u (single use, same block)?
 partial fun Isel.fusable(&this, m: &M, v: U32, u: U32): Bool =
   v != NONE && this.uses[m.li(v.toU64())] == 1u32 && m.iBlk[v.toU64()] == m.iBlk[u.toU64()]
 
+// The first phi already contains the predecessor index. Find the incoming slot
+// once per edge, without building a second copy for every selected function.
+partial fun phiSlot(m: &M, b: U32, first: U32): U64 {
+  val l = m.iX[first.toU64()]
+  val np = m.listLen(l) / 2u64
+  var q = 0u64
+  while (q < np && m.listAt(l, 2u64 * q) != b) { q = q + 1u64 }
+  q
+}
+
 // copies for the phis of successor s (the current block is its predecessor b)
 partial fun Isel.phiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
+  var j = m.bFirst[s.toU64()]
+  if (j == NONE || m.iOp[j.toU64()] != O_PHI) { return }
+  val q0 = phiSlot(m, b, j)
   var dsts = Buf<U32>()
   var tmps = Buf<U32>()
-  var j = m.bFirst[s.toU64()]
   while (j != NONE && m.iOp[j.toU64()] == O_PHI) {
     val l = m.iX[j.toU64()]
-    for (q in 0u64 until m.listLen(l) / 2u64) {
-      if (m.listAt(l, 2u64 * q) == b) {
-        val v = m.listAt(l, 2u64 * q + 1u64)
-        val t = m.iTy[j.toU64()]
-        val tmp = mf.newVreg(clsOf(t))
-        if (m.iOp[v.toU64()] == O_CONST && this.vr[m.li(v.toU64())] == NONE) {
-          this.matConst(m, mf, tmp, t, m.iImm[v.toU64()])
-        } else {
-          val __h1 = this.reg(m, mf, v)
-          this.mov(mf, tmp, __h1)
-        }
-        dsts.push(this.reg(m, mf, j))
-        tmps.push(tmp)
+    val np = m.listLen(l) / 2u64
+    var q = q0
+    // robustness: if this phi's list does not agree with the canonical order at q0, fall back
+    // to a direct scan (it still yields the correct incoming value)
+    if (q >= np || m.listAt(l, 2u64 * q) != b) {
+      q = 0u64
+      while (q < np && m.listAt(l, 2u64 * q) != b) { q = q + 1u64 }
+    }
+    if (q < np) {
+      val v = m.listAt(l, 2u64 * q + 1u64)
+      val t = m.iTy[j.toU64()]
+      val tmp = mf.newVreg(clsOf(t))
+      if (m.iOp[v.toU64()] == O_CONST && this.vr[m.li(v.toU64())] == NONE) {
+        this.matConst(m, mf, tmp, t, m.iImm[v.toU64()])
+      } else {
+        val __h1 = this.reg(m, mf, v)
+        this.mov(mf, tmp, __h1)
       }
+      dsts.push(this.reg(m, mf, j))
+      tmps.push(tmp)
     }
     j = m.iNext[j.toU64()]
   }
@@ -774,7 +799,12 @@ partial fun Isel.phiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
 }
 
 partial fun Isel.useTrap(&mut this, code: U64): U32 {
-  this.regs[4u64] = this.regs[4u64] | (1u64 << code)
+  if (this.trapBlk[code] == NONE) {
+    val baseBlk = this.regs[IS_TRAPBASE]
+    val n = this.trapOrder.len
+    this.trapBlk[code] = (baseBlk + n).truncU32()
+    this.trapOrder.push(code.truncU8())
+  }
   this.trapBlk[code]
 }
 
@@ -1254,7 +1284,9 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_SELECT) {
-    val d = this.reg(m, mf, i)
+    val fp = this.fused[m.li(ii)] == FU_FPSEL
+    val p = if (fp) this.pat[m.li(ii)].toU64() else 0u64
+    val d = this.reg(m, mf, if (fp) this.pats[p] else i)
     var cond = AC_NE
     val ci = a.toU64()
     if (this.condInFlags(m, a, i)) {
@@ -1274,8 +1306,8 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       }
     }
     // operands first (materializing them must not clobber the flags afterwards)
-    val rb = this.selOp(m, mf, b)
-    val rc = this.selOp(m, mf, c)
+    val rb = if (fp) this.reg(m, mf, this.pats[p + 1u64]) else this.selOp(m, mf, b)
+    val rc = if (fp) this.reg(m, mf, this.pats[p + 2u64]) else this.selOp(m, mf, c)
     if (this.condInFlags(m, a, i)) {
       cond = this.flagsFor(m, mf, a)
     } else if ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && this.regs[IS_CMP] == ci) {
@@ -1286,7 +1318,14 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       val rc0 = this.reg(m, mf, a)
       val z = this.e(mf, A_CMPI, NONE, rc0, NONE, 0u64, 1u64)
     }
-    if (clsOf(t) == 1u8) { this.fselect(m, mf, d, cond, rb, rc, t) }
+    if (fp) {
+      val ft = if (t == T_I32) T_F32 else T_F64
+      this.fselect(m, mf, d, cond, rb, rc, ft)
+      if (this.pats[p + 3u64] != this.uses[m.li(ii)]) {
+        val g = this.reg(m, mf, i)
+        val z = this.e(mf, A_FMOVF2G, g, d, NONE, 0u64, if (ft == T_F64) 3u64 else 0u64)
+      }
+    } else if (clsOf(t) == 1u8) { this.fselect(m, mf, d, cond, rb, rc, t) }
     else { val z = this.e3(mf, A_CSEL, d, rb, rc, NONE, cond, sfOf(t)) }
     return
   }

@@ -306,7 +306,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     keys = natDigestsWith(full,opts.jobs,true,known)
     var none = ""
     val fixed = u.facts.evaluated.share()
-    val s = snapOf(src.utf8,args.share(),u.lowered,full,keys.share(),fixed,opts.jobs,none)
+    val s = if (natNeedsWhole(full)) null else snapOf(src.utf8,args.share(),u.lowered,full,keys.share(),fixed,opts.jobs,none)
     if (s != null) {
       var z = s
       z.learn(u.core.program,u.facts,t,full)
@@ -329,13 +329,10 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   val dtinput = n.keys
   var inc = NatIncr(newIncr())
   inc.known = known
-  val tmp = "${r.out}.tmp${c.now()}"
-  var clone = 0u64
+  var cloned = false
   if (r.pages) {
     val map = readBinary(fs,"$file.pages")
-    // Read the actual clone. A concurrent rename of OUT cannot change our base.
-    if (map is Ok) { clone = fs.open(ll3(r.out.utf8,b"\x00",tmp.utf8),4) }
-    val prev = readBinary(fs,if (clone != 0) tmp.share() else r.out.share())
+    val prev = readBinary(fs,r.out)
     inc.x.dev = DevMap(true,if (prev is Ok) prev.value.share() else Bytes(),if (map is Ok) map.value.share() else Bytes())
   }
   val dtread = t.tick(c)
@@ -357,14 +354,9 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   } else {
     built = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,pack,inc)
   }
-  val result = built
-  if (result is Err) {
-    if (clone != 0) { fs.close(clone); fs.remove(tmp.utf8) }
-    return Err(result.error.share())
-  }
-  val image = result!!
+  val image = built?
   val dt = t.tick(c)
-  natPublishDev(fs,c,r.out,image,inc.x.dev,tmp,clone)?
+  natPublishDev(fs,c,r.out,image,inc.x.dev,cloned)?
   val dtwrite = t.tick(c); n.write = dtwrite
   // Ticket.save rejects files too recent to timestamp safely. Avoid a
   // second source expansion and hash when the index already proves this.
@@ -373,7 +365,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   val dtpack = c.now()
   if (r.pages) {
     val kept = natPublish(fs,c,"$file.pages",inc.x.dev.next,384)
-    if (r.timing) { err.println("[pages] generation=${inc.x.dev.generation} hashed=${inc.x.dev.hashed} overflow=${inc.x.dev.overflow} selective=${inc.x.dev.selective} cloned=${clone != 0}".utf8) }
+    if (r.timing) { err.println("[pages] generation=${inc.x.dev.generation} hashed=${inc.x.dev.hashed} overflow=${inc.x.dev.overflow} selective=${inc.x.dev.selective} cloned=$cloned".utf8) }
   }
   if (have && snap.files.len == 0) {
     val stamps = snap.indexFiles(fs,r,wall)
@@ -496,6 +488,16 @@ suspend fun llvmCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOp
   }
   Ok(u.src.share())
 }
+// A changed timestamp can force a rebuild even if another publisher
+// already restored this exact ticket. Compare the freshly validated record.
+partial fun Ticket.publish(&this,fs: &mut Fs,r: &MirrorRequest,src: &String,wall: U64,c: &mut Clock): Bool {
+  if (this.text.len != 0) {
+    val hash = ticketHash(fs,r.opts.root,src) ?: return false
+    val b = this.edited(fs,r,src,hash,wall)
+    if (b.len != 0) { return natPublish(fs,c,this.file,b,384) is Ok }
+  }
+  this.save(fs,r,src,wall,".tmp${c.now()}")
+}
 suspend fun exeCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,err: &mut Out): Result<Bool,String> {
   val begin = c.now()
   val wall = c.wallNow()
@@ -517,7 +519,7 @@ suspend fun exeCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOpt
         val src = again!!
         val hash = ticketHash(fs,opts.root,src)
         if (hash != null) { same = hash == ticket.source() }
-        if (same) { val saved = ticket.save(fs,r,src,wall,".tmp${c.now()}") }
+        if (same) { val saved = ticket.publish(fs,r,src,wall,c) }
       }
     }
     if (same) {
@@ -574,7 +576,7 @@ suspend fun exeCommand(fs: &mut Fs,proc: Proc,r: &MirrorRequest,opts: &MirrorOpt
   }
   val src = done?
   if (r.ticket != "" && !n.recent) {
-    val saved = ticket.save(fs,r,src,wall,".tmp${c.now()}")
+    val saved = ticket.publish(fs,r,src,wall,c)
     if (r.timing) { val dt = t.tick(c); printMs(err,"ticket",dt) }
   }
   cacheTrim(fs,r,runtime,t,c,err)

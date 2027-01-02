@@ -536,6 +536,13 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val bits = tyBits(lt)
   val fl = isFltTy(t)
   val p66 = sseAux(0x66u64, 0u64)
+  val fu = this.fused[m.li(ii)]
+  if (fu == FU_ZIPLO || fu == FU_ZIPHI) {
+    val x = this.xreg(m, mf, m.iA[a.toU64()])
+    val y = this.xreg(m, mf, m.iA[b.toU64()])
+    this.s2(mf, d, x, y, if (fu == FU_ZIPLO) 0x14u64 else 0x15u64, 0u64)
+    return
+  }
   if (op == O_SPLAT) {
     val st = m.iTy[a.toU64()]
     if (!isFltTy(st) && this.isConst(m, a)) { this.xsplatK(mf, d, this.cval(m, a), st); return }
@@ -893,4 +900,32 @@ partial fun Isel.switchX64(&mut this, m: &M, mf: &mut Mf, k: U64) {
     }
     val z4 = mf.add(X_JTE, SH_BR, NONE, NONE, NONE, NONE, at.toU64(), if (j == span) 0u64 else 1u64)
   }
+}
+
+// Combine two complementary constant shuffles into UNPCKLPS/UNPCKHPS.
+// Only look through immutable tables and single-use shuffle results.
+const FU_ZIPLO: U8 = 17u8
+const FU_ZIPHI: U8 = 18u8
+
+partial fun Isel.prepZipX(&mut this, m: &M, i: U32) {
+  var part = 0u64
+  for (s in 0u64 until 2u64) {
+    val v = if (s == 0u64) m.iA[i.toU64()] else m.iB[i.toU64()]
+    if (!this.free(m, v, i, O_VTBL1)) { return }
+    val idx = m.iB[v.toU64()]
+    var x = idx
+    while (m.iOp[x.toU64()] == O_BITCAST || m.iOp[x.toU64()] == O_COPY) { x = m.iA[x.toU64()] }
+    if (m.iOp[x.toU64()] == O_LOAD) {
+      val ad = m.iA[x.toU64()].toU64()
+      if (m.iOp[ad] != O_GADDR || m.iImm[ad] >= m.gMut.len || m.gMut[m.iImm[ad]] != 0u8) { return }
+    }
+    var lo = 0u64
+    var hi = 0u64
+    if (!this.vecConst(m, idx, lo, hi)) { return }
+    if (s == 0u64 && lo == zipIndex(1u64, s, 0u64)) { part = 1u64 }
+    if (lo != zipIndex(part, s, 0u64) || hi != zipIndex(part, s, 1u64)) { return }
+  }
+  this.absorb(m, m.iA[i.toU64()])
+  this.absorb(m, m.iB[i.toU64()])
+  this.fused[m.li(i.toU64())] = if (part == 0u64) FU_ZIPLO else FU_ZIPHI
 }

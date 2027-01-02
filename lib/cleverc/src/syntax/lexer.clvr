@@ -2,35 +2,44 @@ package cleverc
 
 import std.strings.*
 
-data LState(val src: Buf<U32>, val i: U64 = 0, val line: U64 = 1, val col: U64 = 1,
+data LState(val src: Bytes, val i: U64 = 0, val line: U64 = 1, val col: U64 = 1,
   val toks: Buf<Token>, val inLaw: Bool = false, val inInv: Bool = false,
   val errs: Buf<String> = Buf<String>(), val shift: U64 = 0,
-  val text: String = "", val priv: Bool = false)
+  val priv: Bool = false, val starts: Buf<U64> = Buf<U64>(), val extra: U64 = 0)
 
-// A scalar outside Unicode represents the end of the input, distinct from NUL.
-partial fun LState.at(&this, k: U64): U32 = if (k < this.src.len) this.src[k] else 0x110000u32
-fun LState.pos(&this): Pos = Pos(this.line, this.col)
-partial fun LState.advTo(&mut this, j: U64) {
-  var k = this.i
-  val end = natMin(j,this.src.len)
-  var line = this.line
-  var col = this.col
-  while (k < end) {
-    if (this.src[k] == 10) { line += 1; col = 1 } else { col += 1 }
-    k += 1
-  }
-  this.i = k
-  this.line = line
-  this.col = col
+// Offsets are UTF-8 bytes. ASCII punctuation cannot occur within another
+// scalar. Keep the line starts and the number of continuation bytes on the
+// current line. Only requesting a position computes its scalar column.
+fun continuation(b: U8): Bool = (b & 192) == 128
+partial fun LState.at(&this, k: U64): U32 = if (k < this.src.len) this.src[k].toU32() else 0x110000u32
+fun LState.pos(&this): Pos {
+  val n = this.starts.len
+  val start = if (n == 0) 0u64 else this.starts[n-1]
+  val base = if (n == 0) this.col else 1u64
+  Pos(this.line+n,base+(this.i-start-this.extra))
 }
-partial fun LState.emit(&mut this, j: U64, t: Tok) {
+partial fun LState.scalarEnd(&this,k: U64): U64 {
+  var end = k+1
+  while (end < this.src.len && continuation(this.src[end])) { end += 1 }
+  end
+}
+partial fun LState.finish(&mut this,p: Pos,j: U64,t: Tok) {
+  this.i = j
+  val q = this.pos()
+  this.toks.push(Token(t, Pos(p.line+this.shift,p.col), Pos(q.line+this.shift,q.col)))
+}
+// Identifiers, operators and numbers are ASCII and never cross a line.
+partial fun LState.emit(&mut this,j: U64,t: Tok) {
   val p = this.pos()
-  this.advTo(j)
-  this.toks.push(Token(t, Pos(p.line+this.shift,p.col), Pos(this.line+this.shift,this.col)))
+  this.finish(p,j,t)
 }
-partial fun LState.newline(&mut this, j: U64) {
-  if (this.toks.len > 0 && this.toks[this.toks.len-1].tok.share() is Tok.Newline) { this.advTo(j) }
-  else { this.emit(j, Tok.Newline) }
+partial fun LState.noteByte(&mut this,k: U64) {
+  if (this.src[k] == 10) { this.starts.push(k+1); this.extra = 0 }
+  else if (continuation(this.src[k])) { this.extra += 1 }
+}
+partial fun LState.newline(&mut this,p: Pos,j: U64) {
+  if (this.toks.len > 0 && this.toks[this.toks.len-1].tok.share() is Tok.Newline) { this.i = j }
+  else { this.finish(p,j,Tok.Newline) }
 }
 // Character classes, one bit for each of the 128 ASCII characters: letters and `_`, then the digits.
 const wordStart: U128 = 0x07fffffe87fffffe0000000000000000
@@ -43,19 +52,13 @@ fun isHSpace(c: U32): Bool = c == 32 || c == 9 || c == 13
 fun hexVal(c: U32): U32 = if (isDigit(c)) c-48 else if (c >= 97 && c <= 102) c-87
   else if (c >= 65 && c <= 70) c-55 else 16u32
 partial fun LState.sliceStr(&this, a: U64, b: U64): String {
-  // as many bytes as scalars: every scalar is ASCII, and the offsets are those of the text
-  if (this.text.len == this.src.len && a < b && b <= this.src.len) { return this.text.slice(a,b)!! }
-  var out = Bytes.withCapacity(if (b > a) b-a else 0u64)
-  for (k in a until b) {
-    val c = this.src[k]
-    if (c < 128) { out.push(c.truncU8()) } else { utf8Encode(out,c) }
-  }
-  String(out)
+  if (a >= b) { return "" }
+  String(this.src.sub(a,b-a).toBuf())
 }
 partial fun LState.wordEnd(&this, a: U64): U64 {
   var k = a
   val n = this.src.len
-  while (k < n && isIdentChar(this.src[k])) { k += 1 }
+  while (k < n && isIdentChar(this.src[k].toU32())) { k += 1 }
   k
 }
 partial fun LState.lineEnd(&this, a: U64): U64 {
@@ -148,7 +151,7 @@ partial fun LState.decodeInt(&this, j: U64): Result<Tok, String> {
     if (this.at(q) != 95) {
       val d = hexVal(this.at(q)).toU64()
       if (d >= base) { return Err("invalid digit `${this.sliceStr(q,q+1)}` in binary literal `$text`") }
-      if (base == 10) { ds.push(this.src[q].truncU8()) } else { mulAdd(ds,base,d) }
+      if (base == 10) { ds.push(this.src[q]) } else { mulAdd(ds,base,d) }
     }
   }
   val rest = this.sliceStr(k,j)
@@ -194,33 +197,33 @@ partial fun LState.lexNumber(&mut this) {
         var ds = Bytes()
         var frac = 0u64
         for (q in i until fracEnd) {
-          if (isDigit(this.src[q])) { ds.push(this.src[q].truncU8()); if (q > intEnd) { frac += 1 } }
+          if (isDigit(this.src[q].toU32())) { ds.push(this.src[q]); if (q > intEnd) { frac += 1 } }
         }
         val exp = floatExponent(this.sliceStr(e,k).utf8,neg,frac)
         val t = Tok.FloatLit(canonicalDigits(ds),exp,bits,this.sliceStr(i,j))
         this.emit(j,t)
         return
       }
-      this.advTo(word)
+      this.i = word
       return
     }
   }
   val result = this.decodeInt(word)
   when (result) {
     is Ok -> this.emit(word,result.value.share())
-    is Err -> { val p = this.pos(); this.errs.push(p.errorAt(result.error)); this.advTo(word) }
+    is Err -> { val p = this.pos(); this.errs.push(p.errorAt(result.error)); this.i = word }
   }
 }
 
 fun invariantBlockMark(): String = "\0invariant "
 fun existsMark(): String = "\0exists "
 partial fun LState.blank(&this, a: U64, b: U64): Bool {
-  for (k in a until b) { if (!isHSpace(this.src[k])) { return false } }
+  for (k in a until b) { if (!isHSpace(this.src[k].toU32())) { return false } }
   true
 }
 partial fun LState.rtrim(&this, start: U64, end: U64): String {
   var j = end
-  while (j > start && isHSpace(this.src[j-1])) { j -= 1 }
+  while (j > start && isHSpace(this.src[j-1].toU32())) { j -= 1 }
   this.sliceStr(start,j)
 }
 partial fun LState.lexProof(&mut this, after: U64, mark: &String) {
@@ -230,7 +233,7 @@ partial fun LState.lexProof(&mut this, after: U64, mark: &String) {
   var k = this.lineEnd(after)
   var end = k
   var lo = after
-  while (lo < k && isHSpace(this.src[lo])) { lo += 1 }
+  while (lo < k && isHSpace(this.src[lo].toU32())) { lo += 1 }
   var lines = Buf<String>()
   val first = this.rtrim(lo,k)
   if (first.len > 0) { lines.push(first) }
@@ -260,7 +263,9 @@ partial fun LState.lexProof(&mut this, after: U64, mark: &String) {
   var start = 0u64
   while (start < b.len && (isHSpace(b[start].toU32()) || b[start] == 10)) { start += 1 }
   val body = text.slice(start,b.len)!!
-  this.emit(end,Tok.ProofText("$mark$body"))
+  val p = this.pos()
+  for (k in this.i until end) { this.noteByte(k) }
+  this.finish(p,end,Tok.ProofText("$mark$body"))
   this.inLaw = false
 }
 partial fun LState.lexWord(&mut this) {
@@ -297,8 +302,7 @@ partial fun LState.lexWord(&mut this) {
 // Until emit, the cursor stays at the start of the token for recovery.
 partial fun LState.bad(&mut this, p: Pos, msg: &String) {
   this.errs.push(p.errorAt(msg))
-  val j = this.lineEnd(this.i)
-  this.advTo(j)
+  this.i = this.lineEnd(this.i)
 }
 partial fun LState.lexQuoted(&mut this, bytes: Bool) {
   val p = this.pos()
@@ -308,9 +312,10 @@ partial fun LState.lexQuoted(&mut this, bytes: Bool) {
   var hi: U32? = null
   var texts = Buf<Bytes>()
   var codes = Buf<CodePiece>()
+  var extra = 0u64
   while (this.at(k) != 34) {
     val c = this.at(k)
-    val here = Pos(p.line,p.col+(k-this.i))
+    val here = Pos(p.line,p.col+(k-this.i-extra))
     if (k == this.src.len || c == 10) {
       this.bad(p,if (bytes) "unterminated byte-string literal" else "unterminated string literal")
       return
@@ -321,7 +326,7 @@ partial fun LState.lexQuoted(&mut this, bytes: Bool) {
       } else {
         val v = hexVal(c)
         if (v == 16) {
-          val ch = this.sliceStr(k,k+1)
+          val ch = this.sliceStr(k,this.scalarEnd(k))
           this.bad(p,"invalid hex digit `$ch` in `x\"..\"`")
           return
         }
@@ -367,6 +372,7 @@ partial fun LState.lexQuoted(&mut this, bytes: Bool) {
         var depth = 1u64
         while (depth > 0) {
           val x = this.at(j)
+          if (j < this.src.len && continuation(this.src[j])) { extra += 1 }
           if (j == this.src.len || x == 10) { this.bad(here,"unterminated `\${` in a string literal"); return }
           if (x == 34) { this.bad(here,"a string literal inside `\${..}` is not supported; bind it to a name first"); return }
           if (x == 123) { depth += 1 }
@@ -387,13 +393,15 @@ partial fun LState.lexQuoted(&mut this, bytes: Bool) {
       texts.push(cur.share())
       cur = Bytes()
     } else {
-      utf8Encode(cur,c)
+      if (continuation(this.src[k])) { extra += 1 }
+      cur.push(this.src[k])
       k += 1
     }
   }
   if (hi != null) { this.bad(p,"a hex literal needs an even number of digits"); return }
-  if (bytes) { this.emit(k+1,Tok.BytesLit(cur)) }
-  else { texts.push(cur); this.emit(k+1,Tok.StrLit(texts,codes)) }
+  this.extra += extra
+  if (bytes) { this.finish(p,k+1,Tok.BytesLit(cur)) }
+  else { texts.push(cur); this.finish(p,k+1,Tok.StrLit(texts,codes)) }
 }
 
 partial fun LState.lexAttr(&mut this) {
@@ -430,13 +438,14 @@ partial fun LState.lexAttr(&mut this) {
   }
   val arg = this.sliceStr(lo,k)
   val end = if (this.at(k) == 34) k+2 else k+1
-  this.emit(end,Tok.Attr(n,arg))
+  for (q in lo until k) { if (continuation(this.src[q])) { this.extra += 1 } }
+  this.finish(p,end,Tok.Attr(n,arg))
 }
 
 // The longest-first operator table, dispatched on the first scalar.
 partial fun LState.lexOp(&mut this) {
   val i = this.i
-  val c = this.src[i]
+  val c = this.src[i].toU32()
   when (c) {
     43 -> {
       if (this.at(i+1) == 37 && this.at(i+2) == 61) { this.emit(i+3,Tok.PlusWrapEq); return }
@@ -538,14 +547,17 @@ partial fun LState.lexOp(&mut this) {
       this.emit(i+1,Tok.Dot)
     }
     else -> {
-      val shown = if (c < 32 || c == 127) "U+$c" else this.sliceStr(i,i+1)
+      val end = this.scalarEnd(i)
+      val shown = if (c < 32 || c == 127) "U+$c" else this.sliceStr(i,end)
       val p = this.pos()
       this.errs.push(p.errorAt("unexpected character `$shown`"))
-      this.advTo(i+1)
+      this.extra += end-i-1
+      this.i = end
     }
   }
 }
 partial fun LState.skipBlockBody(&mut this) {
+  val p = this.pos()
   var j = this.i+2
   var depth = 1u64
   var nl = false
@@ -553,36 +565,43 @@ partial fun LState.skipBlockBody(&mut this) {
     val c = this.src[j]
     if (c == 42 && this.at(j+1) == 47) { depth -= 1; j += 2 }
     else if (c == 47 && this.at(j+1) == 42) { depth += 1; j += 2 }
-    else { if (c == 10) { nl = true }; j += 1 }
+    else { if (c == 10) { nl = true }; this.noteByte(j); j += 1 }
   }
   if (depth > 0) {
-    val p = this.pos()
     this.errs.push(p.errorAt("unterminated block comment"))
-    this.advTo(j)
-  } else if (nl) { this.newline(j) } else { this.advTo(j) }
+    this.i = j
+  } else if (nl) { this.newline(p,j) } else { this.i = j }
 }
 partial fun tokenizeAt(src: &String, line: U64, col: U64): Result<Buf<Token>, String> = tokenizeShift(src,line,col,0)
 // The tokens' lines are `shift` higher. The lines in messages and in the code of templates are not.
 partial fun tokenizeShift(src: &String, line: U64, col: U64, shift: U64): Result<Buf<Token>, String> {
-  var s = LState(codeArray(src),0,line,col,Buf<Token>.withCapacity(src.len/4+16))
+  var s = LState(src.utf8,0,line,col,Buf<Token>.withCapacity(src.len/4+16))
   s.shift = shift
-  s.text = src.share()
   s.run()
 }
 // The tokens with the compiler's private attributes, which only the formatter reads.
 partial fun tokenizePrivate(src: &String): Result<Buf<Token>, String> {
-  var s = LState(codeArray(src),0,1,1,Buf<Token>.withCapacity(src.len/4+16))
-  s.text = src.share()
+  var s = LState(src.utf8,0,1,1,Buf<Token>.withCapacity(src.len/4+16))
   s.priv = true
   s.run()
 }
 partial fun LState.run(&mut this): Result<Buf<Token>, String> {
   while (this.i < this.src.len) {
     val i = this.i
-    val c = this.src[i]
-    if (c == 10) { this.newline(i+1) }
-    else if (isHSpace(c)) { this.advTo(i+1) }
-    else if (c == 47 && this.at(i+1) == 47) { val j = this.lineEnd(i); this.advTo(j) }
+    val c = this.src[i].toU32()
+    if (c == 10) {
+      val p = this.pos()
+      this.noteByte(i)
+      this.newline(p,i+1)
+    } else if (isHSpace(c)) { this.i = this.skipH(i+1) }
+    else if (c == 47 && this.at(i+1) == 47) {
+      var j = i+2
+      while (j < this.src.len && this.src[j] != 10) {
+        if (continuation(this.src[j])) { this.extra += 1 }
+        j += 1
+      }
+      this.i = j
+    }
     else if (c == 47 && this.at(i+1) == 42) { this.skipBlockBody() }
     else if (isDigit(c)) { this.lexNumber() }
     else if ((c == 98 || c == 120) && this.at(i+1) == 34) { this.lexQuoted(true) }

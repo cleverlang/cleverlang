@@ -159,7 +159,18 @@ suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &Mi
   env.opts.assumes = opts.optimize && !opts.quick
   env.opts.unroll = opts.optimize && !opts.dev && options.on(b"expand") && !semantic
   val later = opts.nat && !opts.requireNoAbort
-  env.opts.raw = later && (semantic || !opts.optimize)
+  val raw = later && (semantic || !opts.optimize)
+  var bounded = false
+  if (opts.nat) {
+    for (j in 0u64 until env.core.program.funcs.len) {
+      if (env.core.program.funcs[j].musttail) {
+        if (env.core.program.funcs[j].isSuspend) { return Err("@musttail cannot replace a suspended frame") }
+        bounded = true
+      }
+    }
+  }
+  // Keep full bodies for the graph and escape proofs, even in development mode.
+  env.opts.raw = raw && !bounded
   env.opts.known = opts.known.share()
   val err = mfLowerJobs(env,triple,m,notes,opts.jobs,t.late)
   if (err.len != 0) { return Err(String(err)) }
@@ -169,7 +180,11 @@ suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &Mi
   }
   val gpu = wireGpu(env,m,notes)
   if (gpu.len != 0) { return Err(String(gpu)) }
-  if (env.opts.raw) {
+  if (bounded) {
+    if (opts.lowered || opts.known.names.keys.len != 0) { return Err("@musttail needs the whole call graph") }
+    natBoundCalls(m)?
+  }
+  if (raw) {
     val dtlower = t.tick(c); t.lower += dtlower
     return Ok(m)
   }

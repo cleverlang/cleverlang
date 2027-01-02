@@ -231,10 +231,25 @@ partial fun nwTableA64(c: &mut Buf<U8>, pc: U64): Bool {
   true
 }
 
+// Decode only the allocator's [rsp + disp] form. q and end are instruction
+// boundaries (end excludes the immediate for a memory compare).
+partial fun nwRspSlot(c: &Buf<U8>, q: U64, end: U64): U64 {
+  if (end < q + 4 || (c[q] & 0xFBu8) != 0x48u8 ||
+      (c[q+2] & 7u8) != 4u8 || c[q+3] != 0x24u8) { return NW_NONE }
+  val md = c[q+2] >> 6u8
+  if (md == 0 && end == q+4) { return 0 }
+  if (md == 1 && end == q+5) { return wSext(c[q+4].toU64(),8) }
+  if (md == 2 && end == q+8) { return wSext(nwGet32(c,q+4),32) }
+  NW_NONE
+}
+
+partial fun nwRegField(c: &Buf<U8>, q: U64): U64 =
+  ((c[q+2].toU64() >> 3) & 7) | ((c[q].toU64() & 4) << 1)
+
 // x86-64, `jmp r` at pc: lea t, [rip + T]; movsxd r, [t + 4 * index]; add r, t; jmp r. The add and the jmp
 // become a jump behind the unit, to `add r, t` and one `je entry` each (a `jmp` for the last); the table int3.
 // ja: the end of the last `ja` before pc; its cmp compared register reg with bound. True when done.
-partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, ja: U64, reg: U64, bound: U64): Bool {
+partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, le: U64, ja: U64, reg: U64, bound: U64, slot: U64): Bool {
   // lea: 7 bytes; movsxd: 4, or 5 when t is rbp / r13; add: 3
   if (pc < 14u64 || pc + 3u64 > c.len || (c[pc] & 0xFEu8) != 0x40u8 || c[pc + 1u64] != 0xFFu8 || (c[pc + 2u64] & 0xF8u8) != 0xE0u8) { return false }
   val r = (c[pc + 2u64] & 7u8).toU64() | ((c[pc] & 1u8).toU64() << 3u64)
@@ -248,14 +263,26 @@ partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, ja: U64, reg: U64, bound: U64):
       (c[ld + 3u64] >> 6u8) != 2u8 || (five && c[ld + 4u64] != 0u8)) { return false }
   if ((((c[ld + 2u64] >> 3u8) & 7u8).toU64() | (((c[ld] >> 2u8) & 1u8).toU64() << 3u64)) != r ||
       ((c[ld + 3u64] & 7u8).toU64() | ((c[ld] & 1u8).toU64() << 3u64)) != t) { return false }
-  if (ld < 7u64) { return false }
-  val le = ld - 7u64
-  if ((c[le] & 0xFBu8) != 0x48u8 || c[le + 1u64] != 0x8Du8 || (c[le + 2u64] & 0xC7u8) != 0x05u8 ||
-      (((c[le + 2u64] >> 3u8) & 7u8).toU64() | (((c[le] >> 2u8) & 1u8).toU64() << 3u64)) != t) { return false }
-  val at = ld +% wSext(nwGet32(c, le + 3u64), 32u64)
+  if (le == NW_NONE || le + 7 > ld || nwRegField(c,le) != t) { return false }
+  val idx = ((c[ld+3].toU64() >> 3) & 7) | ((c[ld].toU64() & 2) << 2)
+  if (idx == t || idx == 4 || t == 4) { return false }
+  val q = le + 7
+  // The index may be copied or reloaded between the LEA and MOVSXD.
+  // Prove its identity even when the reload reuses the compared register.
+  if (q != ld && ja != le) { return false }
+  if (q == ld) {
+    if (ja == le && idx != reg) { return false }
+  } else if (ld == q+3 && (c[q] & 0xFAu8) == 0x48u8 && c[q+1] == 0x89u8 && c[q+2] >= 0xC0u8) {
+    val dest = (c[q+2].toU64() & 7) | ((c[q].toU64() & 1) << 3)
+    if (dest != idx || nwRegField(c,q) == t || nwRegField(c,q) != reg) { return false }
+  } else {
+    val from = nwRspSlot(c,q,ld)
+    if (from == NW_NONE || c[q+1] != 0x8Bu8 || nwRegField(c,q) != idx || from != slot) { return false }
+  }
+  val at = q +% wSext(nwGet32(c, le + 3u64), 32u64)
+  if (ja == le && bound >= c.len) { return false }
   val n = if (ja == le) { bound + 1u64 } else { 256u64 }
-  if (ja == le && (((c[ld + 3u64] >> 3u8) & 7u8).toU64() | (((c[ld] >> 1u8) & 1u8).toU64() << 3u64)) != reg) { return false }
-  if (n == 0u64 || n > c.len || at <= pc || at + 4u64 * n > c.len) { return false }
+  if (n == 0u64 || n > c.len || at <= pc || at >= c.len || at + 4u64 * n > c.len) { return false }
   var to = Buf<U64>()
   for (j in 0u64 until n) {
     val e = nwEntry(c, at, n, j)
@@ -289,7 +316,7 @@ partial fun natWeaveDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: 
 // Require an optimized IR target and one scalar result for each register
 // call. The actual register comes from the unrelocated object, never the
 // bytes under test. Clone has its own two-return ABI and no O_CALLI.
-partial fun nwIndirect(m: &M, f: U64, calls: U64, clones: U64): Bool {
+partial fun nwIndirect(m: &M, f: U64, calls: U64, clones: U64, worker: Bool): Bool {
   var n = 0u64
   var c = 0u64
   val bs = m.blocksOf(f.truncU32())
@@ -310,6 +337,23 @@ partial fun nwIndirect(m: &M, f: U64, calls: U64, clones: U64): Bool {
       }
       j = m.iNext[i]
     }
+  }
+  // buildModuleJobs retains the post-inline bodies, but workers run
+  // postFn before selection. A folded guard can eliminate a whole call.
+  // Reconstruct that IR independently of the number decoded from the image.
+  if (worker && n != 0 && m.regs[R_OPT] >= 2 && (m.fFlags[f] & FF_PRESERVE) == 0) {
+    val fu = f.truncU32()
+    var w = shardModule(m)
+    w.clearCode()
+    w.copySignature(m,f)
+    var mp = PackMaps(Buf<U32>(),Buf<U32>(),Buf<U32>(),Buf<U64>.zeros(1))
+    var body = Buf<U32>()
+    if (!m.packFn(fu,m.gOff.len,mp,body)) { return false }
+    w.unpackFn(body,0)
+    var clk = NoClock(0u8)
+    var pt = Buf<U64>.zeros(PT_COUNT)
+    if (!postFn(w,fu,clk,pt)) { return false }
+    return nwIndirect(w,f,calls,clones,false)
   }
   n == calls && c == clones
 }
@@ -351,7 +395,11 @@ partial fun nwDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, t
   var bound = NW_NONE
   var cmpEnd = NW_NONE
   var cmpImm = 0u64
-  var cmpReg = 0u64
+  var cmpReg = NW_NONE
+  var le = NW_NONE
+  var spillReg = NW_NONE
+  var spill = NW_NONE
+  var cmpSlot = NW_NONE
   val own = code.len      // (behind it is what nwTableX64 adds: no calls)
   while (pc < own) decreases (own - pc) {
     rdReplay(abi, code, pc, code.len, u)
@@ -374,16 +422,36 @@ partial fun nwDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, t
     }
     val l = if (u.len == 0u32) { 1u64 } else { u.len.toU64() }
     if (u.cls == UC_JMPR) {
-      val done = if (arch == ARCH_A64) { nwTableA64(code, pc) } else { nwTableX64(code, pc, ja, cmpReg, bound) }
+      val done = if (arch == ARCH_A64) { nwTableA64(code, pc) } else { nwTableX64(code, pc, le, ja, cmpReg, bound, cmpSlot) }
     } else if (arch != ARCH_A64) {
-      // cmp r, imm8 / imm32
-      if (l >= 4u64 && (code[pc] & 0xF0u8) == 0x40u8 && (code[pc + 1u64] == 0x83u8 || code[pc + 1u64] == 0x81u8) && (code[pc + 2u64] & 0xF8u8) == 0xF8u8) {
-        cmpEnd = pc + l
-        cmpReg = (code[pc + 2u64] & 7u8).toU64() | ((code[pc] & 1u8).toU64() << 3u64)
-        cmpImm = if (code[pc + 1u64] == 0x83u8) { wSext(code[pc + 3u64].toU64(), 8u64) } else { wSext(nwGet32(code, pc + 3u64), 32u64) }
-      } else if (u.cls == UC_BCOND && cmpEnd == pc && (code[pc] == 0x77u8 || (code[pc] == 0x0Fu8 && code[pc + 1u64] == 0x87u8))) {
-        ja = pc + l
-        bound = cmpImm
+      // Keep a register/slot equality only across consecutive immediate
+      // compares and conditional exits (a switch can have several guards).
+      val cmp = l >= 4 && pc+l <= own && (code[pc] & 0xF0u8) == 0x40u8 &&
+        (code[pc+1] == 0x83u8 || code[pc+1] == 0x81u8) && (code[pc+2] & 0x38u8) == 0x38u8
+      if (cmp) {
+        val small = code[pc+1] == 0x83u8
+        val imm = pc + l - (if (small) 1u64 else 4u64)
+        cmpReg = NW_NONE
+        cmpSlot = NW_NONE
+        if (code[pc+2] >= 0xC0u8 && imm == pc+3) {
+          cmpReg = (code[pc+2].toU64() & 7) | ((code[pc].toU64() & 1) << 3)
+          if (cmpReg == spillReg) { cmpSlot = spill }
+        } else { cmpSlot = nwRspSlot(code,pc,imm) }
+        cmpEnd = if (imm >= pc+3) pc+l else NW_NONE
+        cmpImm = if (small) wSext(code[imm].toU64(),8) else wSext(nwGet32(code,imm),32)
+      } else if (u.cls == UC_BCOND && cmpEnd == pc) {
+        if (code[pc] == 0x77u8 || (code[pc] == 0x0Fu8 && code[pc+1] == 0x87u8)) {
+          ja = pc+l
+          bound = cmpImm
+        }
+      } else {
+        spillReg = NW_NONE
+        if (l >= 4 && (code[pc+1] == 0x8Bu8 || code[pc+1] == 0x89u8)) {
+          spill = nwRspSlot(code,pc,pc+l)
+          if (spill != NW_NONE) { spillReg = nwRegField(code,pc) }
+        }
+        if (l == 7 && (code[pc] & 0xFBu8) == 0x48u8 && code[pc+1] == 0x8Du8 &&
+            (code[pc+2] & 0xC7u8) == 0x05u8) { le = pc }
       }
     }
     while (p < fix.len && o.fixOff[fix[p].toU64()] < s + pc) decreases (fix.len - p) { p = p + 1u64 }
@@ -398,7 +466,7 @@ partial fun nwDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, t
     }
     pc = pc + l
   }
-  seen == wipes && (!finalBytes || (!m.isRtFn(f.truncU32()) && calls == 0 && clones == 0) || nwIndirect(m,f,calls,clones))
+  seen == wipes && (!finalBytes || nwIndirect(m,f,calls,clones,m.regs[R_VERIFY] != 0))
 }
 
 // copy function f's bytes to `code` and declare its call relocations in t (one unit: O(F + X);
