@@ -64,7 +64,7 @@ const T_LAST: U32     = 34u32
 // operand field zero (weave_laws.clvr: encoder image == template, and decode∘encode == id)
 const M_RRR: U32   = 0xFFE0FC00u32
 const M_IMM12: U32 = 0xFFC00000u32
-const M_SPIMM: U32 = 0xFFC003FFu32
+const M_SPIMM: U32 = 0xFF8003FFu32   // imm12 at bits 10-21 AND the shift-12 bit at bit 22 are free
 const M_MEMSP: U32 = 0xFFC003E0u32
 
 const K_MOV: U32    = 0xAA0003E0u32
@@ -750,10 +750,14 @@ fun wsStep(k: &WeaveContract, t: &WeaveTables, s: &mut WeaveState, tpl: U32, w: 
       wsSetReg(s, rt, d)
     }
   } else if (tpl == T_FRAME || tpl == T_UNFRAME) {
-    val imm = wImm12(w)
-    if (imm != x || ((w >> 22u32) & 1u32) != 0u32 || (imm & 15u32) != 0u32) { return WX_FRAME }
+    val raw = wImm12(w)
+    val lsl12 = ((w >> 22u32) & 1u32) != 0u32                 // arm64 shift-12 form: imm *= 4096
+    val imm = if (lsl12) { raw << 12u32 } else { raw }
+    if (imm != x || (imm & 15u32) != 0u32) { return WX_FRAME }
     if (tpl == T_FRAME) {
-      if (s.depth + imm > 1024u32) { return WX_FRAME }
+      // the overall depth cap is wrPack(r.depth) <= WR_MAXDEPTH (enforced in replay.clvr); here
+      // we only guard against arithmetic overflow of the 32-bit depth counter.
+      if (s.depth + imm > 0x7FFFFFFFu32) { return WX_FRAME }
       s.depth = s.depth + imm
     } else {
       if (imm > s.depth) { return WX_FRAME }
@@ -885,7 +889,7 @@ fun wsEnter(k: &WeaveContract, s: &mut WeaveState, b: U64): U64 {
 // edge e leaves the current state: every successor formal is substituted simultaneously
 fun wsEdge(k: &WeaveContract, s: &WeaveState, e: U64, taken: Bool): U64 {
   val dst = wRd(k.edges, e * WED_WORDS).toU64()
-  if (dst == 0u64 || dst >= wkNumBlocks(k)) { return WX_EDGE }
+  if (dst >= wkNumBlocks(k)) { return WX_EDGE }
   if (wRd(k.edges, e * WED_WORDS + 1u64).toU64() != e) { return WX_EDGE }
   if (wkBlk(k, dst, 5u64) != s.depth) { return WX_FRAME }
   val act0 = wRd(k.edges, e * WED_WORDS + 2u64).toU64()

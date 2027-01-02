@@ -231,10 +231,70 @@ partial fun nwTableA64(c: &mut Buf<U8>, pc: U64): Bool {
   true
 }
 
+// Match a REX.W mov reg, [rsp + disp] reload at `q` that loads register `want`. The opcode is
+// `op` (0x8B = load into reg, 0x89 = store from reg to [rsp+disp]). Returns the length
+// (4 for disp=0, 5 for disp8, 8 for disp32) or 0 if no match. Recognises the forms the linear
+// scan allocator emits when spilling across the JT sequence.
+partial fun nwRspMov(c: &Buf<U8>, q: U64, end: U64, want: U64, op: U8): U64 {
+  if (q + 4u64 > end) { return 0u64 }
+  val rex = c[q].toU64()
+  if ((rex & 0xFAu64) != 0x48u64) { return 0u64 }
+  if (c[q + 1u64] != op) { return 0u64 }
+  val modrm = c[q + 2u64].toU64()
+  val md = modrm >> 6u64
+  val regF = (modrm >> 3u64) & 7u64
+  val rmF = modrm & 7u64
+  if (rmF != 4u64) { return 0u64 }
+  val reg = regF | ((rex >> 2u64) & 1u64) << 3u64
+  if (reg != want) { return 0u64 }
+  val sib = c[q + 3u64].toU64()
+  if ((sib & 7u64) != 4u64 || ((sib >> 3u64) & 7u64) != 4u64) { return 0u64 }  // base=rsp, no index
+  if (md == 0u64) { return 4u64 }                                               // disp = 0
+  if (md == 1u64) { if (q + 5u64 > end) return 0u64; return 5u64 }              // disp8
+  if (md == 2u64) { if (q + 8u64 > end) return 0u64; return 8u64 }              // disp32
+  0u64
+}
+
+@noabort(strict)
+partial fun nwRspLoad(c: &Buf<U8>, q: U64, end: U64, want: U64): U64 = nwRspMov(c, q, end, want, 0x8Bu8)
+@noabort(strict)
+partial fun nwRspStore(c: &Buf<U8>, q: U64, end: U64, want: U64): U64 = nwRspMov(c, q, end, want, 0x89u8)
+
+// The rsp + disp a `mov reg, [rsp + disp]` or `mov [rsp + disp], reg` of total length `ln`
+// (4, 5 or 8) at `q` addresses, sign-extended. Assumes the bytes already matched nwRspMov.
+@noabort(strict)
+partial fun nwRspDisp(c: &Buf<U8>, q: U64, ln: U64): U64 {
+  if (ln == 4u64) { 0u64 }
+  else if (ln == 5u64) { wSext(c[q + 4u64].toU64(), 8u64) }
+  else if (ln == 8u64) { wSext(nwGet32(c, q + 4u64), 32u64) }
+  else { 0u64 }
+}
+
+// Look for a `mov cmpReg, [rsp+disp]` or `mov [rsp+disp], cmpReg` abutting `pc` from below
+// (load into or store from the same register). Either proves that [rsp+disp] currently holds
+// the same value as cmpReg, so a later reload from that slot into a different register still
+// carries the bounded value. Returns the disp or NW_NONE.
+@noabort(strict)
+partial fun nwSpillOf(c: &Buf<U8>, pc: U64, reg: U64): U64 {
+  if (pc >= 4u64 && (nwRspLoad(c, pc - 4u64, pc, reg) == 4u64 || nwRspStore(c, pc - 4u64, pc, reg) == 4u64)) {
+    return nwRspDisp(c, pc - 4u64, 4u64)
+  }
+  if (pc >= 5u64 && (nwRspLoad(c, pc - 5u64, pc, reg) == 5u64 || nwRspStore(c, pc - 5u64, pc, reg) == 5u64)) {
+    return nwRspDisp(c, pc - 5u64, 5u64)
+  }
+  if (pc >= 8u64 && (nwRspLoad(c, pc - 8u64, pc, reg) == 8u64 || nwRspStore(c, pc - 8u64, pc, reg) == 8u64)) {
+    return nwRspDisp(c, pc - 8u64, 8u64)
+  }
+  NW_NONE
+}
+
 // x86-64, `jmp r` at pc: lea t, [rip + T]; movsxd r, [t + 4 * index]; add r, t; jmp r. The add and the jmp
 // become a jump behind the unit, to `add r, t` and one `je entry` each (a `jmp` for the last); the table int3.
-// ja: the end of the last `ja` before pc; its cmp compared register reg with bound. True when done.
-partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, ja: U64, reg: U64, bound: U64): Bool {
+// The linear-scan allocator may insert one or more `mov reg, [rsp + disp]` reloads between the lea
+// and the movsxd (for the index register, or to re-materialize `t`). These are skipped here.
+// ja: the end of the last `ja` before pc; its cmp compared register `reg` (or the register that
+// had been reloaded from rsp+`boundSpill`, when `boundSpill != NW_NONE`) with `bound`. True when done.
+partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, ja: U64, reg: U64, bound: U64, boundSpill: U64): Bool {
   // lea: 7 bytes; movsxd: 4, or 5 when t is rbp / r13; add: 3
   if (pc < 14u64 || pc + 3u64 > c.len || (c[pc] & 0xFEu8) != 0x40u8 || c[pc + 1u64] != 0xFFu8 || (c[pc + 2u64] & 0xF8u8) != 0xE0u8) { return false }
   val r = (c[pc + 2u64] & 7u8).toU64() | ((c[pc] & 1u8).toU64() << 3u64)
@@ -248,13 +308,39 @@ partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, ja: U64, reg: U64, bound: U64):
       (c[ld + 3u64] >> 6u8) != 2u8 || (five && c[ld + 4u64] != 0u8)) { return false }
   if ((((c[ld + 2u64] >> 3u8) & 7u8).toU64() | (((c[ld] >> 2u8) & 1u8).toU64() << 3u64)) != r ||
       ((c[ld + 3u64] & 7u8).toU64() | ((c[ld] & 1u8).toU64() << 3u64)) != t) { return false }
+  // the MOVSXD index register (the one compared to the bound)
+  val idxReg = ((c[ld + 3u64] >> 3u8) & 7u8).toU64() | (((c[ld] >> 1u8) & 1u8).toU64() << 3u64)
   if (ld < 7u64) { return false }
-  val le = ld - 7u64
+  // skip up to two `mov r, [rsp + disp]` reloads between the lea and the movsxd. The linear-scan
+  // allocator may reload the index register, or rematerialize a register it evicted earlier.
+  // Record any spill slot it loaded `idxReg` from: that slot is what carries `idx`'s live value,
+  // which the cmp in front may have been done through a different scratch register loaded from the
+  // same slot.
+  var bot = ld
+  var hop = 0u64
+  var idxSpill = NW_NONE
+  while (hop < 2u64) {
+    if (bot < 4u64) { break }
+    val try8 = if (bot >= 8u64) nwRspLoad(c, bot - 8u64, bot, idxReg) else 0u64
+    val try5 = if (try8 == 0u64 && bot >= 5u64) nwRspLoad(c, bot - 5u64, bot, idxReg) else 0u64
+    val try4 = if (try8 == 0u64 && try5 == 0u64 && bot >= 4u64) nwRspLoad(c, bot - 4u64, bot, idxReg) else 0u64
+    val len = if (try8 == 8u64) 8u64 else if (try5 == 5u64) 5u64 else if (try4 == 4u64) 4u64 else 0u64
+    if (len == 0u64) { break }
+    if (idxSpill == NW_NONE) { idxSpill = nwRspDisp(c, bot - len, len) }
+    bot = bot - len
+    hop = hop + 1u64
+  }
+  if (bot < 7u64) { return false }
+  val le = bot - 7u64
   if ((c[le] & 0xFBu8) != 0x48u8 || c[le + 1u64] != 0x8Du8 || (c[le + 2u64] & 0xC7u8) != 0x05u8 ||
       (((c[le + 2u64] >> 3u8) & 7u8).toU64() | (((c[le] >> 2u8) & 1u8).toU64() << 3u64)) != t) { return false }
-  val at = ld +% wSext(nwGet32(c, le + 3u64), 32u64)
+  // the table address: rip of lea after it, plus the signed disp32
+  val at = (le + 7u64) +% wSext(nwGet32(c, le + 3u64), 32u64)
   val n = if (ja == le) { bound + 1u64 } else { 256u64 }
-  if (ja == le && (((c[ld + 3u64] >> 3u8) & 7u8).toU64() | (((c[ld] >> 1u8) & 1u8).toU64() << 3u64)) != reg) { return false }
+  if (ja == le && idxReg != reg) {
+    // accept iff the cmp bounded a value through the same spill slot we reloaded idxReg from
+    if (boundSpill == NW_NONE || idxSpill == NW_NONE || boundSpill != idxSpill) { return false }
+  }
   if (n == 0u64 || n > c.len || at <= pc || at + 4u64 * n > c.len) { return false }
   var to = Buf<U64>()
   for (j in 0u64 until n) {
@@ -282,43 +368,56 @@ partial fun nwTableX64(c: &mut Buf<U8>, pc: U64, ja: U64, reg: U64, bound: U64):
 partial fun natWeaveDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, trap: U64, arch: U32,
                             code: &mut Buf<U8>, tab: &mut WeaveTables) {
   var a = if (arch == ARCH_A64) wrAbiA64(0,0,0,0,true) else wrAbiX64(X64_NAT_ARGS,0,0,0,0)
-  val ok = nwDeclare(m,o,s,e,fix,fc,trap,arch,code,tab,a,NW_NONE,o.text,0u64,o.text)
+  var why = 0u64
+  var cPcs = Buf<U64>()
+  var jPcs = Buf<U64>()
+  var iIds = Buf<U64>()
+  val ok = nwDeclare(m,o,s,e,fix,fc,trap,arch,code,tab,a,NW_NONE,o.text,0u64,o.text,why,cPcs,jPcs,iIds)
 }
 
 // Only the runtime front end's scalar __callp / __import ABI is supported.
 // Require an optimized IR target and one scalar result for each register
 // call. The actual register comes from the unrelocated object, never the
 // bytes under test. Clone has its own two-return ABI and no O_CALLI.
-partial fun nwIndirect(m: &M, f: U64, calls: U64, clones: U64): Bool {
+partial fun nwIndirect(m: &M, f: U64, calls: U64, clones: U64, why: &mut U64, iIds: &mut Buf<U64>): Bool {
   var n = 0u64
   var c = 0u64
-  val bs = m.blocksOf(f.truncU32())
+  val bs = m.blocksOf(f.truncU32())     // live blocks only
   for (k in 0u64 until bs.len) {
-    var j = m.bFirst[bs[k].toU64()]
+    val b = bs[k].toU64()
+    var j = m.bFirst[b]
     while (j != NONE) {
       val i = j.toU64()
       if (m.iOp[i] == O_CALLI) {
+        iIds.push(i)
         val target = m.iA[i]
-        if (target == NONE || m.iTy[target.toU64()] != T_I64 || m.iTy[i] != T_I64) { return false }
+        if (target == NONE) { why = 10u64 | (i.truncU32().toU64() << 16u64); return false }
+        if (m.iTy[target.toU64()] != T_I64) { why = 11u64 | (m.iTy[target.toU64()].toU64() << 8u64) | (i.truncU32().toU64() << 16u64); return false }
+        if (m.iTy[i] != T_I64) { why = 12u64 | (m.iTy[i].toU64() << 8u64) | (i.truncU32().toU64() << 16u64); return false }
         for (q in 0u64 until m.listLen(m.iX[i])) {
-          if (m.iTy[m.listAt(m.iX[i],q).toU64()] >= T_F32) { return false }
+          if (m.iTy[m.listAt(m.iX[i],q).toU64()] >= T_F32) { why = 13u64 | (i.truncU32().toU64() << 16u64); return false }
         }
         n = n+1
       } else if (m.iOp[i] == O_SYSCALL && m.iImm[i] >= SYS_CLONE_FLAG) {
-        if (m.iImm[i] != SYS_CLONE_FLAG + (if (m.regs[R_TARGET] == 1) 56u64 else 220u64) || m.listLen(m.iX[i]) != 5) { return false }
+        if (m.iImm[i] != SYS_CLONE_FLAG + (if (m.regs[R_TARGET] == 1) 56u64 else 220u64) || m.listLen(m.iX[i]) != 5) { why = 14u64; return false }
         c = c+1
       }
       j = m.iNext[i]
     }
   }
-  n == calls && c == clones
+  if (n != calls || c != clones) { why = 15u64 | (n << 16u64) | (c << 32u64); return false }
+  true
 }
 
 partial fun nwDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, trap: U64, arch: U32,
                       code: &mut Buf<U8>, tab: &mut WeaveTables, abi: &mut WrAbi, f: U64,
-                      image: &Bytes, off: U64, linked: &Buf<U8>): Bool {
+                      image: &Bytes, off: U64, linked: &Buf<U8>, why: &mut U64, callrPcs: &mut Buf<U64>, jmprPcs: &mut Buf<U64>, iIds: &mut Buf<U64>): Bool {
+  iIds.clear()
+  why = 0u64
   var calls = 0u64
   var clones = 0u64
+  callrPcs.clear()
+  jmprPcs.clear()
   val finalBytes = f != NW_NONE
   val x = arch == ARCH_X64
   if (finalBytes) {
@@ -328,12 +427,12 @@ partial fun nwDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, t
       j = j+1
       if (o.fixKind[h] != FX_SCRUB) { continue }
       val at = o.fixOff[h]
-      if (o.fnOff[o.fixTgt[h]] != s || at+4 > e || (x && at < s+8)) { return false }
+      if (o.fnOff[o.fixTgt[h]] != s || at+4 > e || (x && at < s+8)) { why = 1u64; return false }
       val word = nwGet32(linked,at)
       val depth = if (x) 0x100000000u64-word else ((word >> 5u64) & 65535)*16
-      if (depth < SCRUB_SLACK || depth > SCRUB_MOST || (depth & 15) != 0) { return false }
+      if (depth < SCRUB_SLACK || depth > SCRUB_MOST || (depth & 15) != 0) { why = 2u64; return false }
       val lent = x && (abi.retMask & 0xFC7) == 0xFC7
-      if (lent && at < s+9) { return false }
+      if (lent && at < s+9) { why = 3u64; return false }
       val pc = at-s-(if (!x) 0u64 else if (lent) 9u64 else 8u64)
       abi.sites.push((depth << 32u64) | pc)
     }
@@ -352,38 +451,66 @@ partial fun nwDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, t
   var cmpEnd = NW_NONE
   var cmpImm = 0u64
   var cmpReg = 0u64
+  // if the cmp's register had just been reloaded from rsp+disp, keep that disp: the JT sequence
+  // may reload the index from the same slot into a different register, which is fine.
+  var cmpSpill = NW_NONE
+  var boundSpill = NW_NONE
   val own = code.len      // (behind it is what nwTableX64 adds: no calls)
   while (pc < own) decreases (own - pc) {
     rdReplay(abi, code, pc, code.len, u)
     if (finalBytes && u.cls == UC_RET) {
       if (u.len > 4u32) { seen = seen+1 }
-      else if (wipes != 0 || (m.fFlags[f] & FF_SCRUB) != 0) { return false }
+      else if (wipes != 0 || (m.fFlags[f] & FF_SCRUB) != 0) { why = 4u64 | (pc << 16u64); return false }
     }
     if (finalBytes && u.cls == UC_SYS && wrClone(o.text,s+pc,e,arch) != 0) {
       clones = clones+1
       abi.sites.push(pc)
       rdReplay(abi,code,pc,code.len,u)
-      if (u.cls != UC_SYS) { return false }
+      if (u.cls != UC_SYS) { why = 5u64 | (pc << 16u64); return false }
     }
     if (finalBytes && u.cls == UC_CALLR) {
       var expected = uNew()
       rdUop(arch,o.text,s+pc,e,expected)
-      if (expected.cls != UC_CALLR || expected.len != u.len || expected.u0 != u.u0 || u.u0 >= 31u32) { return false }
+      if (expected.cls != UC_CALLR || expected.len != u.len || expected.u0 != u.u0 || u.u0 >= 31u32) { why = 6u64 | (pc << 16u64); return false }
       wtEffect(tab,pc.truncU32(),WCC_INDIRECT | expected.u0,wccPack(1u32,0u32),0u16,WE_CALL,WM_PLAIN)
       calls = calls+1
+      callrPcs.push(pc)
     }
     val l = if (u.len == 0u32) { 1u64 } else { u.len.toU64() }
     if (u.cls == UC_JMPR) {
-      val done = if (arch == ARCH_A64) { nwTableA64(code, pc) } else { nwTableX64(code, pc, ja, cmpReg, bound) }
+      jmprPcs.push(pc)
+      // also push a flag byte: bit 0 = done (nwTableX64 success), bit 1 = arch was A64
+      val done = if (arch == ARCH_A64) { nwTableA64(code, pc) } else { nwTableX64(code, pc, ja, cmpReg, bound, boundSpill) }
+      jmprPcs.push(if (done) 1u64 else 0u64)
     } else if (arch != ARCH_A64) {
-      // cmp r, imm8 / imm32
+      // cmp r, imm8 / imm32 (REX.W + 0x83/0x81 + modrm 0xF8+reg)
       if (l >= 4u64 && (code[pc] & 0xF0u8) == 0x40u8 && (code[pc + 1u64] == 0x83u8 || code[pc + 1u64] == 0x81u8) && (code[pc + 2u64] & 0xF8u8) == 0xF8u8) {
         cmpEnd = pc + l
         cmpReg = (code[pc + 2u64] & 7u8).toU64() | ((code[pc] & 1u8).toU64() << 3u64)
         cmpImm = if (code[pc + 1u64] == 0x83u8) { wSext(code[pc + 3u64].toU64(), 8u64) } else { wSext(nwGet32(code, pc + 3u64), 32u64) }
+        // linear scan may have just loaded cmpReg from [rsp+disp] (reload) or stored it there
+        // (to keep the value around): in either case that slot holds the bounded value, and a
+        // later JT reload from the same slot into a different register is the same value.
+        cmpSpill = nwSpillOf(code, pc, cmpReg)
+      // cmp [rsp+disp], imm8 / imm32 (REX.W + 0x83/0x81 + modrm 0x3C mod=00, 0x7C mod=01 or 0xBC mod=10 + SIB 0x24)
+      } else if (l >= 5u64 && (code[pc] & 0xF0u8) == 0x40u8 && (code[pc + 1u64] == 0x83u8 || code[pc + 1u64] == 0x81u8)
+                 && (code[pc + 2u64] & 0x38u8) == 0x38u8 && (code[pc + 2u64] & 0x07u8) == 0x04u8
+                 && code[pc + 3u64] == 0x24u8) {
+        val md = code[pc + 2u64] >> 6u8
+        val dispLen = if (md == 0u8) 0u64 else if (md == 1u8) 1u64 else if (md == 2u8) 4u64 else 9u64
+        if (dispLen < 9u64) {
+          val immOff = 4u64 + dispLen
+          val imm = if (code[pc + 1u64] == 0x83u8) { wSext(code[pc + immOff].toU64(), 8u64) } else { wSext(nwGet32(code, pc + immOff), 32u64) }
+          val disp = if (md == 0u8) 0u64 else if (md == 1u8) wSext(code[pc + 4u64].toU64(), 8u64) else wSext(nwGet32(code, pc + 4u64), 32u64)
+          cmpEnd = pc + l
+          cmpReg = NW_NONE               // mem form: no register; cmpSpill carries the identity check
+          cmpImm = imm
+          cmpSpill = disp
+        }
       } else if (u.cls == UC_BCOND && cmpEnd == pc && (code[pc] == 0x77u8 || (code[pc] == 0x0Fu8 && code[pc + 1u64] == 0x87u8))) {
         ja = pc + l
         bound = cmpImm
+        boundSpill = cmpSpill
       }
     }
     while (p < fix.len && o.fixOff[fix[p].toU64()] < s + pc) decreases (fix.len - p) { p = p + 1u64 }
@@ -398,7 +525,14 @@ partial fun nwDeclare(m: &M, o: &Obj, s: U64, e: U64, fix: &Buf<U32>, fc: U64, t
     }
     pc = pc + l
   }
-  seen == wipes && (!finalBytes || (!m.isRtFn(f.truncU32()) && calls == 0 && clones == 0) || nwIndirect(m,f,calls,clones))
+  if (seen != wipes) { why = 7u64 | (wipes << 16u64) | (seen << 32u64); return false }
+  if (!finalBytes) { return true }
+  if (!m.isRtFn(f.truncU32()) && calls == 0 && clones == 0) { return true }
+  var whyI = 0u64
+  if (nwIndirect(m,f,calls,clones,whyI,iIds)) { return true }
+  // encode the first CALLR pc in high bits so we can inspect it
+  val firstPc = if (callrPcs.len > 0u64) callrPcs[0] else 0u64
+  why = whyI | 0x80000000u64 | (firstPc << 40u64); false
 }
 
 // copy function f's bytes to `code` and declare its call relocations in t (one unit: O(F + X);
@@ -484,11 +618,39 @@ partial fun nwFinal(m: &M, o: &Obj, image: &Bytes, off: U64, linked: &Buf<U8>, e
     val s = o.fnOff[f]
     while (fc < ix.fix.len && o.fixOff[ix.fix[fc].toU64()] < s) { fc = fc+1 }
     var abi = natWeaveAbi(m,o,f,t)
-    val declared = nwDeclare(m,o,s,ix.end[f],ix.fix,fc,ix.trap,abi.arch,code,tab,abi,f,image,off,linked)
+    var why = 0u64
+    var cPcs = Buf<U64>()
+    var jPcs = Buf<U64>()
+    var iIds = Buf<U64>()
+    val declared = nwDeclare(m,o,s,ix.end[f],ix.fix,fc,ix.trap,abi.arch,code,tab,abi,f,image,off,linked,why,cPcs,jPcs,iIds)
     val res = if (declared) natWeaveVerify(code,abi,tab,k,r) else wrErr(WX_EFFECT,0,0)
     if (res != 0) {
       m.appendSym(errs,m.fName[f])
-      errs.append(" class=${wrErrClass(res)} pc=${wrErrPc(res)} loc=${r.errLoc}\n".utf8)
+      if (!declared) {
+        errs.append(" nwDeclare=${why}".utf8)
+        errs.append(" jmprPcs=[".utf8)
+        for (jj in 0u64 until jPcs.len) { errs.append(" ${jPcs[jj]}".utf8) }
+        errs.append(b"]")
+        errs.append(" callrPcs=[".utf8)
+        for (cc in 0u64 until cPcs.len) { errs.append(" ${cPcs[cc]}".utf8) }
+        errs.append(b"]")
+        errs.append(" iIds=[".utf8)
+        for (qq in 0u64 until iIds.len) { errs.append(" ${iIds[qq]}".utf8) }
+        errs.append(b"]")
+        // Dump bytes around each JMPR pc
+        for (jj in 0u64 until jPcs.len) {
+          if ((jj & 1u64) == 1u64) { continue }  // skip flag bytes
+          val pc = jPcs[jj]
+          val lo = if (pc >= 48u64) pc - 48u64 else 0u64
+          val hi = if (pc + 8u64 < code.len) pc + 8u64 else code.len
+          errs.append(" jmpr@${pc}[lo=${lo}".utf8)
+          for (bi in lo until hi) { errs.append(" ${code[bi]}".utf8) }
+          errs.append(b"]")
+        }
+        errs.append(b"\n")
+      } else {
+        errs.append(" class=${wrErrClass(res)} pc=${wrErrPc(res)} loc=${r.errLoc}\n".utf8)
+      }
       fails = fails+1
     }
   }

@@ -919,36 +919,60 @@ partial fun Mf.reload(&mut this, r: U32, slot: U64, op: &mut Buf<U8>, sh: &mut B
 }
 
 // remove definitions of virtual registers nobody reads (dead csets / copies left by fusion);
-// only pure shapes (SH_DEF, SH_MOV) of opcodes without side effects
+// only pure shapes (SH_DEF, SH_MOV) of opcodes without side effects.
+// Single-pass use counting feeds a worklist: removing a dead def decrements its
+// source vregs and re-queues any candidate def that just became dead, so the
+// same fixed point is reached without the outer re-scan.
 partial fun Mf.deadDefs(&mut this, sideEffectOps: &Buf<U8>): U64 {
-  var removed = 0u64
-  var again = true
-  while (again) {
-    again = false
-    val nv = this.vClass.len
-    var uses = Buf<U32>.zeros(nv)
-    var us = Buf<U32>()
-    for (i in 0u64 until this.mOp.len) {
-      this.usesOf(i, us)
-      for (k in 0u64 until us.len) { if (us[k].toU64() < nv) { uses[us[k].toU64()] = uses[us[k].toU64()] + 1u32 } }
+  val nv = this.vClass.len
+  var uses = Buf<U32>.zeros(nv)
+  var us = Buf<U32>()
+  var candD = Buf<U32>()
+  var candI = Buf<U32>()
+  for (i in 0u64 until this.mOp.len) {
+    this.usesOf(i, us)
+    for (k in 0u64 until us.len) {
+      val r = us[k].toU64()
+      if (r < nv) { uses[r] = uses[r] + 1u32 }
     }
-    for (i in 0u64 until this.mOp.len) {
-      val sh = this.mShape[i]
-      val d = this.mD[i]
-      if ((sh == SH_DEF || sh == SH_MOV) && d != NONE && d >= RG_FIRSTV && uses[d.toU64()] == 0u32) {
-        var se = false
-        for (k in 0u64 until sideEffectOps.len) { if (sideEffectOps[k] == this.mOp[i]) { se = true } }
-        if (!se) {
-          // becomes a no-op: no def, no uses
-          this.mShape[i] = SH_NONE
-          this.mD[i] = NONE
-          this.mA[i] = NONE
-          this.mB[i] = NONE
-          this.mC[i] = NONE
-          this.mOp[i] = 0u8
-          this.mAux[i] = 0u64
-          removed = removed + 1u64
-          again = true
+    val sh = this.mShape[i]
+    val d = this.mD[i]
+    if ((sh == SH_DEF || sh == SH_MOV) && d != NONE && d >= RG_FIRSTV) {
+      var se = false
+      for (k in 0u64 until sideEffectOps.len) { if (sideEffectOps[k] == this.mOp[i]) { se = true } }
+      if (!se) { candD.push(d); candI.push(i.truncU32()) }
+    }
+  }
+  var dStart = Buf<U32>()
+  var dList = Buf<U32>()
+  csrGroup(candD, candI, nv, dStart, dList)
+  var work = Buf<U32>()
+  for (k in 0u64 until candI.len) {
+    if (uses[candD[k].toU64()] == 0u32) { work.push(candI[k]) }
+  }
+  var removed = 0u64
+  while (work.len > 0u64) {
+    val i = work[work.len - 1u64].toU64()
+    work.pop()
+    if (this.mShape[i] == SH_NONE) { continue }
+    this.usesOf(i, us)
+    // becomes a no-op: no def, no uses
+    this.mShape[i] = SH_NONE
+    this.mD[i] = NONE
+    this.mA[i] = NONE
+    this.mB[i] = NONE
+    this.mC[i] = NONE
+    this.mOp[i] = 0u8
+    this.mAux[i] = 0u64
+    removed = removed + 1u64
+    for (k in 0u64 until us.len) {
+      val r = us[k].toU64()
+      if (r < nv) {
+        uses[r] = uses[r] - 1u32
+        if (uses[r] == 0u32) {
+          for (j in dStart[r].toU64() until dStart[r + 1u64].toU64()) {
+            work.push(dList[j])
+          }
         }
       }
     }
