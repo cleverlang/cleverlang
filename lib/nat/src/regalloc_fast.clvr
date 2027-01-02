@@ -559,7 +559,8 @@ partial fun Mf.allocateLinear(&mut this): Bool {
 //              are one pass over its segments and a range through a whole block costs one word;
 //   coalescing copies whose two ranges are disjoint, heaviest first, become one range;
 //   order      by weight per live position (LEN_BASE more for each range), heaviest first. Everything already placed is at least
-//              as heavy as the range at hand, so there is never a lighter one to evict;
+//              as heavy as the range at hand, so there is never a lighter one to evict. On AArch64 a position counts as
+//              often as it runs (Gr.timeIn);
 //   splitting  a range that finds no register lives in a stack slot and is cut into one piece per
 //              block, a piece that finds none into one per call-free run, and then into one per
 //              instruction, which always fits. The pieces of one slot ask for the same register,
@@ -607,9 +608,16 @@ data Occ(
 const LEN_BASE: U64 = 1024u64  // positions added to every length: short ranges are not all that urgent
 const MR_LIFT: U64 = 16u64     // of Mf.regs: look for loops that deserve more weight (Mf.crowdedLoops)
 const BW_ONE: U64 = 64u64      // the weight of a block outside loops that every run passes through
+const BW_FINE: U64 = 4096u64   // the same on AArch64
+partial fun Mf.onA64(&this): Bool = this.regs[MR_LOADOP] == A_LDR.toU64()
+partial fun Mf.oneRun(&this): U64 = if (this.onA64()) BW_FINE else BW_ONE
 
 // How often each block runs, estimated: 8 times more per loop, divided evenly at branches that stay
 // in the loop, and next to nothing on the ways that never return (failed checks).
+// On AArch64 the least share is a 2048th, not a 32nd, or the cases of a large switch, each of them rare, would weigh
+// more together than the code that every one of them goes through. That makes guesses about branches count for more, so
+// each side of a branch of two ways gets three quarters: behind a few checks in a row there is often the code that runs
+// every time, and half each would soon make nothing of it. No block gets more than the one that dominates it.
 partial fun Mf.blockWeights(&this): Buf<U64> = this.weightsFrom(Buf<U8>())
 // lift: the loop headers (1) that start at a fourth when they would get less than a 32nd (see crowdedLoops)
 partial fun Mf.weightsFrom(&this, lift: &Buf<U8>): Buf<U64> {
@@ -634,7 +642,11 @@ partial fun Mf.weightsFrom(&this, lift: &Buf<U8>): Buf<U64> {
       if (warm[p] == 0u8) { warm[p] = 1u8; todo.push(pList[k]) }
     }
   }
-  val one = 0x100000u64
+  val fine = this.onA64()
+  val unit = this.oneRun()
+  val top = if (fine) 0x10000000u64 else 0x4000000u64
+  val one = if (fine) 0x40000000u64 else 0x100000u64
+  val idom = if (fine) this.idoms(pStart, pList) else Buf<U32>()
   var part = Buf<U64>.zeros(nb)        // the share of the runs of the loop around it, of `one`
   var su = Buf<U32>()
   if (nb > 0u64) { part[0] = one }
@@ -643,10 +655,16 @@ partial fun Mf.weightsFrom(&this, lift: &Buf<U8>): Buf<U64> {
     if (returns && warm[b] == 0u8) { w.push(1u64) }
     else {
       if (part[b] > one) { part[b] = one }
+      if (fine && b > 0u64) {
+        // (the head of a loop: than the code in front of it)
+        var d = idom[b]
+        while (d != NONE && this.bDepth[d.toU64()] > this.bDepth[b]) { d = idom[d.toU64()] }
+        if (d != NONE && d.toU64() < b && part[b] > part[d.toU64()]) { part[b] = part[d.toU64()] }
+      }
       if (lift.len > 0u64 && lift[b] == 1u8 && part[b] < one / 32u64) { part[b] = one / 4u64 }
-      var x = part[b] / (one / BW_ONE)
+      var x = part[b] / (one / unit)
       if (x < 2u64) { x = 2u64 }
-      for (d in 0u64 until this.bDepth[b].toU64()) { if (x < 0x4000000u64) { x = x * 8u64 } }
+      for (d in 0u64 until this.bDepth[b].toU64()) { if (x < top) { x = x * 8u64 } }
       w.push(x)
       this.succsOf(b, su)
       var n = 0u64
@@ -658,7 +676,7 @@ partial fun Mf.weightsFrom(&this, lift: &Buf<U8>): Buf<U64> {
         val t = su[k].toU64()
         if (t < nb && t > b) {
           // an exit runs once per loop, whichever branch takes it
-          part[t] = part[t] + (if (this.bDepth[t] < this.bDepth[b] || n == 0u64) part[b] else part[b] / n)
+          part[t] = part[t] + (if (this.bDepth[t] < this.bDepth[b] || n == 0u64) part[b] else if (fine && n == 2u64) part[b] / 4u64 * 3u64 else part[b] / n)
         }
       }
     }
@@ -850,6 +868,22 @@ partial fun Mf.greedySegments(&this, g: &mut Gr, o: &mut Occ) {
   }
 }
 
+// The live positions of range v, each counted by how often its block runs: 1 in the busiest block of the range, less
+// elsewhere. A register that is taken all through a loop costs nothing where the loop hardly ever goes. (AArch64)
+partial fun Gr.timeIn(&this, v: U64): U64 {
+  val to = (this.off[v] + this.len[v]).toU64()
+  var most = 1u64
+  for (k in this.off[v].toU64() until to) {
+    val w = this.weight[(this.sgB[k] & 0x7FFFFFFFu32).toU64()]
+    if (w > most) { most = w }
+  }
+  var sum = 0u64
+  for (k in this.off[v].toU64() until to) {
+    sum = sum +% (this.sgE[k] - this.sgS[k] + 1u32).toU64() *% this.weight[(this.sgB[k] & 0x7FFFFFFFu32).toU64()]
+  }
+  sum / most
+}
+
 // do the ranges of a and b share a position?
 partial fun Gr.overlap(&this, a: U64, b: U64): Bool {
   var i = this.off[a].toU64()
@@ -912,6 +946,8 @@ partial fun Gr.compact(&mut this) {
 // order of the registers fits; apart they do, and the copies are renames.
 const MOV_APART: U64 = 0x100u64
 
+const PAID_COPIES: U64 = 1u64
+
 // merge the two sides of every copy whose ranges are disjoint, heaviest copy first, and rename
 partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr, o: &Occ) {
   val nv = this.vClass.len
@@ -939,11 +975,12 @@ partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr, o: &Occ) {
   }
   var available = Buf<U64>.zeros(nv)
   var hot = Buf<U8>.zeros(nv)
+  val unit = this.oneRun()
   for (v in 64u64 until nv) {
     if (this.vClass[v] != 0u8) { continue }
     available[v] = caller & ~g.busyOver(v, o, caller)
     for (j in g.off[v].toU64() until (g.off[v] + g.len[v]).toU64()) {
-      if (g.weight[(g.sgB[j] & 0x7FFFFFFFu32).toU64()] > BW_ONE) { hot[v] = 1u8; break }
+      if (g.weight[(g.sgB[j] & 0x7FFFFFFFu32).toU64()] > unit) { hot[v] = 1u8; break }
     }
   }
   var merged = 0u64
@@ -964,7 +1001,7 @@ partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr, o: &Occ) {
       // for frequency error, against the cheaper of spilling (discounting
       // remats) and a save/restore. Weight one marks no-return paths.
       val move = 4u64 * edge
-      if (edge > 1u64 && move < 2u64 * BW_ONE && hot[ai] != 0u8 &&
+      if (edge > 1u64 && move < 2u64 * unit && hot[ai] != 0u8 &&
           available[ai] != 0u64 && available[bi] == 0u64) {
         val cost = if (this.vRemat[ai] == 1u8) g.cost[ai] / this.rematShare(ai) else g.cost[ai]
         if (cost > move) { continue }
@@ -990,7 +1027,19 @@ partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr, o: &Occ) {
     if (this.mA[i] != NONE) { this.mA[i] = alias[this.mA[i].toU64()] }
     if (this.mB[i] != NONE) { this.mB[i] = alias[this.mB[i].toU64()] }
     if (this.mC[i] != NONE) { this.mC[i] = alias[this.mC[i].toU64()] }
-    if (this.mShape[i] == SH_MOV && this.mD[i] == this.mA[i]) { this.emptyInst(i) }
+  }
+  for (b in 0u64 until this.bStart.len) {
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      if (this.mShape[i] == SH_MOV && this.mD[i] == this.mA[i]) {
+        // the merged range no longer pays for writing and reading this copy
+        if (PAID_COPIES != 0u64 && this.onA64() && this.mD[i] >= RG_FIRSTV) {
+          val v = this.mD[i].toU64()
+          val gone = 2u64 * g.weight[b]
+          g.cost[v] = if (g.cost[v] > gone) g.cost[v] - gone else 0u64
+        }
+        this.emptyInst(i)
+      }
+    }
   }
   // the live-out sets under the new names (merged ranges are disjoint: no duplicates)
   for (k in 0u64 until g.loList.len) { g.loList[k] = alias[g.loList[k].toU64()] }
@@ -1072,12 +1121,13 @@ partial fun Mf.greedyColor(&mut this, g: &mut Gr, o: &mut Occ, spilled: &mut Buf
   }
   var keys = Buf<U64>()
   var order = Buf<U64>()
+  val fine = this.onA64()
   for (v in 64u64 until nv) {
     if (g.len[v] != 0u32) {
       var w = 0xFFFFFFFFFFu64
       if (this.vNoSpill[v] == 0u8) {
         val c = if (this.vRemat[v] == 1u8) g.cost[v] / this.rematShare(v) else g.cost[v]
-        w = (c *% 4096u64) / (g.size[v] + LEN_BASE)
+        w = (c *% 4096u64) / ((if (fine) g.timeIn(v) else g.size[v]) + LEN_BASE)
         if (w > 0xFFFFFFFFFEu64) { w = 0xFFFFFFFFFEu64 }
       }
       keys.push(0xFFFFFFFFFFu64 - w)
@@ -1190,7 +1240,7 @@ partial fun Mf.closeCallee(&this, g: &Gr, callee: U64, opened: U64, order: &Buf<
       sum = sum + keys[j]
       if (most[regs[j]] > w) { w = most[regs[j]] }
     }
-    if (w > BW_ONE) { w = BW_ONE }
+    if (w > this.oneRun()) { w = this.oneRun() }
     if (sum >= 2u64 * w) { break }
     for (j in k until k + n) { close = close | (1u64 << regs[j]) }
     k = k + n
