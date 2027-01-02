@@ -246,13 +246,15 @@ partial fun Isel.prepareX(&mut this, m: &M, f: U32) {
     this.needReg.push(0u8)
     this.fused.push(0u8)
   }
+  var ops = Buf<U32>()
   this.uses = m.useCounts(f)
   val bs = m.blocksOf(f)
   for (k in 0u64 until bs.len) {
     var i = m.bFirst[bs[k].toU64()]
     while (i != NONE) {
-      val ops = m.operands(i)
+      m.operandsInto(i, ops)
       val op = m.iOp[i.toU64()]
+      if (op == O_OR && m.iTy[i.toU64()] == T_V8X16) { this.prepZipX(m, i) }
       for (j in 0u64 until ops.len) {
         val v = ops[j]
         if (v != NONE && m.iOp[v.toU64()] == O_CONST) {
@@ -284,7 +286,6 @@ partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
   for (c in 0u64 until 16u64) { sel.trapBlk.push(NONE) }
   sel.trapOrder.clear()
   sel.regs[IS_TRAPBASE] = bs.len
-  sel.prepPhiPreds(m, f, bs)
   sel.findSwitches(m, f, bs)
   sel.prepLow(m, bs)
   for (k in 0u64 until bs.len) {
@@ -316,7 +317,8 @@ partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
     var i = m.bFirst[b.toU64()]
     while (i != NONE) {
       val nx = m.iNext[i.toU64()]
-      if (sel.fused[m.li(i.toU64())] == 0u8) { sel.xinst(m, mf, i) }
+      val fu = sel.fused[m.li(i.toU64())]
+      if (fu == 0u8 || fu == FU_ZIPLO || fu == FU_ZIPHI) { sel.xinst(m, mf, i) }
       i = nx
     }
     if (sel.sw.node.len != 0u64 && sel.sw.node[k] != NONE) { sel.switchX64(m, mf, k) }
@@ -333,15 +335,11 @@ partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
 }
 
 partial fun Isel.xphiCopies(&mut this, m: &M, mf: &mut Mf, b: U32, s: U32) {
-  val ls = m.lb(s.toU64())
-  val nPreds = this.phiPredLen[ls].toU64()
-  if (nPreds == 0u64) { return }
-  val off = this.phiPredStart[ls].toU64()
-  var q0 = 0u64
-  while (q0 < nPreds && this.phiPredMap[off + q0] != b) { q0 = q0 + 1u64 }
+  var j = m.bFirst[s.toU64()]
+  if (j == NONE || m.iOp[j.toU64()] != O_PHI) { return }
+  val q0 = phiSlot(m, b, j)
   var dsts = Buf<U32>()
   var tmps = Buf<U32>()
-  var j = m.bFirst[s.toU64()]
   while (j != NONE && m.iOp[j.toU64()] == O_PHI) {
     val l = m.iX[j.toU64()]
     val np = m.listLen(l) / 2u64

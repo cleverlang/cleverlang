@@ -48,15 +48,18 @@ partial fun M.overlaps(&this, f: U32, p: U32, po: U64, ps: U64, q: U32, qo: U64,
 
 // pos: per local instruction number, its position in its block (filled here for b; later rewrites
 // insert instructions but never reorder the old ones, so the order of old positions stays right)
-partial fun M.slpBlock(&mut this, f: U32, b: U32, pos: &mut Buf<U64>): U64 {
+partial fun M.slpBlock(&mut this, f: U32, b: U32, pos: &mut Buf<U64>, candidates: &mut Buf<U32>): U64 {
   var done = 0u64
   var pn = 0u64
+  var pair = false
   var j0 = this.bFirst[b.toU64()]
   while (j0 != NONE) {
+    if (this.iTy[j0.toU64()] == T_F64 && pairOp(this.iOp[j0.toU64()])) { pair = true }
     pos[this.li(j0.toU64())] = pn
     pn = pn + 1u64
     j0 = this.iNext[j0.toU64()]
   }
+  if (pair) { candidates.push(b) }
   // candidate stores: (store, base, offset, type)
   var st = Buf<U32>()
   var sb = Buf<U32>()
@@ -490,6 +493,76 @@ partial fun M.slpVectorize(&mut this, f: U32): U64 {
   var n = 0u64
   val bs = this.liveBlocks(f)
   var pos = Buf<U64>.zeros(this.nLoc(f))
-  for (k in 0u64 until bs.len) { n = n + this.slpBlock(f, bs[k], pos) }
+  var candidates = Buf<U32>()
+  for (k in 0u64 until bs.len) { n = n + this.slpBlock(f, bs[k], pos, candidates) }
+  if (candidates.len != 0u64) {
+    val uses = this.useCounts(f)
+    for (k in 0u64 until candidates.len) {
+      var i = this.bFirst[candidates[k].toU64()]
+      while (i != NONE) {
+        val ii = i.toU64()
+        if (this.iTy[ii] == T_F64 && pairOp(this.iOp[ii]) && this.slpPair(f, i, uses)) { n = n + 1u64 }
+        i = this.iNext[ii]
+      }
+    }
+  }
   n
+}
+
+// A scalar binary consumer can seed a full two-lane F64 tree without
+// stores. Keep the final operation scalar and in its original order.
+partial fun pairOp(op: U8): Bool = op == O_FADD || op == O_FSUB || op == O_FMUL
+
+partial fun M.slpPair(&mut this, f: U32, i: U32, uses: &Buf<U32>): Bool {
+  val ii = i.toU64()
+  val a = this.iA[ii]
+  val c = this.iB[ii]
+  if (!pairOp(this.iOp[a.toU64()]) || this.iOp[a.toU64()] != this.iOp[c.toU64()]) { return false }
+  var sl = Slp(Buf<U32>(), Buf<U8>(), Buf<U32>())
+  var roots = Buf<U32>()
+  roots.push(a)
+  roots.push(c)
+  this.slpNode(sl, roots, 2u64)
+  var k = 0u64
+  var ops = 0u64
+  while (k < sl.kind.len) {
+    val x = sl.lanes[k * 16u64].toU64()
+    val y = sl.lanes[k * 16u64 + 1u64].toU64()
+    if (this.iBlk[x] != this.iBlk[ii] || this.iBlk[y] != this.iBlk[ii] ||
+        this.li(x) >= uses.len || this.li(y) >= uses.len || uses[this.li(x)] != 1u32 || uses[this.li(y)] != 1u32) { return false }
+    if (sl.kind[k] == 2u8) {
+      // No memory motion across effects, including traps and atomics.
+      for (side in 0u64 until 2u64) {
+        var j = this.iNext[if (side == 0u64) x else y]
+        var dist = 0u64
+        while (j != i) {
+          if (j == NONE || dist >= 48u64 || this.hasEffect(j)) { return false }
+          j = this.iNext[j.toU64()]
+          dist = dist + 1u64
+        }
+      }
+    } else if (sl.kind[k] == 1u8 && pairOp(this.iOp[x]) && ops < 6u64) {
+      ops = ops + 1u64
+      var left = Buf<U32>()
+      left.push(this.iA[x])
+      left.push(this.iA[y])
+      this.slpNode(sl, left, 2u64)
+      var right = Buf<U32>()
+      right.push(this.iB[x])
+      right.push(this.iB[y])
+      this.slpNode(sl, right, 2u64)
+    } else { return false }
+    k = k + 1u64
+  }
+  // Save one instruction per pair, charge three for extraction.
+  if (k <= 3u64) { return false }
+  while (k > 0u64) {
+    k = k - 1u64
+    this.slpEmit(f, sl, k, 2u64, T_VF64X2, T_F64, i)
+  }
+  val lo = this.before(i, O_EXTRACT, T_F64, sl.vec[0], NONE, 0u64)
+  val hi = this.before(i, O_EXTRACT, T_F64, sl.vec[0], NONE, 1u64)
+  this.iA[ii] = lo
+  this.iB[ii] = hi
+  true
 }
