@@ -144,7 +144,9 @@ partial fun M.predLists(&this, f: U32, c: &mut Cfg) {
 // after an inlined callee, a shared exit) ends a long chain of branches.
 partial fun M.dominators(&this, c: &mut Cfg, num: &Buf<U32>, vert: &Buf<U32>, par: &mut Buf<U32>) {
   val n = vert.len
-  var idom = par.share()
+  // Path compression mutates par. The idom calculation needs the original parents.
+  var idom = Buf<U32>.withCapacity(n)
+  idom.append(par)
   var semi = Buf<U32>.withCapacity(n)
   var label = Buf<U32>.withCapacity(n)
   for (k in 0u64 until n) {
@@ -195,9 +197,13 @@ partial fun M.dominators(&this, c: &mut Cfg, num: &Buf<U32>, vert: &Buf<U32>, pa
 }
 
 partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
+  this.buildCfg(f, c, true)
+}
+
+// Promotion needs the dominator tree but never queries arbitrary dominance.
+partial fun M.buildCfg(&this, f: U32, c: &mut Cfg, intervals: Bool) {
   val nb = this.nLocB(f)
   c.rpo = Buf<U32>.withCapacity(nb)
-  c.rpoIdx = filled32(nb, NONE)
   c.idom = filled32(nb, NONE)
   c.depth = Buf<U32>.zeros(nb)
   // iterative DFS: the postorder, and the preorder with each block's parent for the dominators
@@ -205,8 +211,8 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
   var num = filled32(nb, NONE)                   // preorder number by local block, NONE: not visited
   var vert = Buf<U32>.withCapacity(nb)           // block and parent (a number) by preorder number
   var par = Buf<U32>.withCapacity(nb)
-  var stB = Buf<U32>()
-  var stK = Buf<U8>()
+  var stB = Buf<U32>.withCapacity(nb)
+  var stK = Buf<U8>.withCapacity(nb)
   val e = this.fEntry[f.toU64()]
   stB.push(e)
   stK.push(0u8)
@@ -233,14 +239,16 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
       stK.pop()
     }
   }
+  this.predLists(f, c)
+  this.dominators(c, num, vert, par)
+  // Unreachable blocks already carry NONE. Reuse the preorder array.
+  c.rpoIdx = num
   var r = post.len
   while (r > 0u64) {
     r = r - 1u64
     c.rpoIdx[this.lb(post[r].toU64())] = c.rpo.len.truncU32()
     c.rpo.push(post[r])
   }
-  this.predLists(f, c)
-  this.dominators(c, num, vert, par)
   // dominator-tree children and depth
   c.kidStart = Buf<U32>.zeros(nb)
   c.kidCnt = Buf<U32>.zeros(nb)
@@ -263,12 +271,21 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
     c.kidCnt[d] = c.kidCnt[d] + 1u32
     c.depth[this.lb(b.toU64())] = c.depth[d] + 1u32
   }
+  if (!intervals) { return }
   // preorder / postorder numbers of the dominator tree (iterative)
-  c.dPre = filled32(nb, NONE)
-  c.dPost = filled32(nb, NONE)
+  // DFS visits every reachable block and overwrites both numbers.
+  // Only unreachable blocks require sentinel initialization.
+  if (vert.len == nb) {
+    c.dPre = vert
+    c.dPost = post
+  } else {
+    c.dPre = filled32(nb, NONE)
+    c.dPost = filled32(nb, NONE)
+  }
   var clock = 0u32
-  var sB = Buf<U32>()
-  var sK = Buf<U32>()
+  var sB = stB
+  var sK = par
+  sK.clear()
   sB.push(e)
   sK.push(0u32)
   c.dPre[this.lb(e.toU64())] = clock
@@ -303,7 +320,7 @@ partial fun M.dominates(&this, c: &Cfg, a: U32, b: U32): Bool {
 
 // dominance frontiers as CSR (dfStart, dfCnt, dfs), indexed by local block number; DF(x) lists
 // block ids, each once (a stamp per block replaces a search of the pairs found so far)
-partial fun M.frontiers(&this, f: U32, c: &Cfg, dfStart: &mut Buf<U32>, dfCnt: &mut Buf<U32>, dfs: &mut Buf<U32>) {
+partial fun M.frontiers(&this, f: U32, c: &Cfg, sc: &mut SsaScratch) {
   val nb = this.nLocB(f)
   var pa = Buf<U32>()
   var pb = Buf<U32>()
@@ -329,48 +346,72 @@ partial fun M.frontiers(&this, f: U32, c: &Cfg, dfStart: &mut Buf<U32>, dfCnt: &
       }
     }
   }
-  dfStart.clear()
-  dfCnt.clear()
-  dfs.clear()
+  sc.dfStart.clear()
+  sc.dfCnt.clear()
+  sc.dfs.clear()
   for (b in 0u64 until nb) {
-    dfStart.push(0u32)
-    dfCnt.push(0u32)
+    sc.dfStart.push(0u32)
+    sc.dfCnt.push(0u32)
   }
   for (k in 0u64 until pa.len) {
     val x = this.lb(pa[k].toU64())
-    dfCnt[x] = dfCnt[x] + 1u32
+    sc.dfCnt[x] = sc.dfCnt[x] + 1u32
   }
   var acc = 0u32
   for (b in 0u64 until nb) {
-    dfStart[b] = acc
-    acc = acc + dfCnt[b]
-    dfCnt[b] = 0u32
+    sc.dfStart[b] = acc
+    acc = acc + sc.dfCnt[b]
+    sc.dfCnt[b] = 0u32
   }
-  for (k in 0u64 until pa.len) { dfs.push(NONE) }
+  for (k in 0u64 until pa.len) { sc.dfs.push(NONE) }
   for (k in 0u64 until pa.len) {
     val x = this.lb(pa[k].toU64())
-    dfs[(dfStart[x] + dfCnt[x]).toU64()] = pb[k]
-    dfCnt[x] = dfCnt[x] + 1u32
+    sc.dfs[(sc.dfStart[x] + sc.dfCnt[x]).toU64()] = pb[k]
+    sc.dfCnt[x] = sc.dfCnt[x] + 1u32
   }
 }
 
 // ---- mem2reg ----
 partial fun M.mem2reg(&mut this, f: U32) {
+  var scratch = newSsaScratch()
+  this.promote(f, scratch)
+}
+
+// No IDs escape promotion. Keep the storage (including the frontier and DFS
+// high water marks) in the worker that owns this function's IR.
+data SsaScratch(
+  val dfStart: Buf<U32>,
+  val dfCnt: Buf<U32>,
+  val dfs: Buf<U32>,
+  val vars: Buf<U32>,
+  val defV: Buf<U32>,
+  val defBl: Buf<U32>,
+  val phiVar: Buf<U32>,
+  val hasPhi: Buf<U32>,
+  val inWork: Buf<U32>,
+  val work: Buf<U32>,
+  val undoV: Buf<U32>,
+  val undoP: Buf<U32>,
+  val stB: Buf<U32>,
+  val stMark: Buf<U64>)
+partial fun newSsaScratch(): SsaScratch = SsaScratch(
+  Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+  Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+  Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>())
+
+partial fun M.promote(&mut this, f: U32, sc: &mut SsaScratch) {
   this.removeUnreachable(f)
   var c = newCfg()
-  this.computeCfg(f, c)
+  this.buildCfg(f, c, false)
   val nb = this.nLocB(f)
-  var dfStart = Buf<U32>()
-  var dfCnt = Buf<U32>()
-  var dfs = Buf<U32>()
-  this.frontiers(f, c, dfStart, dfCnt, dfs)
+  this.frontiers(f, c, sc)
   // the variables of f (local numbers 0.. in this.varLocal[var] - 1) and their defining blocks
   val bs = this.liveBlocks(f)
-  var vars = Buf<U32>()
+  sc.vars.clear()
   // Grow once for the module, reset only the entries touched by this function.
   while (this.varLocal.len < this.vTy.len) { this.varLocal.push(0u32) }
-  var defV = Buf<U32>()   // pairs (local var, block) as two lists
-  var defBl = Buf<U32>()
+  sc.defV.clear()   // pairs (local var, block) as two lists
+  sc.defBl.clear()
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
@@ -378,12 +419,12 @@ partial fun M.mem2reg(&mut this, f: U32) {
       if (op == O_VSET || op == O_VGET) {
         val v = this.iImm[i.toU64()]
         if (this.varLocal[v] == 0u32) {
-          vars.push(v.truncU32())
-          this.varLocal[v] = vars.len.truncU32()
+          sc.vars.push(v.truncU32())
+          this.varLocal[v] = sc.vars.len.truncU32()
         }
         if (op == O_VSET) {
-          defV.push(this.varLocal[v] - 1u32)
-          defBl.push(bs[k])
+          sc.defV.push(this.varLocal[v] - 1u32)
+          sc.defBl.push(bs[k])
         }
       }
       i = this.iNext[i.toU64()]
@@ -391,81 +432,81 @@ partial fun M.mem2reg(&mut this, f: U32) {
   }
   var dStart = Buf<U32>()
   var dList = Buf<U32>()
-  csrGroup(defV, defBl, vars.len, dStart, dList)
+  csrGroup(sc.defV, sc.defBl, sc.vars.len, dStart, dList)
   // phi placement
-  var phiVar = Buf<U32>()   // pairs (phi inst, var)
-  var hasPhi = Buf<U32>()
-  var inWork = Buf<U32>()
+  sc.phiVar.clear()   // pairs (phi inst, var)
+  sc.hasPhi.clear()
+  sc.inWork.clear()
   for (b in 0u64 until nb) {
-    hasPhi.push(NONE)
-    inWork.push(NONE)
+    sc.hasPhi.push(NONE)
+    sc.inWork.push(NONE)
   }
-  for (vi in 0u64 until vars.len) {
-    val v = vars[vi]
-    var work = Buf<U32>()
+  for (vi in 0u64 until sc.vars.len) {
+    val v = sc.vars[vi]
+    sc.work.clear()
     for (k in dStart[vi].toU64() until dStart[vi + 1u64].toU64()) {
       val b = dList[k]
-      if (inWork[this.lb(b.toU64())] != v && c.rpoIdx[this.lb(b.toU64())] != NONE) {
-        inWork[this.lb(b.toU64())] = v
-        work.push(b)
+      if (sc.inWork[this.lb(b.toU64())] != v && c.rpoIdx[this.lb(b.toU64())] != NONE) {
+        sc.inWork[this.lb(b.toU64())] = v
+        sc.work.push(b)
       }
     }
-    while (work.len > 0u64) {
-      val x = this.lb(work[work.len - 1u64].toU64())
-      work.pop()
-      for (j in 0u64 until dfCnt[x].toU64()) {
-        val y = dfs[(dfStart[x] + j.truncU32()).toU64()]
+    while (sc.work.len > 0u64) {
+      val x = this.lb(sc.work[sc.work.len - 1u64].toU64())
+      sc.work.pop()
+      for (j in 0u64 until sc.dfCnt[x].toU64()) {
+        val y = sc.dfs[(sc.dfStart[x] + j.truncU32()).toU64()]
         val yl = this.lb(y.toU64())
-        if (hasPhi[yl] != v) {
-          hasPhi[yl] = v
+        if (sc.hasPhi[yl] != v) {
+          sc.hasPhi[yl] = v
           // a phi with one (pred, NONE) slot per predecessor
-          var items = Buf<U32>()
+          val l = this.lst.len.truncU32()
+          this.lst.push(2u32 * c.pCnt[yl])
           for (q in 0u64 until c.pCnt[yl].toU64()) {
-            items.push(c.preds[(c.pStart[yl] + q.truncU32()).toU64()])
-            items.push(NONE)
+            this.lst.push(c.preds[(c.pStart[yl] + q.truncU32()).toU64()])
+            this.lst.push(NONE)
           }
-          val l = this.newList(items)
           val phi = this.mkInst(O_PHI, this.vTy[v.toU64()], NONE, NONE, NONE, v.toU64(), l)
           this.prepend(y, phi)
-          phiVar.push(phi)
-          phiVar.push(v)
-          if (inWork[yl] != v) {
-            inWork[yl] = v
-            work.push(y)
+          sc.phiVar.push(phi)
+          sc.phiVar.push(v)
+          if (sc.inWork[yl] != v) {
+            sc.inWork[yl] = v
+            sc.work.push(y)
           }
         }
       }
     }
   }
   var phiMark = Buf<U8>.zeros(this.nLoc(f))
-  for (k in 0u64 until phiVar.len / 2u64) { phiMark[this.li(phiVar[2u64 * k].toU64())] = 1u8 }
+  for (k in 0u64 until sc.phiVar.len / 2u64) { phiMark[this.li(sc.phiVar[2u64 * k].toU64())] = 1u8 }
   // renaming: cur[local var] = the reaching definition; an undo log of (local var, previous)
-  var cur = filled32(vars.len, NONE)
-  var repl = filled32(this.nLoc(f), NONE)
-  var undoV = Buf<U32>()
-  var undoP = Buf<U32>()
+  var cur = filled32(sc.vars.len, NONE)
+  var repl = this.fwdNew(f)
+  sc.undoV.clear()
+  sc.undoP.clear()
   // explicit DFS over the dominator tree: (block, phase)
-  var stB = Buf<U32>()
-  var stMark = Buf<U64>()
+  sc.stB.clear()
+  sc.stMark.clear()
   val e = this.fEntry[f.toU64()]
-  stB.push(e)
-  stMark.push(0xFFFFFFFFFFFFFFFFu64)
-  while (stB.len > 0u64) {
-    val top = stB.len - 1u64
-    val b = stB[top]
-    if (stMark[top] != 0xFFFFFFFFFFFFFFFFu64) {
+  sc.stB.push(e)
+  sc.stMark.push(0xFFFFFFFFFFFFFFFFu64)
+  while (sc.stB.len > 0u64) {
+    val top = sc.stB.len - 1u64
+    val b = sc.stB[top]
+    if (sc.stMark[top] != 0xFFFFFFFFFFFFFFFFu64) {
       // leaving b: undo its definitions
-      val mark = stMark[top]
-      while (undoV.len > mark) {
-        val q = undoV.len - 1u64
-        cur[undoV[q].toU64()] = undoP[q]
-        undoV.pop()
-        undoP.pop()
+      val mark = sc.stMark[top]
+      while (sc.undoV.len > mark) {
+        val q = sc.undoV.len - 1u64
+        cur[sc.undoV[q].toU64()] = sc.undoP[q]
+        sc.undoV.pop()
+        sc.undoP.pop()
       }
-      stB.pop()
-      stMark.pop()
+      sc.stB.pop()
+      sc.stMark.pop()
     } else {
-      stMark[top] = undoV.len
+      sc.stMark[top] = sc.undoV.len
       // entering b
       var i = this.bFirst[b.toU64()]
       while (i != NONE) {
@@ -474,8 +515,8 @@ partial fun M.mem2reg(&mut this, f: U32) {
         val op = this.iOp[ii]
         if (op == O_PHI && this.li(ii) < phiMark.len && phiMark[this.li(ii)] == 1u8) {
           val v = (this.varLocal[this.iImm[ii]] - 1u32).toU64()
-          undoV.push(v.truncU32())
-          undoP.push(cur[v])
+          sc.undoV.push(v.truncU32())
+          sc.undoP.push(cur[v])
           cur[v] = i
         } else if (op == O_VGET) {
           val v = (this.varLocal[this.iImm[ii]] - 1u32).toU64()
@@ -484,35 +525,23 @@ partial fun M.mem2reg(&mut this, f: U32) {
             // read before any write: zero (frontend never does this for user code)
             d = this.mkInst(O_CONST, this.iTy[ii], NONE, NONE, NONE, 0u64, 0u32)
             this.insertBefore(i, d)
-            while (repl.len <= this.li(d.toU64())) { repl.push(NONE) }
           }
-          repl[this.li(ii)] = d
+          this.fwdSet(repl, i, d)
           this.remove(i)
         } else if (op == O_VSET) {
           val v = (this.varLocal[this.iImm[ii]] - 1u32).toU64()
-          undoV.push(v.truncU32())
-          undoP.push(cur[v])
-          var x = this.iA[ii]
-          while (this.li(x.toU64()) < repl.len && repl[this.li(x.toU64())] != NONE) { x = repl[this.li(x.toU64())] }
-          cur[v] = x
+          sc.undoV.push(v.truncU32())
+          sc.undoP.push(cur[v])
+          cur[v] = this.fwdGet(repl, this.iA[ii])
           this.remove(i)
-        } else {
-          // operands through repl (they are defined earlier in dominator order)
-          val ops = this.operands(i)
-          for (k in 0u64 until ops.len) {
-            var x = ops[k]
-            if (x != NONE && this.li(x.toU64()) < repl.len && repl[this.li(x.toU64())] != NONE) {
-              while (this.li(x.toU64()) < repl.len && repl[this.li(x.toU64())] != NONE) { x = repl[this.li(x.toU64())] }
-              this.replaceIn(i, ops[k], x)
-            }
-          }
         }
         i = nx
       }
       // fill the phis of successors
-      val ss = this.succs(b)
-      for (k in 0u64 until ss.len) {
-        var j = this.bFirst[ss[k].toU64()]
+      for (k in 0u64 until 2u64) {
+        val succ = this.succAt(b, k)
+        if (succ == NONE) { break }
+        var j = this.bFirst[succ.toU64()]
         while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
           if (this.li(j.toU64()) < phiMark.len && phiMark[this.li(j.toU64())] == 1u8) {
             val v = (this.varLocal[this.iImm[j.toU64()]] - 1u32).toU64()
@@ -522,7 +551,6 @@ partial fun M.mem2reg(&mut this, f: U32) {
               d = this.mkInst(O_CONST, this.iTy[j.toU64()], NONE, NONE, NONE, 0u64, 0u32)
               val t = this.bLast[b.toU64()]
               this.insertBefore(t, d)
-              while (repl.len <= this.li(d.toU64())) { repl.push(NONE) }
             }
             for (q in 0u64 until this.listLen(l) / 2u64) {
               if (this.listAt(l, 2u64 * q) == b) { this.lst[(l.toU64() + 2u64 + 2u64 * q)] = d }
@@ -536,29 +564,23 @@ partial fun M.mem2reg(&mut this, f: U32) {
       var kk = c.kidCnt[bb].toU64()
       while (kk > 0u64) {
         kk = kk - 1u64
-        stB.push(c.kids[(c.kidStart[bb] + kk.truncU32()).toU64()])
-        stMark.push(0xFFFFFFFFFFFFFFFFu64)
+        sc.stB.push(c.kids[(c.kidStart[bb] + kk.truncU32()).toU64()])
+        sc.stMark.push(0xFFFFFFFFFFFFFFFFu64)
       }
     }
   }
-  for (k in 0u64 until vars.len) { this.varLocal[vars[k].toU64()] = 0u32 }
+  for (k in 0u64 until sc.vars.len) { this.varLocal[sc.vars[k].toU64()] = 0u32 }
   // phis created for variables: imm back to 0
-  for (k in 0u64 until phiVar.len / 2u64) { this.iImm[phiVar[2u64 * k].toU64()] = 0u64 }
-  // operands still naming removed variable reads (phis that existed before, visited before the
-  // read's block): through the replacements
-  val bs2 = this.liveBlocks(f)
-  for (k in 0u64 until bs2.len) {
-    var i = this.bFirst[bs2[k].toU64()]
-    while (i != NONE) {
-      val ops = this.operands(i)
-      for (q in 0u64 until ops.len) {
-        var x = ops[q]
-        if (x != NONE && this.li(x.toU64()) < repl.len && repl[this.li(x.toU64())] != NONE) {
-          while (this.li(x.toU64()) < repl.len && repl[this.li(x.toU64())] != NONE) { x = repl[this.li(x.toU64())] }
-          this.replaceIn(i, ops[q], x)
-        }
+  for (k in 0u64 until sc.phiVar.len / 2u64) { this.iImm[sc.phiVar[2u64 * k].toU64()] = 0u64 }
+  // Only VSET needed resolved operands during renaming. Now all reads
+  // (including backedge inputs to existing phis) have a replacement.
+  if (repl.len != 0u64) {
+    for (k in 0u64 until bs.len) {
+      var i = this.bFirst[bs[k].toU64()]
+      while (i != NONE) {
+        this.fwdOperands(repl, i)
+        i = this.iNext[i.toU64()]
       }
-      i = this.iNext[i.toU64()]
     }
   }
 }

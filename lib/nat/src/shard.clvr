@@ -27,7 +27,7 @@ const SH_CODE: U64 = 4u64      // machine code instead of IR as the result
 
 // Below this many instructions for each worker a thread costs more than it saves.
 const SH_GRAIN: U64 = 3000u64
-const SH_MOST: U64 = 12u64      // more only contend for memory
+const SH_MOST: U64 = 18u64      // still bounded by workload and requested jobs
 // wall time of the stages of buildModuleJobs (nanoseconds)
 const SW_PREP: U64 = 0u64
 const SW_OPT: U64 = 1u64
@@ -309,21 +309,22 @@ partial fun M.unpackCode(&mut this, src: &Buf<U32>, start: U64, rest: U64, g0: U
     this.unpackOrdered(src, at, f, nb, [b0, s0, v0, g0])
     return
   }
-  for (k in 0u64 until ni) {
-    this.iOp.push(O_NOP)
-    this.iTy.push(T_VOID)
-    this.iA.push(NONE)
-    this.iB.push(NONE)
-    this.iC.push(NONE)
-    this.iImm.push(0u64)
-    this.iX.push(0u32)
-    this.iBlk.push(NONE)
-    this.iPrev.push(NONE)
-    this.iNext.push(NONE)
-    this.iLoc.push(k.truncU32())
-    this.iLocF.push(f)
-    this.iBound.push(0u64)
-  }
+  // Unordered records still cover every local instruction exactly once.
+  // Grow whole columns in bulk instead of doing 13 checked pushes per ID.
+  val end = i0 + ni
+  this.iOp.resize(end, O_NOP)
+  this.iTy.resize(end, T_VOID)
+  this.iA.resize(end, NONE)
+  this.iB.resize(end, NONE)
+  this.iC.resize(end, NONE)
+  this.iImm.resize(end, 0u64)
+  this.iX.resize(end, 0u32)
+  this.iBlk.resize(end, NONE)
+  this.iPrev.resize(end, NONE)
+  this.iNext.resize(end, NONE)
+  this.iLoc.resize(end, 0u32)
+  this.iLocF.resize(end, f)
+  this.iBound.resize(end, 0u64)
   val ib = i0.truncU32()
   val bb = b0.truncU32()
   var prevB = NONE
@@ -339,8 +340,10 @@ partial fun M.unpackCode(&mut this, src: &Buf<U32>, start: U64, rest: U64, g0: U
     for (k in 0u64 until count) {
       val head = src[at]
       val op = (head & 255u32).truncU8()
-      val i = ib + src[at + 1u64]
+      val loc = src[at + 1u64]
+      val i = ib + loc
       val ii = i.toU64()
+      this.iLoc[ii] = loc
       val a = src[at + 2u64]
       val y = src[at + 3u64]
       val z = src[at + 4u64]
@@ -356,9 +359,15 @@ partial fun M.unpackCode(&mut this, src: &Buf<U32>, start: U64, rest: U64, g0: U
       this.iOp[ii] = op
       this.iTy[ii] = ((head >> 8u32) & 255u32).truncU8()
       this.iImm[ii] = imm
-      if (a != NONE) { this.iA[ii] = a + ib }
-      if (y != NONE) { this.iB[ii] = y + (if (op == O_BR || op == O_CBR) bb else ib) }
-      if (z != NONE) { this.iC[ii] = z + (if (op == O_CBR) bb else ib) }
+      if ((ib | bb) == 0u32) {
+        this.iA[ii] = a
+        this.iB[ii] = y
+        this.iC[ii] = z
+      } else {
+        if (a != NONE) { this.iA[ii] = a + ib }
+        if (y != NONE) { this.iB[ii] = y + (if (op == O_BR || op == O_CBR) bb else ib) }
+        if (z != NONE) { this.iC[ii] = z + (if (op == O_CBR) bb else ib) }
+      }
       if ((head & PK_BOUND) != 0u32) {
         this.iBound[ii] = src[at].toU64() | (src[at + 1u64].toU64() << 32u64)
         at = at + 2u64
@@ -366,10 +375,13 @@ partial fun M.unpackCode(&mut this, src: &Buf<U32>, start: U64, rest: U64, g0: U
       if ((head & PK_LIST) != 0u32) {
         val n = src[at].toU64()
         this.iX[ii] = this.lst.len.truncU32()
-        this.lst.push(src[at])
-        for (r in 0u64 until n) {
-          val x = src[at + 1u64 + r]
-          this.lst.push(if (x == NONE) NONE else x + (if (op == O_PHI && (r & 1u64) == 0u64) bb else ib))
+        if ((ib | bb) == 0u32) { this.lst.append(src.sub(at, n + 1u64)) }
+        else {
+          this.lst.push(src[at])
+          for (r in 0u64 until n) {
+            val x = src[at + 1u64 + r]
+            this.lst.push(if (x == NONE) NONE else x + (if (op == O_PHI && (r & 1u64) == 0u64) bb else ib))
+          }
         }
         at = at + 1u64 + n
       }
@@ -428,10 +440,13 @@ partial fun M.unpackOrdered(&mut this, src: &Buf<U32>, start: U64, f: U32, nb: U
       if ((head & PK_LIST) != 0u32) {
         val n = src[at].toU64()
         x = this.lst.len.truncU32()
-        this.lst.push(src[at])
-        for (r in 0u64 until n) {
-          val v = src[at + 1u64 + r]
-          this.lst.push(if (v == NONE) NONE else v + (if (op == O_PHI && (r & 1u64) == 0u64) bb else ib))
+        if ((ib | bb) == 0u32) { this.lst.append(src.sub(at, n + 1u64)) }
+        else {
+          this.lst.push(src[at])
+          for (r in 0u64 until n) {
+            val v = src[at + 1u64 + r]
+            this.lst.push(if (v == NONE) NONE else v + (if (op == O_PHI && (r & 1u64) == 0u64) bb else ib))
+          }
         }
         at = at + 1u64 + n
       }
@@ -616,8 +631,14 @@ partial fun shardWork(m: &M, bodies: &Bodies, queue: &Buf<U32>, next: &Atomic<U6
   if (k >= queue.len) { return out }
   var w = shardModule(m)
   var tools = shardTools(m, w, false)
+  var ssa = newSsaScratch()
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  var lp = newLoops()
+  var mf = newMf()
+  var sel = newIsel()
+  val se = a64SideEffectOps()
   while (k < queue.len) {
-    shardOne(m, bodies, queue[k], mode, w, tools, out)
+    shardOne(m, bodies, queue[k], mode, w, tools, ssa, pt, lp, mf, sel, se, out)
     k = next.fetchAdd(1u64)
   }
   shardCounts(m, w, out)
@@ -629,9 +650,9 @@ partial fun shardCounts(m: &M, w: &M, out: &mut Buf<U32>) {
   for (r in 0u64 until R_COUNT) { out.push(if (isCounter(r)) (w.regs[r] -% m.regs[r]).truncU32() else 0u32) }
 }
 // function f through the passes of `mode` in module w: one record
-partial fun shardOne(m: &M, bodies: &Bodies, f: U32, mode: U64, w: &mut M, s: &mut ShardTools, out: &mut Buf<U32>) {
+partial fun shardOne(m: &M, bodies: &Bodies, f: U32, mode: U64, w: &mut M, s: &mut ShardTools,
+    ssa: &mut SsaScratch, pt: &mut Buf<U64>, lp: &mut Loops, mf: &mut Mf, sel: &mut Isel, se: &Buf<U8>, out: &mut Buf<U32>) {
   var clk = NoClock(0u8)
-  var pt = Buf<U64>.zeros(PT_COUNT)
   val gBase = s.gBase
   val opt = m.regs[R_OPT]
   w.clearCode()
@@ -645,7 +666,7 @@ partial fun shardOne(m: &M, bodies: &Bodies, f: U32, mode: U64, w: &mut M, s: &m
     if (ok) { w.unpackFn(tmp, 0u64) }
   }
   if (ok) {
-    if ((mode & SH_PRE) != 0u64) { ok = preFn(w, f, opt, s.zero, clk, pt) }
+    if ((mode & SH_PRE) != 0u64) { ok = preWith(w, f, opt, s.zero, clk, pt, ssa) }
     if (ok && (mode & SH_POST) != 0u64) { ok = postFn(w, f, clk, pt) }
     if (ok && (mode & SH_CODE) == 0u64) {
       val start = out.len
@@ -668,7 +689,7 @@ partial fun shardOne(m: &M, bodies: &Bodies, f: U32, mode: U64, w: &mut M, s: &m
       s.o.fixTgt.clear()
       for (j in 0u64 until 3u64) { s.o.stats[j] = 0u64 }
       var msg = Buf<U8>()
-      ok = if (m.regs[R_TARGET] != 1u64) backendA64(w, f, s.o, msg, clk, pt) else backendX64(w, f, s.o, msg, clk, pt)
+      ok = if (m.regs[R_TARGET] != 1u64) backendWith(w, f, s.o, msg, clk, pt, lp, mf, sel, se) else backendX64(w, f, s.o, msg, clk, pt)
       if (ok) { packCode(w, f, gBase, s.o, vec, facts, callees, out) } else { w.errs.append(msg) }
     }
   }
@@ -930,7 +951,8 @@ partial fun codeTargets(m: &M, src: &Buf<U32>, start: U64): Buf<U32> {
 // keep set, facts. Of all other functions the worker knows what the module says.
 const CT_BATCH: U64 = 16u64
 const CT_WEIGHT: U64 = 1500u64
-partial fun codeTask(m: &M, bodies: &Bodies, task: &Buf<U32>, w: &mut M, s: &mut ShardTools): Buf<U32> {
+partial fun codeTask(m: &M, bodies: &Bodies, task: &Buf<U32>, w: &mut M, s: &mut ShardTools,
+    ssa: &mut SsaScratch, pt: &mut Buf<U64>, lp: &mut Loops, mf: &mut Mf, sel: &mut Isel, se: &Buf<U8>): Buf<U32> {
   var out = Buf<U32>()
   var at = 0u64
   while (at < task.len) {
@@ -940,7 +962,7 @@ partial fun codeTask(m: &M, bodies: &Bodies, task: &Buf<U32>, w: &mut M, s: &mut
       val g = task[at + 2u64 + 3u64 * q].toU64()
       w.fFlags[g] = withFacts((w.fFlags[g] & ~(KEEP_BITS << FF_KEEP_AT)) | (task[at + 3u64 + 3u64 * q].toU64() << FF_KEEP_AT), task[at + 4u64 + 3u64 * q])
     }
-    shardOne(m, bodies, f, SH_POST | SH_CODE, w, s, out)
+    shardOne(m, bodies, f, SH_POST | SH_CODE, w, s, ssa, pt, lp, mf, sel, se, out)
     for (q in 0u64 until n) { val g = task[at + 2u64 + 3u64 * q].toU64(); w.fFlags[g] = m.fFlags[g] }
     at = at + 2u64 + 3u64 * n
   }
@@ -952,8 +974,14 @@ suspend fun codeWork(m: &M, bodies: &Bodies, todo: &Channel<Buf<U32>>, done: &Ch
   if (task.len == 0u64) { done.send(Buf<U32>()); return }
   var w = shardModule(m)
   var tools = shardTools(m, w, true)
+  var ssa = newSsaScratch()
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  var lp = newLoops()
+  var mf = newMf()
+  var sel = newIsel()
+  val se = a64SideEffectOps()
   while (task.len != 0u64) {
-    val r = codeTask(m, bodies, task, w, tools)
+    val r = codeTask(m, bodies, task, w, tools, ssa, pt, lp, mf, sel, se)
     done.send(r)
     task = todo.receive()
   }
@@ -1077,8 +1105,14 @@ suspend fun codeRun(m: &M, bodies: &Bodies, calls: &Buf<Buf<U32>>, k: &mut Keeps
     if (queue.fns.len == 0u64) { return parts }
     var w = shardModule(m)
     var tools = shardTools(m, w, true)
+    var ssa = newSsaScratch()
+    var pt = Buf<U64>.zeros(PT_COUNT)
+    var lp = newLoops()
+    var mf = newMf()
+    var sel = newIsel()
+    val se = a64SideEffectOps()
     while (queue.fns.len > 0u64) {
-      val r = codeTask(m, bodies, codeNext(m, k, calls, queue), w, tools)
+      val r = codeTask(m, bodies, codeNext(m, k, calls, queue), w, tools, ssa, pt, lp, mf, sel, se)
       codeTake(m, k, calls, r, x, ready)
       parts.push(r)
       codeOpen(m, k, calls, x, ready, queue)
@@ -1316,6 +1350,14 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
   } else { parts = shardRunOf(m, bodies, queue, mode, width) }
   t = tick(clk, wall, SW_CODE, t)
   val ix = indexParts(m, parts)
+  // In dev there is no inline join. Replay still needs the bodies to recover
+  // multi-register results and indirect calls after the workers have gone.
+  if (opt < 2u64 && m.regs[R_VERIFY] != 0u64) {
+    val source = m.share()
+    for (f in 0u64 until nf) {
+      if (ix.part[f] != 0u32 && m.isPacked(f)) { m.loadPacked(source, f) }
+    }
+  }
   var none = NoClock(0u8)
   var pt = Buf<U64>.zeros(PT_COUNT)
   val zero = m.findFn(b"__rt_memset")
@@ -1364,6 +1406,7 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
     }
   }
   joinAliases(m, o)
+  o.stats[OS_SIGN_JOBS] = width
   t = tick(clk, wall, SW_JOIN, t)
   true
 }

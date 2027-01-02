@@ -241,17 +241,23 @@ partial fun M.symHas(&this, f: U64, k: U64, with: &Bytes): Bool {
 
 // SSA construction and the first scalar round of one function; false on an error (in m.errs)
 partial fun <C: NatTime> preFn(m: &mut M, fu: U32, opt: U64, zero: U32, clk: &mut C, pt: &mut Buf<U64>): Bool {
+  var sc = newSsaScratch()
+  preWith(m, fu, opt, zero, clk, pt, sc)
+}
+partial fun <C: NatTime> preWith(m: &mut M, fu: U32, opt: U64, zero: U32, clk: &mut C, pt: &mut Buf<U64>, sc: &mut SsaScratch): Bool {
   val f = fu.toU64()
   val t = clk.natNow()
   val flags = m.fnFlags(fu)
   m.fn_flags[f] = flags
-  if ((flags & HAS_VARS) != 0u64) { m.mem2reg(fu) }
+  if ((flags & HAS_VARS) != 0u64) { m.promote(fu, sc) }
   else if (m.fNB[f] > 1u32) { m.removeUnreachable(fu) }
   if ((flags & (HAS_PHI | HAS_VARS)) != 0u64) { val c = m.simplifyPhis(fu) }
   val d = m.dce(fu)
   if (!m.verifyFn(fu, b"mem2reg")) { return false }
   val t2 = tick(clk, pt, PT_MEM2REG, t)
-  if (opt == 0u64) { return true }
+  // Native development builds (-O1) stop at clean SSA. Keep the
+  // verification boundary even when skipping the scalar optimizer.
+  if (opt == 0u64 || (opt == 1u64 && !m.isRtFn(fu))) { return true }
   if (opt >= 2u64 && (flags & HAS_ALLOCA) != 0u64) { m.poolTables(fu, zero); if (!m.verifyFn(fu, b"poolTables")) { return false } }
   if (opt >= 2u64 && (flags & (HAS_FLOATS | HAS_VEC)) != 0u64) { m.foldFloatBits(fu); if (!m.verifyFn(fu, b"foldFloatBits")) { return false } }
   if (opt >= 2u64 && (flags & HAS_ALLOCA) != 0u64 && (m.regs[R_PASSMASK] & 128u64) != 0u64) { val s0 = m.sroa(fu); if (!m.verifyFn(fu, b"sroa0")) { return false } }
@@ -499,13 +505,67 @@ partial fun a64SideEffectOps(): Buf<U8> {
   se
 }
 
+// Per worker, with no references to the previous function. Keep the ABI
+// register lists and the physical prefix of the vreg tables across calls.
+partial fun resetA64(lp: &mut Loops, mf: &mut Mf, sel: &mut Isel, target: U64) {
+  if (mf.tOrderG.len == 0u64) { setupA64(mf, target); return }
+  for (k in 0u64 until MR_COUNT) {
+    if (k != MR_LOADOP && k != MR_STOREOP && k != MR_FLOADOP && k != MR_FSTOREOP && k != MR_MOVOP && k != MR_FMOVOP) { mf.regs[k] = 0u64 }
+  }
+  for (k in 0u64 until 64u64) { mf.usedPhys[k] = 0u8 }
+  mf.vClass.truncate(64u64)
+  mf.vNoSpill.truncate(64u64)
+  mf.vRemat.truncate(64u64)
+  mf.vRematOp.truncate(64u64)
+  mf.vRematImm.truncate(64u64)
+  mf.mOp.clear()
+  mf.mShape.clear()
+  mf.mD.clear()
+  mf.mA.clear()
+  mf.mB.clear()
+  mf.mC.clear()
+  mf.mImm.clear()
+  mf.mAux.clear()
+  mf.bStart.clear()
+  mf.bEnd.clear()
+  mf.bDepth.clear()
+  mf.color.clear()
+  mf.spillSlot.clear()
+  mf.slotOff.clear()
+  mf.slotIr.clear()
+  mf.spillClass.clear()
+  // findLoops clears all arrays, but the straight-line path appends depths.
+  lp.depth.clear()
+  for (k in 0u64 until sel.regs.len) { sel.regs[k] = 0u64 }
+  sel.sw = newSw()
+  sel.vr.clear()
+  sel.uses.clear()
+  sel.needReg.clear()
+  sel.fused.clear()
+  sel.blkMap.clear()
+  sel.order.clear()
+  sel.trapBlk.clear()
+  sel.trapOrder.clear()
+  sel.low.clear()
+  sel.pat.clear()
+  sel.pats.clear()
+  sel.based.clear()
+  sel.row.clear()
+  sel.rows.clear()
+}
+
 partial fun <C: NatTime> backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
-  var t = clk.natNow()
   var lp = newLoops()
-  m.prepareSelection(f, lp)
   var mf = newMf()
-  setupA64(mf, m.regs[R_TARGET])
   var sel = newIsel()
+  backendWith(m, f, o, errs, clk, pt, lp, mf, sel, a64SideEffectOps())
+}
+
+partial fun <C: NatTime> backendWith(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>,
+    lp: &mut Loops, mf: &mut Mf, sel: &mut Isel, se: &Buf<U8>): Bool {
+  var t = clk.natNow()
+  resetA64(lp, mf, sel, m.regs[R_TARGET])
+  m.prepareSelection(f, lp)
   selectA64(m, f, mf, sel, lp)
   if (mf.regs[15u64] != 0u64) {
     errs.append(b"instruction selection failed (code ")
@@ -515,7 +575,6 @@ partial fun <C: NatTime> backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut B
     errs.push(10u8)
     return false
   }
-  val se = a64SideEffectOps()
   t = tick(clk, pt, PT_ISEL, t)
   val dd = mf.deadDefs(se)
   mf.regs[MR_FORCELS] = m.regs[R_FORCELS]
