@@ -533,6 +533,35 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       }
     }
   }
+  // 2-byte big-endian load fusion: (b0 << 8) | b1 -> bswap16(load i16 [p0]). Emitted as A_REV
+  // aux=4 (REV16) by isel_a64b and as `rol r16, 8` by isel_x64b; both already have i16 BSWAP
+  // support, so this just recognises the shape in the OR chain the frontend builds for hand-
+  // rolled 16-bit big-endian reads in parsers.
+  if (op == O_OR && t == T_I16) {
+    val l0 = this.byteLoadShift(a, 8u64)
+    val l1 = this.byteLoadShift(b, 0u64)
+    val blk = this.iBlk[ii]
+    if (l0 != NONE && l1 != NONE && this.iBlk[l0.toU64()] == blk && this.iBlk[l1.toU64()] == blk) {
+      var x0 = NONE; var o0 = 0u64; val p0 = this.byteAddrParts(l0, x0, o0)
+      var x1 = NONE; var o1 = 0u64; val p1 = this.byteAddrParts(l1, x1, o1)
+      if (p0 == p1 && x0 == x1 && o1 == o0 + 1u64) {
+        // verify no intervening store / barrier / call between the first byte load and i: the
+        // fused wide load reads both bytes at once
+        var safe = true
+        var sc = this.bFirst[blk.toU64()]
+        while (sc != NONE && sc != l0 && sc != l1) { sc = this.iNext[sc.toU64()] }
+        while (sc != NONE && sc != i && safe) {
+          val sop = this.iOp[sc.toU64()]
+          if (sop == O_STORE || wmemBarrier(sop)) { safe = false }
+          sc = this.iNext[sc.toU64()]
+        }
+        if (safe) {
+          val wld = this.before(i, O_LOAD, T_I16, this.iA[l0.toU64()], NONE, this.iImm[l0.toU64()])
+          return this.before(i, O_BSWAP, T_I16, wld, NONE, 0u64)
+        }
+      }
+    }
+  }
   // xor(xor(x, c1), c2)
   if (op == O_XOR && bc && this.iOp[a.toU64()] == O_XOR && this.isC(this.iB[a.toU64()])) {
     val c1 = this.cv(this.iB[a.toU64()])

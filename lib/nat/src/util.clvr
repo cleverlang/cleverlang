@@ -29,6 +29,21 @@ partial fun readFile(fs: &mut Fs, path: &Bytes, ok: &mut Bool): Bytes {
 }
 
 partial fun writeFile(fs: &mut Fs, path: &Bytes, content: &Bytes): Bool {
+  // SSD hygiene: if the destination is already byte-for-byte identical, skip
+  // the open-for-write (which would truncate and rewrite every page). Large
+  // deterministic artifacts such as Mach-O images often re-emit the same
+  // bytes when nothing upstream changed. The size check is cheap; only when
+  // it matches do we read and compare.
+  val have = fs.size(path)
+  if (have == content.len) {
+    val rh = fs.open(path, 0u64)
+    if (rh != 0u64) {
+      var prev = Bytes.zeros(have)
+      val gotR = fs.read(rh, prev)
+      fs.close(rh)
+      if (gotR == have && bytesEq(prev, content)) { return true }
+    }
+  }
   val h = fs.open(path, 1u64)
   if (h == 0u64) { return false }
   val put = fs.write(h, content)
@@ -154,6 +169,15 @@ partial fun shaTable(): Buf<U32> {
 partial fun rotr32(x: U32, n: U32): U32 = (x >> n) | (x << (32u32 - n))
 
 partial fun sha256Into(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>) {
+  val ks = shaTable()
+  sha256IntoWith(src, off, n, out, ks)
+}
+
+// Same as sha256Into, but the caller owns the K table and may reuse it across
+// many calls (one per 16 KiB Mach-O code-signature page, for example). The
+// table is 256 bytes and never changes; hoisting it saves the allocation and
+// its 64 pushes from each page's hash.
+partial fun sha256IntoWith(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>, ks: &Buf<U32>) {
   var h = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
   var tail = Bytes()
   val full = n / 64u64 * 64u64
@@ -162,7 +186,6 @@ partial fun sha256Into(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>) {
   while (tail.len % 64u64 != 56u64) { tail.push(0u8) }
   val bits = n *% 8u64
   for (i in 0u64 until 8u64) { tail.push((bits >> (56u64 - 8u64 * i)).truncU8()) }
-  val ks = shaTable()
   var w = [0u32; 64]
   val nblk = full / 64u64 + tail.len / 64u64
   for (blk in 0u64 until nblk) {
