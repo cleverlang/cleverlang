@@ -2,7 +2,7 @@ package cleverc
 
 import std.strings.*
 import self.pkg.{createDirAll,readBinary}
-import self.base.{SLAB_COPY,slabIs,slabMin,slabPack,slabRead,slabWhole}
+import self.base.{sameFile,sameSuffix,SLAB_COPY,slabIs,slabMin,slabPack,slabRead,slabWhole}
 import nat.{DevMap,M,Obj,NcView,NATOBJ_VERSION,NAT_DARWIN_ARM64,NAT_LINUX_X86_64,NAT_LINUX_ARM64}
 import nat.{natNewModule,natRuntimeSource,natImage,newObj,memoOpen,memoBuild,memoStore,linkRuntime,synthStart,buildModuleJobs}
 import nat.{R_TARGET,R_CPU,runtimePath,ncAbiHash,ncDeclareImports,ncMerge,ncVerifyImage,IC_PATCH}
@@ -143,10 +143,16 @@ suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,base: &NatRuntime,input: &FM
 partial fun natPublish(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,perm: U64): Result<Bool,String> {
   val tmp = "$out.tmp${c.now()}"
   if (image.len >= 24 && lprefix(image,IC_PATCH)) { return natPublishTail(fs,out,image,tmp,perm) }
+  val at = if (slabIs(image)) image.loadLe64(8)+8 else 0u64
+  if (out.endsWith(".snap") && at < image.len && image[at] != 1 && natHasPages(fs,out)) {
+    var final = lcopy(image)
+    final[at] = 1
+    if (sameFile(fs,out.utf8,final,perm)) { return Ok(true) }
+  } else if (sameFile(fs,out.utf8,image,perm)) { return Ok(true) }
   val h = fs.create(tmp.utf8,384)
   if (h == 0) { return Err("cannot create $out") }
   val n = fs.write(h,image)
-  val flagged = natPaged(fs,h,out,if (slabIs(image)) image.loadLe64(8)+8 else 0u64)
+  val flagged = natPaged(fs,h,out,at)
   val closed = fs.close(h)
   if (n != image.len || closed != 0 || (perm != 384 && fs.setMode(tmp.utf8,perm) != 0) || fs.rename(tmp.utf8,out.utf8) != 0) {
     val removed = fs.remove(tmp.utf8)
@@ -174,14 +180,33 @@ suspend fun natOpenPack(b: &Bytes,jobs: U64): Bytes {
 
 // A snapshot says, at `at`, whether there is a map of the image's pages: only then can an edit of it be small
 // (Snap.input).
-partial fun natPaged(fs: &mut Fs,h: U64,out: &String,at: U64): Bool {
-  if (!out.endsWith(".snap")) { return false }
-  fs.stat(ll2(lpart(out.utf8,0,out.len-5),b".pages")) != null && fs.writeAt(h,at,b"\x01") == 1
+partial fun natHasPages(fs: &mut Fs,out: &String): Bool =
+  out.endsWith(".snap") && fs.stat(ll2(lpart(out.utf8,0,out.len-5),b".pages")) != null
+partial fun natPaged(fs: &mut Fs,h: U64,out: &String,at: U64): Bool =
+  natHasPages(fs,out) && fs.writeAt(h,at,b"\x01") == 1
+
+// Compare the replacement suffix only after validating the patch's base.
+partial fun natSameTail(fs: &mut Fs,out: &String,p: &Bytes,n: U64,perm: U64): Bool {
+  val st = fs.stat(out.utf8) ?: return false
+  if (st.kind != fsKindFile || st.mode.toU64() != perm || st.size < SLAB_COPY+64) { return false }
+  val h = fs.open(out.utf8,0)
+  if (h == 0) { return false }
+  var top = Bytes.zeros(SLAB_COPY+64)
+  val base = if (fs.readAt(h,0,top) == top.len) natTailAt(top,p,n) else 0u64
+  var same = false
+  if (base != 0) {
+    var tail = p.sub(24+n,p.len-24-n).toBuf()
+    if (tail.len > 8 && natHasPages(fs,out)) { tail[8] = 1 }
+    same = sameSuffix(fs,h,base,tail)
+  }
+  fs.close(h) == 0 && same
 }
 // p: IC_PATCH, where the tail goes in the uncompressed file, length of a head and that, the tail. The file has the head in
 // its own header, and says there where the compressed first part ends.
 partial fun natPublishTail(fs: &mut Fs,out: &String,p: &Bytes,tmp: &String,perm: U64): Result<Bool,String> {
   val n = p.loadLe64(16)
+  if (n > 64 || n > p.len-24) { return Err("invalid patch for $out") }
+  if (natSameTail(fs,out,p,n,perm)) { return Ok(true) }
   val size = p.len-24-n
   // a clone shares the unchanged part with the old file
   var h = fs.open(ll3(out.utf8,b"\x00",tmp.utf8),4)
@@ -212,17 +237,18 @@ partial fun natTailAt(top: &Bytes,p: &Bytes,n: U64): U64 {
   top.loadLe64(8)
 }
 
-// The clone has already been checked against the map. Without cloning,
-// seed a new inode from exactly the bytes that passed that check.
-partial fun natPublishDev(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,dev: &DevMap,tmp: &String,clone: U64): Result<Bool,String> {
-  if (dev.signature == 0 || dev.dirty.len > 64) {
-    if (clone != 0) { fs.close(clone); fs.remove(tmp.utf8) }
+// Delay cloning until we know a patch is necessary. A concurrent publisher
+// could have replaced OUT after we read it, so verify the patched clone
+// against the complete signed image before the atomic rename.
+partial fun natPublishDev(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,dev: &DevMap,cloned: &mut Bool): Result<Bool,String> {
+  if (dev.signature == 0 || dev.dirty.len == 0 || dev.dirty.len > 64) {
     return natPublish(fs,c,out,image,493)
   }
-  val h = if (clone != 0) clone else fs.create(tmp.utf8,384)
-  if (h == 0) { return Err("cannot create $out") }
-  // after natFew the image is all there is
-  var ok = clone != 0 || (if (dev.prev.len == image.len) fs.write(h,dev.prev) else fs.write(h,image)) == image.len
+  val tmp = "$out.tmp${c.now()}"
+  val h = fs.open(ll3(out.utf8,b"\x00",tmp.utf8),4)
+  if (h == 0) { return natPublish(fs,c,out,image,493) }
+  cloned = true
+  var ok = true
   for (j in 0u64 until dev.dirty.len) {
     val off = dev.dirty[j]
     val n = mfMin64(4096,dev.signature-off)
@@ -236,7 +262,12 @@ partial fun natPublishDev(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,d
     val len = image.len-dev.signature
     if (ok && fs.writeAt(h,dev.signature,image.sub(dev.signature,len)) != len) { ok = false }
   }
-  if (fs.close(h) != 0 || !ok || fs.setMode(tmp.utf8,493) != 0 || fs.rename(tmp.utf8,out.utf8) != 0) {
+  if (!ok || !sameSuffix(fs,h,0,image)) {
+    fs.close(h)
+    fs.remove(tmp.utf8)
+    return natPublish(fs,c,out,image,493)
+  }
+  if (fs.close(h) != 0 || fs.setMode(tmp.utf8,493) != 0 || fs.rename(tmp.utf8,out.utf8) != 0) {
     val removed = fs.remove(tmp.utf8)
     val taken = fs.takeError()
     return Err("cannot patch $out")

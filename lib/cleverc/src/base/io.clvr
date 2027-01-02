@@ -3,7 +3,7 @@ package cleverc
 partial fun readFile(fs: &mut Fs, path: &Bytes, ok: &mut Bool): Bytes {
   val h = fs.open(path, 0u64)
   if (h == 0u64) { ok = false; return Bytes() }
-  val sz = fs.size(h)
+  val sz = fs.size(path)
   var buf = Bytes.withCapacity(sz)
   while (buf.len < sz) {
     val chunk = fs.read(h, sz - buf.len)
@@ -14,7 +14,38 @@ partial fun readFile(fs: &mut Fs, path: &Bytes, ok: &mut Bool): Bytes {
   buf
 }
 
+// Compare the entire suffix using bounded scratch space. A short read,
+// concurrent truncation or an I/O failure is never evidence of equality.
+partial fun sameSuffix(fs: &mut Fs,h: U64,start: U64,b: &Bytes): Bool {
+  if (start > 0x7fffffffffffffffu64-b.len) { return false }
+  var at = 0u64
+  var chunk = Bytes.zeros(if (b.len < 65536) b.len else 65536u64)
+  while (at < b.len) {
+    if (chunk.len > b.len-at) { chunk.truncate(b.len-at) }
+    if (fs.readAt(h,start+at,chunk) != chunk.len) { return false }
+    var k = 0u64
+    while (k+8 <= chunk.len) {
+      if (chunk.loadLe64(k) != b.loadLe64(at+k)) { return false }
+      k += 8
+    }
+    for (j in k until chunk.len) { if (chunk[j] != b[at+j]) { return false } }
+    at += chunk.len
+  }
+  var extra = Bytes.zeros(1)
+  fs.readAt(h,start+b.len,extra) == 0
+}
+
+partial fun sameFile(fs: &mut Fs,path: &Bytes,b: &Bytes,mode: U64): Bool {
+  val st = fs.stat(path) ?: return false
+  if (st.kind != fsKindFile || st.size != b.len || (mode != 0 && st.mode.toU64() != mode)) { return false }
+  val h = fs.open(path,0)
+  if (h == 0) { return false }
+  val same = sameSuffix(fs,h,0,b)
+  fs.close(h) == 0 && same
+}
+
 partial fun writeFile(fs: &mut Fs, path: &Bytes, content: &Bytes): Bool {
+  if (sameFile(fs,path,content,0)) { return true }
   val h = fs.open(path, 1u64)
   if (h == 0u64) { return false }
   val put = fs.write(h, content)
