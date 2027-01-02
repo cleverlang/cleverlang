@@ -158,10 +158,26 @@ fun __fs_walk(dir: U64, c: U64, n: U64, flags: U64, perm: U64): U64 {
   }
   base
 }
+// a host path copy with a NUL (free n + 1 bytes), or 0; used only when __front_host(fs) is enabled
+fun __fs_host_path(p: U64, n: U64): U64 {
+  if (n == 0 || n >= 4096) { return 0 }
+  for (i in 0u64 until n) { if (__peek8(p + i) == 0u8) { return 0 } }
+  __rt_cpath(p, n)
+}
 fun __fs_open(fs: U64, p: U64, n: U64, flags: U64, perm: U64): U64 {
   val root = __front_dir(fs, p, n)
   if (root != FS_FAIL && flags == FS_FILE) { return __fs_open_at(root, p + 11, n - 11, flags, perm) }
-  __fs_open_at(__fs_view(fs), p, n, flags, perm)
+  val view = __fs_view(fs)
+  if (__front_host(fs)) {
+    if (view == FS_FAIL) { return FS_FAIL }
+    val c = __fs_host_path(p, n)
+    if (c == 0) { return FS_FAIL }
+    val nofollow = FS_DIR ^ FS_ROOTDIR
+    val r = __fs_openat(view, c, flags & ~nofollow, perm)
+    __rt_free(c, n + 1)
+    return r
+  }
+  __fs_open_at(view, p, n, flags, perm)
 }
 fun __fs_open_at(dir: U64, p: U64, n: U64, flags: U64, perm: U64): U64 {
   if (dir == FS_FAIL) { return FS_FAIL }
@@ -316,7 +332,16 @@ fun __fs_meta(fs: U64, p: U64, n: U64, st: U64, follow: Bool): U64 {
   __fs_count(fs)
   val root = __front_dir(fs, p, n)
   if (root != FS_FAIL) { return __fs_meta_at(root, p + 11, n - 11, st, follow) }
-  __fs_meta_at(__fs_view(fs), p, n, st, follow)
+  val view = __fs_view(fs)
+  if (__front_host(fs)) {
+    if (view == FS_FAIL) { return FS_FAIL }
+    val c = __fs_host_path(p, n)
+    if (c == 0) { return FS_FAIL }
+    val r = __syscall(FS_FSTATAT, view, c, st, if (follow) 0u64 else FS_NOLINK)
+    __rt_free(c, n + 1)
+    return if (__rt_is_err(r)) r else __fs_kind(st)
+  }
+  __fs_meta_at(view, p, n, st, follow)
 }
 fun __fs_meta_at(view: U64, p: U64, n: U64, st: U64, follow: Bool): U64 {
   if (view == FS_FAIL) { return FS_FAIL }
@@ -383,7 +408,7 @@ fun __rt_fs_file_size(fs: U64, p: U64, n: U64): U64 {
 }
 fun __rt_fs_is_dir(fs: U64, p: U64, n: U64): U64 {
   val st = __rt_calloc(256)
-  val k = __fs_meta(fs, p, n, st, false)
+  val k = __fs_meta(fs, p, n, st, __front_host(fs))
   __rt_free(st, 256)
   if (k == 2) 1u64 else 0u64
 }
@@ -523,6 +548,17 @@ fun __fs_listed(fs: U64, p: U64, n: U64, c: U64): Bool {
   if (__peek64(c) == 0) { return false }
   val view = __fs_view(fs)
   if (view == FS_FAIL) { return false }
+  if (__front_host(fs)) {
+    if (__front_dir(fs, p, n) != FS_FAIL) { return false }
+    val q = __fs_host_path(p, n)
+    if (q == 0) { return false }
+    val st = __rt_calloc(256)
+    var ok = __syscall(FS_FSTATAT, view, q, st, 0) == 0 && __fs_kind(st) == 2
+    if (ok) { ok = __fs_same(c, st) }
+    __rt_free(st, 256)
+    __rt_free(q, n + 1)
+    return ok
+  }
   val q = __fs_path(p, n)
   if (q == 0) { return false }
   val st = __rt_calloc(256)
@@ -586,6 +622,16 @@ fun __rt_fs_read_link(fs: U64, p: U64, n: U64, dst: U64, cap: U64): U64 {
   __fs_count(fs)
   val view = __fs_view(fs)
   if (view == FS_FAIL) { return FS_FAIL }
+  if (__front_host(fs)) {
+    val c = __fs_host_path(p, n)
+    if (c == 0) { return FS_FAIL }
+    val buf = __rt_calloc(4096)
+    var r = __syscall(FS_READLINKAT, view, c, buf, 4096)
+    if (r >= 4096) { r = FS_FAIL } else { __rt_copy(dst, buf, if (r < cap) r else cap) }
+    __rt_free(buf, 4096)
+    __rt_free(c, n + 1)
+    return r
+  }
   val c = __fs_path(p, n)
   if (c == 0) { return FS_FAIL }
   val at = __fs_leaf(c, n)
@@ -608,6 +654,21 @@ fun __fs_change(fs: U64, p: U64, n: U64, kind: U64): U64 {
   if (__peek64(fs + 8) != 0) { return FS_FAIL }
   __fs_forget()
   val view = __fs_view(fs)
+  if (__front_host(fs)) {
+    if (view == FS_FAIL) { return FS_FAIL }
+    val c = __fs_host_path(p, n)
+    if (c == 0) { return FS_FAIL }
+    var r = FS_FAIL
+    if (kind == 0) { r = __syscall(FS_MKDIRAT, view, c, 511) }
+    else {
+      val st = __rt_calloc(256)
+      val k = __fs_lstat(view, c, st)
+      __rt_free(st, 256)
+      if (k == 1 || k == 2 || k == 4) { r = __syscall(FS_UNLINKAT, view, c, if (k == 2) FS_RMDIR else 0u64) }
+    }
+    __rt_free(c, n + 1)
+    return if (__rt_is_err(r)) FS_FAIL else 0u64
+  }
   val c = __fs_path(p, n)
   if (c == 0) { return FS_FAIL }
   var r = FS_FAIL
@@ -636,6 +697,22 @@ fun __rt_fs_rename(fs: U64, p: U64, n: U64, q: U64, m: U64): U64 {
   __fs_forget()
   val view = __fs_view(fs)
   if (view == FS_FAIL) { return FS_FAIL }
+  if (__front_host(fs)) {
+    val a = __fs_host_path(p, n)
+    if (a == 0) { return FS_FAIL }
+    val b = __fs_host_path(q, m)
+    if (b == 0) {
+      __rt_free(a, n + 1)
+      return FS_FAIL
+    }
+    val st = __rt_calloc(256)
+    val k = __fs_lstat(view, a, st)
+    __rt_free(st, 256)
+    val r = if (k == 1 || k == 3 || k == 4) __syscall(FS_RENAMEAT, view, a, view, b) else FS_FAIL
+    __rt_free(a, n + 1)
+    __rt_free(b, m + 1)
+    return if (__rt_is_err(r)) FS_FAIL else 0u64
+  }
   val a = __fs_path(p, n)
   if (a == 0) { return FS_FAIL }
   val b = __fs_path(q, m)
@@ -1215,6 +1292,27 @@ fun __fs_clone(fs: U64,p: U64,n: U64): U64 {
   var i = 0u64
   while (i < n && __peek8(p+i) != 0u8) { i = i+1 }
   if (i == n) { return 0 }
+  if (__front_host(fs)) {
+    val a = __fs_host_path(p,i)
+    if (a == 0) { return 0 }
+    val b = __fs_host_path(p+i+1,n-i-1)
+    if (b == 0) { __rt_free(a,i+1); return 0 }
+    var h = 0u64
+    val st = __rt_calloc(256)
+    if (__fs_lstat(view,a,st) == 1 && __syscall(462,view,a,view,b,1) == 0) {
+      __fs_forget()
+      if (__syscall(467,view,b,384,FS_NOLINK) == 0) {
+        val nofollow = FS_DIR ^ FS_ROOTDIR
+        val fd = __fs_openat(view,b,2 | (FS_FILE & ~nofollow),0)
+        if (!__rt_is_err(fd)) { h = __fs_track(fd,4,__peek64(fs)) }
+      }
+      if (h == 0) { __syscall(FS_UNLINKAT,view,b,0) }
+    }
+    __rt_free(st,256)
+    __rt_free(a,i+1)
+    __rt_free(b,n-i)
+    return h
+  }
   val a = __fs_path(p,i)
   if (a == 0) { return 0 }
   val b = __fs_path(p+i+1,n-i-1)

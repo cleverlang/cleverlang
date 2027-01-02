@@ -237,15 +237,31 @@ def errorLines (out : String) : List (Nat × String) :=
       | _ => none
     | _ => none
 
+/-- Optional CLI override (`--jobs N`) for `proveJobs`. -/
+initialize proveJobsOverride : IO.Ref (Option Nat) ← IO.mkRef none
+
+/-- Set the concurrency limit for proving (laws and Lean model compilations). -/
+def setProveJobs (n : Nat) : IO Unit := proveJobsOverride.set (some (max 1 n))
+
+/-- How many laws (and Lean model compilations) run at once: `--jobs N`, else `CLEVER_PROVE_JOBS`,
+else half the machine's processors, at most 12 (each law may run a solver with a time limit, and
+holds its circuit in memory; `Tactic.withGates` bounds those). -/
+def proveJobs : IO Nat := do
+  if let some n ← proveJobsOverride.get then return max 1 n
+  if let some n := (← IO.getEnv "CLEVER_PROVE_JOBS").bind (·.toNat?) then return max 1 n
+  let cpus ← try pure (← Std.Internal.UV.System.cpuInfo).size catch _ => pure 4
+  return max 1 (min 12 (cpus / 2))
+
 /-- What Lean says about a model: the laws whose proofs failed (with the first error), the
 audit's lines for the laws `laws` (Clever name, Lean name), and the declarations proof text
 added (`EXTRA`). A law that fails is replaced by `sorry` so that the rest can be audited; an
 error outside every proof is a compiler bug.
 
-The model and its skeleton (every proof a `sorry`) are compiled at the same time, each in its
-own directory: elaborating proof text can run code, and the skeleton is what the audit measures
-the model against. The audit script is this compiler's own (`auditText`), written only once
-both are done, and run outside the user's working directory. -/
+The model and its skeleton (every proof a `sorry`) are compiled in their own directories —
+concurrently when `proveJobs > 1`, or sequentially when `proveJobs ≤ 1` (`CLEVER_PROVE_JOBS=1`
+or `--jobs 1`) to avoid doubling peak RSS. Elaborating proof text can run code, and the skeleton
+is what the audit measures the model against. The audit script is this compiler's own
+(`auditText`), written only once both are done, and run outside the user's working directory. -/
 def runModel (parts : ModelParts) (laws : List (String × String)) :
     IO (List (String × String) × List String × List String) :=
   IO.FS.withTempDir fun real => IO.FS.withTempDir fun skel => do
@@ -256,7 +272,6 @@ def runModel (parts : ModelParts) (laws : List (String × String)) :
   -- (asked for once, before both need it)
   let bin : System.FilePath := ← leanBinary
   let sysroot := if bin.isAbsolute then bin.parent.bind (·.parent) else none
-  let skelT ← IO.asTask (compileModel skel) .dedicated
   let compiled : IO (List (String × String)) := do
     let out ← compileModel real
     -- attribute errors to laws by position: a theorem's text runs to the next theorem
@@ -281,11 +296,18 @@ def runModel (parts : ModelParts) (laws : List (String × String)) :
       unless (errorLines out2).isEmpty do
         throw (IO.userError s!"the Lean model still fails after removing the failing proofs:\n{out2}")
     return failed
-  let r ← compiled.toBaseIO
-  -- (the skeleton's process ends before its directory goes)
-  let outS ← IO.wait skelT
-  let failed ← IO.ofExcept r
-  let outS ← IO.ofExcept outS
+  let jobs ← proveJobs
+  let (failed, outS) ←
+    if jobs ≤ 1 then
+      let failed ← compiled
+      let outS ← compileModel skel
+      pure (failed, outS)
+    else
+      let skelT ← IO.asTask (compileModel skel) .dedicated
+      let r ← compiled.toBaseIO
+      -- (the skeleton's process ends before its directory goes)
+      let outS ← IO.wait skelT
+      pure (← IO.ofExcept r, ← IO.ofExcept outS)
   unless (errorLines outS).isEmpty do
     throw (IO.userError s!"the Lean model does not check (compiler bug):\n{outS}")
   let lawArgs := laws.map fun (_, lean) => s!"{modelName}.{lean}"
@@ -829,14 +851,6 @@ def findWitness (kl : Kernel.FromCore.KLaw) : IO (Option Witness) := do
 (`Eq.reflexive<E>`; not `Eq.lawful<E>`, which only the Lean model states). -/
 def isAutoLaw (core : Core.Program) (e : Entry) : Bool :=
   e.kind == "law" && e.name.contains '<' && (core.findLaw? e.name).any (·.proof.isNone)
-
-/-- How many laws are decided at once: `CLEVER_PROVE_JOBS`, else half the machine's processors, at
-most 8 (each law may run a solver with a time limit, and holds its circuit in memory;
-`Tactic.withGates` bounds those). -/
-def proveJobs : IO Nat := do
-  if let some n := (← IO.getEnv "CLEVER_PROVE_JOBS").bind (·.toNat?) then return max 1 n
-  let cpus ← try pure (← Std.Internal.UV.System.cpuInfo).size catch _ => pure 4
-  return max 1 (min 12 (cpus / 2))
 
 /-- `act` on every item, at most `jobs` at a time and started in order; an exception is kept with
 its item. -/

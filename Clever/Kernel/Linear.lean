@@ -557,6 +557,30 @@ theorem linWord_spec {w : Nat} (A : Env) :
 
 /-! ## Extracting branches for `val A t = want` and `ok A t = false` -/
 
+private def isZeroLit : Tm (.bv w) → Bool
+  | .lit _ n => n % 2 ^ w == 0
+  | _ => false
+
+private def isMaxLit : Tm (.bv w) → Bool
+  | .lit _ n => n % 2 ^ w == 2 ^ w - 1
+  | _ => false
+
+private theorem isZeroLit_val (A : Env) {t : Tm (.bv w)} (h : isZeroLit t = true) :
+    (val A t).toNat = 0 := by
+  cases t with
+  | lit _ n =>
+    simp only [isZeroLit, beq_iff_eq] at h
+    simp [val, BitVec.toNat_ofNat, h]
+  | _ => simp [isZeroLit] at h
+
+private theorem isMaxLit_val (A : Env) {t : Tm (.bv w)} (h : isMaxLit t = true) :
+    (val A t).toNat = 2 ^ w - 1 := by
+  cases t with
+  | lit _ n =>
+    simp only [isMaxLit, beq_iff_eq] at h
+    simp [val, BitVec.toNat_ofNat, h]
+  | _ => simp [isMaxLit] at h
+
 /-- Branches extending `b` that cover every assignment with `val A t = want`. -/
 def valBranches (b : Branch) (want : Bool) : Tm .bool → List Branch
   | .blit v => if v == want then [b] else []
@@ -594,7 +618,10 @@ def valBranches (b : Branch) (want : Bool) : Tm .bool → List Branch
     | .ule, true => [b2.addHyp (LExpr.le ea ec)]
     | .ule, false => [b2.addHyp (LExpr.lt ec ea)]
     | .eq, true => [b2.addHyps (LExpr.eqFacts ea ec)]
-    | .eq, false => [b2.addHyp (LExpr.lt ea ec), b2.addHyp (LExpr.lt ec ea)]
+    | .eq, false =>
+      if isZeroLit a || isMaxLit c then [b2.addHyp (LExpr.lt ea ec)]
+      else if isZeroLit c || isMaxLit a then [b2.addHyp (LExpr.lt ec ea)]
+      else [b2.addHyp (LExpr.lt ea ec), b2.addHyp (LExpr.lt ec ea)]
 
 theorem valBranches_complete (A : Env) :
     ∀ (t : Tm .bool) (b : Branch) (want : Bool),
@@ -745,15 +772,40 @@ theorem valBranches_complete (A : Env) :
           intro heq
           have : val A a = val A c := BitVec.eq_of_toNat_eq heq
           simp [this] at hv
-        rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
-        · have hh := Branch.addHyps_spec b2 [LExpr.lt ea ec] A hw2 hs2
+        have ha_lt := (val A a).isLt
+        have hc_lt := (val A c).isLt
+        have mkLt : (val A a).toNat < (val A c).toNat →
+            (b2.addHyp (LExpr.lt ea ec)).wf ∧ (b2.addHyp (LExpr.lt ea ec)).sat A := fun hlt =>
+          Branch.addHyps_spec b2 [LExpr.lt ea ec] A hw2 hs2
             (fun f hf => by simp at hf; subst hf; exact LExpr.bounded_lt hea_b hb2)
             (fun f hf => by simp at hf; subst hf; rw [LExpr.lt_holds, hea_v, hv2]; omega)
-          exact ⟨b2.addHyp (LExpr.lt ea ec), by simp [valBranches, ea, ec, b1, b2], hh.1, hh.2⟩
-        · have hh := Branch.addHyps_spec b2 [LExpr.lt ec ea] A hw2 hs2
+        have mkGt : (val A c).toNat < (val A a).toNat →
+            (b2.addHyp (LExpr.lt ec ea)).wf ∧ (b2.addHyp (LExpr.lt ec ea)).sat A := fun hgt =>
+          Branch.addHyps_spec b2 [LExpr.lt ec ea] A hw2 hs2
             (fun f hf => by simp at hf; subst hf; exact LExpr.bounded_lt hb2 hea_b)
             (fun f hf => by simp at hf; subst hf; rw [LExpr.lt_holds, hea_v, hv2]; omega)
-          exact ⟨b2.addHyp (LExpr.lt ec ea), by simp [valBranches, ea, ec, b1, b2], hh.1, hh.2⟩
+        simp only [valBranches]
+        split
+        · rename_i h1
+          have hlt : (val A a).toNat < (val A c).toNat := by
+            rcases Bool.or_eq_true_iff.mp h1 with hz | hm
+            · have := isZeroLit_val A hz; omega
+            · have := isMaxLit_val A hm; omega
+          have hh := mkLt hlt
+          exact ⟨b2.addHyp (LExpr.lt ea ec), by simp [ea, ec, b1, b2], hh.1, hh.2⟩
+        · split
+          · rename_i h2
+            have hgt : (val A c).toNat < (val A a).toNat := by
+              rcases Bool.or_eq_true_iff.mp h2 with hz | hm
+              · have := isZeroLit_val A hz; omega
+              · have := isMaxLit_val A hm; omega
+            have hh := mkGt hgt
+            exact ⟨b2.addHyp (LExpr.lt ec ea), by simp [ea, ec, b1, b2], hh.1, hh.2⟩
+          · rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
+            · have hh := mkLt hlt
+              exact ⟨b2.addHyp (LExpr.lt ea ec), by simp [ea, ec, b1, b2], hh.1, hh.2⟩
+            · have hh := mkGt hgt
+              exact ⟨b2.addHyp (LExpr.lt ec ea), by simp [ea, ec, b1, b2], hh.1, hh.2⟩
 
 /-- Branches extending `b` that cover every assignment with `ok A t = false` (a trap). -/
 def trapBranches (b : Branch) : Tm ty → List Branch
@@ -763,13 +815,15 @@ def trapBranches (b : Branch) : Tm ty → List Branch
   | .not a | .cast _ a | .extract _ _ a | .bnot a =>
     trapBranches b a
   | .band a c =>
-    trapBranches b a ++ (valBranches b true a).flatMap fun b' => trapBranches b' c
+    trapBranches b a ++
+    if c.total then [] else (valBranches b true a).flatMap fun b' => trapBranches b' c
   | .bor a c =>
-    trapBranches b a ++ (valBranches b false a).flatMap fun b' => trapBranches b' c
+    trapBranches b a ++
+    if c.total then [] else (valBranches b false a).flatMap fun b' => trapBranches b' c
   | .ite c a d =>
     trapBranches b c ++
-    (valBranches b true c).flatMap (fun b' => trapBranches b' a) ++
-    (valBranches b false c).flatMap (fun b' => trapBranches b' d)
+    (if a.total then [] else (valBranches b true c).flatMap fun b' => trapBranches b' a) ++
+    (if d.total then [] else (valBranches b false c).flatMap fun b' => trapBranches b' d)
   | .assert c a =>
     trapBranches b c ++ valBranches b false c ++ trapBranches b a
   | .letE _ a c => if a.total && c.total then [] else [b]
@@ -799,7 +853,9 @@ theorem trapBranches_complete (A : Env) :
       exact ⟨b', by simp [trapBranches, hb'], hw', hs'⟩
     · obtain ⟨b1, hb1, hw1, hs1⟩ := valBranches_complete A a b true hwf hsat hva
       obtain ⟨b2, hb2, hw2, hs2⟩ := ihc b1 hw1 hs1 hc
-      exact ⟨b2, by simp only [trapBranches, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
+      by_cases ht : c.total = true
+      · rw [ok_total A c ht] at hc; cases hc
+      · exact ⟨b2, by simp only [trapBranches, ht, ite_false, Bool.false_eq_true, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
   | bor a c iha ihc =>
     intro b hwf hsat h
     simp only [ok, Bool.and_eq_false_iff, Bool.or_eq_false_iff] at h
@@ -808,7 +864,9 @@ theorem trapBranches_complete (A : Env) :
       exact ⟨b', by simp [trapBranches, hb'], hw', hs'⟩
     · obtain ⟨b1, hb1, hw1, hs1⟩ := valBranches_complete A a b false hwf hsat hva
       obtain ⟨b2, hb2, hw2, hs2⟩ := ihc b1 hw1 hs1 hc
-      exact ⟨b2, by simp only [trapBranches, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
+      by_cases ht : c.total = true
+      · rw [ok_total A c ht] at hc; cases hc
+      · exact ⟨b2, by simp only [trapBranches, ht, ite_false, Bool.false_eq_true, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
   | ite c a d ihc iha ihd =>
     intro b hwf hsat h
     simp only [ok, Bool.and_eq_false_iff] at h
@@ -820,12 +878,16 @@ theorem trapBranches_complete (A : Env) :
         simp only [hvc, ite_true] at hbr
         obtain ⟨b1, hb1, hw1, hs1⟩ := valBranches_complete A c b true hwf hsat hvc
         obtain ⟨b2, hb2, hw2, hs2⟩ := iha b1 hw1 hs1 hbr
-        exact ⟨b2, by simp only [trapBranches, List.mem_append, List.mem_flatMap]; exact Or.inl (Or.inr ⟨b1, hb1, hb2⟩), hw2, hs2⟩
+        by_cases ht : a.total = true
+        · rw [ok_total A a ht] at hbr; cases hbr
+        · exact ⟨b2, by simp only [trapBranches, ht, ite_false, Bool.false_eq_true, List.mem_append, List.mem_flatMap]; exact Or.inl (Or.inr ⟨b1, hb1, hb2⟩), hw2, hs2⟩
       | false =>
         simp only [hvc, Bool.false_eq_true, ite_false] at hbr
         obtain ⟨b1, hb1, hw1, hs1⟩ := valBranches_complete A c b false hwf hsat hvc
         obtain ⟨b2, hb2, hw2, hs2⟩ := ihd b1 hw1 hs1 hbr
-        exact ⟨b2, by simp only [trapBranches, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
+        by_cases ht : d.total = true
+        · rw [ok_total A d ht] at hbr; cases hbr
+        · exact ⟨b2, by simp only [trapBranches, ht, ite_false, Bool.false_eq_true, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
   | assert c a ihc iha =>
     intro b hwf hsat h
     simp only [ok, Bool.and_eq_false_iff] at h
@@ -843,7 +905,7 @@ theorem trapBranches_complete (A : Env) :
     · exact ⟨b, by simp only [trapBranches, ht]; simp, hwf, hsat⟩
 
 /-- Bounded AST size of a `Tm`, stopping once `lim` is exceeded. -/
-private def tmSizeUpTo (lim : Nat) : Tm ty → Nat
+def tmSizeUpTo (lim : Nat) : Tm ty → Nat
   | .var .. | .lit .. | .blit _ => 1
   | .not a | .cast _ a | .extract _ _ a | .bnot a => 1 + tmSizeUpTo lim a
   | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b
@@ -1069,11 +1131,95 @@ theorem den_liftIteConj (A : Env) (maxNodes n : Nat) :
   | .letE .. => by
     simp only [liftIteConj]; exact den_liftIte A maxNodes n _
 
+private def addCap (lim a b : Nat) : Nat := min (lim + 1) (a + b)
+
+private def mulCap (lim a b : Nat) : Nat :=
+  if a == 0 || b == 0 then 0 else min (lim + 1) (a * b)
+
+/-- Single-pass O(|t|) saturating branch count: `(isTotal, trapBranches, valFalse, valTrue)`,
+each count capped at `lim + 1`. Computes the exact branch count of `negBranchesCore` without
+allocating any branches so exponential DNF formulas are detected in linear time. -/
+private def branchStats (lim : Nat) : Tm ty → Bool × Nat × Nat × Nat
+  | .var .. | .lit .. => (true, 0, 0, 0)
+  | .blit true => (true, 0, 0, min (lim + 1) 1)
+  | .blit false => (true, 0, min (lim + 1) 1, 0)
+  | .bin _ a c =>
+    let (ta, tra, _, _) := branchStats lim a
+    let (tc, trc, _, _) := branchStats lim c
+    (ta && tc, addCap lim tra trc, 0, 0)
+  | .not a | .cast _ a | .extract _ _ a => branchStats lim a
+  | .cmp op a c =>
+    let (ta, tra, _, _) := branchStats lim a
+    let (tc, trc, _, _) := branchStats lim c
+    let fCnt := match op with
+      | .eq => if isZeroLit a || isMaxLit c || isZeroLit c || isMaxLit a then 1 else 2
+      | _ => 1
+    (ta && tc, addCap lim tra trc, min (lim + 1) fCnt, min (lim + 1) 1)
+  | .bnot a =>
+    let (ta, tra, af, at_) := branchStats lim a
+    (ta, tra, at_, af)
+  | .band a c =>
+    let (ta, tra, af, at_) := branchStats lim a
+    let (tc, trc, cf, ct) := branchStats lim c
+    let tr := if tc then tra else addCap lim tra (mulCap lim at_ trc)
+    (ta && tc, tr, addCap lim af cf, mulCap lim at_ ct)
+  | .bor a c =>
+    let (ta, tra, af, at_) := branchStats lim a
+    let (tc, trc, cf, ct) := branchStats lim c
+    let tr := if tc then tra else addCap lim tra (mulCap lim af trc)
+    (ta && tc, tr, mulCap lim af cf, addCap lim at_ ct)
+  | .beq a c =>
+    let (ta, tra, af, at_) := branchStats lim a
+    let (tc, trc, cf, ct) := branchStats lim c
+    (ta && tc, addCap lim tra trc,
+     addCap lim (mulCap lim at_ cf) (mulCap lim af ct),
+     addCap lim (mulCap lim at_ ct) (mulCap lim af cf))
+  | .ite c a d =>
+    let (tc, trc, cf, ct) := branchStats lim c
+    let (ta, tra, af, at_) := branchStats lim a
+    let (td, trd, df, dt) := branchStats lim d
+    let tr := addCap lim
+      (addCap lim trc (if ta then 0 else mulCap lim ct tra))
+      (if td then 0 else mulCap lim cf trd)
+    (tc && ta && td, tr,
+     addCap lim (mulCap lim ct af) (mulCap lim cf df),
+     addCap lim (mulCap lim ct at_) (mulCap lim cf dt))
+  | .assert c a =>
+    let (_, trc, cf, _) := branchStats lim c
+    let (_, tra, af, at_) := branchStats lim a
+    (false, addCap lim (addCap lim trc cf) tra, af, at_)
+  | .seq a c =>
+    let (ta, tra, _, _) := branchStats lim a
+    let (tc, trc, cf, ct) := branchStats lim c
+    (ta && tc, addCap lim tra trc, cf, ct)
+  | .letE _ a c =>
+    let (ta, _, _, _) := branchStats lim a
+    let (tc, _, _, _) := branchStats lim c
+    let ok := ta && tc
+    (ok, if ok then 0 else min (lim + 1) 1, min (lim + 1) 1, min (lim + 1) 1)
+
+/-- Exact count of `negBranchesCore c` capped at `lim + 1`, in O(|c|) time and O(1) space. -/
+def negBranchCountUpTo (lim : Nat) (c : Tm .bool) : Nat :=
+  let (tot, tr, f, _) := branchStats lim c
+  addCap lim (if tot then 0 else tr) f
+
+/-- Negated branches on an already `liftIteConj`-normalized claim. -/
+def negBranchesCore (c : Tm .bool) : List Branch :=
+  (if c.total then [] else trapBranches {} c) ++ valBranches {} false c
+
 /-- Every assignment that refutes `claim` (either traps or evaluates to `false`) satisfies
 at least one branch of `negBranches claim`. -/
 def negBranches (claim : Tm .bool) : List Branch :=
-  let c := liftIteConj 2048 8 claim
-  trapBranches {} c ++ valBranches {} false c
+  negBranchesCore (liftIteConj 2048 8 claim)
+
+/-- Materialize `negBranches claim` only if `claim` has at most `maxNodes` AST nodes and at most
+`maxBranches` negated branches; otherwise return `none` without expanding an exponential DNF. -/
+def negBranchesBounded? (maxNodes maxBranches : Nat) (claim : Tm .bool) : Option (List Branch) :=
+  if tmSizeUpTo maxNodes claim > maxNodes then none
+  else
+    let c := liftIteConj 2048 8 claim
+    if negBranchCountUpTo maxBranches c > maxBranches then none
+    else some (negBranchesCore c)
 
 theorem negBranches_complete (claim : Tm .bool) (A : Env)
     (hne : den A claim ≠ some true) :
@@ -1085,14 +1231,16 @@ theorem negBranches_complete (claim : Tm .bool) (A : Env)
   rw [den_eq] at hne'
   cases hok : ok A c with
   | false =>
-    obtain ⟨b, hb, hw, hs⟩ := trapBranches_complete A c {} hwf0 hsat0 hok
-    exact ⟨b, by simp [negBranches, c, hb], hw, hs⟩
+    by_cases ht : c.total = true
+    · rw [ok_total A c ht] at hok; cases hok
+    · obtain ⟨b, hb, hw, hs⟩ := trapBranches_complete A c {} hwf0 hsat0 hok
+      exact ⟨b, by simp [negBranches, negBranchesCore, c, ht, hb], hw, hs⟩
   | true =>
     cases hval : val A c with
     | true => simp [hok, hval] at hne'
     | false =>
       obtain ⟨b, hb, hw, hs⟩ := valBranches_complete A c {} false hwf0 hsat0 hval
-      exact ⟨b, by simp [negBranches, c, hb], hw, hs⟩
+      exact ⟨b, by simp [negBranches, negBranchesCore, c, hb], hw, hs⟩
 
 /-! ## The verified certificate checker and soundness theorem -/
 
@@ -1120,16 +1268,22 @@ theorem checkBranches_sound :
 
 /-- Check a linear arithmetic refutation certificate for `claim`. -/
 def checkLinear (claim : Tm .bool) (cert : LinearCert) : Bool :=
-  checkBranches (negBranches claim) cert
+  let c := liftIteConj 2048 8 claim
+  if negBranchCountUpTo cert.length c > cert.length then false
+  else checkBranches (negBranchesCore c) cert
 
 /-- Soundness of `checkLinear`: an accepted certificate proves `Valid claim`. -/
 theorem checkLinear_sound (claim : Tm .bool) (cert : LinearCert)
     (h : checkLinear claim cert = true) : Valid claim := by
   intro A
   exact Classical.byContradiction fun hne => by
-    obtain ⟨b, hb, _, hsat⟩ := negBranches_complete claim A hne
-    obtain ⟨c, hc⟩ := checkBranches_sound (negBranches claim) cert h b hb
-    exact Clever.Flow.Linear.check_sound b.hyps c (evalAtoms b.atoms A) hc hsat
+    unfold checkLinear at h
+    dsimp only at h
+    split at h
+    · cases h
+    · obtain ⟨b, hb, _, hsat⟩ := negBranches_complete claim A hne
+      obtain ⟨c, hc⟩ := checkBranches_sound (negBranches claim) cert h b hb
+      exact Clever.Flow.Linear.check_sound b.hyps c (evalAtoms b.atoms A) hc hsat
 
 /-! ## Untrusted certificate producer (uses `Clever.Flow.Linear.Search`) -/
 
@@ -1234,9 +1388,17 @@ def proveBranch? (b : Branch) (lim : Clever.Flow.Linear.Limits := {}) : Option C
   else
     tryOutcome (Clever.Flow.Linear.search lfacts lim)
 
-/-- Search for a verified `LinearCert` refuting `claim`, or `none` if any branch is not refuted.
+/-- Default maximum negated branches `proveLinear?` / `proveNonlinear?` will materialize before
+declining. Speculative callers (`fastBV?`, `Rec.bvClose`) pass a smaller limit so branch-heavy
+Boolean/`ite` goals go directly to bit-blasting (`bv`) without exponential DNF expansion. -/
+def defaultMaxLinearBranches : Nat := 256
+
+/-- Search for a verified `LinearCert` refuting `claim`, or `none` if any branch is not refuted
+or if `claim` expands to more than `maxBranches` negated branches.
 Every branch certificate is already checked by `Clever.Flow.Linear.check` inside `proveBranch?`. -/
-def proveLinear? (claim : Tm .bool) (lim : Clever.Flow.Linear.Limits := {}) : Option LinearCert :=
-  (negBranches claim).mapM fun b => proveBranch? b lim
+def proveLinear? (claim : Tm .bool) (lim : Clever.Flow.Linear.Limits := {})
+    (maxBranches : Nat := defaultMaxLinearBranches) : Option LinearCert := do
+  let bs ← negBranchesBounded? 4096 maxBranches claim
+  bs.mapM fun b => proveBranch? b lim
 
 end Clever.Kernel

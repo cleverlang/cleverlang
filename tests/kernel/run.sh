@@ -132,6 +132,26 @@ run_section() {
         done
         exit $ffail
         ;;
+      bv_if_chain)
+        echo "== bv/simp: if-chain (#208) and enum-Ord transitivity (#209), under a 256 MB / 15 s watchdog"
+        limited 256 15 "$OUT/bv_if_chain.out" "$CLEVER" prove tests/kernel/bv_if_chain.clvr -o "$OUT/bv_if_chain.json" --cache "$OUT/cache-bv-if-chain"
+        if [[ -n $killed ]] || [[ $(grep -c '^proven (clever kernel)' "$OUT/bv_if_chain.out" || true) -ne 5 ]] ||
+            ! grep -q '^FAILED  *only_equal_20_false ' "$OUT/bv_if_chain.out"; then
+          cat "$OUT/bv_if_chain.out"; echo "FAIL: bv_if_chain.clvr $killed"; exit 1
+        fi
+        echo "ok bv_if_chain (5 proven, 1 refused, $took s)"
+        limited 256 15 "$OUT/ord_simp_trans.out" env -u CLEVER_SIMP_BUDGET "$CLEVER" prove tests/kernel/ord_simp_trans.clvr -o "$OUT/ord_simp_trans.json" --cache "$OUT/cache-ord-simp-trans"
+        if [[ -n $killed ]] || ! grep -q '^proven (clever kernel)  tra ' "$OUT/ord_simp_trans.out" ||
+            ! grep -q '^FAILED  *tra_false ' "$OUT/ord_simp_trans.out"; then
+          cat "$OUT/ord_simp_trans.out"; echo "FAIL: ord_simp_trans.clvr $killed"; exit 1
+        fi
+        echo "ok ord_simp_trans (1 proven, 1 refused, $took s)"
+        ;;
+      gate_serial_jobs)
+        echo "== gate: @derive(Eq) 87 laws (#209) and serial CLEVER_PROVE_JOBS=1 / --jobs 1 (#210)"
+        mkdir -p "$OUT/gate_serial"
+        CLEVER="$CLEVER" python3 tests/kernel/gate_serial_jobs.py "$OUT/gate_serial"
+        ;;
       bv_too_large)
         echo "== bv: a circuit too large to bit-blast is refused, under a 512 MB / 30 s watchdog"
         limited 512 30 "$OUT/bvbig.out" "$CLEVER" prove tests/kernel/bv_too_large.clvr -o "$OUT/bvbig.json" --cache "$OUT/cache-bvbig"
@@ -427,8 +447,8 @@ EOF
 export -f run_section
 
 # Order longest sections first for parallel dispatch, then print results in canonical order.
-SECTIONS_ORDER=(audit rules let_rules kernel_laws via_lean bv_share let_dag aggregates bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache contract_cutoff array_rules arrays arith framing showcase axiom_sweep)
-SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules let_rules data_rules bv_share let_dag aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache contract_cutoff array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_ORDER=(audit rules let_rules kernel_laws via_lean bv_share bv_if_chain gate_serial_jobs let_dag aggregates bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache contract_cutoff array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_DISPATCH=(gate_serial_jobs invariant imperative data std_bounds facts via_lean audit rules let_rules data_rules bv_share bv_if_chain let_dag aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache contract_cutoff array_rules arrays arith framing showcase axiom_sweep)
 
 SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
   lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr
