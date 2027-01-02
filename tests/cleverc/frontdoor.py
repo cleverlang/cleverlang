@@ -67,8 +67,15 @@ exit 37
     check(r.returncode == 7 and r.stdout == b"--interp\na b\n", "native run after --", r)
     delegate("exe", "", "a b", "'$x'", "a\nb", os.fsdecode(b"\xff"), CLEVER_ENGINE="lean")
     delegate("prove", "--help")
-    delegate("fmt", "--stdout", str(work.parent / "elsewhere.clvr"))
-    delegate("hash", "../elsewhere.clvr")
+    elsewhere = work.parent / f"elsewhere-{os.getpid()}.clvr"
+    elsewhere.write_text("fun  twice(x:U64):U64=x+x\n")
+    try:
+        r = run("fmt", "--stdout", str(elsewhere), CLEVER_ENGINE="nat")
+        check(r.returncode == 0 and b"fun twice(x: U64): U64 = x + x" in r.stdout, "fmt outside cwd is native", r)
+        r = run("hash", f"../{elsewhere.name}", CLEVER_ENGINE="nat")
+        check(r.returncode == 0 and b"twice sha256:" in r.stdout, "hash outside cwd is native", r)
+    finally:
+        elsewhere.unlink(missing_ok=True)
     delegate("script", "x.clvs", "--root", ".", "--", "a b")
     delegate("script", "--test", "x.clvs")
     r = run("fmt", "--stdout", src.name)
