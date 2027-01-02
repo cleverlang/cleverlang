@@ -913,7 +913,7 @@ partial fun Gr.compact(&mut this) {
 const MOV_APART: U64 = 0x100u64
 
 // merge the two sides of every copy whose ranges are disjoint, heaviest copy first, and rename
-partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr) {
+partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr, o: &Occ) {
   val nv = this.vClass.len
   var keys = Buf<U64>()
   var at = Buf<U64>()
@@ -930,6 +930,22 @@ partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr) {
   sortKV(keys, at)
   var alias = Buf<U32>()
   for (v in 0u64 until nv) { alias.push(v.truncU32()) }
+  // Before coloring, o contains only fixed registers and call clobbers.
+  // A joined range can use only the caller-saves available to both halves.
+  var caller = 0u64
+  for (k in 0u64 until this.ordLen(0u8)) {
+    val r = this.ordAt(0u8, k)
+    if (this.isCaller(r)) { caller = caller | (1u64 << r.toU64()) }
+  }
+  var available = Buf<U64>.zeros(nv)
+  var hot = Buf<U8>.zeros(nv)
+  for (v in 64u64 until nv) {
+    if (this.vClass[v] != 0u8) { continue }
+    available[v] = caller & ~g.busyOver(v, o, caller)
+    for (j in g.off[v].toU64() until (g.off[v] + g.len[v]).toU64()) {
+      if (g.weight[(g.sgB[j] & 0x7FFFFFFFu32).toU64()] > BW_ONE) { hot[v] = 1u8; break }
+    }
+  }
   var merged = 0u64
   // a join adds as many segments as it leaves unused: a range that takes part in thousands of joins would fill
   // the memory. The number in use never changes, so this is linear in what the joins write.
@@ -940,6 +956,21 @@ partial fun Mf.greedyCoalesce(&mut this, g: &mut Gr) {
     var b = this.mA[at[k]]
     while (alias[b.toU64()] != b) { b = alias[b.toU64()] }
     if (a != b && this.vClass[a.toU64()] == this.vClass[b.toU64()] && !g.overlap(a.toU64(), b.toU64())) {
+      val ai = a.toU64()
+      val bi = b.toU64()
+      val edge = 0xFFFFFFFFu64 - keys[k]
+      // Keep a cold input separate if it would cost the hot destination
+      // its last caller-save. Charge four times the move weight to allow
+      // for frequency error, against the cheaper of spilling (discounting
+      // remats) and a save/restore. Weight one marks no-return paths.
+      val move = 4u64 * edge
+      if (edge > 1u64 && move < 2u64 * BW_ONE && hot[ai] != 0u8 &&
+          available[ai] != 0u64 && available[bi] == 0u64) {
+        val cost = if (this.vRemat[ai] == 1u8) g.cost[ai] / this.rematShare(ai) else g.cost[ai]
+        if (cost > move) { continue }
+      }
+      hot[ai] = hot[ai] | hot[bi]
+      available[ai] = available[ai] & available[bi]
       g.join(a.toU64(), b.toU64())
       if (g.sgB.len > 3u64 * live + 65536u64) { g.compact() }
       alias[b.toU64()] = a
@@ -1474,7 +1505,9 @@ partial fun Gr.copySeg(&mut this, k: U64) {
 partial fun Mf.greedySlots(&mut this, g: &mut Gr, spilled: &Buf<U32>) {
   var left = Buf<U32>()
   for (k in 0u64 until spilled.len) {
-    if (this.vRemat[spilled[k].toU64()] == 0u8 && g.slot[spilled[k].toU64()] == NONE) { left.push(spilled[k]) }
+    val v = spilled[k].toU64()
+    // Only original recipes (1) rematerialize. A spilled piece (2) needs storage.
+    if (this.vRemat[v] != 1u8 && g.slot[v] == NONE) { left.push(spilled[k]) }
   }
   for (cls in 0u64 until 2u64) {
     var todo = Buf<U32>()
@@ -2164,7 +2197,7 @@ partial fun Mf.allocateGreedy(&mut this): Bool {
   var o = Occ(Buf<U64>(), Buf<U64>(), Buf<U64>())
   for (round in 1u64 until 100u64) {
     this.greedySegments(g, o)
-    if (round == 1u64) { this.greedyCoalesce(g) }
+    if (round == 1u64) { this.greedyCoalesce(g, o) }
     var spilled = Buf<U32>()
     this.regs[MR_ROUNDS] = round
     if (!this.greedyColor(g, o, spilled)) { return false }

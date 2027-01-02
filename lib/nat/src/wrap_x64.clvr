@@ -55,6 +55,42 @@ partial fun Mf.tailX(&this, x: U64, out: &mut Buf<U32>): Bool {
   false
 }
 
+// A landing must copy only actual live-ins. liveX conservatively ignores
+// definitions after the first conditional exit, which can make a landing
+// read an undefined stand-in. Join each taken edge at its own instruction.
+partial fun Mf.wrapLiveX(&this, pAt: &Buf<U32>, pTo: &Buf<U32>, liveIn: &mut Buf<U64>) {
+  val nb = this.bStart.len
+  var todo = Buf<U32>()
+  var queued = Buf<U8>.zeros(nb)
+  var rs = Buf<U32>()
+  for (b in 0u64 until nb) { todo.push(b.truncU32()); queued[b] = 1u8 }
+  while (todo.len > 0u64) {
+    val b = todo[todo.len - 1u64].toU64()
+    todo.pop()
+    queued[b] = 0u8
+    var mask = if (b + 1u64 < nb) liveIn[b + 1u64] else 0u64
+    var i = this.bEnd[b].toU64()
+    while (i > this.bStart[b].toU64()) {
+      i = i - 1u64
+      val sh = this.mShape[i]
+      if (sh == SH_BR) {
+        if (this.mAux[i] == 0u64) { mask = 0u64 }
+        mask = mask | liveIn[this.mImm[i]]
+      } else if (sh == SH_RET || (sh == SH_NONE && this.mAux[i] == 1u64)) { mask = 0u64 }
+      this.defsOf(i, rs)
+      mask = mask & ~regMask(rs)
+      this.usesOf(i, rs)
+      mask = mask | regMask(rs)
+    }
+    if (liveIn[b] == mask) { continue }
+    liveIn[b] = mask
+    for (k in pAt[b].toU64() until pAt[b + 1u64].toU64()) {
+      val p = pTo[k].toU64()
+      if (queued[p] == 0u8) { todo.push(pTo[k]); queued[p] = 1u8 }
+    }
+  }
+}
+
 // inF: for each block 0 (runs without the frame), 1 (with it) or 2 (a head). False: nothing changed, the
 // prologue stays at the entry.
 partial fun Mf.wrapX64(&mut this, m: &M, f: U32, inF: &mut Buf<U8>): Bool {
@@ -145,8 +181,7 @@ partial fun Mf.wrapX64(&mut this, m: &M, f: U32, inF: &mut Buf<U8>): Bool {
     if (!early) { return false }
     // what the heads find in registers
     var liveIn = Buf<U64>.zeros(nb)
-    var liveOut = Buf<U64>.zeros(nb)
-    this.liveX(liveIn, liveOut)
+    this.wrapLiveX(pAt, pTo, liveIn)
     var enters = Buf<U64>()
     var expected = 0u64
     for (k in 0u64 until heads.len) {

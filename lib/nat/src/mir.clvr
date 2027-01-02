@@ -927,8 +927,9 @@ partial fun Mf.deadDefs(&mut this, sideEffectOps: &Buf<U8>): U64 {
   val nv = this.vClass.len
   var uses = Buf<U32>.zeros(nv)
   var us = Buf<U32>()
-  var candD = Buf<U32>()
-  var candI = Buf<U32>()
+  // Phi lowering can leave several definitions of the same register.
+  var head = filled32(nv, NONE)
+  var next = filled32(this.mOp.len, NONE)
   for (i in 0u64 until this.mOp.len) {
     this.usesOf(i, us)
     for (k in 0u64 until us.len) {
@@ -940,21 +941,21 @@ partial fun Mf.deadDefs(&mut this, sideEffectOps: &Buf<U8>): U64 {
     if ((sh == SH_DEF || sh == SH_MOV) && d != NONE && d >= RG_FIRSTV) {
       var se = false
       for (k in 0u64 until sideEffectOps.len) { if (sideEffectOps[k] == this.mOp[i]) { se = true } }
-      if (!se) { candD.push(d); candI.push(i.truncU32()) }
+      if (!se) {
+        next[i] = head[d.toU64()]
+        head[d.toU64()] = i.truncU32()
+      }
     }
   }
-  var dStart = Buf<U32>()
-  var dList = Buf<U32>()
-  csrGroup(candD, candI, nv, dStart, dList)
   var work = Buf<U32>()
-  for (k in 0u64 until candI.len) {
-    if (uses[candD[k].toU64()] == 0u32) { work.push(candI[k]) }
+  for (r in RG_FIRSTV.toU64() until nv) {
+    if (uses[r] == 0u32 && head[r] != NONE) { work.push(head[r]) }
   }
   var removed = 0u64
   while (work.len > 0u64) {
     val i = work[work.len - 1u64].toU64()
     work.pop()
-    if (this.mShape[i] == SH_NONE) { continue }
+    if (next[i] != NONE) { work.push(next[i]) }
     this.usesOf(i, us)
     // becomes a no-op: no def, no uses
     this.mShape[i] = SH_NONE
@@ -969,11 +970,7 @@ partial fun Mf.deadDefs(&mut this, sideEffectOps: &Buf<U8>): U64 {
       val r = us[k].toU64()
       if (r < nv) {
         uses[r] = uses[r] - 1u32
-        if (uses[r] == 0u32) {
-          for (j in dStart[r].toU64() until dStart[r + 1u64].toU64()) {
-            work.push(dList[j])
-          }
-        }
+        if (uses[r] == 0u32 && head[r] != NONE) { work.push(head[r]) }
       }
     }
   }
