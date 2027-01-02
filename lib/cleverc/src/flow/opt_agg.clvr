@@ -119,18 +119,24 @@ partial fun mfAggExtent(f: &FFunc,p: U64): U64 {
 // What a plan needs from the module around a function: calls to it, and that none of them is
 // `par` or a tail call.
 data MfAgg(val ix: FlowIndex,val barred: Bytes,val called: Bytes,val plans: Buf<MfAggPlan>,val sizes: Buf<U64>)
-partial fun MfAgg.scan(&mut this,bs: &Buf<Buf<FI>>,id: U64,tail: Bool) {
+partial fun MfAgg.scan(&mut this,bs: &Buf<Buf<FI>>,id: U64,tail: Bool,modes: &mut MfModes,skip: Bool) {
   for (j in 0u64 until bs[id].len) {
     val i = bs[id][j].share()
     if (i is FI.Direct || i is FI.Par) {
       val z = this.ix.find(if (i is FI.Direct) i.name.share() else if (i is FI.Par) i.name.share() else Bytes())
       if (z != 0) {
-        if (i is FI.Direct) { this.called[z-1] = 1 }
+        if (i is FI.Direct) {
+          this.called[z-1] = 1
+          if (skip) { modes.seen[z-1] = 2 } else { modes.observe(z-1,i.args) }
+        }
         if (tail || i is FI.Par) { this.barred[z-1] = 1 }
       }
+    } else if (i is FI.Extern) {
+      val z = this.ix.find(i.name)
+      if (z != 0) { modes.seen[z-1] = 2 }
     } else if (mfIsCompound(i)) {
       val inner = mfChildren(i)
-      for (k in 0u64 until inner.len) { this.scan(bs,inner[k],tail) }
+      for (k in 0u64 until inner.len) { this.scan(bs,inner[k],tail,modes,skip) }
     }
   }
 }
@@ -361,12 +367,21 @@ partial fun mfSmallAgg(m: &mut FModule): Bytes {
   val n = m.funcs.len
   var changed = Bytes.zeros(n)
   var a = MfAgg(mfNames(m),Bytes.zeros(n),Bytes.zeros(n),Buf<MfAggPlan>.withCapacity(n),Buf<U64>())
-  for (j in 0u64 until n) { a.scan(m.bodies,m.funcs[j].body,m.funcs[j].musttail) }
-  var found = false
+  var modes = MfModes(Bytes.zeros(n),Buf<Buf<FOp>>())
+  for (j in 0u64 until n) { modes.args.push(Buf<FOp>()) }
   for (j in 0u64 until n) {
     val f = m.funcs[j].share()
+    a.scan(m.bodies,f.body,f.musttail,modes,f.hw.present || f.secretParams.len != 0 || mfSecretFunc(m.secretFns,f.name))
+  }
+  var found = false
+  for (j in 0u64 until n) {
+    var f = m.funcs[j].share()
     val out = f.exportName.present || f.hw.present || f.musttail || lprefix(f.name,b"clv$") || lprefix(f.name,b"gpu$") ||
       mfSecretFunc(m.secretFns,f.name) || f.secretParams.len != 0 || a.barred[j] != 0 || a.called[j] == 0
+    if (!out && modes.seen[j] == 1 && mfSpecialiseMode(m.bodies,f,modes.args[j])) {
+      m.funcs[j] = f.share()
+      changed[j] = 1
+    }
     val plan = if (out) MfAggPlan(false,Buf<MfSlot>(),Buf<MfAggParam>()) else mfAggPlan(m.bodies,f)
     if (plan.any()) { found = true }
     a.plans.push(plan)

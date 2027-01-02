@@ -180,3 +180,66 @@ partial fun mfSpecialiseKernels(m: &mut FModule,keep: &Buf<Bytes>) {
   m.funcs.append(r.fresh)
   m.secretFns.append(r.secret)
 }
+
+// At the batch join, even a cached caller has its final arguments. Meet
+// literals at all direct calls of a private leaf. This single-context
+// specialization never duplicates a body or changes a signature.
+data MfModes(val seen: Bytes,val args: Buf<Buf<FOp>>)
+partial fun MfModes.observe(&mut this,g: U64,args: &Buf<FOp>) {
+  if (this.seen[g] == 2) { return }
+  if (this.seen[g] == 0) {
+    this.seen[g] = 1
+    this.args[g] = args.share()
+    return
+  }
+  if (this.args[g].len != args.len) { this.seen[g] = 2; return }
+  for (k in 0u64 until args.len) {
+    if (this.args[g][k].w != 0 && (this.args[g][k].w != args[k].w || this.args[g][k].v != args[k].v)) {
+      this.args[g][k] = FOp(0,0)
+    }
+  }
+}
+
+// Bound the trial before allocating facts. No calls (including cycles,
+// hardware and parallel calls) can hide behind a cheap branch.
+partial fun mfModeBody(bs: &Buf<Buf<FI>>,id: U64,size: &mut U64,branches: &mut U64): Bool {
+  size += bs[id].len
+  if (size > 64) { return false }
+  for (k in 0u64 until bs[id].len) {
+    val i = bs[id][k].share()
+    if (i is FI.Direct || i is FI.Par || i is FI.Extern) { return false }
+    if (i is FI.Ite || i is FI.Switch || i is FI.BrIf) { branches += 1 }
+    if (mfIsCompound(i)) {
+      val inner = mfChildren(i)
+      for (q in 0u64 until inner.len) { if (!mfModeBody(bs,inner[q],size,branches)) { return false } }
+    }
+  }
+  true
+}
+partial fun mfSpecialiseMode(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,args: &Buf<FOp>): Bool {
+  if (args.len != f.params.len || f.noinlineHint || f.cold || mfKernelMark(f.name)) { return false }
+  var any = false
+  for (k in 0u64 until args.len) { if (args[k].w != 0) { any = true } }
+  var size = 0u64
+  var branches = 0u64
+  if (!any || !mfModeBody(bs,f.body,size,branches) || branches == 0) { return false }
+  var facts = mfOptFacts(f,false,true)
+  for (k in 0u64 until args.len) {
+    val a = args[k]
+    if (a.w != 0) { facts.known(f.params[k],a,LRange(a.v,a.v)) }
+  }
+  val mark = bs.len
+  var trial = f.share()
+  var log = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+  val xs = mfFoldBody(bs,f.body,facts,log,f.name)
+  trial.body = mfBody(bs,xs)
+  mfPrune(bs,trial)
+  var cost = 0u64
+  var left = 0u64
+  if (mfModeBody(bs,trial.body,cost,left) && cost < size && left < branches) {
+    f = trial
+    return true
+  }
+  bs.truncate(mark)
+  false
+}

@@ -453,6 +453,61 @@ partial fun M.findRegion(&mut this, f: U32, b: U32, c: &Cfg, r: &mut Region, uSt
   done
 }
 
+// One integer phi, constant on every exit. The last interval supplies the
+// default. Include interior holes in the word, with their actual values.
+// A zero span means the ordinary region pricing still applies.
+data PackedArms(val base: U64, val span: U64, val bits: U64, val word: U64)
+partial fun packArms(lo: &Buf<U64>, of: &Buf<U64>, outs: &Buf<Buf<U64>>): PackedArms {
+  val no = PackedArms(0u64, 0u64, 0u64, 0u64)
+  val rest = of[of.len - 1u64]
+  var bits = 4u64
+  for (j in 0u64 until outs.len) {
+    if (outs[j].len != 3u64 || outs[j][0] != outs[0][0] || outs[j][1] != outs[0][1] ||
+        outs[j][1] < 1u64 + T_I8.toU64() || outs[j][1] > 1u64 + T_I64.toU64() || outs[j][2] > 255u64) { return no }
+    if (outs[j][2] > 15u64) { bits = 8u64 }
+  }
+  var first = 0u64
+  var end = of.len - 1u64
+  while (of[first] == rest) { first = first + 1u64 }
+  while (of[end - 1u64] == rest) { end = end - 1u64 }
+  val span = lo[end] - lo[first]
+  if (span > 64u64 / bits) { return no }
+  var word = 0u64
+  for (k in first until end) {
+    for (i in lo[k] until lo[k + 1u64]) {
+      word = word | (outs[of[k]][2] << ((i - lo[first]) * bits))
+    }
+  }
+  PackedArms(lo[first], span, bits, word)
+}
+
+// The unsigned subtraction also excludes keys below base. Mask the
+// shift even on the unselected path. No address depends on the index.
+partial fun M.readArms(&mut this, at: U32, x: U32, a: &PackedArms, ty: U8, fallback: U64): U32 {
+  var d = if (this.iTy[x.toU64()] == T_I64) x else this.before(at, O_ZEXT, T_I64, x, NONE, 0u64)
+  if (a.base != 0u64) {
+    val base = this.before(at, O_CONST, T_I64, NONE, NONE, a.base)
+    d = this.before(at, O_SUB, T_I64, d, base, 0u64)
+  }
+  val n = this.before(at, O_CONST, T_I64, NONE, NONE, a.span)
+  val inside = this.before(at, O_ICMP, T_I1, d, n, CC_ULT)
+  val scale = this.before(at, O_CONST, T_I64, NONE, NONE, if (a.bits == 4u64) 2u64 else 3u64)
+  val offset = this.before(at, O_SHL, T_I64, d, scale, 0u64)
+  val cap = this.before(at, O_CONST, T_I64, NONE, NONE, 63u64)
+  val shift = this.before(at, O_AND, T_I64, offset, cap, 0u64)
+  val word = this.before(at, O_CONST, T_I64, NONE, NONE, a.word)
+  var v = this.before(at, O_LSHR, T_I64, word, shift, 0u64)
+  if (ty != T_I8 || a.bits != 8u64) {
+    val mask = this.before(at, O_CONST, T_I64, NONE, NONE, (1u64 << a.bits) - 1u64)
+    v = this.before(at, O_AND, T_I64, v, mask, 0u64)
+  }
+  if (ty != T_I64) { v = this.before(at, O_TRUNC, ty, v, NONE, 0u64) }
+  val other = this.before(at, O_CONST, ty, NONE, NONE, fallback)
+  val sel = this.mkInst(O_SELECT, ty, inside, v, other, 0u64, 0u32)
+  this.insertBefore(at, sel)
+  sel
+}
+
 partial fun M.regionTo(&mut this, f: U32, e: U32, x: U32, r: &mut Region, uStart: &mut Buf<U32>, uList: &mut Buf<U32>): Bool {
   val b = r.blk[0]
   // the outcome of each interval
@@ -482,6 +537,9 @@ partial fun M.regionTo(&mut this, f: U32, e: U32, x: U32, r: &mut Region, uStart
   var of = Buf<U64>()
   var outs = Buf<Buf<U64>>()
   var size = Buf<U64>()        // values with this outcome
+  // A computed index can carry the result round a loop. Keep the
+  // predictable branch there instead of extending the dependency chain.
+  val direct = this.regs[R_OPT] >= 3u64 && (this.iOp[x.toU64()] == O_PARAM || this.iOp[x.toU64()] == O_LOAD)
   for (k in 0u64 until r.cut.len) {
     val a = r.cut[k]
     if (k == 0u64 || a != r.cut[k - 1u64]) {
@@ -493,7 +551,10 @@ partial fun M.regionTo(&mut this, f: U32, e: U32, x: U32, r: &mut Region, uStart
       var at = 0u64
       while (at < outs.len && !sameWords(outs[at], o)) { at = at + 1u64 }
       if (at == outs.len) {
-        if (outs.len > CR_PIECES) { return false }
+        if (outs.len > CR_PIECES) {
+          // Sixteen nibbles plus one default, at most.
+          if (!direct || outs.len >= 17u64 || o.len != 3u64 || o[0] != outs[0][0] || o[1] == 0u64) { return false }
+        }
         outs.push(o)
         size.push(0u64)
       }
@@ -502,18 +563,24 @@ partial fun M.regionTo(&mut this, f: U32, e: U32, x: U32, r: &mut Region, uStart
     }
   }
   if (outs.len < 2u64) { return false }
-  // all but the largest get a test
+  var table = PackedArms(0u64, 0u64, 0u64, 0u64)
   var rest = 0u64
-  for (k in 1u64 until outs.len) { if (size[k] > size[rest]) { rest = k } }
   var ps = Buf<Buf<U64>>()
-  var total = 0u64
-  for (k in 0u64 until outs.len) {
-    var p = Buf<U64>()
-    if (k != rest) { piecesOf(lo, hi, of, k, p) }
-    total = total + p.len / 3u64
-    ps.push(p)
+  if (outs.len > CR_PIECES + 1u64) {
+    table = packArms(lo, of, outs)
+    if (table.span == 0u64) { return false }
+  } else {
+    // all but the largest get a test
+    for (k in 1u64 until outs.len) { if (size[k] > size[rest]) { rest = k } }
+    var total = 0u64
+    for (k in 0u64 until outs.len) {
+      var p = Buf<U64>()
+      if (k != rest) { piecesOf(lo, hi, of, k, p) }
+      total = total + p.len / 3u64
+      ps.push(p)
+    }
+    if (total > CR_PIECES || r.tests < total + CR_GAIN) { return false }
   }
-  if (total > CR_PIECES || r.tests < total + CR_GAIN) { return false }
   // nothing else reads what the region computes, but for constants, which move out of it
   if (uStart.len == 0u64) { this.users(f, uStart, uList) }
   for (k in 1u64 until r.blk.len) {
@@ -546,17 +613,22 @@ partial fun M.regionTo(&mut this, f: U32, e: U32, x: U32, r: &mut Region, uStart
     }
   }
   // one block behind the region: its phis choose
-  if (outs.len == 2u64 && outs[0][0] == outs[1][0]) {
-    val k = 1u64 - rest
-    val to = outs[k][0].truncU32()
-    val yes = this.inPieces(e, x, ps[k])
+  if (table.span != 0u64 || (outs.len == 2u64 && outs[0][0] == outs[1][0])) {
+    val to = outs[0][0].truncU32()
     var p = this.bFirst[to.toU64()]
-    var w = 1u64
-    while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
-      val v = this.choose(e, yes, outs[k], outs[rest], w)
+    if (table.span != 0u64) {
+      val v = this.readArms(e, x, table, this.iTy[p.toU64()], outs[of[of.len - 1u64]][2])
       this.phiAdd(p, b, v)
-      w = w + 2u64
-      p = this.iNext[p.toU64()]
+    } else {
+      val k = 1u64 - rest
+      val yes = this.inPieces(e, x, ps[k])
+      var w = 1u64
+      while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+        val v = this.choose(e, yes, outs[k], outs[rest], w)
+        this.phiAdd(p, b, v)
+        w = w + 2u64
+        p = this.iNext[p.toU64()]
+      }
     }
     val was = this.succs(b)
     this.remove(e)
