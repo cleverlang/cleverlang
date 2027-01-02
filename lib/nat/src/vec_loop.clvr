@@ -742,12 +742,16 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
     }
   }
   var zip = Buf<U32>()
+  var halves = Buf<U32>()
   if (paired) {
     val sc = this.before(term, O_CONST, T_I64, NONE, NONE, 3u64)
     val bytes = this.before(term, O_SHL, T_I64, iv.v[IV_START], sc, 0u64)
     val p0 = this.before(term, O_ADD, T_I64, pairBase, bytes, 0u64)
     ptrInits.push(p0)
-    this.zipMasks(term, zip)
+    if (!this.unpackPair(b, this.iA[even.toU64()], this.iA[odd.toU64()], halves)) {
+      halves.clear()
+      this.zipMasks(term, zip)
+    }
   }
   // splats of invariant operands and constants (in the preheader; clone in-loop constants for SSA dom)
   i = this.bFirst[b.toU64()]
@@ -890,7 +894,10 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
           val other = this.vecOperand(vz, this.iC[ii], u, false, op)
           val ci = this.iA[ii].toU64()
           val invert = this.iOp[ci] == O_ICMP && (this.iImm[ci] & 1u64) != 0u64
-          r = this.emit3(vb, O_VBSL, ovt, a, if (invert) other else bb, if (invert) bb else other, 0u64)
+          r = if (this.impossibleNaN(ci)) other else this.emit3(vb, O_VBSL, ovt, a, if (invert) other else bb, if (invert) bb else other, 0u64)
+        } else if (op == O_TRUNC && halves.len != 0u64 && (i == halves[0] || i == halves[1])) {
+          val src = this.vecOperand(vz, halves[2], u, true, op)
+          r = this.unpackWords(term, vb, src, i == halves[1])
         } else if (op == O_TRUNC) {
           val mask = this.before(term, O_CONST, T_V32X4, NONE, NONE, tyMask(this.iTy[ii]))
           r = this.emit(vb, O_AND, T_V32X4, a, mask, 0u64)
@@ -902,7 +909,12 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
       if (i == stores[1]) {
         val x = this.vecOperand(vz, this.iA[even.toU64()], 0u64, true, op)
         val y = this.vecOperand(vz, this.iA[odd.toU64()], 0u64, true, op)
-        this.zipStores(vb, ptrPhis[ptrPhis.len - 1u64], x, y, zip)
+        val dst = ptrPhis[ptrPhis.len - 1u64]
+        if (halves.len == 0u64) { this.zipStores(vb, dst, x, y, zip) }
+        else {
+          val first = this.emit(vb, O_STORE, T_VOID, x, dst, 0u64)
+          val second = this.emit(vb, O_STORE, T_VOID, y, dst, 16u64)
+        }
       }
     } else if (op == O_STORE) {
       val ad = ptrPhis[ptrIdx[this.li(this.iB[ii].toU64())].toU64()]
@@ -1282,6 +1294,95 @@ partial fun M.pairAddress(&this, ad: U32, off: U64, phi: U32, inL: &Buf<U8>, lan
     }
   }
   NONE
+}
+
+// A product of two finite values can overflow to infinity but cannot be
+// NaN. Prove finiteness from a constant or a bit mask clearing at least
+// one exponent bit. Leave the multiply itself and all rounding unchanged.
+partial fun M.finiteLane(&this, v: U32): Bool {
+  val j = v.toU64()
+  if (this.iTy[j] != T_F32) { return false }
+  if (this.isC(v)) { return (this.cv(v) & 0x7f800000u64) != 0x7f800000u64 }
+  if (this.iOp[j] != O_BITCAST) { return false }
+  var bits = this.iA[j].toU64()
+  var shift = 0u64
+  if (this.iOp[bits] == O_SHL && this.isC(this.iB[bits])) {
+    shift = this.cv(this.iB[bits])
+    bits = this.iA[bits].toU64()
+  }
+  if (shift >= 32u64 || this.iTy[bits] != T_I32 || this.iOp[bits] != O_AND || !this.isC(this.iB[bits])) { return false }
+  ((this.cv(this.iB[bits]) << shift) & 0x7f800000u64) != 0x7f800000u64
+}
+
+partial fun M.impossibleNaN(&this, cmp: U64): Bool {
+  if (this.iOp[cmp] != O_ICMP || this.iImm[cmp] != CC_UGT || !this.isK(this.iB[cmp], 0x7f800000u64)) { return false }
+  val abs = this.iA[cmp].toU64()
+  if (this.iOp[abs] != O_AND || !this.isK(this.iB[abs], 0x7fffffffu64)) { return false }
+  val bits = this.iA[abs].toU64()
+  if (this.iOp[bits] != O_BITCAST || this.iTy[bits] != T_I32) { return false }
+  val prod = this.iA[bits].toU64()
+  this.iOp[prod] == O_FMUL && this.finiteLane(this.iA[prod]) && this.finiteLane(this.iB[prod])
+}
+
+// zip(f(low16(x)), f(high16(x))) = f(unpack16(x)). Match both trees in
+// operand order, including compare predicates. Only constants and invariant
+// splats may be shared across the streams. The two stores are the only live
+// outputs of a paired loop. Failed matches retain the general zip path.
+partial fun M.unpackPair(&this, b: U32, x: U32, y: U32, halves: &mut Buf<U32>): Bool {
+  var work = Buf<U32>()
+  work.push(x)
+  work.push(y)
+  var k = 0u64
+  while (k < work.len) {
+    if (work.len > 256u64) { return false }
+    val a = work[k].toU64()
+    val c = work[k + 1u64].toU64()
+    k = k + 2u64
+    if (this.iBlk[a] != b || this.iBlk[c] != b) {
+      if (a == c) { continue }
+      if (!this.isC(a.truncU32()) || !this.isC(c.truncU32())) { return false }
+    }
+    val op = this.iOp[a]
+    if (op != this.iOp[c] || this.iTy[a] != this.iTy[c] || this.iImm[a] != this.iImm[c]) { return false }
+    if (op == O_CONST) { continue }
+    if (op == O_LOAD || a == c) { return false }
+    if (op == O_TRUNC && this.iTy[a] == T_I16) {
+      val lo = this.iA[a].toU64()
+      val hi = this.iA[c].toU64()
+      if (this.iOp[hi] != O_LSHR || !this.isK(this.iB[hi], 16u64)) { return false }
+      val src = this.iA[hi]
+      if (lo != src.toU64() && !(this.iOp[lo] == O_AND && this.iA[lo] == src && this.isK(this.iB[lo], 65535u64))) { return false }
+      if (this.iBlk[src.toU64()] != b || this.iOp[src.toU64()] != O_LOAD) { return false }
+      if (halves.len == 0u64) {
+        halves.push(a.truncU32())
+        halves.push(c.truncU32())
+        halves.push(src)
+      } else if (halves[0] != a.truncU32() || halves[1] != c.truncU32()) { return false }
+      continue
+    }
+    val l = this.operands(a.truncU32())
+    val r = this.operands(c.truncU32())
+    if (l.len != r.len) { return false }
+    for (j in 0u64 until l.len) {
+      work.push(l[j])
+      work.push(r[j])
+    }
+  }
+  halves.len != 0u64
+}
+
+// One table lookup widens four consecutive little-endian halfwords.
+// The high bytes index outside the table, yielding zero.
+partial fun M.unpackWords(&mut this, term: U32, b: U32, v: U32, high: Bool): U32 {
+  val add = if (high) 0x0808080808080808u64 else 0u64
+  val lo = this.before(term, O_CONST, T_I64, NONE, NONE, 0x8080030280800100u64 + add)
+  val hi = this.before(term, O_CONST, T_I64, NONE, NONE, 0x8080070680800504u64 + add)
+  val rep = this.before(term, O_SPLAT, T_V64X2, lo, NONE, 0u64)
+  val idx = this.before(term, O_INSERT, T_V64X2, rep, hi, 1u64)
+  val mask = this.before(term, O_BITCAST, T_V8X16, idx, NONE, 0u64)
+  val bytes = this.emit(b, O_BITCAST, T_V8X16, v, NONE, 0u64)
+  val part = this.emit(b, O_VTBL1, T_V8X16, bytes, mask, 0u64)
+  this.emit(b, O_BITCAST, T_V32X4, part, NONE, 0u64)
 }
 
 // Byte indices for one half of a two-source zip. Out-of-range bytes
