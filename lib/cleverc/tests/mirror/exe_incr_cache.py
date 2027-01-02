@@ -274,7 +274,7 @@ def page_edits():
     cache, out = d / "cache", d / "app"
     trap = struct.pack("<I", 0xd4200000)
     prev = None
-    for flags in (["-O0"], ["-O2"], ["-O3"], ["--dev", "--platform", "linux-arm64"]):
+    for flags in (["-O0"], ["-O2"], ["-O3"], ["--dev", "--require-noabort"], ["--dev", "--backend=wasm", "--platform", "wasm32"]):
         rejected = subprocess.run([C, "exe", src / "main.clvr", "-o", out, "--cache", cache,
                                    "--page-patch", *flags], capture_output=True)
         assert rejected.returncode and b"--page-patch needs" in rejected.stderr

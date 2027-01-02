@@ -219,7 +219,7 @@ fun __fs_kind(st: U64): U64 {
 fun __rt_fs_open(fs: U64, p: U64, n: U64, mode: U64): U64 {
   __fs_count(fs)
   if (mode != 0 && __peek64(fs + 8) != 0) { return 0 }
-  if (mode == 4 && TARGET_OS == 0) { return __fs_clone(fs,p,n) }
+  if (mode == 4) { return __fs_clone(fs,p,n) }
   if (mode > 3) { return 0 }
   if (mode != 0) { __fs_forget() }
   val flags = if (mode == 0) 0u64 else if (mode == 1) 1u64 | O_CREAT else if (mode == 2) 1u64 | O_CREAT | O_APPEND else 2u64 | O_CREAT
@@ -1285,6 +1285,73 @@ fun __fs_records(fs: U64, h: U64, dst: U64, cap: U64, times: U64, slim: Bool, eo
   if (eof && k == __peek64(c + 40)) used | (1u64 << 62) else used
 }
 
+// Linux file clone: FICLONE reflink -> kernel copy_file_range -> 64 KiB read/write fallback.
+fun __fs_copy_fd(srcFd: U64, dstFd: U64, sz: U64): Bool {
+  if (sz == 0) { return true }
+  if (__syscall(FS_IOCTL, dstFd, 0x40049409u64, srcFd) == 0) { return true }
+  var rem = sz
+  var cfrOk = true
+  while (rem > 0) {
+    val chunk = if (rem > 0x40000000u64) 0x40000000u64 else rem
+    var r = if (TARGET_OS == 1) __syscall(326, srcFd, 0, dstFd, 0, chunk, 0) else __syscall(285, srcFd, 0, dstFd, 0, chunk, 0)
+    while (r == RT_EINTR) {
+      r = if (TARGET_OS == 1) __syscall(326, srcFd, 0, dstFd, 0, chunk, 0) else __syscall(285, srcFd, 0, dstFd, 0, chunk, 0)
+    }
+    if (__rt_is_err(r) || r == 0) { cfrOk = false; break }
+    rem = rem - r
+  }
+  if (cfrOk) { return true }
+  val buf = __rt_calloc(65536)
+  var ok = true
+  if (rem != sz) {
+    if (__rt_lseek(srcFd, 0, 0) != 0 || __rt_lseek(dstFd, 0, 0) != 0 || __rt_is_err(__rt_ftruncate(dstFd, 0))) { ok = false }
+  }
+  var left = sz
+  while (ok && left > 0) {
+    val want = if (left > 65536u64) 65536u64 else left
+    var n = __syscall(SYS_READ, srcFd, buf, want)
+    while (n == RT_EINTR) { n = __syscall(SYS_READ, srcFd, buf, want) }
+    if (__rt_is_err(n) || n == 0) { ok = false; break }
+    var off = 0u64
+    while (off < n) {
+      var w = __syscall(SYS_WRITE, dstFd, buf + off, n - off)
+      while (w == RT_EINTR) { w = __syscall(SYS_WRITE, dstFd, buf + off, n - off) }
+      if (__rt_is_err(w) || w == 0) { ok = false; break }
+      off = off + w
+    }
+    left = left - n
+  }
+  __rt_free(buf, 65536)
+  ok
+}
+fun __fs_clone_linux(fs: U64, srcDir: U64, srcName: U64, dstDir: U64, dstName: U64, flags: U64): U64 {
+  val st = __rt_calloc(256)
+  var h = 0u64
+  if (__fs_lstat(srcDir, srcName, st) == 1) {
+    val srcFd = __fs_openat(srcDir, srcName, flags, 0)
+    if (!__rt_is_err(srcFd)) {
+      val r = __syscall(SYS_FSTAT, srcFd, st)
+      if (!__rt_is_err(r) && __fs_kind(st) == 1) {
+        val sz = __peek64(st + STAT_SIZE)
+        val dstFd = __fs_openat(dstDir, dstName, 2u64 | O_CREAT | O_EXCL | flags, 384)
+        if (!__rt_is_err(dstFd)) {
+          __fs_forget()
+          if (__fs_copy_fd(srcFd, dstFd, sz)) {
+            val seeked = __rt_lseek(dstFd, 0, 0)
+            h = __fs_track(dstFd, 4, __peek64(fs))
+          } else {
+            __rt_close(dstFd)
+          }
+          if (h == 0) { __syscall(FS_UNLINKAT, dstDir, dstName, 0) }
+        }
+      }
+      __rt_close(srcFd)
+    }
+  }
+  __rt_free(st, 256)
+  h
+}
+
 // Optional Fs.open mode 4, source NUL destination. Both walks stay in view.
 fun __fs_clone(fs: U64,p: U64,n: U64): U64 {
   val view = __fs_view(fs)
@@ -1298,17 +1365,22 @@ fun __fs_clone(fs: U64,p: U64,n: U64): U64 {
     val b = __fs_host_path(p+i+1,n-i-1)
     if (b == 0) { __rt_free(a,i+1); return 0 }
     var h = 0u64
-    val st = __rt_calloc(256)
-    if (__fs_lstat(view,a,st) == 1 && __syscall(462,view,a,view,b,1) == 0) {
-      __fs_forget()
-      if (__syscall(467,view,b,384,FS_NOLINK) == 0) {
-        val nofollow = FS_DIR ^ FS_ROOTDIR
-        val fd = __fs_openat(view,b,2 | (FS_FILE & ~nofollow),0)
-        if (!__rt_is_err(fd)) { h = __fs_track(fd,4,__peek64(fs)) }
+    if (TARGET_OS == 0) {
+      val st = __rt_calloc(256)
+      if (__fs_lstat(view,a,st) == 1 && __syscall(462,view,a,view,b,1) == 0) {
+        __fs_forget()
+        if (__syscall(467,view,b,384,FS_NOLINK) == 0) {
+          val nofollow = FS_DIR ^ FS_ROOTDIR
+          val fd = __fs_openat(view,b,2 | (FS_FILE & ~nofollow),0)
+          if (!__rt_is_err(fd)) { h = __fs_track(fd,4,__peek64(fs)) }
+        }
+        if (h == 0) { __syscall(FS_UNLINKAT,view,b,0) }
       }
-      if (h == 0) { __syscall(FS_UNLINKAT,view,b,0) }
+      __rt_free(st,256)
+    } else {
+      val nofollow = FS_DIR ^ FS_ROOTDIR
+      h = __fs_clone_linux(fs,view,a,view,b,FS_FILE & ~nofollow)
     }
-    __rt_free(st,256)
     __rt_free(a,i+1)
     __rt_free(b,n-i)
     return h
@@ -1323,16 +1395,20 @@ fun __fs_clone(fs: U64,p: U64,n: U64): U64 {
   val dst = __fs_parent(view,b,y)
   var h = 0u64
   if (!__rt_is_err(src) && !__rt_is_err(dst)) {
-    val st = __rt_calloc(256)
-    if (__fs_lstat(src,a+x,st) == 1 && __syscall(462,src,a+x,dst,b+y,1) == 0) {
-      __fs_forget()
-      if (__syscall(467,dst,b+y,384,FS_NOLINK) == 0) {
-        val fd = __fs_openat(dst,b+y,2 | FS_FILE,0)
-        if (!__rt_is_err(fd)) { h = __fs_track(fd,4,__peek64(fs)) }
+    if (TARGET_OS == 0) {
+      val st = __rt_calloc(256)
+      if (__fs_lstat(src,a+x,st) == 1 && __syscall(462,src,a+x,dst,b+y,1) == 0) {
+        __fs_forget()
+        if (__syscall(467,dst,b+y,384,FS_NOLINK) == 0) {
+          val fd = __fs_openat(dst,b+y,2 | FS_FILE,0)
+          if (!__rt_is_err(fd)) { h = __fs_track(fd,4,__peek64(fs)) }
+        }
+        if (h == 0) { __syscall(FS_UNLINKAT,dst,b+y,0) }
       }
-      if (h == 0) { __syscall(FS_UNLINKAT,dst,b+y,0) }
+      __rt_free(st,256)
+    } else {
+      h = __fs_clone_linux(fs,src,a+x,dst,b+y,FS_FILE)
     }
-    __rt_free(st,256)
   }
   if (!__rt_is_err(src)) { __rt_close(src) }
   if (!__rt_is_err(dst)) { __rt_close(dst) }
